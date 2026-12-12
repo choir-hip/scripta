@@ -1,0 +1,551 @@
+// The room state reducer: a sync response (or a /messages page) in, the
+// rooms' records out. Pure: no I/O, no crypto. Everything the server sends
+// is read defensively: own properties only, identifiers through the
+// transport's validators, display text bounded, numbers checked, and a bound
+// on everything kept. An entry that fails a check is skipped; a malformed
+// section is read as absent. The records hold no plaintext: an encrypted
+// event is kept whole (ciphertext and metadata), any other message event
+// only by its id, sender and time.
+
+import type { RoomEncryptionContent } from "./cryptoPortTypes";
+import { own, type JsonObject } from "./matrix/http";
+import { isCount, isDisplayText, isEventId, isEventType, isRoomId, isToken, isTxnId, isUserId } from "./matrix/validate";
+import type { InviteState, Membership } from "./model";
+
+export const LIMITS = {
+    /** Rooms kept (joined, invited and left together). */
+    rooms: 2_000,
+    /** Members kept per room: the crypto port's bound on one member list. */
+    members: 10_000,
+    /** Timeline events kept per room in the store (the sync window). */
+    window: 200,
+    /** Events read from one room's timeline in one response. */
+    eventsPerChunk: 200,
+    /** State events read for one room in one response. */
+    statePerRoom: 20_000,
+    /** An event kept whole is at most this long as JSON (the spec's 64 KiB event limit). */
+    eventJson: 65_536,
+    heroes: 5,
+    directUsers: 1_000,
+    directRooms: 100,
+    powerUsers: 10_000,
+    displayText: 256,
+    name: 255,
+    topic: 1_000,
+} as const;
+
+/** An event in a room's window, as stored. Never plaintext content. */
+export type StoredEvent =
+    /** `m.room.encrypted`: the whole event as received (ciphertext), for `decryptRoomEvent`. */
+    | (EventBase & { readonly k: "encrypted"; readonly raw: JsonObject; readonly sessionId: string | null })
+    /** Any other message-like event: its content is never kept (design H5: hidden). */
+    | (EventBase & { readonly k: "plaintext" })
+    | (EventBase & { readonly k: "member"; readonly userId: string; readonly membership: Membership })
+    | (EventBase & { readonly k: "redacted" })
+    | (EventBase & { readonly k: "other"; readonly type: string });
+
+interface EventBase {
+    readonly eventId: string;
+    readonly sender: string;
+    readonly ts: number | null;
+    /** `unsigned.transaction_id`: set on our own events, to match a local echo. */
+    readonly txnId: string | null;
+    /** The pagination token before this event, when it was the first of a chunk. */
+    readonly before: string | null;
+}
+
+export interface StoredMember {
+    readonly m: Membership;
+    readonly n: string | null;
+}
+
+export interface StoredEncryption {
+    readonly status: "none" | "pending" | "hybrid" | "unsupported";
+    readonly algorithm: string | null;
+    /** The last `m.room.encryption` content seen, checked, for `setRoomEncryption`. */
+    readonly content: RoomEncryptionContent | null;
+}
+
+export interface RoomRecord {
+    readonly roomId: string;
+    readonly membership: Membership;
+    readonly encryption: StoredEncryption;
+    readonly name: string | null;
+    readonly topic: string | null;
+    readonly historyVisibility: string | null;
+    readonly members: Readonly<Record<string, StoredMember>>;
+    readonly power: { readonly users: Readonly<Record<string, number>>; readonly usersDefault: number } | null;
+    readonly heroes: readonly string[];
+    readonly joinedCount: number | null;
+    readonly invitedCount: number | null;
+    readonly invite: InviteState | null;
+    readonly window: readonly StoredEvent[];
+    /** The token before the window when the window is empty. */
+    readonly emptyBefore: string | null;
+    readonly notifications: number | null;
+    readonly highlights: number | null;
+    readonly fullyRead: string | null;
+    readonly readPrivate: string | null;
+}
+
+export interface ReduceInput {
+    readonly rooms: ReadonlyMap<string, RoomRecord>;
+    readonly direct: ReadonlyMap<string, string>;
+    readonly ownUserId: string;
+    /** An initial sync (`since: null`): every room's window is replaced, and rooms it does not name are forgotten. */
+    readonly initial: boolean;
+}
+
+export interface Reduced {
+    readonly rooms: Map<string, RoomRecord>;
+    readonly direct: Map<string, string>;
+    readonly directChanged: boolean;
+    readonly changed: Set<string>;
+    readonly removed: Set<string>;
+    /** Rooms whose window was replaced (a gap, or an initial sync): their older pages are void. */
+    readonly reset: Set<string>;
+    /** Every `m.room.encryption` content in this response, in order, per room. */
+    readonly encryption: ReadonlyArray<{ readonly roomId: string; readonly content: unknown }>;
+    /** Room-list entries skipped at a bound. */
+    readonly skipped: number;
+}
+
+export const MEMBERSHIPS: readonly Membership[] = ["join", "invite", "leave", "ban", "knock"];
+export const isMembership = (value: unknown): value is Membership => MEMBERSHIPS.includes(value as Membership);
+
+export const isObject = (value: unknown): value is JsonObject => value !== null && typeof value === "object" && !Array.isArray(value);
+
+const objectAt = (o: JsonObject, key: string): JsonObject | null => {
+    const v = own(o, key);
+    return isObject(v) ? v : null;
+};
+
+/** The objects of a list field, at most `max` of them (the last ones). */
+function listAt(o: JsonObject | null, key: string, max: number): JsonObject[] {
+    const v = o === null ? undefined : own(o, key);
+    if (!Array.isArray(v)) return [];
+    return v.slice(Math.max(0, v.length - max)).filter(isObject);
+}
+
+const text = (value: unknown, max: number): string | null => (isDisplayText(value, max) ? value : null);
+
+export function emptyRoom(roomId: string, membership: Membership): RoomRecord {
+    return {
+        roomId,
+        membership,
+        encryption: { status: "none", algorithm: null, content: null },
+        name: null,
+        topic: null,
+        historyVisibility: null,
+        members: {},
+        power: null,
+        heroes: [],
+        joinedCount: null,
+        invitedCount: null,
+        invite: null,
+        window: [],
+        emptyBefore: null,
+        notifications: null,
+        highlights: null,
+        fullyRead: null,
+        readPrivate: null,
+    };
+}
+
+/** A checked `m.room.encryption` content, or null when it names no algorithm the port could take. */
+export function encryptionContent(content: unknown): RoomEncryptionContent | null {
+    if (!isObject(content)) return null;
+    const algorithm = own(content, "algorithm");
+    if (!isEventType(algorithm)) return null;
+    const out: { algorithm: string; rotation_period_ms?: number; rotation_period_msgs?: number } = { algorithm };
+    const ms = own(content, "rotation_period_ms");
+    const msgs = own(content, "rotation_period_msgs");
+    if (isCount(ms, Number.MAX_SAFE_INTEGER)) out.rotation_period_ms = ms;
+    if (isCount(msgs, Number.MAX_SAFE_INTEGER)) out.rotation_period_msgs = msgs;
+    return out;
+}
+
+/** A mutable working copy of one room while a response is applied. */
+interface Draft {
+    roomId: string;
+    membership: Membership;
+    encryption: StoredEncryption;
+    name: string | null;
+    topic: string | null;
+    historyVisibility: string | null;
+    members: Record<string, StoredMember>;
+    memberCount: number;
+    power: RoomRecord["power"];
+    heroes: readonly string[];
+    joinedCount: number | null;
+    invitedCount: number | null;
+    invite: InviteState | null;
+    window: StoredEvent[];
+    emptyBefore: string | null;
+    notifications: number | null;
+    highlights: number | null;
+    fullyRead: string | null;
+    readPrivate: string | null;
+}
+
+function draftOf(r: RoomRecord): Draft {
+    return { ...r, members: { ...r.members }, memberCount: Object.keys(r.members).length, window: [...r.window] };
+}
+
+function recordOf(d: Draft): RoomRecord {
+    return {
+        roomId: d.roomId,
+        membership: d.membership,
+        encryption: d.encryption,
+        name: d.name,
+        topic: d.topic,
+        historyVisibility: d.historyVisibility,
+        members: d.members,
+        power: d.power,
+        heroes: d.heroes,
+        joinedCount: d.joinedCount,
+        invitedCount: d.invitedCount,
+        invite: d.invite,
+        window: d.window,
+        emptyBefore: d.emptyBefore,
+        notifications: d.notifications,
+        highlights: d.highlights,
+        fullyRead: d.fullyRead,
+        readPrivate: d.readPrivate,
+    };
+}
+
+/**
+ * Applies a sync response to the rooms. Returns new records for the rooms
+ * it changed; the input is not modified.
+ */
+export function reduceSync(input: ReduceInput, response: JsonObject): Reduced {
+    const rooms = new Map(input.rooms);
+    const changed = new Set<string>();
+    const removed = new Set<string>();
+    const reset = new Set<string>();
+    const encryption: Array<{ roomId: string; content: unknown }> = [];
+    const seen = new Set<string>();
+    let skipped = 0;
+
+    const roomsSection = objectAt(response, "rooms");
+    const sections: Array<[Membership, string]> = [
+        ["join", "join"],
+        ["invite", "invite"],
+        ["leave", "leave"],
+    ];
+    for (const [membership, key] of sections) {
+        const section = roomsSection === null ? null : objectAt(roomsSection, key);
+        if (section === null) continue;
+        for (const roomId of Object.keys(section)) {
+            const data = own(section, roomId);
+            if (!isRoomId(roomId) || !isObject(data) || seen.has(roomId)) continue;
+            const before = rooms.get(roomId);
+            if (before === undefined && rooms.size >= LIMITS.rooms) {
+                skipped += 1;
+                continue;
+            }
+            seen.add(roomId);
+            const draft = draftOf(before ?? emptyRoom(roomId, membership));
+            draft.membership = membership;
+            if (membership === "invite") {
+                applyInvite(draft, data, input.ownUserId);
+            } else {
+                draft.invite = null;
+                const replaced = applyJoinedOrLeft(draft, data, input, encryption);
+                if (replaced) reset.add(roomId);
+            }
+            rooms.set(roomId, recordOf(draft));
+            changed.add(roomId);
+        }
+    }
+
+    if (input.initial) {
+        for (const roomId of input.rooms.keys()) {
+            if (!seen.has(roomId)) {
+                rooms.delete(roomId);
+                removed.add(roomId);
+            }
+        }
+    }
+
+    const { direct, directChanged } = readDirect(response, input.direct);
+    return { rooms, direct, directChanged, changed, removed, reset, encryption, skipped };
+}
+
+function applyInvite(d: Draft, data: JsonObject, ownUserId: string): void {
+    const events = listAt(objectAt(data, "invite_state"), "events", LIMITS.statePerRoom);
+    let inviter: string | null = null;
+    let isDirect = false;
+    const names = new Map<string, string | null>();
+    for (const e of events) {
+        if (own(e, "type") !== "m.room.member") continue;
+        const stateKey = own(e, "state_key");
+        const content = objectAt(e, "content");
+        if (!isUserId(stateKey) || content === null) continue;
+        names.set(stateKey, text(own(content, "displayname"), LIMITS.displayText));
+        if (stateKey === ownUserId && own(content, "membership") === "invite") {
+            const sender = own(e, "sender");
+            inviter = isUserId(sender) ? sender : null;
+            isDirect = own(content, "is_direct") === true;
+        }
+    }
+    d.invite = { inviter, inviterDisplayName: inviter === null ? null : (names.get(inviter) ?? null), isDirect };
+}
+
+/** Applies a joined or left room's sections. Returns whether the window was replaced. */
+function applyJoinedOrLeft(d: Draft, data: JsonObject, input: ReduceInput, encryption: Array<{ roomId: string; content: unknown }>): boolean {
+    for (const e of listAt(objectAt(data, "state"), "events", LIMITS.statePerRoom)) applyState(d, e, input.ownUserId, encryption);
+
+    const summary = objectAt(data, "summary");
+    if (summary !== null) {
+        const heroes = own(summary, "m.heroes");
+        if (Array.isArray(heroes)) d.heroes = heroes.filter(isUserId).slice(0, LIMITS.heroes);
+        const joined = own(summary, "m.joined_member_count");
+        const invited = own(summary, "m.invited_member_count");
+        if (isCount(joined, Number.MAX_SAFE_INTEGER)) d.joinedCount = joined;
+        if (isCount(invited, Number.MAX_SAFE_INTEGER)) d.invitedCount = invited;
+    }
+
+    const unread = objectAt(data, "unread_notifications");
+    if (unread !== null) {
+        const n = own(unread, "notification_count");
+        const h = own(unread, "highlight_count");
+        d.notifications = isCount(n, Number.MAX_SAFE_INTEGER) ? n : null;
+        d.highlights = isCount(h, Number.MAX_SAFE_INTEGER) ? h : null;
+    }
+
+    for (const e of listAt(objectAt(data, "account_data"), "events", 100)) {
+        const content = objectAt(e, "content");
+        const id = content === null ? undefined : own(content, "event_id");
+        if (own(e, "type") === "m.fully_read" && isEventId(id)) d.fullyRead = id;
+    }
+
+    for (const e of listAt(objectAt(data, "ephemeral"), "events", 100)) {
+        if (own(e, "type") !== "m.receipt") continue;
+        const content = objectAt(e, "content");
+        if (content === null) continue;
+        for (const eventId of Object.keys(content)) {
+            const byType = own(content, eventId);
+            const priv = isObject(byType) ? own(byType, "m.read.private") : undefined;
+            if (isEventId(eventId) && isObject(priv) && isObject(own(priv, input.ownUserId))) d.readPrivate = eventId;
+        }
+    }
+
+    const timeline = objectAt(data, "timeline");
+    const prevBatch = timeline === null ? undefined : own(timeline, "prev_batch");
+    const limited = input.initial || (timeline !== null && own(timeline, "limited") === true);
+    const chunk = readTimeline(d, listAt(timeline, "events", LIMITS.eventsPerChunk), input.ownUserId, encryption, isToken(prevBatch) ? prevBatch : null);
+    if (limited) {
+        d.window = chunk;
+        d.emptyBefore = isToken(prevBatch) ? prevBatch : null;
+    } else {
+        const known = new Set(d.window.map((e) => e.eventId));
+        for (const e of chunk) if (!known.has(e.eventId)) d.window.push(e);
+    }
+    d.window = trimWindow(d.window);
+    return limited;
+}
+
+/**
+ * The window bounded to `LIMITS.window` events. When trimmed, it starts at
+ * the first event that carries a pagination token (the start of a chunk),
+ * so paging back from there leaves no gap.
+ */
+export function trimWindow(window: StoredEvent[]): StoredEvent[] {
+    if (window.length <= LIMITS.window) return window;
+    let start = window.length - LIMITS.window;
+    while (start < window.length && window[start].before === null) start += 1;
+    return window.slice(start);
+}
+
+function applyState(d: Draft, e: JsonObject, ownUserId: string, encryption: Array<{ roomId: string; content: unknown }>): void {
+    const type = own(e, "type");
+    const stateKey = own(e, "state_key");
+    const content = objectAt(e, "content") ?? {};
+    if (typeof stateKey !== "string") return;
+    switch (type) {
+        case "m.room.encryption":
+            if (stateKey !== "") return;
+            encryption.push({ roomId: d.roomId, content });
+            d.encryption = nextEncryption(d.encryption, content);
+            return;
+        case "m.room.member": {
+            if (!isUserId(stateKey)) return;
+            const membership = own(content, "membership");
+            if (!isMembership(membership)) return;
+            if (d.members[stateKey] === undefined) {
+                if (d.memberCount >= LIMITS.members) return;
+                d.memberCount += 1;
+            }
+            d.members[stateKey] = { m: membership, n: text(own(content, "displayname"), LIMITS.displayText) };
+            if (stateKey === ownUserId && d.membership !== "invite") {
+                if (membership === "ban" || membership === "leave") d.membership = membership;
+            }
+            return;
+        }
+        case "m.room.name":
+            if (stateKey === "") d.name = text(own(content, "name"), LIMITS.name);
+            return;
+        case "m.room.topic":
+            if (stateKey === "") d.topic = text(own(content, "topic"), LIMITS.topic);
+            return;
+        case "m.room.history_visibility":
+            if (stateKey === "") d.historyVisibility = text(own(content, "history_visibility"), 64);
+            return;
+        case "m.room.power_levels": {
+            if (stateKey !== "") return;
+            const users = objectAt(content, "users");
+            const out: Record<string, number> = {};
+            let n = 0;
+            for (const userId of users === null ? [] : Object.keys(users)) {
+                const level = own(users as JsonObject, userId);
+                if (n >= LIMITS.powerUsers || !isUserId(userId) || typeof level !== "number" || !Number.isSafeInteger(level)) continue;
+                out[userId] = level;
+                n += 1;
+            }
+            const def = own(content, "users_default");
+            d.power = { users: out, usersDefault: typeof def === "number" && Number.isSafeInteger(def) ? def : 0 };
+            return;
+        }
+        default:
+            return;
+    }
+}
+
+/**
+ * The room's encryption after a new `m.room.encryption` content. Once
+ * unsupported, always unsupported; content that names no valid algorithm
+ * is unsupported at once; a change of algorithm waits for the port's answer
+ * (which is `unsupported`: the port marks such a room for good). The same
+ * algorithm again keeps a settled state; it is still fed to the port.
+ */
+export function nextEncryption(current: StoredEncryption, raw: unknown): StoredEncryption {
+    if (current.status === "unsupported") return current;
+    const content = encryptionContent(raw);
+    if (content === null) {
+        const algorithm = isObject(raw) ? own(raw, "algorithm") : undefined;
+        return { status: "unsupported", algorithm: isDisplayText(algorithm, 255) ? algorithm : null, content: current.content };
+    }
+    const same = current.status === "hybrid" && current.algorithm === content.algorithm;
+    return { status: same ? "hybrid" : "pending", algorithm: content.algorithm, content };
+}
+
+/** Reads one chunk of timeline events (sync order), applying their state and redactions. */
+function readTimeline(
+    d: Draft,
+    events: readonly JsonObject[],
+    ownUserId: string,
+    encryption: Array<{ roomId: string; content: unknown }>,
+    before: string | null,
+): StoredEvent[] {
+    const out: StoredEvent[] = [];
+    const ids = new Set<string>();
+    for (const e of events) {
+        const stored = storedEvent(e, out.length === 0 ? before : null);
+        if (stored === null) continue;
+        if (typeof own(e, "state_key") === "string") applyState(d, e, ownUserId, encryption);
+        if (stored === "redaction") {
+            const content = objectAt(e, "content");
+            const target = own(e, "redacts") ?? (content === null ? undefined : own(content, "redacts"));
+            if (isEventId(target)) {
+                d.window = d.window.map((x) => (x.eventId === target ? redact(x) : x));
+                for (let i = 0; i < out.length; i += 1) if (out[i].eventId === target) out[i] = redact(out[i]);
+            }
+            continue;
+        }
+        if (ids.has(stored.eventId)) continue;
+        ids.add(stored.eventId);
+        out.push(stored);
+    }
+    return out;
+}
+
+const redact = (e: StoredEvent): StoredEvent => ({ k: "redacted", eventId: e.eventId, sender: e.sender, ts: e.ts, txnId: e.txnId, before: e.before });
+
+/**
+ * One timeline event as stored, "redaction" for a redaction (applied, not
+ * kept), or null when it is not a well-formed event. State events other
+ * than membership are applied and not kept in the window.
+ */
+export function storedEvent(e: JsonObject, before: string | null): StoredEvent | "redaction" | null {
+    const eventId = own(e, "event_id");
+    const type = own(e, "type");
+    const sender = own(e, "sender");
+    if (!isEventId(eventId) || !isEventType(type) || !isUserId(sender)) return null;
+    const tsRaw = own(e, "origin_server_ts");
+    const unsigned = objectAt(e, "unsigned");
+    const txnRaw = unsigned === null ? undefined : own(unsigned, "transaction_id");
+    const base: EventBase = {
+        eventId,
+        sender,
+        ts: isCount(tsRaw, Number.MAX_SAFE_INTEGER) ? tsRaw : null,
+        txnId: isTxnId(txnRaw) ? txnRaw : null,
+        before,
+    };
+    const content = objectAt(e, "content");
+    const stateKey = own(e, "state_key");
+    if (type === "m.room.redaction") return "redaction";
+    if (unsigned !== null && own(unsigned, "redacted_because") !== undefined) return { ...base, k: "redacted" };
+    if (typeof stateKey === "string") {
+        if (type !== "m.room.member" || !isUserId(stateKey)) return { ...base, k: "other", type };
+        const membership = content === null ? undefined : own(content, "membership");
+        return isMembership(membership) ? { ...base, k: "member", userId: stateKey, membership } : { ...base, k: "other", type };
+    }
+    if (type === "m.room.encrypted") {
+        if (content === null || Object.keys(content).length === 0) return { ...base, k: "redacted" };
+        let json: string;
+        try {
+            json = JSON.stringify(e);
+        } catch {
+            return null;
+        }
+        if (json.length > LIMITS.eventJson) return { ...base, k: "other", type };
+        const sessionId = own(content, "session_id");
+        return { ...base, k: "encrypted", raw: JSON.parse(json) as JsonObject, sessionId: isDisplayText(sessionId, 255) ? sessionId : null };
+    }
+    if (type === "m.room.message" || type === "m.sticker") return { ...base, k: "plaintext" };
+    return { ...base, k: "other", type };
+}
+
+/** Events of one `/messages` page (newest first, `dir: "b"`), as stored, oldest first; `before` on the oldest. */
+export function readPage(chunk: readonly JsonObject[], end: string | null): StoredEvent[] {
+    const out: StoredEvent[] = [];
+    const ids = new Set<string>();
+    for (const e of chunk.slice(0, LIMITS.eventsPerChunk)) {
+        const stored = storedEvent(e, null);
+        if (stored === null || stored === "redaction" || ids.has(stored.eventId)) continue;
+        ids.add(stored.eventId);
+        out.unshift(stored);
+    }
+    if (out.length > 0) out[0] = { ...out[0], before: end };
+    return out;
+}
+
+function readDirect(response: JsonObject, current: ReadonlyMap<string, string>): { direct: Map<string, string>; directChanged: boolean } {
+    let content: JsonObject | null = null;
+    for (const e of listAt(objectAt(response, "account_data"), "events", 100)) {
+        if (own(e, "type") === "m.direct") content = objectAt(e, "content");
+    }
+    if (content === null) return { direct: new Map(current), directChanged: false };
+    const direct = new Map<string, string>();
+    for (const userId of Object.keys(content).slice(0, LIMITS.directUsers)) {
+        const list = own(content, userId);
+        if (!isUserId(userId) || !Array.isArray(list)) continue;
+        for (const roomId of list.slice(0, LIMITS.directRooms)) if (isRoomId(roomId) && !direct.has(roomId)) direct.set(roomId, userId);
+    }
+    return { direct, directChanged: true };
+}
+
+/**
+ * The members a message is encrypted for (design D.7 `recipientsFor`, the
+ * port's `EncryptInput.members`): the joined members, and the invited ones
+ * where the room's history visibility lets an invited member read events
+ * (`invited`, `shared`, `world_readable`, and an absent setting, which the
+ * spec defines as `shared`). With `joined`, invited members get nothing
+ * until they join. Any other value is read as `joined` (the strictest).
+ */
+export function recipients(members: Readonly<Record<string, StoredMember>>, historyVisibility: string | null): string[] {
+    const invitedRead = historyVisibility === null || historyVisibility === "invited" || historyVisibility === "shared" || historyVisibility === "world_readable";
+    return Object.keys(members).filter((u) => members[u].m === "join" || (invitedRead && members[u].m === "invite"));
+}
