@@ -1128,8 +1128,8 @@ is pinned:
 | Input | Pin |
 | --- | --- |
 | Base image | `rust:1.99.1-slim-trixie` by its linux/amd64 manifest digest `sha256:e97df055…f698`: Debian trixie, rustup 1.29.3, Rust 1.99.1 (`rust-toolchain.toml`'s) |
-| Rust components | `rustfmt`, `clippy`, `llvm-tools` and the `wasm32-unknown-unknown` target for 1.99.1 (rustup checks each download against the channel manifest's sha256) |
-| Debian packages | `snapshot.debian.org` at `20261201T000000Z` (signatures checked with the image's keyring), exact versions: `clang` 1:19.0-63 and `clang-19` 1:19.1.7-3+b1 (ring's wasm32 C), `git`, `perl` (shasum), `curl`, `xz-utils`, `ca-certificates` |
+| Rust components | `rustfmt`, `clippy`, `llvm-tools`, `rust-src` (the standard library's sources, for the notice) and the `wasm32-unknown-unknown` target for 1.99.1. rustup fetches them over HTTPS and checks each against the sha256 in the 1.99.1 channel manifest, which it also fetches over HTTPS: no hash of them is pinned in this repository |
+| Debian packages | `snapshot.debian.org` at `20261201T000000Z`, suite `trixie main` only (no security suite: the image builds and serves nothing), signatures checked with the image's keyring, exact versions: `clang` 1:19.0-63 and `clang-19` 1:19.1.7-3+b1 (ring's wasm32 C), `git`, `perl` (shasum), `curl`, `xz-utils`, `ca-certificates` |
 | Node | 22.24.0, the nodejs.org archive by sha256 |
 | binaryen | `version_133`, the release archive by sha256 (the same as `matrix-crypto.yml`'s) |
 | wasm-pack | 0.14.0, the release archive by sha256 (the project publishes none; this one is the archive as first fetched) |
@@ -1201,8 +1201,22 @@ once; an upstream path crate takes its repository's `LICENSE`; the
 first-party crates (`hybrid-crypto-wasm`, `pqolm`, `hybrid-olm-glue`) take
 this repository's (AGPL-3.0-only), printed last.
 
-The first notice lists 211 crates linked into the module and 73 used only
-at build time. Its gaps section names, for counsel (D-LICENCE): 31 crates
+The Rust standard library is not in the Cargo graph. The notice lists the
+toolchain's prebuilt crates for the target in a section of its own. These are the rlibs in the
+sysroot's `lib/rustlib/wasm32-unknown-unknown/lib/` that `std` depends on,
+according to `library/Cargo.lock` in the same toolchain's `rust-src`
+component, which the container keeps at `/opt/rust-src`, out of rustc's
+sight. If rustc can see it, rustc maps the library's paths in the module to it,
+and the module's bytes change. Each crate's licence comes from its
+`Cargo.toml` there. Its texts are its own files (`library/vendor/` for the
+crates.io crates the toolchain vendors) or, for in-tree crates that ship
+none, the toolchain's `share/doc/rust/licenses/`. The notice adds the Rust
+project's `COPYRIGHT-library.html` notice for the in-tree files, as plain
+text. The list is the most that is linked: link-time optimisation drops what
+the module does not call.
+
+The notice lists 211 crates linked into the module, 21 standard-library
+crates and 73 crates used only at build time. Its gaps section names, for counsel (D-LICENCE): 31 crates
 that ship no licence file (16 linked: `ruma` and four `ruma-*`, `eyeball`,
 `eyeball-im`, `readlock`, `readlock-tokio`, `matrix-pickle`,
 `matrix_indexed_db_futures`, `gloo-timers`, `gloo-utils`, `cms`,
@@ -1210,7 +1224,8 @@ that ship no licence file (16 linked: `ruma` and four `ruma-*`, `eyeball`,
 copyleft MPL-2.0 crates (`as_variant`, `eyeball`, `eyeball-im`,
 `readlock`, `readlock-tokio`, and `imbl` and `imbl-sized-chunks` as the
 deprecated `MPL-2.0+`); and eight crates (five linked) with the old
-`MIT/Apache-2.0` syntax. No GPL or LGPL crate is linked; AGPL-3.0-only appears only on this
+`MIT/Apache-2.0` syntax, plus the standard library's `dlmalloc` and
+`rustc-demangle`. No GPL or LGPL crate is linked; AGPL-3.0-only appears only on this
 repository's three crates.
 
 ### What S3.7 still adds

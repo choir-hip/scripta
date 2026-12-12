@@ -79,4 +79,17 @@ RUN CARGO_HOME=/tmp/cargo-install cargo install --quiet --locked --root "/opt/wa
       wasm-bindgen-cli --version "=${WASM_BINDGEN_VERSION}" \
  && rm -rf /tmp/cargo-install
 
+# rust-src: the standard library's Cargo.lock and its vendored crates.io
+# crates, which third-party-notices.mjs reads to list and reproduce the
+# licences of the standard library linked into the module (from the same
+# channel manifest as the components above). Moved out of the sysroot to
+# /opt/rust-src: where rustc finds it (lib/rustlib/src/rust), it maps the
+# standard library's paths in the module to that local copy instead of
+# /rustc/<commit>, which changed the module's bytes (5,379,942 bytes against
+# 5,378,121 without it, the same sources); out of its sight, the build is as
+# without the component.
+RUN rustup component add --toolchain 1.99.1 rust-src \
+ && mv "$(rustc +1.99.1 --print sysroot)/lib/rustlib/src/rust" /opt/rust-src \
+ && rmdir "$(rustc +1.99.1 --print sysroot)/lib/rustlib/src"
+
 ENV PATH=/opt/node/bin:/opt/binaryen/bin:$PATH
