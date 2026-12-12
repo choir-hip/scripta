@@ -95,8 +95,11 @@ effort: the identity is in place once step 3 is accepted, so a failed
 finish must not turn that into a failure (the transport logs it, and the
 app's backend closes the session itself at its two-minute deadline). A
 failure at steps 1 to 3 is `{ ok: false, retryable, message }`, and
-`resetCrossSigning` answers `transport-failed` with that message, for the
-log.
+`resetCrossSigning` answers `transport-failed`. Its `message` is fixed by
+the request kind ("the transport could not deliver the
+signing-keys-upload request"), never the transport's own text, which can
+carry a URL with an access token: the transport logs its own message,
+redacted, where it keeps it.
 
 **Which step failed, and what it cost.** The backend takes one of the
 three daily resets at step 2, when it approves the session
@@ -129,9 +132,10 @@ re-authenticates). Another device's reset that completes inside that
 window is overwritten by this one: the transport cannot be given a check
 to run between steps 2 and 3, because the worker protocol carries
 requests, not callbacks. The transport author closes it: read the
-account's own master key (`POST /keys/query` for the user) at step 1 and
-again just before step 3, and if it changed, answer `{ ok: false,
-retryable: false }` without sending step 3. The driver's next
+account's own master key (`POST /keys/query` for the user) at step 1,
+again just before step 2 (so that no reset is spent on an identity that
+already changed) and again just before step 3, and if it changed, answer
+`{ ok: false, retryable: false }` without sending the next step. The driver's next
 `resetCrossSigning` then finds the other identity and answers
 `identity-reset-stale`.
 `test/probes.test.ts` runs exactly this against the test homeserver in its
@@ -166,8 +170,51 @@ though the server has not accepted it (or this device has not signed
 it): the driver reports it as **not verified** (`ownIdentityVerified:
 false`, `identityState(ourUserId).verified: false`, `thisDeviceTrusted:
 false`), so the status reads `verify-this-device` until the reset
-finishes. `bootstrapCrossSigning` answers `identity-reset-pending`, so a UI
-following the status cannot loop into new keys. There are two ways out:
+finishes. A UI reads `resetPending` before `status`: while it is set, it
+offers only "finish the reset" and "abandon it", never the action of the
+status underneath (`verify-this-device` would start a verification the
+quarantine refuses).
+
+**The quarantine.** While a reset is pending, the machine holds an
+identity the server has not accepted. Nothing may sign, trust, send room
+keys or upload on its behalf, so the port is limited by an allow-list:
+`PENDING_RESET_POLICY` in `src/port.ts` has one row per port method, and
+the driver refuses every method whose row is not `"allowed"` (a method
+without a row too) with `identity-reset-pending`, before it reaches the
+machine or the transport. The same at both stages:
+
+| Method | While a reset is pending | Why |
+| --- | --- | --- |
+| `open`, `close`, `destroy`, `health`, `recreate` | allowed | the store must stay usable and removable |
+| `receiveSync`, `flushRequests` | allowed | receiving goes on; the request loop discards signature uploads (below) |
+| `setRoomEncryption`, `roomSupport` | allowed | local settings: nothing signed or sent |
+| `decryptRoomEvent` | allowed | reading signs nothing |
+| `prepareRoom`, `encryptRoomEvent` | refused | sending shares room keys from a device whose identity the server does not hold; a UI says "finish or abandon the reset to send". Refused by default: a message is not lost (the UI keeps it), a room key shared on a false footing is |
+| `userDevices`, `identityState`, `crossSigningStatus`, `verification`, `verifications`, `prekeyHealth`, `takeEvents` | allowed | read only |
+| `acknowledgeIdentityChange`, `withdrawVerification` | refused | trust decisions about others are made with our identity |
+| `bootstrapCrossSigning` | refused | it would make or upload an identity beside the pending one |
+| `resetCrossSigning` | allowed | it finishes this reset with the same keys; a second reset is the same call and never makes another identity |
+| `abandonIdentityReset` | allowed | the other way out (refused at stage `signatures`, below) |
+| `startVerification`, `acceptVerification`, `startSas`, `acceptSas`, `confirmSas`, `showQrCode`, `scanQrCode`, `confirmQrScanned` | refused | every step of a verification, of another user or of our own devices, ends in a signature made with the unaccepted identity |
+| `rejectSas`, `cancelVerification` | allowed | ending a verification signs nothing |
+| `retireAfterRestore` | refused | it uploads this device's keys: it waits until the identity is settled |
+
+Signatures made without a call (the machine can queue one, for example
+after a verification that finished before the reset) are never sent while
+a reset is pending: the request loop marks them sent without sending and
+counts them (`discardedSignatures`). The reset's own signatures go out
+only when it is finished. A reset cancels every verification not finished
+before it makes the new identity. While a reset is pending, no
+`identity-changed` event is emitted for our own user (the machine's own
+identity is the reset's, which the server has not accepted): abandoning
+shows no change on either side, and finishing reports the new identity
+at the next query of our keys. `test/rules.test.ts` enumerates
+`PORT_METHODS` at both stages against its own copy of the table and fails
+when a method is added without a row; the probes run it on the real
+binding and assert every request the transport sees while the reset is
+pending.
+
+There are two ways out:
 
 - `resetCrossSigning(RESET_CONFIRMATION)` again finishes it with the same
   keys, after a reload too (the Chrome test reloads between the two). It
@@ -191,18 +238,44 @@ following the status cannot loop into new keys. There are two ways out:
   without touching B2's identity.
 - `abandonIdentityReset(ABANDON_RESET_CONFIRMATION)` (the literal
   `"abandon-reset"`, once the person chose another way) drops it, sending
-  nothing of it. It reads our own keys from the server and gives the
-  answer to the machine, so the machine lets go of the reset's identity
-  and returns to the server's: the status then reads `verify-this-device`
-  with `hasMaster: false`, `identityState` shows the server's identity as
-  not verified, and `bootstrapCrossSigning` answers `identity-exists`
-  ("the identity on the server is not one this device holds the keys
-  of"), all consistent, and a verification from another device works.
-  If that read fails (`transport-failed`), the reset stays pending and
-  abandoning again retries. Anything else than the literal is
-  `invalid-argument`. The probes run this on the real binding: B2's reset
-  is refused, B2 abandons it, and B1 then verifies B2 by QR (each
-  direction) and by emoji, and B2 ends `ready` and trusted.
+  nothing of it. Anything else than the literal is `invalid-argument`.
+  - At stage `signatures` it is refused with `identity-reset-accepted`:
+    the server holds the reset's identity, and finishing costs nothing
+    (only this device's signatures are left). Finish instead.
+  - Otherwise it first reads the server's master key, without giving the
+    answer to the machine. The answer is untrusted input: one that is not
+    a JSON object is `transport-failed` (`request: "keys-query"`) and the
+    reset stays pending. If the server already holds the reset's master
+    (the upload went through and its answer was lost), the stage becomes
+    `signatures` and the answer is `identity-reset-accepted`.
+  - If the server holds another identity, it reads our own keys again and
+    gives that answer to the machine, so the machine lets go of the
+    reset's identity and returns to the server's. Then it asks the machine
+    which master it holds: only if that is no longer the reset's is the
+    record cleared. Otherwise (an answer the machine did not take, such as
+    a replayed or forged one) it answers `identity-reset-pending` and the
+    reset stays pending: try again, or finish. Once cleared, the status
+    reads `verify-this-device` with `hasMaster: false`, `identityState`
+    shows the server's identity as not verified, and
+    `bootstrapCrossSigning` answers `identity-exists` ("the identity on
+    the server is not one this device holds the keys of"), all
+    consistent, and a verification from another device works.
+  - If the server holds no identity (a first identity whose upload failed
+    with `interactiveAuth: "identity-reset"`, which a homeserver may ask
+    for), there is nothing to return to: the record is cleared and the
+    machine keeps the keys. The status then reads `needs-bootstrap` with
+    `hasMaster: true` and `ownIdentityVerified: true` (the machine trusts
+    the identity it made; the server has not seen it). That is the same
+    state as a first `bootstrapCrossSigning` whose upload failed, and the
+    UI does the same for both: it offers "set up" again, and
+    `bootstrapCrossSigning` uploads the keys held (no new identity, no
+    reset spent) and reaches `ready`.
+
+  The probes run this on the real binding: B2's reset is refused, B2
+  abandons it, and B1 then verifies B2 by QR (each direction) and by
+  emoji, and B2 ends `ready` and trusted; abandon at stage `signatures` is
+  refused; an answer naming a master key the machine rejects keeps the
+  reset pending.
 
 A pending `signing-keys` reset survives only as long as this device does
 not process its own keys again: the machine discards the new identity's
@@ -425,6 +498,20 @@ opens; a native app passes `coreStoreExists`). The way out is
 `destroy()` again, then a new store. Where the platform cannot list its
 databases, the check is skipped (`coreStoreExists` absent): such a store
 opens with empty driver state, the residual this check closes in Chrome.
+
+Two cases look the same from the database list and are told apart. A
+**wrong passphrase** reads none of the driver's sealed entries: the
+driver writes one unsealed marker beside them (`store:present`, no
+secret in it) when it first opens a store, so a store with the marker
+and no entry readable under this passphrase answers `wrong-passphrase`
+and nothing is written. A **first open stopped part way** (the page
+closed while the machine made its store) left the crypto store without
+the rest: the driver writes its markers (the sealed one first, then the
+unsealed one) before the machine makes its store, so the next open
+finds them and goes on. Only a crypto store with neither marker is
+`store-incomplete`. A store opened before this marker existed gets it at
+its next open with the right passphrase. The rules run on Node with a
+double of IndexedDB (`test/idb-storage.test.ts`) and in Chrome.
 It is idempotent, and works after the module
 stopped: it never calls into a stopped module, and the worker client first
 replaces a stopped worker (which still holds the databases open). A delete
@@ -494,7 +581,12 @@ undecryptable is counted in `possiblyProcessedToDevice`, not in
 
 An event in flight at a stop that a re-fetch leaves out is counted the
 same way: it was fed, and its outcome is unknown, so it is counted in
-`possiblyProcessedToDevice` (and not fed again if it comes back later).
+`possiblyProcessedToDevice`. If a later re-fetch carries it again, it is
+fed again (as in flight: what comes back undecryptable from it is counted
+as possibly processed) and the count it was given is taken back, so each
+such event is counted once: delivered, or possibly processed. When the
+stop came before the omission was written, the event is still recorded as
+in flight and is fed as such. `test/rules.test.ts` runs both orders.
 
 This is what a stop can lose: the content of the events in flight at it,
 counted. Nothing settled before it is lost or handed out twice. `test/rules.test.ts` stops the worker after the machine stored a
@@ -531,6 +623,18 @@ so only the page's timeout ends it) would otherwise stop the sync on
 every attempt, for good. The device lists, stopped on their own at either
 limit, answer `sync-unprocessable`.
 
+**The wall time of such a hang.** Each of those sixteen stops waits for
+the page's 360 s timeout: about 96 minutes of attempts (16 × 360 s) before
+the event is dropped and the sync goes on, during which no sync is
+released. It is not shortened by letting the page attribute its timeout
+to the sync call: the page knows only that `receiveSync` was in flight,
+not whether the time went to the machine, to the driver's storage (an
+IndexedDB write that stalls) or to the worker's start, so its attribution
+would count a storage stall as the event's own trap and drop an innocent
+event after four timeouts. The bound stays with causes the core can name.
+A client that sees `module-stopped` from a page timeout on the same sync
+several times says that syncing is held up, and keeps retrying.
+
 **Refusals.** Only the machine's refusals count (an error that is not a
 stop, a storage failure or a deleted store): stops and storage failures
 never do. After `isolateAfterFailures` (3) refusals of a sync from one
@@ -549,7 +653,11 @@ What the cleared steps gave is lost to the client: the third kind of
 loss, counted by nothing, after an attack or a broken server only. The
 held results are cleared when the sync is released, at that bound, and by
 `destroy()`; the list of isolated events and their stop counts is stored
-apart, written only when it changes.
+apart, written only when it changes (a stop; `test/rules.test.ts` counts
+the writes). The default bounds are pinned by behaviour, not only by
+value: 50,000 held events stop normally and 50,500 are
+`sync-unprocessable`, and a configured byte bound of 8 KiB ends a sync of
+forty 1 KiB events.
 
 **The cost, measured.** Each refusal ends its call, so one call feeds at
 most one refused step (500 events) one event at a time, and the rest in
@@ -591,8 +699,10 @@ again that the machine already took come back undecryptable.
   a sync's processing, 20 s for opening the store. A call past its guard is
   treated as a hung module (it stops), so the guards sit far above the
   slowest healthy call. Measured on the release binding
-  (`test/measure/timeouts.ts`, Node 22 on an Apple M1; about 30% varies
-  between runs):
+  (`test/measure/timeouts.ts`, Node 22 on an Apple M1; the machine on the
+  binding's in-memory store and the driver on its memory storage, so no
+  IndexedDB time is included: the Chrome measurement in "Large syncs" has
+  it; about 30% varies between runs):
 
   | Case | In all | Longest single binding call |
   |---|---|---|
@@ -756,7 +866,9 @@ declarations (`any`, casts through `unknown`, computed members, eval).
   in again as a new device. **`store-unavailable`** is recoverable (an
   open that timed out, another tab's upgrade, a connection the browser
   closed): `recreate()`, or close and open. **`sync-unprocessable`** means
-  start over with an initial sync ("Starting over").
+  start over with an initial sync ("Starting over"). After it, content may
+  be lost uncounted (the held results cleared at the bound): retry
+  decrypting the timeline's pending events.
 - **`sync-failed`**: keep the old position and feed the same sync again
   (or a re-fetch from the same `since`); it resumes where it stopped.
   **`module-stopped`**: `recreate()`, then the same.
@@ -766,7 +878,9 @@ declarations (`any`, casts through `unknown`, computed members, eval).
   verification in progress may need restarting ("Large syncs"). Log
   `droppedToDevice.details`.
 - **`store-incomplete`** from `open`: a `destroy()` did not finish; call
-  `destroy()` again, then sign in as a new device.
+  `destroy()` again, then sign in as a new device. **`wrong-passphrase`**:
+  the passphrase given is not this store's; nothing was changed. Never
+  `destroy()` on it: find the right passphrase (the device keeps it).
 - **A reset retry costs one of three a day.** While `resetPending` is
   `"signing-keys"`, each `resetCrossSigning` runs the interactive auth
   again and uses one of the backend's three resets a day once the backend
@@ -776,10 +890,21 @@ declarations (`any`, casts through `unknown`, computed members, eval).
   `abandonIdentityReset` (for example to verify from another device
   instead). On `identity-reset-stale`, follow the new status. While a
   reset is pending, our own identity reads as not verified: do not show
-  the device as trusted.
+  the device as trusted. Read `resetPending` before `status`: while it is
+  set, offer only finishing and abandoning; verifications, sending,
+  bootstrap and trust decisions answer `identity-reset-pending` (the
+  quarantine, "Identity reset"). `identity-reset-accepted` from
+  `abandonIdentityReset` means finish instead (it costs nothing).
+  `identity-reset-pending` from it means the machine kept the reset's
+  identity: the reset stays pending; try again or finish.
+- **A hang only the page timeout catches** costs up to about 96 minutes
+  (sixteen stops × 360 s) before the event is dropped ("Large syncs"):
+  say that syncing is held up rather than fail silently.
 - **The reset transport** retries step 3 with an approved session before
   answering, keeps the reason of a failed interactive auth for the UI, and
-  re-reads the account's master key before step 3 ("Identity reset").
+  re-reads the account's master key before step 2 and before step 3
+  ("Identity reset"). Its failures reach the UI only as the fixed message
+  of the request kind: it logs its own text itself, redacted.
 - **The passphrase** is a per-device random secret (32 random bytes,
   encoded), made when the device first opens its store, kept on this
   device only (the browser's storage for it, the platform keychain) and
@@ -839,7 +964,7 @@ declarations (`any`, casts through `unknown`, computed members, eval).
 
 The crypto runs in a dedicated worker; the page holds a
 `CryptoWorkerClient`, which implements `CryptoPort`. Messages carry the
-protocol version `v` (3) and survive both structured cloning and JSON:
+protocol version `v` (4) and survive both structured cloning and JSON:
 
 | Direction | Message |
 |---|---|
@@ -943,7 +1068,10 @@ CHAT_CRYPTO_P6_MESSAGES=2010 npm test    # probe P6 at its original size (defaul
 
 The Chrome runner starts Chrome with a fresh profile in the temporary
 folder (`chat-crypto-chrome-*`) and removes it on every way out, once
-Chrome has exited.
+Chrome has exited. Interrupted (SIGINT, as Ctrl-C sends, or SIGTERM from
+a job runner), it stops the Chrome it started by its process id, never by
+name, waits up to 5 s for it to exit, removes the profile and exits 130
+or 143.
 
 `verify.sh` also checks the package's wording (no product name, no claim
 the audit has not cleared), and that a consumer typechecks against
