@@ -1,0 +1,32 @@
+hybrid-crypto-wasm: a WebAssembly build of matrix-sdk-crypto with an
+experimental, unaudited hybrid Olm session set-up. Not fit to protect real
+conversations.
+
+The module and its JavaScript combine:
+
+- matrix-sdk-crypto-wasm (https://github.com/matrix-org/matrix-sdk-crypto-wasm),
+  with a patch series; its JavaScript loaders (index.mjs, index.cjs,
+  index-wasm-esm.mjs, node.mjs, node.cjs, index.d.ts) are copied unchanged.
+  Copyright The Matrix.org Foundation C.I.C. Apache License 2.0 (LICENSE).
+- matrix-rust-sdk (https://github.com/matrix-org/matrix-rust-sdk), with a
+  patch series. Copyright The Matrix.org Foundation C.I.C. Apache License 2.0.
+- vodozemac (https://github.com/matrix-org/vodozemac). Copyright The
+  Matrix.org Foundation C.I.C. Apache License 2.0.
+- ml-kem (https://github.com/RustCrypto/KEMs). Copyright the RustCrypto
+  Developers. Apache License 2.0 or MIT.
+- pqolm (the hybrid session set-up), hybrid-olm-glue (the patch series'
+  glue crate) and hybrid-crypto-wasm (this binding crate), from the
+  repository this package is built in. GNU Affero General Public License,
+  version 3 only.
+- Other Rust crates, each under its own licence (among them MPL-2.0,
+  BSD-3-Clause, ISC, Unicode-3.0 and BSL-1.0). The checked-in release
+  (packages/chat-crypto/release/) carries, beside this package,
+  THIRD-PARTY-NOTICES.txt: every crate with its version and licence, the
+  licence texts the crates ship, and the AGPL text. Whether that is all a
+  redistributor must include is not settled yet (counsel; README,
+  "S3.7f's entry criteria").
+
+The combined work is distributed under the GNU Affero General Public
+License, version 3 only (AGPL-3.0-only); its corresponding source is the
+repository it was built from, with the upstream commits and patch series
+named in BUILD-INFO. The Apache License 2.0 text is in LICENSE.

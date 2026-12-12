@@ -1,0 +1,27 @@
+hybrid-crypto-wasm (release build)
+matrix-sdk-crypto-wasm d1d03afa9895abe70075a575f0b50dc6302e5442, series f07f2ddc96b7de077ab9d5aa9099713c46e8c03601c90ccb7534b5aa215d69de
+matrix-rust-sdk 615b381dbf0e39a0302d94133309b65dabf25f8d, series c1b3a7c36bbaa9a36787d756ef13ea822efb422fe8d5f8cc4788133f5567d650
+binding crate a8149942d2aa14a5b9e99aee723f0bcad74a428bf1d2da7b05a62c09b665ae19 (Cargo.toml, Cargo.lock, src, build.sh, package.json, package-lock.json, package-json.mjs, NOTICE)
+rustc 1.99.1 (58cf8f9c3 2026-10-13)
+wasm-pack 0.14.0
+wasm-bindgen 0.2.130 (cargo install --locked from crates.io, /cache/target/tools/wasm-bindgen-cli-0.2.130/bin)
+wasm-opt: wasm-opt version 133 (version_133) (/opt/binaryen/bin/wasm-opt)
+babel: 7.28.6 (@babel/core 7.29.0)
+node: v22.24.0
+C compiler for wasm32 (ring): /usr/bin/clang: Debian clang version 19.1.7 (3+b1)
+archiver: /usr/local/rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-ar:   LLVM version 23.1.1-rust-1.99.1-stable
+
+0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594  LICENSE
+5378660f8010ce429a93ef55053265befe0bc7373eef33668496eecd821aac85  NOTICE
+1521511996550b42b33495b6dbb8c504bcb4bd19ef65c5531bcaca7e72b5f475  index-wasm-esm.mjs
+dea044f6b904c12913ae2551a3db64d45647db542ab4b9ec63b22fc492743c57  index.cjs
+47f1929fa7600a230393988b82ea340e837029d09a531195505ceb5f4848a84b  index.d.ts
+3fd47497d3cd98e9084474cc200917b0b3192376b80fef1f9338e4b194c17599  index.mjs
+56b71798e4fcd9cc990b55a29b6f6d73e404fae8cb290189dd4f751fdb7c960f  node.cjs
+13741b843c10835a589422bbab80c03b4ac7b3486bdbec05154770f3bc52d13c  node.mjs
+2261b3a4cb664644eea2ae78db05cd83a34cd08b80568b573af4c589db93ede3  package.json
+7ad13f81619b6d40cea89d701076701f47bc0273663739097903732a8086adb7  pkg/matrix_sdk_crypto_wasm.d.ts
+30358e6fad83b99cb7d74032aa5aded4b485ad69f1d76b9685ff1b427c7ec9b7  pkg/matrix_sdk_crypto_wasm_bg.cjs
+94ba455ad9e30be0e0afc051364dac6120420ed4d725293adc8c7a1bd34144ba  pkg/matrix_sdk_crypto_wasm_bg.js
+dcac286c25dfba5c642dcf08e664504e58ba0052cccec2f304e735164f4806a4  pkg/matrix_sdk_crypto_wasm_bg.wasm
+351fe0c0489cb745282f1d17018b9b92bffc8e743eab0110c3ac204b40136975  pkg/matrix_sdk_crypto_wasm_bg.wasm.d.ts

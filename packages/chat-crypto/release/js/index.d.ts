@@ -1,0 +1,10 @@
+export * from "./port.ts";
+export type { CryptoTransport, OutgoingRequest, RequestKind, TransportResponse } from "./transport.ts";
+export { CoreError, type CoreErrorCode, type CoreFactory, type CoreStoreDestroyer, type CoreOpenParams, type CryptoCore, type CoreSyncInput, type CoreToDevice, type CoreDecrypted, type CoreIdentity, type CoreDevice, type CoreCrossSigning, type CoreBootstrap, type CoreVerification, type CorePrekeyHealth, } from "./core.ts";
+export { CryptoDriver, DEFAULT_LIMITS, HOLD_MS, HYBRID_ROOM_ALGORITHM, type DriverLimits, type DriverOptions } from "./driver.ts";
+export { MemoryDriverStorage, memoryStorageFactory, StorageFailure, StorageUnavailable, StoreDeleted, type DriverStorage, type DriverStorageFactory } from "./storage.ts";
+export { IndexedDbDriverStorage, indexedDbStorageFactory, deleteDatabase, driverDatabaseName } from "./idb-storage.ts";
+export { SealedDriverStorage, driverKeys, type DriverKeys } from "./sealed-storage.ts";
+export { BUCKET, MAX_INDEX, ReplayGuard, type ReplayVerdict } from "./replay.ts";
+export { WINDOW as DEDUPE_WINDOW } from "./dedupe.ts";
+export { forbidTestDoubles, testDoublesForbidden } from "./guard.ts";
