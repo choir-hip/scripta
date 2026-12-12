@@ -204,6 +204,24 @@ describe("every transport result code of a sync → the documented action", () =
         expect(h.events.filter((e) => e.type === "session").at(-1)).toMatchObject({ signal: { kind: "sign-in-needed", code: "token-rejected" } });
     });
 
+    it("network failures: \"can't reach the server\" from the fifth in a row; the delay doubles to its cap; a success clears it", async () => {
+        const { h, calls } = await failingSyncs((n) => (n >= 2 && n <= 9 ? failure("network", true) : null));
+        const delays: number[] = [];
+        for (let i = 1; i <= 8; i += 1) {
+            await h.until(() => h.client.status().phase === "backing-off" && calls() === i + 1, "backing off");
+            const s = h.client.status();
+            expect(s.cannotReach).toBe(i >= 5);
+            expect(s.backoff?.failures).toBe(i);
+            delays.push((s.backoff?.retryAt ?? 0) - h.clock.now());
+            h.clock.advance(60_000);
+        }
+        // random() is 0.5: three quarters of 1 s, 2 s, 4 s … up to the 60 s cap.
+        expect(delays).toEqual([750, 1_500, 3_000, 6_000, 12_000, 24_000, 45_000, 45_000]);
+        h.syncs.push(syncBody("s2", {}));
+        await h.until(() => h.client.status().phase === "live" && !h.client.status().cannotReach, "reachable again");
+        await h.client.stop();
+    });
+
     it("a retryable renewal failure backs off (token); a final one asks for a sign-in", async () => {
         const { h } = await failingSyncs((n) => (n === 2 ? failure("renewal-failed", true) : null));
         await h.until(() => h.client.status().phase === "backing-off", "backing off");
