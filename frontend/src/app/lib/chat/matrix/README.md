@@ -172,7 +172,7 @@ const started = await session.start();            // signs in through the bridge
 const transport = createCryptoTransport(session);  // for the crypto port
 const page = await sync(session, { since, filterId, timeoutMs: 30_000 }, { signal });
 await session.logout();                            // at sign-out (device-left-over: below)
-const left = await session.leftovers();            // after ANY end; remove each, then destroy the store
+const left = await session.leftovers(signal);      // after ANY end: { ok, value: ids }; remove each, then destroy the store
 ```
 
 - **Sign-in.** `start()` asks the bridge for a 60-second login token and
@@ -210,7 +210,8 @@ const left = await session.leftovers();            // after ANY end; remove each
   after each of its awaits, before it sends anything or stores a token: no
   `/login` is ever sent after the end (Synapse would re-create a removed
   device under its id, with no keys). A `/login` already sent is the one
-  exception to the abort: it is read to its end under its own deadline,
+  exception to the abort: it is read to its end under the sign-in's own
+  deadline (120 s from the sign-in's start, the bridge call included),
   since aborting it cannot unsend it and its answer is the only way to sign
   out the device it made or brought back; its token is never stored and is
   signed out at once. The test "the awaits of session.ts" lists every await
@@ -233,12 +234,22 @@ const left = await session.leftovers();            // after ANY end; remove each
   left for removal through the bridge (`DELETE /matrix/devices/:id`).
 - **Single use.** After the end the object answers the end's code
   (`logged-out` or `session-mismatch`) to every call, the unauthenticated
-  ones (`versions`) included, and sends nothing for them. The only request
-  ever sent after an end is a clean-up `/logout` (below) and `logout()`'s
-  own sign-out. Make a new object for a new session.
+  ones (`versions`) included, and sends nothing for them. The only
+  requests ever sent after an end are a clean-up `/logout` (below) and
+  `logout()`'s own sign-out: its `/logout`, and a `/refresh` before it
+  when the token has expired. Make a new object for a new session.
 - **Only the session sends `login`, `refresh` and `logout`.** `request()`
   does not accept them in its type (`RequestEndpoint`) and refuses them at
-  run time (`invalid-argument`, nothing sent).
+  run time (`invalid-argument`, nothing sent), as it does an unknown name
+  or a field of the wrong type.
+- **Caller objects are read once.** `request()` copies its endpoint into a
+  frozen record of checked primitives at the boundary and uses only that;
+  the transport reads a request's `kind`, `body`, `eventType` and `txnId`
+  once; each call in `api.ts` copies its arguments once (`invalid-argument`
+  with `argument: "args"` when they cannot be read). A getter that answers
+  differently on a second read changes nothing. `start()` never rejects: a
+  bridge answer is read once into primitives, and a bridge that throws, or
+  whose answer or rejection has a throwing getter, is `bridge-failed`.
 - **Leftover devices.** A sign-in still out when the session ends (or when
   `start()` reaches its deadline) is read to its end, and the device its
   `/login` made or brought back is signed out again with one clean-up
@@ -249,34 +260,57 @@ const left = await session.leftovers();            // after ANY end; remove each
   id) and keeps the id. **The session package reads it, always, the same
   way:** after any end (a `logged-out` or `session-mismatch` answer from
   any call, or `logout()` returning), it calls `await
-  session.leftovers()`. That waits until no sign-in is out (each step
-  bounded: worst case 240 s, a `/login` and then its clean-up) and answers
-  the ids left over. `logout()` already waits for it and answers
+  session.leftovers()`. That waits until no sign-in is out and answers
+  `{ ok: true, value: ids }`. The wait is bounded at 240 s: the bridge call
+  and the `/login` share one 120 s deadline from the sign-in's start, and
+  the clean-up has 120 s more. `logout()` already waits for it and answers
   `device-left-over` with `deviceIds`; `leftovers()` answers the same ids,
   and is the one channel for an end by a hard 401 or a mismatch, which
-  return no value to anyone. For each id: remove the device through the
+  return no value to anyone. Both waits take the caller's signal: an abort
+  answers `aborted` (from `logout()`, not retryable), the clean-up goes on,
+  and a later `leftovers()` call answers its result. For each id: remove the device through the
   backend bridge (`DELETE /matrix/devices/:id`, or list devices through a
   fresh session and delete it there); **never reuse that id** for a sign-in
   and never treat it as this device. Only then destroy the store and make a
   new session. An id equal to this session's own device id means this
   device came back empty: remove it like the others (the store is
   destroyed anyway after `logged-out`).
+- **What `leftovers()` cannot name.** Three limits:
+  1. A `/login` the server processed but whose answer never arrived (a
+     dropped response, or one cut by the sign-in's deadline) leaves a device
+     nobody can name: `start()` answers `network` or `deadline`,
+     `leftovers()` answers `[]`, and the server lists a device with no keys.
+  2. The ids are held in memory only: a tab or worker that dies loses them.
+  3. They are not drained: every call answers every id so far.
+
+  So, after **any failed or ended sign-in**, the session package also
+  lists this user's devices through the backend bridge and removes every
+  device that is neither the stored device id nor otherwise known to it
+  (an id from `leftovers()` included), then forgets the ids it removed.
+  The backend has the routes (`GET /matrix/devices` and
+  `DELETE /matrix/devices/:deviceId`, module `matrix-identity`); the web
+  client's `mikeApi.ts` has no call for either yet, so the session package
+  (C3) adds them there.
 - **Hand-over.** `abortAll()` aborts everything in flight; the session stays
   usable, a later request renews on its own and a later `start()` signs in
   anew. A `/login` answered after it stores nothing; its token is signed out
   unless it is for this session's own known device.
 - **Deadline.** 120 s per call (the crypto transport's deadline), waits and
-  renewal included; never longer, `start()` included (a slow bridge and a
-  `/login` that then hangs answer `deadline` at 120 s; that `/login` goes on
-  being read in the background, and its device is cleaned up and reported
-  through `leftovers()`). An aborted request is answered only once
-  `fetch` has let go of it.
+  renewal included; never longer, `start()` included. A sign-in has one
+  120 s deadline for the bridge call and the `/login` together: a slow
+  bridge and a `/login` that then hangs answer `deadline` at 120 s, and the
+  `/login` is cut then (its device, if the server made one, is the first
+  limit above). An aborted request is answered only once `fetch` has let
+  go of it.
 - **Defence in depth.** Some guards are redundant behind the end's abort of
   the lifetime and are kept on purpose, so a mutation that removes one alone
   changes no test: the re-check of the end after `/login` (the aborted
   signal already halts it), the `#ended` half of `#halted` (likewise), the
   end check on the bridge's failure path, and the end dropping the shared
-  sign-in and renewal (every entry point checks the end first). Each site
+  sign-in and renewal (every entry point checks the end first), and the
+  pair in `leftovers()` that keeps its loop from spinning (a settled
+  sign-in leaves the in-flight set, and each round skips those already
+  waited for: either alone suffices). Each site
   says so in a comment.
 
 **What the caller persists:** the device id (`session.deviceId`, after the

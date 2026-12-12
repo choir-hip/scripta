@@ -57,6 +57,19 @@ function serialised(value: unknown, max: number): string | null {
     return text.length <= max ? text : null;
 }
 
+/**
+ * The caller's arguments, read once into a plain object (a getter could
+ * answer differently on a second read); null when they cannot be read.
+ * Every call validates and uses this copy only.
+ */
+function plain<T extends object>(args: T): T | null {
+    try {
+        return { ...args };
+    } catch {
+        return null;
+    }
+}
+
 function ownUser(session: MatrixSession): string | Failure {
     return session.userId ?? failure("not-signed-in", false);
 }
@@ -110,18 +123,20 @@ export interface SyncArgs {
 const SINCE_ERRCODES: ReadonlySet<KnownErrcode | null> = new Set(["M_UNKNOWN", "M_UNKNOWN_POS"]);
 
 export function sync(session: MatrixSession, args: SyncArgs, options?: CallOptions): Promise<Result<{ nextBatch: string; response: JsonObject }>> {
-    if (args.since !== null && !isToken(args.since)) return Promise.resolve(invalid("since"));
-    if (args.filterId !== null && !isToken(args.filterId)) return Promise.resolve(invalid("filterId"));
-    if (!isCount(args.timeoutMs, 60_000)) return Promise.resolve(invalid("timeoutMs"));
-    const query: Record<string, string> = { timeout: String(args.timeoutMs), set_presence: "offline" };
-    if (args.since !== null) query.since = args.since;
-    if (args.filterId !== null) query.filter = args.filterId;
-    if (args.fullState) query.full_state = "true";
+    const a = plain(args);
+    if (a === null) return Promise.resolve(invalid("args"));
+    if (a.since !== null && !isToken(a.since)) return Promise.resolve(invalid("since"));
+    if (a.filterId !== null && !isToken(a.filterId)) return Promise.resolve(invalid("filterId"));
+    if (!isCount(a.timeoutMs, 60_000)) return Promise.resolve(invalid("timeoutMs"));
+    const query: Record<string, string> = { timeout: String(a.timeoutMs), set_presence: "offline" };
+    if (a.since !== null) query.since = a.since;
+    if (a.filterId !== null) query.filter = a.filterId;
+    if (a.fullState) query.full_state = "true";
     return call(session, { name: "sync", query }, null, options, (json) => {
         const nextBatch = own(json, "next_batch");
         return isToken(nextBatch) ? { nextBatch, response: json } : null;
     }).then((r) =>
-        !r.ok && args.since !== null && r.status === 400 && r.code === "refused" && SINCE_ERRCODES.has(r.errcode)
+        !r.ok && a.since !== null && r.status === 400 && r.code === "refused" && SINCE_ERRCODES.has(r.errcode)
             ? failure("since-refused", false, { status: r.status, errcode: r.errcode })
             : r,
     );
@@ -152,8 +167,10 @@ export type CreateRoomArgs =
  * (design A.5).
  */
 export function createRoom(session: MatrixSession, args: CreateRoomArgs, options?: CallOptions): Promise<Result<{ roomId: string }>> {
-    if (!isEventType(args.algorithm)) return Promise.resolve(invalid("algorithm"));
-    const invite = args.kind === "direct" ? [args.invite] : [...args.invite];
+    const a = plain(args);
+    if (a === null) return Promise.resolve(invalid("args"));
+    if (!isEventType(a.algorithm)) return Promise.resolve(invalid("algorithm"));
+    const invite = a.kind === "direct" ? [a.invite] : [...a.invite];
     if (invite.length > MAX_INVITES || !invite.every(isUserId) || new Set(invite).size !== invite.length) {
         return Promise.resolve(invalid("invite"));
     }
@@ -161,18 +178,18 @@ export function createRoom(session: MatrixSession, args: CreateRoomArgs, options
     const body: Record<string, unknown> = {
         preset: "private_chat",
         visibility: "private",
-        is_direct: args.kind === "direct",
+        is_direct: a.kind === "direct",
         invite,
         initial_state: [
-            state("m.room.encryption", { algorithm: args.algorithm }),
+            state("m.room.encryption", { algorithm: a.algorithm }),
             state("m.room.history_visibility", { history_visibility: "joined" }),
             state("m.room.guest_access", { guest_access: "forbidden" }),
             state("m.room.join_rules", { join_rule: "invite" }),
         ],
     };
-    if (args.kind === "group" && args.name !== null) {
-        if (!isDisplayText(args.name, MAX_ID)) return Promise.resolve(invalid("name"));
-        body.name = args.name;
+    if (a.kind === "group" && a.name !== null) {
+        if (!isDisplayText(a.name, MAX_ID)) return Promise.resolve(invalid("name"));
+        body.name = a.name;
     }
     return call(session, { name: "create-room" }, body, options, (json) => {
         const roomId = own(json, "room_id");
@@ -182,24 +199,32 @@ export function createRoom(session: MatrixSession, args: CreateRoomArgs, options
 
 /** `POST /v3/rooms/{roomId}/invite`. */
 export function invite(session: MatrixSession, args: { roomId: string; userId: string }, options?: CallOptions): Promise<Result<null>> {
-    if (!isUserId(args.userId)) return Promise.resolve(invalid("userId"));
-    return roomOnly(session, { name: "invite", roomId: args.roomId }, { user_id: args.userId }, options);
+    const a = plain(args);
+    if (a === null) return Promise.resolve(invalid("args"));
+    if (!isUserId(a.userId)) return Promise.resolve(invalid("userId"));
+    return roomOnly(session, { name: "invite", roomId: a.roomId }, { user_id: a.userId }, options);
 }
 
 /** `POST /v3/join/{roomId}`: room ids only (no aliases). */
 export function join(session: MatrixSession, args: { roomId: string }, options?: CallOptions): Promise<Result<{ roomId: string }>> {
-    if (!isRoomId(args.roomId)) return Promise.resolve(invalid("roomId"));
-    return call(session, { name: "join", roomId: args.roomId }, {}, options, (json) => (own(json, "room_id") === args.roomId ? { roomId: args.roomId } : null));
+    const a = plain(args);
+    if (a === null) return Promise.resolve(invalid("args"));
+    if (!isRoomId(a.roomId)) return Promise.resolve(invalid("roomId"));
+    return call(session, { name: "join", roomId: a.roomId }, {}, options, (json) => (own(json, "room_id") === a.roomId ? { roomId: a.roomId } : null));
 }
 
 /** `POST /v3/rooms/{roomId}/leave`. */
 export function leave(session: MatrixSession, args: { roomId: string }, options?: CallOptions): Promise<Result<null>> {
-    return roomOnly(session, { name: "leave", roomId: args.roomId }, {}, options);
+    const a = plain(args);
+    if (a === null) return Promise.resolve(invalid("args"));
+    return roomOnly(session, { name: "leave", roomId: a.roomId }, {}, options);
 }
 
 /** `POST /v3/rooms/{roomId}/forget`. */
 export function forget(session: MatrixSession, args: { roomId: string }, options?: CallOptions): Promise<Result<null>> {
-    return roomOnly(session, { name: "forget", roomId: args.roomId }, {}, options);
+    const a = plain(args);
+    if (a === null) return Promise.resolve(invalid("args"));
+    return roomOnly(session, { name: "forget", roomId: a.roomId }, {}, options);
 }
 
 /** A room call whose answer is `{}`: any JSON object is success. */
@@ -219,11 +244,13 @@ export function sendEncrypted(
     args: { roomId: string; txnId: string; content: JsonObject },
     options?: CallOptions,
 ): Promise<Result<{ eventId: string }>> {
-    if (!isRoomId(args.roomId)) return Promise.resolve(invalid("roomId"));
-    if (!isTxnId(args.txnId)) return Promise.resolve(invalid("txnId"));
-    const text = serialised(args.content, MAX_CONTENT);
+    const a = plain(args);
+    if (a === null) return Promise.resolve(invalid("args"));
+    if (!isRoomId(a.roomId)) return Promise.resolve(invalid("roomId"));
+    if (!isTxnId(a.txnId)) return Promise.resolve(invalid("txnId"));
+    const text = serialised(a.content, MAX_CONTENT);
     if (text === null) return Promise.resolve(invalid("content"));
-    return call(session, { name: "room-send", roomId: args.roomId, eventType: "m.room.encrypted", txnId: args.txnId }, JSON.parse(text) as unknown, options, (json) => {
+    return call(session, { name: "room-send", roomId: a.roomId, eventType: "m.room.encrypted", txnId: a.txnId }, JSON.parse(text) as unknown, options, (json) => {
         const eventId = own(json, "event_id");
         return isEventId(eventId) ? { eventId } : null;
     });
@@ -249,13 +276,15 @@ export function messages(
     args: MessagesArgs,
     options?: CallOptions,
 ): Promise<Result<{ chunk: JsonObject[]; start: string; end: string | null; state: JsonObject[] }>> {
-    if (!isRoomId(args.roomId)) return Promise.resolve(invalid("roomId"));
-    if (args.from !== null && !isToken(args.from)) return Promise.resolve(invalid("from"));
-    if (args.dir !== "b" && args.dir !== "f") return Promise.resolve(invalid("dir"));
-    if (!isCount(args.limit, 100) || args.limit === 0) return Promise.resolve(invalid("limit"));
-    const query: Record<string, string> = { dir: args.dir, limit: String(args.limit) };
-    if (args.from !== null) query.from = args.from;
-    return call(session, { name: "messages", roomId: args.roomId, query }, null, options, (json) => {
+    const a = plain(args);
+    if (a === null) return Promise.resolve(invalid("args"));
+    if (!isRoomId(a.roomId)) return Promise.resolve(invalid("roomId"));
+    if (a.from !== null && !isToken(a.from)) return Promise.resolve(invalid("from"));
+    if (a.dir !== "b" && a.dir !== "f") return Promise.resolve(invalid("dir"));
+    if (!isCount(a.limit, 100) || a.limit === 0) return Promise.resolve(invalid("limit"));
+    const query: Record<string, string> = { dir: a.dir, limit: String(a.limit) };
+    if (a.from !== null) query.from = a.from;
+    return call(session, { name: "messages", roomId: a.roomId, query }, null, options, (json) => {
         const chunk = objects(own(json, "chunk"));
         const start = own(json, "start");
         const end = own(json, "end");
@@ -285,13 +314,15 @@ export function members(
     args: { roomId: string; membership?: Membership; notMembership?: Membership },
     options?: CallOptions,
 ): Promise<Result<{ members: Member[] }>> {
-    if (!isRoomId(args.roomId)) return Promise.resolve(invalid("roomId"));
-    if (args.membership !== undefined && !isMembership(args.membership)) return Promise.resolve(invalid("membership"));
-    if (args.notMembership !== undefined && !isMembership(args.notMembership)) return Promise.resolve(invalid("notMembership"));
+    const a = plain(args);
+    if (a === null) return Promise.resolve(invalid("args"));
+    if (!isRoomId(a.roomId)) return Promise.resolve(invalid("roomId"));
+    if (a.membership !== undefined && !isMembership(a.membership)) return Promise.resolve(invalid("membership"));
+    if (a.notMembership !== undefined && !isMembership(a.notMembership)) return Promise.resolve(invalid("notMembership"));
     const query: Record<string, string> = {};
-    if (args.membership !== undefined) query.membership = args.membership;
-    if (args.notMembership !== undefined) query.not_membership = args.notMembership;
-    return call(session, { name: "members", roomId: args.roomId, query }, null, options, (json) => {
+    if (a.membership !== undefined) query.membership = a.membership;
+    if (a.notMembership !== undefined) query.not_membership = a.notMembership;
+    return call(session, { name: "members", roomId: a.roomId, query }, null, options, (json) => {
         const chunk = objects(own(json, "chunk"));
         if (chunk === null) return null;
         const seen = new Set<string>();
@@ -303,7 +334,7 @@ export function members(
             if (content === null || typeof content !== "object" || Array.isArray(content)) continue;
             const membership = own(content as JsonObject, "membership");
             if (!isMembership(membership)) continue;
-            if (args.membership !== undefined && membership !== args.membership) continue;
+            if (a.membership !== undefined && membership !== a.membership) continue;
             seen.add(userId);
             list.push({ userId, membership, displayName: optionalText(own(content as JsonObject, "displayname"), 256) });
         }
@@ -320,8 +351,10 @@ export function roomEncryption(
     args: { roomId: string },
     options?: CallOptions,
 ): Promise<Result<{ algorithm: string; rotation_period_ms?: number; rotation_period_msgs?: number }>> {
-    if (!isRoomId(args.roomId)) return Promise.resolve(invalid("roomId"));
-    return call(session, { name: "room-encryption-state", roomId: args.roomId }, null, options, (json) => {
+    const a = plain(args);
+    if (a === null) return Promise.resolve(invalid("args"));
+    if (!isRoomId(a.roomId)) return Promise.resolve(invalid("roomId"));
+    return call(session, { name: "room-encryption-state", roomId: a.roomId }, null, options, (json) => {
         const algorithm = own(json, "algorithm");
         if (!isEventType(algorithm)) return null;
         const out: { algorithm: string; rotation_period_ms?: number; rotation_period_msgs?: number } = { algorithm };
@@ -344,17 +377,19 @@ export function setReadMarkers(
     args: { roomId: string; fullyRead: string | null; readPrivate: string | null },
     options?: CallOptions,
 ): Promise<Result<null>> {
+    const a = plain(args);
+    if (a === null) return Promise.resolve(invalid("args"));
     const body: Record<string, string> = {};
-    if (args.fullyRead !== null) {
-        if (!isEventId(args.fullyRead)) return Promise.resolve(invalid("fullyRead"));
-        body["m.fully_read"] = args.fullyRead;
+    if (a.fullyRead !== null) {
+        if (!isEventId(a.fullyRead)) return Promise.resolve(invalid("fullyRead"));
+        body["m.fully_read"] = a.fullyRead;
     }
-    if (args.readPrivate !== null) {
-        if (!isEventId(args.readPrivate)) return Promise.resolve(invalid("readPrivate"));
-        body["m.read.private"] = args.readPrivate;
+    if (a.readPrivate !== null) {
+        if (!isEventId(a.readPrivate)) return Promise.resolve(invalid("readPrivate"));
+        body["m.read.private"] = a.readPrivate;
     }
     if (Object.keys(body).length === 0) return Promise.resolve(invalid("markers"));
-    return roomOnly(session, { name: "read-markers", roomId: args.roomId }, body, options);
+    return roomOnly(session, { name: "read-markers", roomId: a.roomId }, body, options);
 }
 
 /** `PUT /v3/user/{own id}/account_data/m.direct`: which rooms are DMs with whom. The only account data written. */
@@ -365,7 +400,13 @@ export function setDirectRooms(
 ): Promise<Result<null>> {
     const user = ownUser(session);
     if (typeof user !== "string") return Promise.resolve(user);
-    const entries = Object.entries(content);
+    // Each list copied once: the checks and the body read the copies only.
+    let entries: Array<readonly [string, unknown]>;
+    try {
+        entries = Object.entries(content).map(([userId, rooms]) => [userId, Array.isArray(rooms) ? [...(rooms as unknown[])] : rooms] as const);
+    } catch {
+        return Promise.resolve(invalid("content"));
+    }
     if (
         entries.length > MAX_DIRECT_USERS ||
         !entries.every(([userId, rooms]) => isUserId(userId) && Array.isArray(rooms) && rooms.length <= MAX_DIRECT_ROOMS && rooms.every(isRoomId))
@@ -373,7 +414,7 @@ export function setDirectRooms(
         return Promise.resolve(invalid("content"));
     }
     const body: Record<string, string[]> = {};
-    for (const [userId, rooms] of entries) body[userId] = [...rooms];
+    for (const [userId, rooms] of entries) body[userId] = rooms as string[];
     return call(session, { name: "direct-rooms", userId: user }, body, options, () => true).then((r) => (r.ok ? ok(null) : r));
 }
 
@@ -381,8 +422,10 @@ export function setDirectRooms(
 
 /** `GET /v3/profile/{userId}`: confirms an exact user id exists (another home's included). `not-found` when it does not. */
 export function profile(session: MatrixSession, args: { userId: string }, options?: CallOptions): Promise<Result<{ displayName: string | null }>> {
-    if (!isUserId(args.userId)) return Promise.resolve(invalid("userId"));
-    return call(session, { name: "profile", userId: args.userId }, null, options, (json) => ({ displayName: optionalText(own(json, "displayname"), 256) }));
+    const a = plain(args);
+    if (a === null) return Promise.resolve(invalid("args"));
+    if (!isUserId(a.userId)) return Promise.resolve(invalid("userId"));
+    return call(session, { name: "profile", userId: a.userId }, null, options, (json) => ({ displayName: optionalText(own(json, "displayname"), 256) }));
 }
 
 export interface OwnDevice {

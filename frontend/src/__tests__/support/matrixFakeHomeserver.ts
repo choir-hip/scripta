@@ -341,3 +341,22 @@ export function lazyBody(size: number, prefix = "", chunk = 1_048_576): { stream
     );
     return { stream, pulls: () => pulls, cancelled: () => cancelled };
 }
+
+/**
+ * An object whose fields answer a different value at each read (the last
+ * one from then on), and count their reads: to prove a caller's object is
+ * read once at a public boundary.
+ */
+export function shifting<T extends object>(values: { readonly [K in keyof T]: readonly unknown[] }): { readonly object: T; readonly reads: Record<string, number> } {
+    const reads: Record<string, number> = {};
+    const object = {} as T;
+    for (const key of Object.keys(values)) {
+        const list = (values as Record<string, readonly unknown[]>)[key];
+        reads[key] = 0;
+        Object.defineProperty(object, key, {
+            enumerable: true,
+            get: () => list[Math.min(reads[key]++, list.length - 1)],
+        });
+    }
+    return { object, reads };
+}

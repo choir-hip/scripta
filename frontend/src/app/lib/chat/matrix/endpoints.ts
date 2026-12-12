@@ -93,6 +93,74 @@ export const ENDPOINTS: { readonly [N in EndpointName]: Spec } = {
     devices: { method: "GET", auth: true, maxResponse: 4 * MiB },
 };
 
+type Field = "roomId" | "eventType" | "txnId" | "userId" | "query";
+
+/** The fields each endpoint carries besides its name: what `snapshotEndpoint` copies. */
+const FIELDS: { readonly [N in EndpointName]: readonly Field[] } = {
+    versions: [],
+    capabilities: [],
+    login: [],
+    refresh: [],
+    logout: [],
+    "keys-upload": [],
+    "keys-query": [],
+    "keys-claim": [],
+    "send-to-device": ["eventType", "txnId"],
+    "signatures-upload": [],
+    "device-signing-upload": [],
+    "room-send": ["roomId", "eventType", "txnId"],
+    sync: ["query"],
+    "filter-upload": ["userId"],
+    "create-room": [],
+    invite: ["roomId"],
+    join: ["roomId"],
+    leave: ["roomId"],
+    forget: ["roomId"],
+    messages: ["roomId", "query"],
+    members: ["roomId", "query"],
+    "room-encryption-state": ["roomId"],
+    "read-markers": ["roomId"],
+    "direct-rooms": ["userId"],
+    profile: ["userId"],
+    devices: [],
+};
+
+/**
+ * A caller's endpoint, read once into a frozen record of primitives (the
+ * query a frozen record of strings), or null when its name is unknown or a
+ * field has the wrong type or cannot be read. Everything after the public
+ * boundary uses the snapshot only, so a getter that answers differently on
+ * a second read changes nothing. The values are checked as path segments
+ * later, when the URL is built.
+ */
+export function snapshotEndpoint(raw: unknown): Endpoint | null {
+    try {
+        if (raw === null || typeof raw !== "object") return null;
+        const source = raw as Record<string, unknown>;
+        const name = source.name;
+        if (typeof name !== "string" || !Object.hasOwn(FIELDS, name)) return null;
+        const out: Record<string, unknown> = { name };
+        for (const field of FIELDS[name as EndpointName]) {
+            const value = source[field];
+            if (field !== "query") {
+                if (typeof value !== "string") return null;
+                out[field] = value;
+                continue;
+            }
+            if (value === null || typeof value !== "object") return null;
+            const query: Record<string, string> = {};
+            for (const [key, item] of Object.entries(value)) {
+                if (typeof item !== "string") return null;
+                query[key] = item;
+            }
+            out.query = Object.freeze(query);
+        }
+        return Object.freeze(out) as Endpoint;
+    } catch {
+        return null;
+    }
+}
+
 /** The path below `/_matrix/client/`, as segments (identifiers not yet encoded). */
 function segments(e: Endpoint): readonly string[] {
     switch (e.name) {

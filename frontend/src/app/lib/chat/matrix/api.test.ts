@@ -9,6 +9,7 @@ import {
     HANG,
     LOGIN_TOKEN,
     outcome,
+    shifting,
     USER,
     type Handler,
 } from "@/__tests__/support/matrixFakeHomeserver";
@@ -522,5 +523,93 @@ describe("people and devices", () => {
         expect(last()).toMatchObject({ method: "GET", path, body: null });
         hs.once("GET", path, () => ({ json: { devices: null } }));
         expect(await api.devices(session)).toMatchObject({ code: "bad-response" });
+    });
+});
+
+describe("arguments are read once (a getter that changes between reads changes nothing)", () => {
+    it("sync: since and filter as first read; a later 400 is judged by the since that was sent", async () => {
+        const { session, hs } = await setup(["GET", `${C}/v3/sync`, () => ({ status: 400, json: { errcode: "M_UNKNOWN" } })]);
+        const { object, reads } = shifting<api.SyncArgs>({ since: ["s1", null], filterId: ["f1", "f2"], timeoutMs: [0, 99_999], fullState: [false, true] });
+        expect(await api.sync(session, object)).toMatchObject({ code: "since-refused" });
+        expect(Object.fromEntries(hs.seen.at(-1)!.query)).toEqual({ timeout: "0", set_presence: "offline", since: "s1", filter: "f1" });
+        expect(reads).toEqual({ since: 1, filterId: 1, timeoutMs: 1, fullState: 1 });
+    });
+
+    it("sendEncrypted: room, transaction id and content as first read", async () => {
+        const path = `${C}/v3/rooms/${ROOM_PATH}/send/m.room.encrypted/t1`;
+        const { session, hs } = await setup(["PUT", path, () => ({ json: { event_id: "$e" } })]);
+        const { object, reads } = shifting<{ roomId: string; txnId: string; content: { ciphertext: string } }>({
+            roomId: [ROOM, "!other:hs.example"],
+            txnId: ["t1", "t2"],
+            content: [{ ciphertext: "a" }, { ciphertext: "b" }],
+        });
+        expect((await api.sendEncrypted(session, object)).ok).toBe(true);
+        expect(hs.seen.at(-1)!.path).toBe(path);
+        expect(JSON.parse(hs.seen.at(-1)!.body!)).toEqual({ ciphertext: "a" });
+        expect(reads).toEqual({ roomId: 1, txnId: 1, content: 1 });
+    });
+
+    it("members: the membership filter as first read, in the query and in the answer's filtering", async () => {
+        const { session, hs } = await setup([
+            "GET",
+            `${C}/v3/rooms/${ROOM_PATH}/members`,
+            () => ({
+                json: {
+                    chunk: [
+                        { type: "m.room.member", state_key: BOB, content: { membership: "join" } },
+                        { type: "m.room.member", state_key: USER, content: { membership: "invite" } },
+                    ],
+                },
+            }),
+        ]);
+        const { object, reads } = shifting<{ roomId: string; membership: api.Membership }>({ roomId: [ROOM], membership: ["join", "invite"] });
+        expect(await api.members(session, object)).toEqual({ ok: true, value: { members: [{ userId: BOB, membership: "join", displayName: null }] } });
+        expect(hs.seen.at(-1)!.query.get("membership")).toBe("join");
+        expect(reads.membership).toBe(1);
+    });
+
+    it("setDirectRooms: each list of rooms read once", async () => {
+        const { session, hs } = await setup(["PUT", `${C}/v3/user/${encodeURIComponent(USER)}/account_data/m.direct`, () => ({ json: {} })]);
+        let reads = 0;
+        const rooms = new Proxy([ROOM], {
+            get(target, key, receiver) {
+                if (key === "0") reads += 1;
+                return key === "0" && reads > 1 ? "not a room" : Reflect.get(target, key, receiver);
+            },
+        });
+        expect((await api.setDirectRooms(session, { [BOB]: rooms })).ok).toBe(true);
+        expect(JSON.parse(hs.seen.at(-1)!.body!)).toEqual({ [BOB]: [ROOM] });
+        expect(reads).toBe(1);
+    });
+
+    it.each([
+        ["sync", (s: MatrixSession, a: never) => api.sync(s, a)],
+        ["createRoom", (s: MatrixSession, a: never) => api.createRoom(s, a)],
+        ["invite", (s: MatrixSession, a: never) => api.invite(s, a)],
+        ["join", (s: MatrixSession, a: never) => api.join(s, a)],
+        ["leave", (s: MatrixSession, a: never) => api.leave(s, a)],
+        ["forget", (s: MatrixSession, a: never) => api.forget(s, a)],
+        ["sendEncrypted", (s: MatrixSession, a: never) => api.sendEncrypted(s, a)],
+        ["messages", (s: MatrixSession, a: never) => api.messages(s, a)],
+        ["members", (s: MatrixSession, a: never) => api.members(s, a)],
+        ["roomEncryption", (s: MatrixSession, a: never) => api.roomEncryption(s, a)],
+        ["setReadMarkers", (s: MatrixSession, a: never) => api.setReadMarkers(s, a)],
+        ["profile", (s: MatrixSession, a: never) => api.profile(s, a)],
+    ])("%s with arguments that cannot be read: invalid-argument, nothing sent", async (_, fn) => {
+        const { session, hs } = await setup();
+        const before = hs.seen.length;
+        const args = Object.defineProperty({}, "x", { enumerable: true, get: () => { throw new Error("boom"); } });
+        expect(await fn(session, args as never)).toMatchObject({ ok: false, code: "invalid-argument", argument: "args" });
+        expect(hs.seen).toHaveLength(before);
+    });
+
+    it("arguments whose getter throws are refused (invalid-argument), nothing sent", async () => {
+        const { session, hs } = await setup();
+        const before = hs.seen.length;
+        const args = Object.defineProperty({}, "roomId", { enumerable: true, get: () => { throw new Error("boom"); } });
+        expect(await api.join(session, args as never)).toMatchObject({ ok: false, code: "invalid-argument", argument: "args" });
+        const content = Object.defineProperty({}, BOB, { enumerable: true, get: () => { throw new Error("boom"); } });
+        expect(await api.setDirectRooms(session, content as never)).toMatchObject({ ok: false, code: "invalid-argument", argument: "content" });
+        expect(hs.seen).toHaveLength(before);
     });
 });

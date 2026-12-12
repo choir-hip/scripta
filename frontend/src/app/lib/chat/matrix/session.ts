@@ -8,7 +8,7 @@
 // not shared between tabs, so two refreshes never race (design A.4).
 
 import { checkHomeserverBase, type BaseUrlPolicy, type HomeserverBase } from "./baseUrl";
-import { ENDPOINTS, SESSION_ENDPOINTS, type Endpoint, type RequestEndpoint } from "./endpoints";
+import { ENDPOINTS, SESSION_ENDPOINTS, snapshotEndpoint, type Endpoint, type RequestEndpoint } from "./endpoints";
 import { exchange, own, sleep, systemClock, type Clock, type FetchLike, type JsonObject } from "./http";
 import { failure, invalid, ok, type DeviceLeftOver, type Failure, type Logger, type Result } from "./result";
 import { isCount, isCredential, isDeviceId, isUserId } from "./validate";
@@ -58,10 +58,14 @@ export interface Answer {
 export const DEFAULT_DEADLINE_MS = 120_000;
 const LOGIN_TYPE = "org.matrix.login.jwt";
 
-/** A bridge rejection's status, if numeric. */
+/** A bridge rejection's status, if numeric (read once; a getter that throws reads as none). */
 function bridgeStatus(error: unknown): number | null {
-    const status = error !== null && typeof error === "object" ? (error as { status?: unknown }).status : undefined;
-    return isCount(status, 599) ? status : null;
+    try {
+        const status = error !== null && typeof error === "object" ? (error as { status?: unknown }).status : undefined;
+        return isCount(status, 599) ? status : null;
+    } catch {
+        return null;
+    }
 }
 
 export class MatrixSession {
@@ -128,8 +132,8 @@ export class MatrixSession {
      * the deadline; a caller's abort stops that caller waiting, not the
      * sign-in (`abortAll()` stops it; so does the end, and a waiting caller
      * then answers the end's code). The whole start is bounded by the
-     * deadline: a `/login` still out then is read to its end in the
-     * background and cleaned up (see `leftovers()`).
+     * deadline, and so is the sign-in itself: the bridge call and `/login`
+     * share one deadline from the sign-in's start.
      */
     async start(signal?: AbortSignal): Promise<Result<{ userId: string; deviceId: string }>> {
         if (signal?.aborted) return this.#logged("login", failure("aborted", true));
@@ -161,9 +165,13 @@ export class MatrixSession {
     request(endpoint: RequestEndpoint, body: string | null, signal?: AbortSignal): Promise<Result<Answer>> {
         // The session's own endpoints are its alone (a `/login` through here
         // would sign in after the end and hand out the token): refused, nothing sent.
-        if (SESSION_ENDPOINTS.has((endpoint as Endpoint).name)) return Promise.resolve(this.#logged(endpoint.name, invalid("endpoint")));
-        return this.#run(signal, endpoint.name, async (s, stopped) => {
-            const auth = ENDPOINTS[endpoint.name].auth;
+        // The caller's object is read once, into a frozen record of
+        // checked primitives; nothing after this line reads `endpoint`
+        // (a getter could answer differently on a second read).
+        const e = snapshotEndpoint(endpoint);
+        if (e === null || SESSION_ENDPOINTS.has(e.name)) return Promise.resolve(this.#logged(e?.name ?? "request", invalid("endpoint")));
+        return this.#run(signal, e.name, async (s, stopped) => {
+            const auth = ENDPOINTS[e.name].auth;
             let renewed = false;
             let repeatedStale = false;
             for (;;) {
@@ -172,7 +180,7 @@ export class MatrixSession {
                 const base = this.#base;
                 if (base === null || (auth && this.#access === null)) return this.#notSignedIn();
                 const generation = this.#generation;
-                const r = await this.#limited(base, endpoint, body, auth ? this.#access : null, s); // await:request-exchange
+                const r = await this.#limited(base, e, body, auth ? this.#access : null, s); // await:request-exchange
                 if (r.ok) return ok({ status: r.status, text: r.text, json: r.json });
                 if (!auth || r.failure.code !== "token-rejected") return r.failure;
                 if (!r.softLogout) {
@@ -213,15 +221,18 @@ export class MatrixSession {
         const device = this.#deviceId;
         this.#end("logged-out");
         if (signal?.aborted) return this.#logged("logout", failure("aborted", false));
-        let r: Result<null> = ok(null);
+        let r: Result<null> | DeviceLeftOver = ok(null);
         if (base !== null && access !== null) {
             const out = await this.#underDeadline(signal, (s) => this.#signOut(base, access, refresh, s)); // await:logout-run
             r = out.ok ? out : { ...out, retryable: false };
         }
-        // A sign-in that was out when the session ended is read to its end and cleaned up: wait for that.
-        const left = await this.leftovers(); // await:logout-leftovers
-        if (left.length > 0) {
-            const leftOver: DeviceLeftOver = { ...failure("device-left-over", false), code: "device-left-over", deviceIds: left };
+        // A sign-in that was out when the session ended is read to its end
+        // and cleaned up: wait for that, unless the caller aborts (the
+        // clean-up goes on; a later `leftovers()` answers its result).
+        const left = await this.leftovers(signal); // await:logout-leftovers
+        if (!left.ok) return this.#logged("logout", { ...left, retryable: false });
+        if (left.value.length > 0) {
+            const leftOver: DeviceLeftOver = { ...failure("device-left-over", false), code: "device-left-over", deviceIds: left.value };
             return this.#logged("logout", leftOver);
         }
         // This device removed by a clean-up (a re-sign-in had brought it back): the sign-out is done.
@@ -230,18 +241,32 @@ export class MatrixSession {
     }
 
     /**
-     * Waits until no sign-in is in flight (each is bounded: its bridge call
-     * by the session's end or deadline, its `/login` and its clean-up
-     * `/logout` by 120 s each), then answers the ids of the devices a
+     * Waits until no sign-in is in flight (each is bounded: the bridge call
+     * and `/login` together by 120 s from the sign-in's start, its clean-up
+     * `/logout` by 120 s more), then answers the ids of the devices a
      * clean-up failed to remove: devices on the server with no keys that
      * no session will use. After any end (`logged-out`, `session-mismatch`,
      * or `logout()`), the session package calls this before it destroys the
      * store or makes a new session, and removes each id through the backend
-     * bridge. Empty when nothing is left over.
+     * bridge. Empty when nothing is left over. Every call answers every id
+     * so far (nothing is drained); in memory only. `signal` stops the wait
+     * (`aborted`), not the clean-up.
      */
-    async leftovers(): Promise<readonly string[]> {
-        while (this.#inflight.size > 0) await Promise.all(this.#inflight); // await:leftovers-wait
-        return [...this.#leftovers];
+    async leftovers(signal?: AbortSignal): Promise<Result<readonly string[]>> {
+        // Loops: a sign-in may start while it waits (before the end). Each
+        // round waits only for sign-ins not waited for yet, so it never spins.
+        // Defence in depth: a settled sign-in also leaves `#inflight`
+        // (`#login`), so either guard alone ends the loop; no test can
+        // remove one alone and see a difference (only memory).
+        const waited = new Set<Promise<unknown>>();
+        for (;;) {
+            const pending = [...this.#inflight].filter((p) => !waited.has(p));
+            if (pending.length === 0) return ok([...this.#leftovers]);
+            if (signal?.aborted) return failure("aborted", true);
+            const r = await untilAborted(Promise.all(pending).then(() => ok(null)), signal); // await:leftovers-wait
+            if (!r.ok) return r;
+            for (const p of pending) waited.add(p);
+        }
     }
 
     /**
@@ -473,19 +498,26 @@ export class MatrixSession {
      * device, with no keys, under its id).
      */
     #login(signal: AbortSignal): Promise<Failure | null> {
-        const p = this.#loginNow(signal);
+        // One deadline for the whole sign-in, the bridge call and `/login`
+        // together, from now: a slow bridge leaves the `/login` less time.
+        const sending = this.#ownDeadline();
+        const p: Promise<Failure | null> = this.#loginNow(signal, sending.signal).finally(() => {
+            sending.done();
+            this.#inflight.delete(p);
+        });
         this.#inflight.add(p);
-        void p.finally(() => this.#inflight.delete(p));
         return p;
     }
 
-    async #loginNow(signal: AbortSignal): Promise<Failure | null> {
+    /** Never throws: a bridge answer is read once into primitives, inside the bridge's own try. */
+    async #loginNow(signal: AbortSignal, sendingSignal: AbortSignal): Promise<Failure | null> {
         // Entered only straight from a fresh start or renewal (no await
         // before it since its own checks), so the first check is after the bridge.
-        let session: BridgeSession;
+        let session: { readonly homeserver_base_url: unknown; readonly user_id: unknown; readonly login_token: unknown };
         try {
             // Stops waiting when `signal` aborts, whether or not the bridge honours it.
-            session = await orAbort(this.#bridge.session(signal), signal); // await:bridge
+            const answer: BridgeSession | null = await orAbort(this.#bridge.session(signal), signal); // await:bridge
+            session = { homeserver_base_url: answer?.homeserver_base_url, user_id: answer?.user_id, login_token: answer?.login_token };
         } catch (error) {
             const status = bridgeStatus(error);
             // Defence in depth: the end aborts `signal`, so the halted check answers before the bridge's status.
@@ -493,7 +525,7 @@ export class MatrixSession {
         }
         const afterBridge = this.#halted(signal);
         if (afterBridge) return afterBridge;
-        const base = checkHomeserverBase(session?.homeserver_base_url, this.#policy);
+        const base = checkHomeserverBase(session.homeserver_base_url, this.#policy);
         if (base === null) return failure("invalid-homeserver", false);
         if (!isUserId(session.user_id) || !isCredential(session.login_token)) return failure("bridge-failed", false);
         if ((this.#base !== null && this.#base !== base) || (this.#userId !== null && this.#userId !== session.user_id)) {
@@ -508,13 +540,11 @@ export class MatrixSession {
             initial_device_display_name: this.#displayName,
         };
         if (known !== null) body.device_id = known;
-        // Once sent, a `/login` is read to its end (only its own deadline
-        // stops it), even when the session ends meanwhile: aborting it would
+        // Once sent, a `/login` is read to its end (only the sign-in's own
+        // deadline stops it), even when the session ends meanwhile: aborting it would
         // not unsend it, and its answer is the one way to sign out the
         // device it made or brought back. Waits and resends stop at the end.
-        const sending = this.#ownDeadline();
-        const r = await this.#limited(base, { name: "login" }, JSON.stringify(body), null, signal, sending.signal); // await:login
-        sending.done();
+        const r = await this.#limited(base, { name: "login" }, JSON.stringify(body), null, signal, sendingSignal); // await:login
         if (!r.ok) return this.#halted(signal) ?? r.failure;
         const userId = own(r.json, "user_id");
         const deviceId = own(r.json, "device_id");

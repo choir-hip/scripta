@@ -11,6 +11,7 @@ import {
     LOGIN_TOKEN,
     outcome,
     PENDING,
+    shifting,
     USER,
 } from "@/__tests__/support/matrixFakeHomeserver";
 import type { OutgoingRequest, RequestKind } from "./cryptoTransportTypes";
@@ -270,5 +271,40 @@ describe("the crypto transport", () => {
         hs.on("POST", "/_matrix/client/v3/logout", () => ({ json: {} }));
         await session.logout();
         expect(await transport.send({ kind: "keys-query", id: "1", body: "{}" })).toEqual({ ok: false, retryable: false, message: "keys-query failed: logged-out" });
+    });
+});
+
+describe("the transport reads a request once", () => {
+    it("kind, body, event type and transaction id: each read once, the first reads sent", async () => {
+        const { hs, transport } = await setup();
+        hs.on("PUT", TO_DEVICE, () => ({ json: {} }));
+        const { object, reads } = shifting({
+            kind: ["to-device", "keys-upload"],
+            id: ["r"],
+            eventType: ["m.room.encrypted", "m.room.message"],
+            txnId: ["txn/4?#", "other"],
+            body: [BODY, "{}"],
+        });
+        expect((await transport.send(object as never)).ok).toBe(true);
+        const sent = hs.seen.at(-1)!;
+        expect(sent.path).toBe(TO_DEVICE);
+        expect(sent.body).toBe(BODY);
+        expect(reads).toMatchObject({ kind: 1, eventType: 1, txnId: 1, body: 1 });
+    });
+
+    it("a kind that reads to-device, then room-message, is never refused or sent as the second", async () => {
+        const { hs, transport } = await setup();
+        hs.on("PUT", TO_DEVICE, () => ({ json: {} }));
+        const { object } = shifting({ kind: ["to-device", "room-message"], eventType: ["m.room.encrypted"], txnId: ["txn/4?#"], roomId: ["!r:hs.example"], body: [BODY] });
+        expect((await transport.send(object as never)).ok).toBe(true);
+        expect(hs.seen.some((r) => r.path.includes("/send/"))).toBe(false);
+    });
+
+    it("a request whose getter throws is refused (invalid-argument), nothing sent", async () => {
+        const { hs, transport } = await setup();
+        const before = hs.seen.length;
+        const request = Object.defineProperty({ kind: "keys-upload" }, "body", { enumerable: true, get: () => { throw new Error("boom"); } });
+        expect(await transport.send(request as never)).toEqual({ ok: false, retryable: false, message: "request failed: invalid-argument" });
+        expect(hs.seen).toHaveLength(before);
     });
 });

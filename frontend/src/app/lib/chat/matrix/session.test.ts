@@ -14,6 +14,7 @@ import {
     LOGIN_TOKEN,
     outcome,
     PENDING,
+    shifting,
     USER,
 } from "@/__tests__/support/matrixFakeHomeserver";
 import type { LogEntry } from "./result";
@@ -874,7 +875,7 @@ describe("the end of the session (one transition: nothing is sent or stored afte
             s.release();
             await flush();
             if (s.out) expect(await outcome(s.out)).not.toBe(PENDING);
-            expect(await outcome(s.session.leftovers())).toEqual([]);
+            expect(await outcome(s.session.leftovers())).toEqual({ ok: true, value: [] });
             const after = s.hs.seen.slice(mark);
             expect(after.filter((r) => r.path === LOGIN)).toHaveLength(0);
             expect(after.filter((r) => r.path === REFRESH && r.body?.includes("refresh-late"))).toHaveLength(0);
@@ -1007,10 +1008,10 @@ const AWAITS: Record<string, string> = {
     refresh: "aborted; an answer that arrives anyway is not taken (#ended checked before anything is stored)",
     "renew-login": "the sign-in answers the end's code; nothing was stored",
     bridge: "re-checked after the bridge answers: no /login is sent (the bridge may ignore its signal)",
-    login: "a sent /login is read to its end under its own deadline; its token is never stored and is signed out again (`discard`)",
+    login: "a sent /login is read to its end under the sign-in's one deadline (bridge and /login together); its token is never stored and is signed out again (`discard`)",
     discard: "runs after the end on purpose: it signs out the token of a /login that completed",
     "discard-exchange": "under its own deadline (the lifetime is over by then); a failure is logged (discard-failed) and the device id kept for leftovers()",
-    "leftovers-wait": "waits for every sign-in still out, its clean-up included (each bounded by its deadline); then answers the devices left over",
+    "leftovers-wait": "waits for every sign-in still out, its clean-up included (each bounded by its deadline), looping while new ones start; the caller's signal stops the wait, not the clean-up",
     "logout-leftovers": "logout() waits for the clean-up of a sign-in that was out when it ended the session, and answers device-left-over if it failed",
 };
 
@@ -1048,7 +1049,7 @@ describe("a clean-up /logout that fails leaves a device: reported, never silent"
             await ENDERS["another request finds the device removed (hard 401)"](s);
             s.release();
             await settle(s.clock);
-            expect(await outcome(s.session.leftovers())).toEqual([DEVICE]);
+            expect(await outcome(s.session.leftovers())).toEqual({ ok: true, value: [DEVICE] });
             expectReported(s.log, DEVICE);
             // One try, never a sign-in again.
             expect(s.hs.to(LOGIN)).toHaveLength(2);
@@ -1072,7 +1073,7 @@ describe("a clean-up /logout that fails leaves a device: reported, never silent"
                 argument: null,
                 deviceIds: [DEVICE],
             });
-            expect(await outcome(s.session.leftovers())).toEqual([DEVICE]);
+            expect(await outcome(s.session.leftovers())).toEqual({ ok: true, value: [DEVICE] });
             expectReported(s.log, DEVICE);
         });
 
@@ -1082,7 +1083,7 @@ describe("a clean-up /logout that fails leaves a device: reported, never silent"
             s.hs.once("POST", LOGIN, () => ({ json: { user_id: USER, device_id: "OTHER", access_token: s.hs.issue() } }));
             expect(await outcome(s.session.start())).toMatchObject({ ok: false, code: "session-mismatch" });
             await settle(s.clock);
-            expect(await outcome(s.session.leftovers())).toEqual(["OTHER"]);
+            expect(await outcome(s.session.leftovers())).toEqual({ ok: true, value: ["OTHER"] });
             expectReported(s.log, "OTHER");
         });
 
@@ -1113,7 +1114,7 @@ describe("a clean-up /logout that fails leaves a device: reported, never silent"
             s.hs.once("POST", LOGIN, () => ({ json: { user_id: USER, device_id: "OTHER", access_token: "access-other-SECRET" } }));
             s.hs.once("POST", LOGOUT, () => reply);
             expect(await outcome(s.session.start())).toMatchObject({ code: "session-mismatch" });
-            expect(await outcome(s.session.leftovers())).toEqual([]);
+            expect(await outcome(s.session.leftovers())).toEqual({ ok: true, value: [] });
             expect(await outcome(s.session.logout())).toEqual({ ok: true, value: null });
             expect(s.log.filter((e) => e.event === "discard-failed")).toEqual([]);
         }
@@ -1121,7 +1122,7 @@ describe("a clean-up /logout that fails leaves a device: reported, never silent"
 
     it("leftovers() answers at once when no sign-in is out", async () => {
         const s = await started();
-        expect(await outcome(s.session.leftovers())).toEqual([]);
+        expect(await outcome(s.session.leftovers())).toEqual({ ok: true, value: [] });
     });
 });
 
@@ -1148,41 +1149,233 @@ describe("request() and the session's own endpoints", () => {
     });
 });
 
-describe("start() as a whole is bounded by the deadline", () => {
-    it("answers deadline at 120 s while a slow bridge's /login is still out; that /login is read to its end and its device signed out", async () => {
+describe("one deadline for the whole sign-in (the bridge call and /login together)", () => {
+    /** A session whose bridge answers after `bridgeMs` of the injected clock. */
+    function slowBridge(bridgeMs: number) {
         const clock = new FakeClock();
         const hs = new FakeHomeserver();
-        hs.on("POST", LOGOUT, () => ({ json: {} }));
-        const g = gate();
-        let late: string | null = null;
-        hs.once("POST", LOGIN, async () => {
-            await g.held;
-            late = hs.issue();
-            return { json: { user_id: USER, device_id: DEVICE, access_token: late } };
-        });
         const session = new MatrixSession({
             bridge: {
                 session: () =>
-                    new Promise((resolve) => clock.setTimeout(() => resolve({ homeserver_base_url: BASE, user_id: USER, login_token: LOGIN_TOKEN }), 100_000)),
+                    new Promise((resolve) => clock.setTimeout(() => resolve({ homeserver_base_url: BASE, user_id: USER, login_token: LOGIN_TOKEN }), bridgeMs)),
             },
             fetch: hs.fetch,
             clock,
         });
+        return { clock, hs, session };
+    }
+
+    it("a bridge at 119 s and a /login that hangs: start() answers deadline at 120 s, the /login is cut then, leftovers() answers then too", async () => {
+        const { clock, hs, session } = slowBridge(119_000);
+        hs.once("POST", LOGIN, HANG);
+        const starting = session.start();
+        const leftovers = (async () => {
+            await flush();
+            return session.leftovers();
+        })();
+        await flush();
+        clock.advance(119_000);
+        await flush();
+        expect(hs.to(LOGIN)).toHaveLength(1);
+        clock.advance(999);
+        expect(await outcome(starting)).toBe(PENDING);
+        expect(await outcome(leftovers)).toBe(PENDING);
+        clock.advance(1);
+        expect(await outcome(starting)).toMatchObject({ ok: false, code: "deadline", retryable: true });
+        expect(hs.to(LOGIN)[0].aborted).toBe(true);
+        expect(await outcome(leftovers)).toEqual({ ok: true, value: [] });
+        expect(clock.pending).toBe(0);
+    });
+
+    it("worst case 240 s: a /login answered at 119.5 s after the end, whose clean-up stalls, is reported at 239.5 s", async () => {
+        const { clock, hs, session } = slowBridge(119_000);
+        hs.once("POST", LOGIN, () => new Promise((resolve) => clock.setTimeout(() => resolve({ json: { user_id: USER, device_id: DEVICE, access_token: hs.issue() } }), 500)));
+        hs.on("POST", LOGOUT, HANG);
+        const starting = session.start();
+        await flush();
+        clock.advance(119_000);
+        await flush();
+        const out = session.logout();
+        expect(await outcome(starting)).toMatchObject({ code: "logged-out" });
+        clock.advance(500);
+        await flush();
+        expect(hs.to(LOGOUT)).toHaveLength(1);
+        clock.advance(119_999);
+        expect(await outcome(out)).toBe(PENDING);
+        clock.advance(1);
+        expect(await outcome(out)).toMatchObject({ ok: false, code: "device-left-over", deviceIds: [DEVICE] });
+        expect(clock.now()).toBe(239_500);
+        expect(clock.pending).toBe(0);
+    });
+
+    it("control: a /login answered just within the sign-in's 120 s signs in", async () => {
+        const { clock, hs, session } = slowBridge(100_000);
+        hs.on("POST", LOGOUT, () => ({ json: {} }));
+        let late: string | null = null;
+        hs.once("POST", LOGIN, () =>
+            new Promise((resolve) =>
+                clock.setTimeout(() => {
+                    late = hs.issue();
+                    resolve({ json: { user_id: USER, device_id: DEVICE, access_token: late } });
+                }, 19_999),
+            ),
+        );
+        // The start's own deadline began a moment before the sign-in's: it answers first.
         const starting = session.start();
         await flush();
         clock.advance(100_000);
         await flush();
-        expect(hs.to(LOGIN)).toHaveLength(1);
         clock.advance(19_999);
-        expect(await outcome(starting)).toBe(PENDING);
-        clock.advance(1);
-        expect(await outcome(starting)).toMatchObject({ ok: false, code: "deadline", retryable: true });
-        // The /login answers later, within its own 120 s: nothing kept, the new device signed out.
-        g.release();
         await flush();
-        expect(session.signedIn).toBe(false);
-        expect(hs.to(LOGOUT).map((r) => r.headers.authorization)).toEqual([`Bearer ${late}`]);
-        expect(await outcome(session.leftovers())).toEqual([]);
+        expect(await outcome(starting)).toMatchObject({ ok: true });
+        expect(session.signedIn).toBe(true);
+        expect(late).not.toBeNull();
+        expect(clock.pending).toBe(0);
+    });
+});
+
+describe("waiting for leftovers", () => {
+    /** A session whose first sign-in is held at /login until `release`; the clean-up /logout fails. */
+    async function heldSignIn() {
+        const g = gate();
+        const s = setup();
+        breakLogout(s.hs, "5xx");
+        s.hs.once("POST", LOGIN, async () => {
+            await g.held;
+            return { json: { user_id: USER, device_id: DEVICE, access_token: s.hs.issue() } };
+        });
+        const starting = s.session.start();
+        await flush();
+        return { ...s, starting, release: g.release };
+    }
+
+    it("leftovers(signal) answers aborted when the caller aborts; the clean-up goes on and a later call answers it", async () => {
+        const s = await heldSignIn();
+        void s.session.logout();
+        const controller = new AbortController();
+        const waiting = s.session.leftovers(controller.signal);
+        expect(await outcome(waiting)).toBe(PENDING);
+        controller.abort();
+        expect(await outcome(waiting)).toMatchObject({ ok: false, code: "aborted" });
+        expect(await outcome(s.session.leftovers(AbortSignal.abort()))).toMatchObject({ ok: false, code: "aborted" });
+        s.release();
+        expect(await outcome(s.session.leftovers())).toEqual({ ok: true, value: [DEVICE] });
+    });
+
+    it("logout(signal) stops waiting for the clean-up when the caller aborts: aborted, not retryable", async () => {
+        const s = await heldSignIn();
+        const controller = new AbortController();
+        const out = s.session.logout(controller.signal);
+        expect(await outcome(out)).toBe(PENDING);
+        controller.abort();
+        expect(await outcome(out)).toMatchObject({ ok: false, code: "aborted", retryable: false });
+        s.release();
+        expect(await outcome(s.session.leftovers())).toEqual({ ok: true, value: [DEVICE] });
+    });
+
+    it("waits for a sign-in that starts while it waits (it loops, not one round)", async () => {
+        const first = gate();
+        const second = gate();
+        let calls = 0;
+        const s = setup({
+            bridge: {
+                session: async () => {
+                    calls += 1;
+                    await (calls === 1 ? first.held : second.held);
+                    return { homeserver_base_url: BASE, user_id: USER, login_token: LOGIN_TOKEN };
+                },
+            },
+        });
+        void s.session.start();
+        await flush();
+        const waiting = s.session.leftovers();
+        s.session.abortAll();
+        const again = s.session.start();
+        expect(calls).toBe(2);
+        first.release();
+        // The first sign-in has settled (aborted); the second is still out.
+        expect(await outcome(waiting)).toBe(PENDING);
+        second.release();
+        expect(await outcome(again)).toMatchObject({ ok: true });
+        expect(await outcome(waiting)).toEqual({ ok: true, value: [] });
+    });
+
+    it("the clean-up's deadline timer is cleared once it has answered", async () => {
+        const s = setup({ deviceId: "KEPT" });
+        s.hs.once("POST", LOGIN, () => ({ json: { user_id: USER, device_id: "OTHER", access_token: s.hs.issue() } }));
+        expect(await outcome(s.session.start())).toMatchObject({ code: "session-mismatch" });
+        expect(await outcome(s.session.leftovers())).toEqual({ ok: true, value: [] });
+        expect(s.hs.to(LOGOUT)).toHaveLength(1);
+        expect(s.clock.pending).toBe(0);
+    });
+});
+
+describe("caller objects are read once (a getter that changes between reads changes nothing)", () => {
+    it("request(): a name that reads versions, then logout, sends only GET /versions", async () => {
+        const s = await started();
+        const { object, reads } = shifting<{ name: string }>({ name: ["versions", "logout"] });
+        const before = s.hs.seen.length;
+        await s.session.request(object as never, null);
+        expect(s.hs.seen.slice(before).map((r) => `${r.method} ${r.path}`)).toEqual(["GET /_matrix/client/versions"]);
+        expect(reads.name).toBe(1);
+    });
+
+    it("request(): every field of a room send is read once; the path is the first reads'", async () => {
+        const s = await started();
+        const path = "/_matrix/client/v3/rooms/!room%3Ahs.example/send/m.room.encrypted/t1";
+        s.hs.on("PUT", path, () => ({ json: { event_id: "$e" } }));
+        const { object, reads } = shifting({
+            name: ["room-send", "logout"],
+            roomId: ["!room:hs.example", "!other:hs.example"],
+            eventType: ["m.room.encrypted", "m.room.message"],
+            txnId: ["t1", "t2"],
+        });
+        expect((await s.session.request(object as never, "{}")).ok).toBe(true);
+        expect(s.hs.to(path)).toHaveLength(1);
+        expect(reads).toEqual({ name: 1, roomId: 1, eventType: 1, txnId: 1 });
+    });
+
+    it("request(): a query read once, each value once", async () => {
+        const s = await started();
+        s.hs.on("GET", "/_matrix/client/v3/sync", () => ({ json: { next_batch: "n" } }));
+        const query = shifting({ timeout: ["0", "99999"], since: ["s1", "s2"] });
+        const { object, reads } = shifting({ name: ["sync"], query: [query.object, { timeout: "1" }] });
+        expect((await s.session.request(object as never, null)).ok).toBe(true);
+        expect([...s.hs.to("/_matrix/client/v3/sync")[0].query.entries()]).toEqual([
+            ["timeout", "0"],
+            ["since", "s1"],
+        ]);
+        expect(reads.query).toBe(1);
+        expect(query.reads).toEqual({ timeout: 1, since: 1 });
+    });
+
+    it.each([
+        ["an unknown name", { name: "Login" }],
+        ["no name", {}],
+        ["null", null],
+        ["a field of the wrong type", { name: "invite", roomId: 5 }],
+        ["a query value that is not text", { name: "sync", query: { timeout: 1 } }],
+        ["a query that is not an object", { name: "sync", query: "timeout=1" }],
+        ["a getter that throws", Object.defineProperty({}, "name", { get: () => { throw new Error("boom"); } })],
+    ])("request() with %s answers invalid-argument, sending nothing", async (_, endpoint) => {
+        const s = await started();
+        const before = s.hs.seen.length;
+        expect(await s.session.request(endpoint as never, null)).toMatchObject({ ok: false, code: "invalid-argument", argument: "endpoint" });
+        expect(s.hs.seen).toHaveLength(before);
+    });
+});
+
+describe("start() never rejects", () => {
+    it.each([
+        ["a bridge answer whose getter throws", () => Promise.resolve(Object.defineProperty({ homeserver_base_url: BASE, login_token: LOGIN_TOKEN }, "user_id", { get: () => { throw new Error("boom"); } }))],
+        ["a bridge that returns a rejected promise", () => Promise.reject(new Error("no"))],
+        ["a bridge that throws at once", () => { throw new Error("no"); }],
+        ["a rejection whose status getter throws", () => Promise.reject(Object.defineProperty({}, "status", { get: () => { throw new Error("boom"); } }))],
+    ])("%s: bridge-failed, nothing sent", async (_, session) => {
+        const s = setup({ bridge: { session: session as unknown as MatrixBridge["session"] } });
+        expect(await outcome(s.session.start())).toMatchObject({ ok: false, code: "bridge-failed" });
+        expect(s.hs.seen).toHaveLength(0);
+        expect(await outcome(s.session.leftovers())).toEqual({ ok: true, value: [] });
     });
 });
 
