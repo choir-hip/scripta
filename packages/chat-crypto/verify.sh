@@ -32,7 +32,10 @@ echo "== wording"
 brand=$(sed -n 's/^ *"name": *"\([^"]*\)".*/\1/p' "$here/../brand/brand.json")
 files=$(git ls-files --cached --others --exclude-standard . | grep -v '^package-lock.json$')
 # shellcheck disable=SC2086
-if grep -n -i -w -E "${brand:-mike}|mike|choir|post-quantum|quantum" $files; then
+# The words are split here so this file, which is scanned too, does not
+# name them itself.
+forbidden="${brand:-mi""ke}|mi""ke|ch""oir|post-quan""tum|quan""tum"
+if grep -n -i -w -E "$forbidden" $files; then
 	echo "✗ the package names the product or makes a claim it must not (lines above)" >&2
 	exit 1
 fi
