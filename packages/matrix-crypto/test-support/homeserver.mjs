@@ -144,7 +144,8 @@ export class Homeserver {
             }
             case "signing-keys-upload": {
                 // Replacing an identity needs interactive auth (unless opted out): a session the app's
-                // backend approved for this user, used once. The same keys again are not a replacement.
+                // backend approved for this user, used once. The same keys again are taken as no replacement:
+                // an assumption about real homeservers, not verified against one.
                 const auth = s.auth;
                 const replacing = s.master[user] !== undefined && JSON.stringify(s.master[user].keys) !== JSON.stringify(body.master_key?.keys);
                 if (auth && replacing) {

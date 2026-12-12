@@ -16,13 +16,23 @@
  * - `signature-upload`: POST /_matrix/client/v3/keys/signatures/upload
  * - `signing-keys-upload`: POST /_matrix/client/v3/keys/device_signing/upload.
  *   Always a first identity (or the same keys again): send it as is, a
- *   homeserver lets a first upload through without interactive auth. This
+ *   homeserver lets a first upload through without interactive auth. That
+ *   it also lets the same keys again through without it is assumed (the
+ *   test homeserver does), not verified against a real homeserver; if one
+ *   asks, the upload fails as below and the device stays not accepted. This
  *   package never asks for an identity to be replaced (README, "What the
  *   port does not offer"). A 401 with interactive-auth flows is a FAILURE
  *   to report as `{ ok: false, retryable: false }`, never a challenge to
  *   complete: a homeserver asks for it only when the upload would replace
  *   the identity, and completing it would make that replacement real.
- * - `room-message`: PUT /_matrix/client/v3/rooms/{roomId}/send/{eventType}/{txnId}
+ * - `room-message`: never sent. The kind stays in the type (the binding
+ *   has it), but the driver hands the transport no room event at all: the
+ *   machine makes one only for a verification in a room (plaintext
+ *   `m.room.message` / `m.key.verification.*`), this port verifies over
+ *   to-device only, and the driver refuses one should it appear. A
+ *   transport should refuse the kind: the set of event types it may carry
+ *   is empty. Room messages the client sends itself are encrypted by
+ *   `encryptRoomEvent` and sent by the client, not through this transport.
  */
 export type OutgoingRequest =
     | { readonly kind: "keys-upload"; readonly id: string; readonly body: string }

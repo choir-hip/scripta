@@ -6,13 +6,16 @@
 // nothing here waits on real time.
 
 import assert from "node:assert/strict";
-import { afterEach, describe, test } from "node:test";
+import { afterEach, describe } from "node:test";
+import { test } from "./support/bounded.ts";
 import { PORT_METHODS, type CryptoPort } from "../src/port.ts";
 import { FakeCrypto, resetFakeStores, testTransport } from "../src/testing/index.ts";
 import type { CryptoTransport, OutgoingRequest, TransportResponse } from "../src/transport.ts";
 import { CryptoWorkerClient, PROTOCOL_VERSION, serveCryptoPort, type CryptoWorkerClientOptions, type Endpoint } from "../src/worker-protocol/index.ts";
 import { answered, ManualClock, settled } from "./support/clock.ts";
 import { jsonPair, jsonSide } from "./support/json-channel.ts";
+import { lifecycleRig, type Hold } from "./support/lifecycle-rig.ts";
+import { CryptoDriver } from "../src/driver.ts";
 
 const ALICE = "@alice:a.test";
 const OPEN = { userId: ALICE, deviceId: "A", storeName: null, passphrase: null };
@@ -27,8 +30,8 @@ const fakeSide = (options: Parameters<typeof jsonSide>[2] = {}, hold?: { side?: 
     jsonSide((t) => (hold ? (hold.side = new FakeCrypto({ transport: testTransport(t) })) : new FakeCrypto({ transport: testTransport(t) })), violations, options);
 
 describe("the protocol", () => {
-    test("the protocol version is the documented one (README, \"The worker protocol\": 5)", () => {
-        assert.equal(PROTOCOL_VERSION, 5);
+    test("the protocol version is the documented one (README, \"The worker protocol\": 6)", () => {
+        assert.equal(PROTOCOL_VERSION, 6);
     });
 
     test("recreate() after store-deleted passes the answer on and starts no new worker", async () => {
@@ -174,13 +177,13 @@ describe("time", () => {
         };
         const client = make({ spawn: fakeSide(), transport, callTimeoutMs: 1_000, clock });
         let outcome = "pending";
-        client.open(OPEN).then((r) => (outcome = r.ok ? "opened" : r.error.code));
+        const opening = client.open(OPEN).then((r) => (outcome = r.ok ? "opened" : r.error.code));
         await reached;
         assert.equal(waiting, 1, "the upload reached the network");
         await clock.advance(10_000);
         assert.equal(outcome, "pending", "the call was given up while the network was slow");
         release();
-        await settled();
+        await opening;
         assert.equal(outcome, "opened");
         // The crypto side's own time still counts: a side that stops answering is stopped.
         client.terminate();
@@ -267,8 +270,9 @@ describe("time", () => {
             await settled();
             assert.equal(most, 1, "a second key upload went out while the first was still on the network");
             release();
-            must(await answered(opening, "open, once the upload was answered"));
-            for (const f of flushes) must(await answered(f, "the flushes"));
+            // Plain waits: the open does real work (key derivation), so no count of turns bounds it.
+            must(await opening);
+            for (const f of flushes) must(await f);
             assert.equal(most, 1);
         } finally {
             release();
@@ -287,5 +291,106 @@ describe("time", () => {
         assert.equal(client.spawned, 2, "a fresh crypto side did the deletion");
         must(await client.destroy("to-delete"));
         client.terminate();
+    });
+});
+
+describe("lifecycle calls through the worker client keep their order: each pair answers as in process (the README's table)", () => {
+    let stores = 0;
+    const at = (name: string) => ({ userId: ALICE, deviceId: "A", storeName: name, passphrase: "p" });
+    const code = (r: { ok: boolean; error?: { code: string } }) => (r.ok ? "ok" : (r.error as { code: string }).code);
+
+    /** A client over a real driver on scripted doubles, by a MessageChannel ("direct") or the JSON channel. */
+    function workerRig(channel: "direct" | "json") {
+        const r = lifecycleRig();
+        const client = new CryptoWorkerClient({
+            spawn: () => {
+                if (channel === "json") {
+                    const [side, end] = jsonPair(violations);
+                    const served = serveCryptoPort(side, (t) => new CryptoDriver(r.options(t)));
+                    return { endpoint: end, terminate: () => served.close() };
+                }
+                const { port1, port2 } = new MessageChannel();
+                const served = serveCryptoPort(port1 as unknown as Endpoint, (t) => new CryptoDriver(r.options(t)));
+                return { endpoint: port2 as unknown as Endpoint, terminate: () => (served.close(), port1.close(), port2.close()) };
+            },
+            transport: { send: ok },
+        });
+        return { ...r, client };
+    }
+
+    type Row = { first: string; second: string; hold: Hold; answers: [string, string]; setup?: "open" };
+    const ROWS: Row[] = [
+        { first: "open", second: "open-other", hold: "storage-open", answers: ["ok", "already-open"] },
+        { first: "open", second: "close", hold: "storage-open", answers: ["not-open", "ok"] },
+        { first: "open", second: "destroy", hold: "storage-open", answers: ["not-open", "ok"] },
+        { first: "open", second: "recreate", hold: "storage-open", answers: ["not-open", "ok"] },
+        { first: "destroy", second: "open", hold: "destroy", answers: ["ok", "ok"], setup: "open" },
+        { first: "recreate", second: "open", hold: "machine", answers: ["ok", "already-open"], setup: "open" },
+        { first: "recreate", second: "recreate", hold: "machine", answers: ["not-open", "ok"], setup: "open" },
+        { first: "close", second: "close", hold: "machine-close", answers: ["ok", "not-open"], setup: "open" },
+    ];
+
+    for (const channel of ["direct", "json"] as const) {
+        for (const row of ROWS) {
+            test(`${channel}: ${row.first} + ${row.second.replace("-other", " (another store)")} answers ${row.answers.join(", ")}`, async () => {
+                const w = workerRig(channel);
+                const a = `wa-${stores++}`;
+                const call = (what: string) => {
+                    if (what === "open") return w.client.open(at(a));
+                    if (what === "open-other") return w.client.open(at(`wb-${stores++}`));
+                    if (what === "close") return w.client.close();
+                    if (what === "destroy") return w.client.destroy(a);
+                    return w.client.recreate();
+                };
+                try {
+                    if (row.setup) must(await w.client.open(at(a)));
+                    w.arm(row.hold);
+                    // Both made at once, the second before the first has an answer (nor, for a destroy, its own health check).
+                    const first = call(row.first);
+                    const second = call(row.second);
+                    await w.reached;
+                    w.release();
+                    assert.deepEqual([code(await first), code(await second)], row.answers);
+                    if (row.first === "destroy") assert.equal(w.mem.stores.has(a), true, "the open after the destroy made a new store");
+                    if (row.second === "destroy") assert.equal(w.mem.stores.has(a), false, "the store is gone");
+                } finally {
+                    w.client.terminate();
+                }
+            });
+        }
+    }
+
+    for (const channel of ["direct", "json"] as const) {
+        test(`${channel}: health carries the refused room events, and a drain reports them apart from failures`, async () => {
+            const w = workerRig(channel);
+            try {
+                must(await w.client.open(at(`wa-${stores++}`)));
+                w.machine().queue = [{ kind: "room-message", id: "r1", roomId: "!r:test", eventType: "m.room.message", txnId: "r1", body: "{}" }];
+                const drain = must(await w.client.flushRequests());
+                assert.deepEqual([drain.refusedRoomEvents, drain.failed], [1, 0]);
+                must(await w.client.flushRequests());
+                assert.equal(must(await w.client.health()).refusedRoomEvents, 1, "one request, though handed out twice");
+            } finally {
+                w.client.terminate();
+            }
+        });
+    }
+
+    test("control: a destroy that posts its health check outside the order lets an open made after it arrive first", async () => {
+        const w = workerRig("json");
+        const a = `wa-${stores++}`;
+        must(await w.client.open(at(a)));
+        const unordered = w.client as unknown as { ordered: <T>(fn: (sent: () => void) => Promise<T>) => Promise<T> };
+        unordered.ordered = (fn) => fn(() => undefined);
+        try {
+            w.arm("destroy");
+            const destroying = w.client.destroy(a);
+            const opening = w.client.open(at(a));
+            await w.reached;
+            w.release();
+            assert.deepEqual([code(await destroying), code(await opening)], ["ok", "already-open"], "control: the open overtook the destroy");
+        } finally {
+            w.client.terminate();
+        }
     });
 });

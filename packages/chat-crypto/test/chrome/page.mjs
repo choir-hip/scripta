@@ -365,6 +365,45 @@ async function afterReload() {
     check(b.spawned === 1, "and no new worker was started for it (no retry loop, recreate() included)");
     must(await b.close(), "close after store-deleted");
 
+    // Lifecycle calls overlapping on one port (the worker runs calls as they arrive; the driver orders them).
+    // open + destroy of the same store: the destroy waits for the open's part, ends it and deletes the store.
+    const GINA = { user: "@gina:g.test", device: "GINA1", store: "chat-crypto-test-gina", passphrase: "gina's passphrase" };
+    const g = client(GINA);
+    const ginaFirst = must(await open(g, GINA), "Gina's first open").identityKeys;
+    must(await g.close(), "close Gina");
+    const [ginaOpen, ginaDestroy] = await Promise.all([open(g, GINA), g.destroy(GINA.store)]);
+    check(!ginaOpen.ok && ginaOpen.error.code === "not-open" && ginaDestroy.ok, `open + destroy of its store: the open answers not-open, the destroy ok (${ginaOpen.ok ? "ok" : ginaOpen.error.code}, ${ginaDestroy.ok ? "ok" : ginaDestroy.error.code})`);
+    const ginaLeft = (await indexedDB.databases()).filter((d) => d.name?.startsWith(GINA.store));
+    check(ginaLeft.length === 0, `and no database of the store is left (left: ${ginaLeft.map((d) => d.name).join(", ") || "none"})`);
+    const ginaAgain = must(await open(g, GINA), "Gina's open after the destroy").identityKeys;
+    check(ginaAgain.ed25519 !== ginaFirst.ed25519, "a later open makes a new device identity");
+    must(await g.close(), "close Gina again");
+    must(await g.destroy(GINA.store), "destroy Gina");
+    g.terminate();
+
+    // open + recreate: the recreate waits for the open's part, ends it and opens again; the store works.
+    const HAL = { user: "@hal:h.test", device: "HAL1", store: "chat-crypto-test-hal", passphrase: "hal's passphrase" };
+    const hc = client(HAL);
+    const [halOpen, halRecreate] = await Promise.all([open(hc, HAL), hc.recreate()]);
+    check(!halOpen.ok && halOpen.error.code === "not-open" && halRecreate.ok, `open + recreate: the open answers not-open, the recreate opens (${halOpen.ok ? "ok" : halOpen.error.code}, ${halRecreate.ok ? "ok" : halRecreate.error.code})`);
+    await sync(hc, HAL);
+    must(await hc.flushRequests(), "Hal's store works after the recreate");
+    must(await hc.close(), "close Hal");
+    // Every connection of the store closed: a delete from the page is not blocked by one left open in the worker.
+    const halDbs = (await indexedDB.databases()).map((d) => d.name ?? "").filter((n) => n.startsWith(HAL.store));
+    check(halDbs.length > 0, "Hal's store has its databases");
+    const blocked = [];
+    for (const name of halDbs) {
+        await new Promise((resolve, reject) => {
+            const r = indexedDB.deleteDatabase(name);
+            r.onblocked = () => blocked.push(name);
+            r.onsuccess = resolve;
+            r.onerror = () => reject(r.error);
+        });
+    }
+    check(blocked.length === 0, `no connection to Hal's store was left open (blocked deletes: ${blocked.join(", ") || "none"})`);
+    hc.terminate();
+
     // Sign-out: every database of both stores deleted.
     const signOut = client(ALICE);
     must(await signOut.destroy(ALICE.store), "destroy Alice");

@@ -156,21 +156,48 @@ sending answers `device-not-verified`, new messages from contacts stay
 undecryptable until this device is verified from the device that made the
 new identity, and nothing is signed or uploaded meanwhile (no retry loop).
 
-**Never over another identity.** Before uploading keys the record does
-not call accepted, the bootstrap reads the server's master key itself: a
-failed read answers `transport-failed` (`request: "keys-query"`) and
-nothing is uploaded; another identity is never uploaded over (the machine
-is moved to it and checked, as after a sync, and the bootstrap answers
-`identity-exists`). An identity that appears on the server between that
-read and the upload is the server's to refuse: a real homeserver demands
-interactive auth to replace an identity, and the transport must never
-complete it (the caller's duties).
+**Never over another identity.** Immediately before uploading keys the
+record does not call accepted (after the device keys, whose upload can
+wait on one in flight), the bootstrap reads the server's master key
+itself: a failed read answers `transport-failed` (`request: "keys-query"`)
+and nothing is uploaded; another identity is never uploaded over (the
+machine is moved to it and checked, as after a sync, and the bootstrap
+answers `identity-exists`). The residual is that one request's round
+trip: an identity another device uploads between the read and this
+upload is the server's to refuse. A real homeserver demands interactive
+auth to replace an identity, and the transport must never complete it
+(the caller's duties); on a lenient server that does not, the later
+upload would win.
+
+**What "accepted" means.** The driver has seen the server hold exactly
+this master key once (the upload's success, or one own-keys answer it read
+itself); it is not confirmed again on later syncs. A server that lies once
+(answers success, or shows our key, without holding it) is believed. It
+gains nothing by that it could not get by withholding the identity: the
+device signs with keys others cannot verify, so contacts see an unsigned
+device and share it nothing, as they would if the server had refused the
+upload. If the server later holds another identity (another client
+replaced it), the machine learns that from the own-keys answers syncs
+bring, and the device reads `verify-this-device` (above).
 
 **One at a time, and read before sending.** The check and the bootstrap
 take turns (each read-then-write of the record runs alone), so a check
 reading the server while a bootstrap is accepted cannot write its stale
-answer over the bootstrap's. A bootstrap of keys the record does not call
-accepted reads the server first: when an earlier upload went through and
+answer over the bootstrap's. The turn is not bounded by the binding's
+guards (they cover binding calls): a sync whose own-identity check waits
+behind a bootstrap waits for the bootstrap's requests, at most about six
+(the own-keys query, the device keys, the server read, the identity, the
+signature, the own-keys query again, and the moving of the machine's
+view when another identity is found), each bounded by the transport
+deadline (120 s by default behind the worker, so about 12 minutes in the
+worst case, and only if the client answers aborted requests; an in-process
+transport that never answers has no bound). Meanwhile the caller sees that
+`receiveSync` has not answered (another sync answers `sync-in-flight`);
+nothing is lost, and the sync answers once the bootstrap ends. Closing the
+store ends the turn at once ("Closing while calls wait").
+
+A bootstrap of keys the record does not call accepted reads the server
+before uploading them: when an earlier upload went through and
 only its answer was lost, the server already holds exactly these keys and
 nothing is uploaded again (a server that asks for interactive auth on a
 second upload is never asked). A check that fails at `open` (the network,
@@ -447,6 +474,33 @@ later sync, once the keys arrived. So a first message from a new contact
 `catchUp()` (two syncs) after a first message. Keep syncing: nothing
 releases held messages but a later sync.
 
+### Every sync goes to the machine, quiet or not
+
+A sync with no to-device event, no changed device list and the same key
+counts as the last one still goes to the machine, which writes its
+account. The driver does not skip it, because it cannot tell from outside
+the machine that nothing is due at that sync:
+
+- held messages are released or expire (after 60 s) only at a sync, and
+  a sync with no to-device event can create a hold: the machine retries a
+  first message it kept (up to three times in one process, for up to 24 h
+  across restarts) at each sync, and a retry can be held. The binding
+  shows neither the holds nor the kept messages, so a skip could delay a
+  release past its 60 s;
+- the binding counts syncs while keys wait for upload
+  (`waitingReports`), and `upload-stuck` is read from that count;
+- prekey upkeep that falls due with time (a used reusable key replaced
+  within an hour, the 7-day expiry) runs at a sync.
+
+A rule built on the machine's current constants (no skip for some syncs
+and 60 s after any sync with events) would hold only as long as those
+constants and the one-retry-per-sync behaviour do, which nothing in the
+binding states or checks. What it would save is small: a quiet sync takes
+about 12 ms in headless Chrome on IndexedDB, 7 ms of it in the machine,
+and about 62 ms (35 ms in the machine) at 6x CPU throttling
+(`node test/chrome/run.mjs --measure --quiet [--throttle=6]`), once per
+long-poll (typically 30 s).
+
 ## Large syncs
 
 A sync can carry any number of to-device events (an initial sync after a
@@ -573,10 +627,10 @@ loss, counted by nothing, after an attack or a broken server only. The
 held results are cleared when the sync is released, at that bound, and by
 `destroy()`; the list of isolated events and their stop counts is stored
 apart, written only when it changes (a stop; `test/rules.test.ts` counts
-the writes). The default bounds are pinned by behaviour, not only by
-value: 50,000 held events stop normally and 50,500 are
-`sync-unprocessable`, and a configured byte bound of 8 KiB ends a sync of
-forty 1 KiB events.
+the writes). The bounds are tested by behaviour at small configured
+values (20 held events stop normally and 25 are `sync-unprocessable`; a
+byte bound of 8 KiB ends a sync of forty 1 KiB events), and a driver
+given no limits is checked to hold the default of 50,000.
 
 **The cost, measured.** Each refusal ends its call, so one call feeds at
 most one refused step (500 events) one event at a time, and the rest in
@@ -654,6 +708,97 @@ again that the machine already took come back undecryptable.
   still waits for its answer, so the one-key-upload gate stays closed until
   the network has let go of the request.
 
+## Closing while calls wait
+
+`close()`, `recreate()` and a store deleted under the port end the open:
+every call still waiting from it (on the network, the machine or
+storage) stops at its next wait and answers `not-open` ("the store was
+closed while this call ran"), and nothing of it reaches the next open,
+even one of another user on the same instance. An open is a session: its
+machine, its storage and the answers to its requests are bound to it, the
+queues it started (the identity turn, the request drain, a room's shares)
+run a queued step only in the open it was queued in, and a `finally` that
+clears a flag clears only its own open's. The next open never waits for
+anything of the last one. The rule for new code in the driver: every wait
+in an operation is on the open's core, storage or transport, or goes
+through `bound()`. An open that ends while its machine is being made
+closes that machine itself and never puts it in place of the next
+open's; an open whose own first drain is cut short answers `not-open`
+rather than opened.
+
+The request loop takes the operation's own core (`flush`,
+`sendAndMark`, `prekeyHealthNow`): each checks at its start that this
+core's open is the current one, so a new caller cannot send for an ended
+open by forgetting a check of its own.
+
+Most of these guards have a test that fails without them (see the rules
+table), because a step after a wait reaches the instance's current
+storage and state, which by then may belong to the next open. Some are
+kept although another guard covers them today, each with a comment in
+the code that says so; no test can fail without one of these alone:
+
+- the start checks in `sendAndMark` and `transportSend`, and the core
+  that `flush`, `sendAndMark` and `prekeyHealthNow` take as a parameter
+  rather than read from the instance: every caller reaches them only
+  after a wait bound to its open, so they are defence in depth for a
+  future caller;
+- the lifecycle turn and session check around the drop after an open's
+  first operation fails (only a current open's failure gets there);
+- in an open's part of the lifecycle turn: its number taken before its
+  first wait, the checks after its storage opened, its keys were derived
+  and its storage was read, and its closing of a storage connection not
+  yet in place. With lifecycle calls taking turns, nothing can end an
+  open before its storage is in place (a deleted store is seen only
+  through it).
+
+### What belongs to an open
+
+Everything the driver keeps for an open (its machine and storage, the
+sync state, the request loop's state, the verification flows and
+snapshots, the key counts, the events not yet taken) is reset in one
+place, `resetOpenState`, when the open ends. Events not taken by then are
+dropped: the next open, of the same user or another, starts with none. A
+test walks the instance's own fields and fails on one that is neither
+reset there nor named as the instance's own (fixed options, the open's
+number, the parameters `recreate()` reopens, a stopped module, a deleted
+store until `close()`, a failed sync that `recreate()` must feed again).
+
+### Lifecycle calls overlapping
+
+`open`, `close`, `destroy` and `recreate` run one at a time per instance,
+in call order. The worker runs calls as they arrive, so the order must
+hold on the way there too: `CryptoWorkerClient` posts its lifecycle calls
+in the order they were made (each after the one before it has posted,
+a destroy's own health check included, not after its answer), and every
+pair below answers the same through the worker as in process. An
+open's part in that order ends when its machine is in place; its first drain and identity check run after it,
+as its first operation, which a later lifecycle call ends rather than
+waits for. An open takes its number before its first wait; one that finds
+itself ended at any wait closes the storage connection and machine it
+made and removes its realm entry, and answers `not-open`.
+
+| First call (held at any of its waits) | Second call | First answers | Second answers | Afterwards |
+|---|---|---|---|---|
+| `open(A)` | `open(B)` | ok | `already-open` (it waited) | A open; one machine, one connection; B never marked open |
+| `open(A)` | `close()` | `not-open` | ok (it waited, then ended the open) | nothing open, nothing left |
+| `open(A)` | `destroy(A)` | `not-open` | ok (it waited, ended the open, deleted A) | no store A; a later open makes a new one |
+| `open(A)` | `recreate()` | `not-open` | ok (it waited, ended the open, opened A again) | one machine, one connection |
+| `destroy(A)` | `open(A)` | ok | ok (it waited: a new store A) | the new store only |
+| `recreate()` | `open(A)` | ok | `already-open` (it waited) | A open; one machine, one connection |
+| `recreate()` | `recreate()` | `not-open` | ok (it waited, ended the first's open, opened again) | one machine, one connection |
+| `close()` | `close()` | ok | `not-open` (nothing is open) | nothing open |
+
+Tests: "lifecycle calls on one instance…" in `test/rules.test.ts` holds the
+first call at each of an open's waits (its storage opening, a storage
+read, its machine being made, the identity restore), and destroy and
+close at theirs, with controls that take the lifecycle turn away (and,
+for destroy and recreate, the open's own number too, since either alone
+keeps them right). `test/protocol.test.ts` checks every row through
+`CryptoWorkerClient`, by a MessageChannel and by the JSON channel (control:
+a destroy whose health check is not ordered lets a later open overtake
+it). The Chrome page checks open + destroy and open + recreate on real
+IndexedDB.
+
 ## A stopped module and `recreate()`
 
 The binding marks its module stopped after a trap (a panic); a call that
@@ -681,6 +826,16 @@ Every rule is a named method of `CryptoDriver` (`src/driver.ts`), or of
 subclass with that method's rule taken out, or the limit set to the unsafe
 value) and requires the same check to fail; the report prints what the
 control broke.
+
+A test that waits for a step that never comes fails on its own, by an
+event and not a clock: `test/support/bounded.ts` watches for the moment
+nothing is left to run (no timer, immediate, socket, port or WebCrypto
+call of anyone else's) and fails the test then, instead of leaving the
+runner to cancel it and every test after it. Waits that are meant to be
+seen not to end ("the bootstrap waited for the check", "the open did not
+wait for the old request") use the same signal rather than a count of
+turns. Each test also has its own time limit, 10 minutes, reported under
+its name; the file limit is an hour, for a loaded machine.
 
 | Rule | Kept in | Test (control) |
 |---|---|---|
@@ -742,13 +897,20 @@ control broke.
 | Interactive auth on an identity upload is a failure, never answered | `transport.ts`, the caller's duties | "an identity upload carries no hint of interactive auth…"; probe (i) (the test homeserver demands it by default) |
 | The own-keys answer is untrusted | `serverMaster` | "the own-keys answer is untrusted…" |
 | Replay records under the store's own digest key | `open` (`ReplayGuard`) | "the driver's replay records use the store's own digest key…" |
+| An operation of an ended open stops and writes nothing to the next | `sessionCore`, `GuardedStorage`, `transportSend`, `afterQueue`, `bound`, `dropInstance` (`flush`/`sendAndMark`/`prekeyHealthNow` taking the operation's core is defence in depth: see "Closing while calls wait") | "an open that ended…": the bootstrap held at its upload (the next open answers at once), a different user opened in between (control: the answer unbound), a held sync, a key upload's late answer; held inside the machine and at a storage read with another user opened after; closed with nothing opened after (a bootstrap, a sync in its digest, the open's own drain); a queued step (control: the same open); "each remaining guard on its own": a bootstrap waiting for an upload, a queued drain, the release write's failure, a failing machine call, a room's share, a request id in flight; probe (j) |
+| Lifecycle calls run one at a time; an open that ends part way closes what it made | `inLifecycle`, `openLocal`, `openAlive` | "lifecycle calls on one instance…": each overlapping pair at each wait (control: no turn, and for destroy and recreate no open number either); Chrome: open + destroy, open + recreate |
+| Nothing of one open reaches the next | `resetOpenState` | "nothing of one open reaches the next…": the field walk (control: a field left out), events dropped, flows, key counts (each with a control) |
+| The identity record is written before a bootstrap's first request | `setUpIdentity` | "the identity record is written before the first request…" |
+| No room event of the machine's reaches the transport (no plaintext into an encrypted room) | `refusedRequest` (`sendAndMark`) | "a room event the machine hands out…" (control: sent as given; also reported apart from failures, and counted once per id in `health()`); through the worker, "health carries the refused room events"; the real-binding verification between two users captures every request, and its `health()` counts none |
+| Keys held and no record: shut by default at open | `restoreOwnIdentity` | "keys held and no record at all…" (controls: the missing record read as accepted, and as none) |
+| The server read immediately before the identity upload | `setUpIdentity` | "another identity that appears while the device keys upload…" |
 | A genuine change of our own identity is an event | `checkIdentities` | "a genuine change of our own identity…" |
 | A failed request named in `transport-failed`, with a fixed message | `TransportFailure` | "a transport failure's own text never reaches an answer…" (every path: queries, uploads, the identity upload) |
 | The markers written sealed first, then unsealed | `open` | "the markers are written sealed first…" (a stop between the two) |
 | A wrong passphrase is `wrong-passphrase` and writes nothing | `open` (`PRESENT_KEY`) | "the driver's storage is sealed…"; `idb-storage.test.ts` "a store opened before is reopened…"; Chrome (driver database read before and after) |
 | An interrupted first open is retried | `open` (markers before the machine) | "a first open stopped after the machine made its store…"; `idb-storage.test.ts`; Chrome |
 | An omitted in-flight event carried again is fed and counted once | `feedSync` (`returned`) | "an event left out at a stop and carried again…" (both orders) |
-| Default bounds pinned by behaviour | `DEFAULT_LIMITS` | "the default bound on stops from any cause…"; "the default bound on events held…"; "the bytes held… are bounded too" (no byte bound) |
+| Default bounds pinned by behaviour | `DEFAULT_LIMITS` | "the default bound on stops from any cause…"; "a driver given no limits holds at most the default 50,000…"; at small configured values, "the bound on events held…" (no event bound) and "the bytes held… are bounded too" (no byte bound) |
 | Drop details stored bounded at the trapped-drop site; release clears stop counts and chunks | `feedSync`, `releaseSync` | "a trapped drop stores at most 32 details…"; "release clears the stop counts…" (both read storage) |
 | The isolation record written only when it changed | `keepProgress` | "the isolation record is written only when it changed…" |
 | A sync's digest is canonical | `syncDigest` | "a sync's digest is of its canonical JSON…" |
@@ -846,6 +1008,36 @@ declarations (`any`, casts through `unknown`, computed members, eval).
   identity, and this package never asks for that. A transport that
   completed it (for example by following the backend's "Identity reset"
   flow in `docs/matrix-identity.md`) would turn an upload into a reset.
+- **The transport never sends a room event for the port.** The request
+  kinds it is handed are `keys-upload`, `keys-query`, `keys-claim`,
+  `to-device`, `signature-upload` and `signing-keys-upload`. The
+  `room-message` kind exists in the type (the binding has it) but carries
+  no event type the port sends: the machine makes room events only for a
+  verification in a room, as plaintext (`m.room.message` with
+  `msgtype: m.key.verification.request`, then `m.key.verification.*`),
+  and this port verifies over to-device only. `startVerification` asks
+  for to-device requests (another user's device, or our own other
+  devices), and nothing gives the machine a room's verification event
+  (`receiveVerificationEvent` is outside the binding surface), so no
+  in-room flow exists. The driver also refuses a `room-message` should
+  one appear (`refusedRequest`), so a transport may refuse the kind
+  outright. A refused room event is reported apart from failures to
+  deliver: a drain's (and a sync's) `requests.refusedRoomEvents`, and in
+  `health()` as `refusedRoomEvents`, counted once per request id since
+  the store was opened. It is left unfinished in the machine, which
+  hands it out again on every drain. The binding's only way to finish a
+  request is `markRequestAsSent` with the server's answer; for a room
+  event that answer names the event the server stored, and the flow of
+  an in-room verification is named by that event. Marking it sent would
+  tell the machine a verification request was delivered when nobody can
+  see it, and leave a flow waiting on an event that does not exist, so
+  it is not done. Cancelling the flow would not help either: the
+  machine's cancel of an in-room flow is itself a plaintext room event.
+  Observed with the real binding: a verification between two
+  users sends `to-device` `m.key.verification.request`, `.ready`,
+  `.start`, `.accept`, `.key`, `.mac` and `.done`, a `keys-query` and a
+  `signature-upload`, and no room event (`test/integration.test.ts`,
+  "verifying another user by emoji").
 - **The passphrase** is a per-device random secret (32 random bytes,
   encoded), made when the device first opens its store, kept on this
   device only (the browser's storage for it, the platform keychain) and
@@ -905,7 +1097,7 @@ declarations (`any`, casts through `unknown`, computed members, eval).
 
 The crypto runs in a dedicated worker; the page holds a
 `CryptoWorkerClient`, which implements `CryptoPort`. Messages carry the
-protocol version `v` (5) and survive both structured cloning and JSON:
+protocol version `v` (6) and survive both structured cloning and JSON:
 
 | Direction | Message |
 |---|---|

@@ -5,7 +5,8 @@
 // passes means the check does not test the rule.
 
 import assert from "node:assert/strict";
-import { describe, test } from "node:test";
+import { describe } from "node:test";
+import { bounded, raceIdle, test } from "./support/bounded.ts";
 import { CoreError, type CoreSyncInput, type CoreToDevice, type CryptoCore } from "../src/core.ts";
 import { CryptoDriver, DEFAULT_LIMITS, HYBRID_ROOM_ALGORITHM, type DriverOptions } from "../src/driver.ts";
 import { err, ok, PORT_METHODS, UNACCEPTED_IDENTITY_POLICY, type HeldIdentity, type OwnIdentityNotReadyReason, type ClientToDeviceEvent, type CryptoError, type OpenParams, type PrekeyHealthReport, type Result, type RoomEncryptionSettings, type SyncInput, type SyncOutput } from "../src/port.ts";
@@ -16,28 +17,15 @@ import { memoryStorageFactory, MemoryDriverStorage, StorageUnavailable, StoreDel
 import type { OutgoingRequest, TransportResponse } from "../src/transport.ts";
 import { settled } from "./support/clock.ts";
 import { decrypted, deferred, ScriptedCore, signingKeysBody } from "./support/scripted-core.ts";
+import { lifecycleRig, type Hold } from "./support/lifecycle-rig.ts";
 
 type Make = (options: DriverOptions) => CryptoDriver;
 const real: Make = (o) => new CryptoDriver(o);
 
 /** Runs `check` on the real driver (must pass) and on each control (must fail with an assertion). */
-/**
- * A check bounded in time: one waiting on a step the code under test never
- * reaches fails with an assertion (an ordinary timer keeps the event loop
- * alive), instead of leaving the loop empty, which makes the runner cancel
- * every test after it.
- */
-function bounded(check: Promise<void>, ms = 20_000): Promise<void> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const late = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new assert.AssertionError({ message: `the check did not finish within ${ms} ms (a step it waits for never came)` })), ms);
-    });
-    return Promise.race([check, late]).finally(() => clearTimeout(timer));
-}
-
 function rule(name: string, check: (make: Make) => Promise<void>, controls: Record<string, Make>): void {
     describe(name, () => {
-        test("holds with the driver", () => bounded(check(real)));
+        test("holds with the driver", () => check(real));
         for (const [label, make] of Object.entries(controls)) {
             test(`fails without it: ${label}`, async (t) => {
                 const failure = await bounded(check(make)).then(
@@ -104,6 +92,27 @@ function serverAnswer(core: ScriptedCore, r: OutgoingRequest): TransportResponse
 function must<T>(r: Result<T>): T {
     if (!r.ok) assert.fail(`expected success, got ${r.error.code}: ${r.error.message}`);
     return r.value;
+}
+
+/**
+ * Settles once the transport has been asked to send a request that
+ * matches (at once if it already was): a signal from the code under test,
+ * not a count of event-loop turns.
+ */
+function sentWhen(h: Harness, match: (r: OutgoingRequest) => boolean): Promise<void> {
+    if (h.sent.some(match)) return Promise.resolve();
+    const seen = deferred();
+    const respond = h.respond;
+    h.respond = (r) => {
+        if (match(r)) seen.resolve();
+        return respond(r);
+    };
+    return seen.promise;
+}
+
+/** Settles once the bootstrap's own-identity record says "not accepted" (it is written just before its device keys wait). */
+async function settledRecord(h: Harness): Promise<void> {
+    while (must(await h.d.crossSigningStatus()).heldIdentity !== "unaccepted") await new Promise<void>((r) => setImmediate(r));
 }
 
 function failed<T>(r: Result<T>, code: CryptoError["code"]): CryptoError {
@@ -175,7 +184,7 @@ rule(
         "the position is released after a failure": (o) =>
             new (class extends CryptoDriver {
                 protected override syncFailed(s: SyncInput): Result<SyncOutput> {
-                    return ok({ nextBatch: s.nextBatch, toDevice: [], roomKeys: [], undecryptableToDevice: 0, possiblyProcessedToDevice: 0, droppedToDevice: { tooLarge: 0, malformed: 0, refused: 0, trapped: 0, details: [] }, requests: { sent: 0, failed: 0, failedKinds: [] }, followUpError: null, fromStore: false });
+                    return ok({ nextBatch: s.nextBatch, toDevice: [], roomKeys: [], undecryptableToDevice: 0, possiblyProcessedToDevice: 0, droppedToDevice: { tooLarge: 0, malformed: 0, refused: 0, trapped: 0, details: [] }, requests: { sent: 0, failed: 0, failedKinds: [], refusedRoomEvents: 0 }, followUpError: null, fromStore: false });
                 }
             })(o),
         "the failed sync is not remembered": (o) =>
@@ -274,8 +283,8 @@ rule(
     {
         "no wait for the upload in flight": (o) =>
             new (class extends CryptoDriver {
-                protected override async sendUploadWaiting(r: OutgoingRequest): Promise<void> {
-                    await this.sendRequired(r);
+                protected override async sendUploadWaiting(core: CryptoCore, r: OutgoingRequest): Promise<void> {
+                    await this.sendRequired(core, r);
                 }
             })(o),
     },
@@ -392,7 +401,7 @@ rule(
             new (class extends CryptoDriver {
                 protected override async claimLoop(core: CryptoCore, users: readonly string[]): Promise<number> {
                     const claim = await core.getMissingSessions(users);
-                    if (claim) await this.sendRequired(claim);
+                    if (claim) await this.sendRequired(core, claim);
                     return claim ? 1 : 0;
                 }
             })(o),
@@ -412,8 +421,8 @@ rule(
     {
         "share failures ignored": (o) =>
             new (class extends CryptoDriver {
-                protected override async sendRequired(r: OutgoingRequest): Promise<void> {
-                    await this.sendAndMark(r);
+                protected override async sendRequired(core: CryptoCore, r: OutgoingRequest): Promise<void> {
+                    await this.sendAndMark(core, r);
                 }
             })(o),
     },
@@ -1666,10 +1675,10 @@ test("decrypt-only: the transport is shut behind the methods too, whatever reach
     // A path past the methods' own refusal: the request loop called directly.
     class Reader extends CryptoDriver {
         drain() {
-            return this.flush();
+            return this.flush(this.core as CryptoCore);
         }
         sendOne(r: OutgoingRequest) {
-            return this.sendAndMark(r);
+            return this.sendAndMark(this.core as CryptoCore, r);
         }
     }
     const core = new ScriptedCore();
@@ -2122,10 +2131,9 @@ async function bootstrapDuringCheck(make: Make) {
     };
     const syncing = h.d.receiveSync(sync(null, "s1"));
     await atRead;
-    let booted = false;
-    const booting = h.d.bootstrapCrossSigning().then((r) => ((booted = true), r));
-    for (let i = 0; i < 200 && !booted; i++) await new Promise((resolve) => setImmediate(resolve));
-    const bootedDuringCheck = booted;
+    const booting = h.d.bootstrapCrossSigning();
+    // Done while the check is held, or waiting once nothing else is left to run.
+    const bootedDuringCheck = (await raceIdle(booting)).done;
     (release as unknown as () => void)();
     must(await syncing);
     must(await booting);
@@ -2294,6 +2302,22 @@ describe("another of our devices set up an identity first (the server holds anot
         assert.deepEqual([must(await c.d.crossSigningStatus()).heldIdentity, c.core.heldMaster, signingUploadsOf(c)], ["none", null, ["NEW-1"]]);
     });
 
+    test("another identity that appears while the device keys upload (a lenient server): read just before the identity upload, nothing uploaded over it", async () => {
+        const { h } = await unaccepted();
+        h.core.ownAnswerDiscards = true;
+        h.core.bootstrap = { ...(h.core.bootstrap as NonNullable<ScriptedCore["bootstrap"]>), keysUpload: { kind: "keys-upload", id: "device-keys", body: "{}" } };
+        // A server that would let any identity upload through (no interactive auth): only the driver keeps it.
+        h.respond = (r) => {
+            if (r.kind === "keys-upload") h.core.identities.set("@alice:test", ownIdentity("OTHER"));
+            if (r.kind === "keys-upload" || r.kind === "signing-keys-upload") return { ok: true, body: JSON.stringify({ one_time_key_counts: {} }) };
+            return serverAnswer(h.core, r);
+        };
+        failed(await h.d.bootstrapCrossSigning(), "identity-exists");
+        assert.deepEqual(signingUploadsOf(h), ["NEW-1"], "nothing uploaded over OTHER (only the first, failed upload)");
+        const kinds = h.sent.map((r) => r.kind);
+        assert.ok(kinds.indexOf("keys-upload") < kinds.lastIndexOf("keys-query"), "the server read after the device keys");
+    });
+
     test("the bootstrap whose read of the server fails uploads nothing: transport-failed, keys-query", async () => {
         const { h } = await unaccepted();
         let queries = 0;
@@ -2325,9 +2349,15 @@ test("an identity upload carries no hint of interactive auth, and a 401 asking f
 });
 
 /** Unaccepted, closed, a signature queued in the machine, reopened with a gated call issued during the open. */
-async function reopenWithQueuedSignature(driver: typeof CryptoDriver) {
+async function reopenWithQueuedSignature(driver: typeof CryptoDriver, deleteRecord = false) {
     const { h, params, storage } = await unaccepted();
     must(await h.d.close());
+    if (deleteRecord) {
+        // The record lost (or never written): only the machine's keys say anything.
+        const sealed = new SealedDriverStorage(await storage.open(params.storeName), await driverKeys(params.passphrase));
+        await sealed.write([["identity:own", null]]);
+        assert.equal(await sealed.get("identity:own"), null);
+    }
     h.core.queue.push({ kind: "signature-upload", id: "late-sig", body: "{}" });
     const during: Promise<Result<unknown>>[] = [];
     const make: Make = (o) => {
@@ -2343,6 +2373,28 @@ async function reopenWithQueuedSignature(driver: typeof CryptoDriver) {
     assert.equal(during.length, 1, "a call was issued during open");
     return { g, call: await (during[0] as Promise<Result<unknown>>) };
 }
+
+test("keys held and no record at all: shut by default at open (a call during open refused, a queued signature discarded)", async () => {
+    const shut = (r: Awaited<ReturnType<typeof reopenWithQueuedSignature>>) => ({
+        call: !r.call.ok && r.call.error.code,
+        sent: r.g.sent.filter((x) => x.kind === "signature-upload").length,
+        discarded: r.g.d.discardedSignatures,
+    });
+    assert.deepEqual(shut(await reopenWithQueuedSignature(CryptoDriver, true)), { call: "own-identity-not-ready", sent: 0, discarded: 1 });
+    // The controls: a missing record read as accepted, or as no identity, lets the call through and sends the signature.
+    const missingAs = (state: "accepted" | "none") =>
+        class extends CryptoDriver {
+            protected override async restoreOwnIdentity(core: CryptoCore): Promise<void> {
+                await super.restoreOwnIdentity(core);
+                if (this.heldIdentity === "unaccepted") this.heldIdentity = state;
+            }
+        };
+    for (const state of ["accepted", "none"] as const) {
+        const c = shut(await reopenWithQueuedSignature(missingAs(state), true));
+        assert.notEqual(c.call, "own-identity-not-ready", `control (${state}): the call passed`);
+        assert.deepEqual([c.sent, c.discarded], [1, 0], `control (${state}): the signature went out`);
+    }
+});
 
 test("open restores the gate from the record before anything is flushed or any call admitted", async () => {
     const { g, call } = await reopenWithQueuedSignature(CryptoDriver);
@@ -2433,19 +2485,28 @@ test("the default bound on stops from any cause: an event in flight at eight sto
     assert.equal((out as SyncOutput).droppedToDevice.trapped, 1);
 });
 
-test("the default bound on events held for a sync not released: 50,000 held fit, 50,500 are sync-unprocessable (the default slices of 500)", async () => {
-    // Held: the events of the steps before the one that stops; the event after them stops the module.
-    const STOPPER = 1_000_000;
-    const run = async (count: number) => {
-        const m = await machine(real);
-        m.hooks.before = (input, core) => {
-            if (has(input, STOPPER)) stop(core);
+rule(
+    "the bound on events held for a sync not released (a small configured bound: 20, slices of 5): 20 held fit, 25 are sync-unprocessable",
+    async (make) => {
+        // Held: the events of the steps before the one that stops; the event after them stops the module.
+        const STOPPER = 1_000_000;
+        const run = async (count: number) => {
+            const m = await machine((o) => make({ ...o, limits: { ...o.limits, sliceEvents: 5, maxHeldEvents: 20, maxHeldBytes: 1e12 } }));
+            m.hooks.before = (input, core) => {
+                if (has(input, STOPPER)) stop(core);
+            };
+            const r = await m.d.receiveSync(sync(null, "s1", [...pings(count), ping(STOPPER)]));
+            return r.ok ? "ok" : r.error.code;
         };
-        const r = await m.d.receiveSync(sync(null, "s1", [...pings(count), ping(STOPPER)]));
-        return r.ok ? "ok" : r.error.code;
-    };
-    assert.equal(await run(50_000), "module-stopped", "50,000 held: within the bound, the stop is reported");
-    assert.equal(await run(50_500), "sync-unprocessable", "50,500 held: past the bound");
+        assert.equal(await run(20), "module-stopped", "20 held: within the bound, the stop is reported");
+        assert.equal(await run(25), "sync-unprocessable", "25 held: past the bound");
+    },
+    { "no event bound": (o) => new CryptoDriver({ ...o, limits: { ...o.limits, maxHeldEvents: 1e9 } }) },
+);
+
+test("a driver given no limits holds at most the default 50,000 events for a sync not released", () => {
+    const d = new CryptoDriver({ core: async () => new ScriptedCore(), storage: memoryStorageFactory(), transport: { send: async () => ({ ok: true, body: "{}" }) }, recreateAfterStop: false });
+    assert.equal((d as unknown as { limits: { maxHeldEvents: number } }).limits.maxHeldEvents, 50_000);
 });
 
 rule(
@@ -2836,3 +2897,957 @@ rule(
             })(o),
     },
 );
+
+describe("an open that ended: what still waits from it stops, and writes nothing to the next open", () => {
+    const BOB_PARAMS = (): OpenParams => ({ userId: "@bob:test", deviceId: "BOB", storeName: `bob-${machines++}`, passphrase: "p" });
+    const scriptBootstrap = (core: ScriptedCore) => {
+        core.bootstrap = { keysUpload: null, signingKeys: { kind: "signing-keys-upload", id: null, body: signingKeysBody("NEW-1") }, signatures: { kind: "signature-upload", id: "sig", body: "{}" } };
+    };
+
+    test("a bootstrap held at its identity upload: the next open of the same instance answers at once; the late answer changes nothing", async () => {
+        const params = ALICE_STORE();
+        const storage = memoryStorageFactory();
+        const h = await setup(real, { params, storage });
+        scriptBootstrap(h.core);
+        const upload = deferred();
+        h.respond = async (r) => {
+            if (r.kind !== "signing-keys-upload") return serverAnswer(h.core, r);
+            await upload.promise;
+            h.core.identities.set("@alice:test", { ...ownIdentity("NEW-1"), verified: true });
+            return { ok: true, body: "{}" };
+        };
+        const boot = h.d.bootstrapCrossSigning();
+        await sentWhen(h, (r) => r.kind === "signing-keys-upload");
+        assert.equal(h.sent.filter((r) => r.kind === "signing-keys-upload").length, 1, "the upload is in flight");
+        must(await h.d.close());
+        // Were the open to wait for the old upload, this await would never end (the test's timeout reports it).
+        must(await h.d.open(params));
+        assert.equal(must(await h.d.crossSigningStatus()).heldIdentity, "unaccepted");
+        upload.resolve();
+        failed(await boot, "not-open");
+        await settled();
+        assert.equal(must(await h.d.crossSigningStatus()).heldIdentity, "unaccepted", "the old answer accepted nothing in this open");
+        assert.equal(h.sent.filter((r) => r.kind === "signature-upload").length, 0, "nothing signed went out for the old open");
+    });
+
+    /** Alice's bootstrap held at its upload; the instance closed and opened as Bob; Alice's upload then answered. */
+    async function lateAnswerToAnotherUser(make: Make) {
+        const bob = new ScriptedCore("@bob:test", "BOB");
+        const alice = new ScriptedCore();
+        scriptBootstrap(alice);
+        const storage = memoryStorageFactory();
+        const h = await setup((o) => make({ ...o, core: async (p) => (p.userId === "@bob:test" ? bob : alice) }), { params: ALICE_STORE(), storage, core: alice });
+        const upload = deferred();
+        h.respond = async (r) => {
+            if (r.kind !== "signing-keys-upload") return serverAnswer(r.body.includes("@bob:test") ? bob : alice, r);
+            await upload.promise;
+            return { ok: true, body: "{}" };
+        };
+        const boot = h.d.bootstrapCrossSigning();
+        await sentWhen(h, (r) => r.kind === "signing-keys-upload");
+        assert.ok(h.sent.some((r) => r.kind === "signing-keys-upload"), "Alice's upload is in flight");
+        must(await h.d.close());
+        must(await h.d.open(BOB_PARAMS()));
+        const before = must(await h.d.crossSigningStatus());
+        upload.resolve();
+        const old = await boot;
+        await settled();
+        return { h, old, before, after: must(await h.d.crossSigningStatus()) };
+    }
+
+    test("a different user opened in between: the old bootstrap's late answer neither opens the gate nor writes anything in the new open", async () => {
+        const { old, before, after } = await lateAnswerToAnotherUser(real);
+        assert.equal(!old.ok && old.error.code, "not-open");
+        assert.deepEqual([before.heldIdentity, after.heldIdentity], ["none", "none"], "Bob's open untouched by Alice's answer");
+        // The control: with the transport's answer not bound to its open, the old bootstrap writes "accepted" into Bob's open.
+        const unbound: Make = (o) =>
+            new (class extends CryptoDriver {
+                protected override transportSend(r: OutgoingRequest): Promise<TransportResponse> {
+                    return this.options.transport.send(r);
+                }
+            })(o);
+        const c = await lateAnswerToAnotherUser(unbound);
+        assert.equal(c.after.heldIdentity, "accepted", "control: the old session's write reached the new one");
+    });
+
+    test("a sync held in the machine when the store closes: it answers not-open, stores nothing, and the next open's sync stays the only one", async () => {
+        const params = ALICE_STORE();
+        const storage = memoryStorageFactory();
+        const h = await setup(real, { params, storage });
+        const oldGate = deferred();
+        const inMachine = deferred();
+        h.core.beforeSync = async () => {
+            inMachine.resolve();
+            await oldGate.promise;
+        };
+        const old = h.d.receiveSync(sync(null, "old-1"));
+        await inMachine.promise;
+        must(await h.d.close());
+        must(await h.d.open(params));
+        const nextGate = deferred();
+        h.core.beforeSync = async () => nextGate.promise;
+        const next = h.d.receiveSync(sync(null, "new-1"));
+        await settled();
+        oldGate.resolve();
+        failed(await old, "not-open");
+        // The old sync's end left the next open's single-flight flag set.
+        failed(await h.d.receiveSync(sync(null, "new-1")), "sync-in-flight");
+        h.core.beforeSync = null;
+        nextGate.resolve();
+        must(await next);
+        // The position is the next open's: the old sync's nextBatch was never stored.
+        must(await h.d.receiveSync(sync("new-1", "new-2")));
+        failed(await h.d.receiveSync(sync("old-1", "x")), "sync-out-of-order");
+    });
+
+    test("a key upload in flight when the store closes: its late answer does not free the next open's upload slot", async () => {
+        const params = ALICE_STORE();
+        const storage = memoryStorageFactory();
+        const h = await setup(real, { params, storage });
+        const gates = [deferred(), deferred()];
+        let uploads = 0;
+        h.respond = async (r) => {
+            if (r.kind !== "keys-upload") return serverAnswer(h.core, r);
+            const gate = gates[uploads++];
+            if (gate) await gate.promise;
+            return { ok: true, body: JSON.stringify({ one_time_key_counts: {} }) };
+        };
+        h.core.queue.push({ kind: "keys-upload", id: "u1", body: "{}" });
+        const oldFlush = h.d.flushRequests();
+        await settled();
+        must(await h.d.close());
+        // The machine of the next open hands out its own upload (not the old one again).
+        h.core.queue.length = 0;
+        must(await h.d.open(params));
+        h.core.queue.push({ kind: "keys-upload", id: "u2", body: "{}" });
+        const nextFlush = h.d.flushRequests();
+        await settled();
+        assert.equal(uploads, 2, "the next open's upload is in flight");
+        (gates[0] as { resolve: () => void }).resolve();
+        failed(await oldFlush, "not-open");
+        await settled();
+        // The slot that keeps a second upload from starting is still the next open's.
+        assert.equal((h.d as unknown as { uploadInFlight: boolean }).uploadInFlight, true, "the old answer did not free the slot");
+        (gates[1] as { resolve: () => void }).resolve();
+        must(await nextFlush);
+    });
+
+    /**
+     * Alice's bootstrap held at one kind of wait (inside the machine, or at
+     * a read of the driver's storage); the instance closed and opened as Bob;
+     * the wait then released. What Bob's open holds afterwards.
+     */
+    async function heldThenAnotherUser(holdAt: "machine" | "storage") {
+        const bob = new ScriptedCore("@bob:test", "BOB");
+        const alice = new ScriptedCore();
+        scriptBootstrap(alice);
+        const storage = memoryStorageFactory();
+        const params = ALICE_STORE();
+        const h = await setup((o) => real({ ...o, core: async (p) => (p.userId === "@bob:test" ? bob : alice) }), { params, storage, core: alice });
+        h.respond = (r) => serverAnswer(r.body.includes("@bob:test") ? bob : alice, r);
+        const gate = deferred();
+        const reached = deferred();
+        if (holdAt === "machine") {
+            alice.beforeBootstrap = async () => {
+                reached.resolve();
+                await gate.promise;
+            };
+        } else {
+            // The next read after the machine made the identity: the record's, just before it is written.
+            const s = storage.stores.get(params.storeName) as MemoryDriverStorage;
+            const read = s.get.bind(s);
+            let hold = false;
+            alice.beforeBootstrap = async () => {
+                hold = true;
+            };
+            s.get = async (key) => {
+                if (hold) {
+                    hold = false;
+                    reached.resolve();
+                    await gate.promise;
+                }
+                return read(key);
+            };
+        }
+        const boot = h.d.bootstrapCrossSigning();
+        await reached.promise;
+        must(await h.d.close());
+        must(await h.d.open({ userId: "@bob:test", deviceId: "BOB", storeName: `bob-${machines++}`, passphrase: "p" }));
+        gate.resolve();
+        const old = await boot;
+        await settled();
+        return { old, bob: must(await h.d.crossSigningStatus()), sent: h.sent };
+    }
+
+    test("held inside the machine when the open ended: the machine's late answer writes nothing in the next open", async () => {
+        const { old, bob, sent } = await heldThenAnotherUser("machine");
+        assert.equal(!old.ok && old.error.code, "not-open");
+        assert.equal(bob.heldIdentity, "none", "Bob's open has no record of Alice's identity");
+        assert.equal(sent.filter((r) => r.kind === "signing-keys-upload").length, 0, "nothing of Alice's identity went out");
+    });
+
+    test("held at a read of the driver's storage when the open ended: the read's late answer writes nothing in the next open", async () => {
+        const { old, bob, sent } = await heldThenAnotherUser("storage");
+        assert.equal(!old.ok && old.error.code, "not-open");
+        assert.equal(bob.heldIdentity, "none", "Bob's open has no record of Alice's identity");
+        assert.equal(sent.filter((r) => r.kind === "signing-keys-upload").length, 0, "nothing of Alice's identity went out");
+    });
+
+    test("closed with nothing opened after: a bootstrap held at its upload answers not-open, and nothing more goes out", async () => {
+        const h = await setup(real, { params: ALICE_STORE() });
+        scriptBootstrap(h.core);
+        const upload = deferred();
+        h.respond = async (r) => {
+            if (r.kind !== "signing-keys-upload") return serverAnswer(h.core, r);
+            await upload.promise;
+            return { ok: true, body: "{}" };
+        };
+        const boot = h.d.bootstrapCrossSigning();
+        await sentWhen(h, (r) => r.kind === "signing-keys-upload");
+        must(await h.d.close());
+        const sentAtClose = h.sent.length;
+        upload.resolve();
+        failed(await boot, "not-open");
+        await settled();
+        assert.equal(h.sent.length, sentAtClose, "nothing was sent for the closed open");
+    });
+
+    test("closed while a sync reads its digest, with nothing opened after: the sync answers not-open, not a storage failure", async () => {
+        const h = await setup(real, { params: ALICE_STORE() });
+        // The digest is the sync's first wait: closed at once, the sync is still in it.
+        const s = h.d.receiveSync(sync(null, "s1"));
+        must(await h.d.close());
+        failed(await s, "not-open");
+        assert.equal(h.core.calls("receiveSyncChanges"), 0, "the machine never saw the sync");
+    });
+
+    test("closed while the open's own first drain waits on the network: the open answers not-open, not opened", async () => {
+        const params = ALICE_STORE();
+        const h = await setup(real, { params });
+        must(await h.d.close());
+        const gate = deferred();
+        h.respond = async (r) => {
+            if (r.kind === "keys-upload") await gate.promise;
+            return serverAnswer(h.core, r);
+        };
+        h.core.queue.push({ kind: "keys-upload", id: "u-open", body: "{}" });
+        const opening = h.d.open(params);
+        await sentWhen(h, (r) => r.id === "u-open");
+        must(await h.d.close());
+        gate.resolve();
+        failed(await opening, "not-open");
+        failed(await h.d.flushRequests(), "not-open");
+    });
+
+    test("a step queued in an open that ended never starts; in the same open it does (control)", async () => {
+        class Queued extends CryptoDriver {
+            queue<T>(before: Promise<unknown>, fn: () => Promise<T>): Promise<T> {
+                return this.afterQueue(before, fn);
+            }
+        }
+        const h = await setup((o) => new Queued(o), { params: ALICE_STORE() });
+        const d = h.d as Queued;
+        let ran = 0;
+        const same = deferred();
+        const inOpen = d.queue(same.promise, async () => (ran += 1));
+        same.resolve();
+        await inOpen;
+        assert.equal(ran, 1, "control: a queued step of the current open runs");
+        const held = deferred();
+        const ended = d.queue(held.promise, async () => (ran += 1));
+        must(await h.d.close());
+        held.resolve();
+        await assert.rejects(ended);
+        assert.equal(ran, 1, "the step of the ended open never ran");
+    });
+});
+
+// ---------------------------------------------------------------- lifecycle calls on one instance
+
+describe("lifecycle calls on one instance (open, close, destroy, recreate) run one at a time; each overlapping pair answers as the README's table says", () => {
+    const OPEN_HOLDS: Hold[] = ["storage-open", "storage-read", "machine", "restore"];
+    let stores = 0;
+
+    /** The serialisation taken away: each lifecycle call runs at once (the control). */
+    const unserialised: Make = (o) =>
+        new (class extends CryptoDriver {
+            protected override inLifecycle<T>(fn: () => Promise<T>): Promise<T> {
+                return fn();
+            }
+        })(o);
+
+    /** Neither guard: no lifecycle turn, and an open never learns that it ended (the code before this change, in effect). */
+    const unguarded: Make = (o) =>
+        new (class extends CryptoDriver {
+            protected override inLifecycle<T>(fn: () => Promise<T>): Promise<T> {
+                return fn();
+            }
+            protected override openAlive(): boolean {
+                return true;
+            }
+        })(o);
+
+    /** The lifecycle rig (test/support/lifecycle-rig.ts) with a driver made by `make`. */
+    function rig(make: Make = real) {
+        const r = lifecycleRig();
+        return { ...r, d: make(r.options()) };
+    }
+
+    const at = (name: string): OpenParams => ({ ...ALICE, storeName: name, passphrase: "p" });
+    const code = (r: Result<unknown>) => (r.ok ? "ok" : r.error.code);
+
+    /** Whether another instance in the realm can open `name` now (no entry left behind for it). */
+    async function freeInRealm(mem: ReturnType<typeof memoryStorageFactory>, name: string): Promise<boolean> {
+        const other = new CryptoDriver({ core: async () => new ScriptedCore(), transport: { send: async () => ({ ok: true, body: "{}" }) }, storage: mem, recreateAfterStop: true });
+        const r = await other.open(at(name));
+        if (r.ok) must(await other.close());
+        return r.ok;
+    }
+
+    async function openPlusOpen(make: Make, hold: Hold) {
+        const r = rig(make);
+        const a = `a-${stores++}`;
+        const b = `b-${stores++}`;
+        r.arm(hold);
+        const first = r.d.open(at(a));
+        await r.reached;
+        const second = r.d.open(at(b));
+        r.release();
+        const answers = [code(await first), code(await second)];
+        const live = r.live();
+        await r.d.close();
+        return { answers, live, after: r.live(), bFree: await freeInRealm(r.mem, b), aFree: await freeInRealm(r.mem, a) };
+    }
+
+    async function openPlusClose(make: Make, hold: Hold) {
+        const r = rig(make);
+        const a = `a-${stores++}`;
+        r.arm(hold);
+        const opening = r.d.open(at(a));
+        await r.reached;
+        const closing = r.d.close();
+        r.release();
+        return { answers: [code(await opening), code(await closing)], live: r.live(), aFree: await freeInRealm(r.mem, a) };
+    }
+
+    async function openPlusDestroy(make: Make, hold: Hold) {
+        const r = rig(make);
+        const a = `a-${stores++}`;
+        r.arm(hold);
+        const opening = r.d.open(at(a));
+        await r.reached;
+        const destroying = r.d.destroy(a);
+        r.release();
+        const answers = [code(await opening), code(await destroying)];
+        return { answers, live: r.live(), storeLeft: r.mem.stores.has(a), aFree: await freeInRealm(r.mem, a) };
+    }
+
+    async function openPlusRecreate(make: Make, hold: Hold) {
+        const r = rig(make);
+        const a = `a-${stores++}`;
+        r.arm(hold);
+        const opening = r.d.open(at(a));
+        await r.reached;
+        const recreating = r.d.recreate();
+        r.release();
+        const answers = [code(await opening), code(await recreating)];
+        const live = r.live();
+        await r.d.close();
+        return { answers, live, after: r.live() };
+    }
+
+    for (const hold of OPEN_HOLDS) {
+        test(`open + open, the first held at its ${hold}: the first opens, the second answers already-open; one machine, one connection, no store left marked open`, async () => {
+            const o = await openPlusOpen(real, hold);
+            assert.deepEqual(o.answers, ["ok", "already-open"]);
+            assert.deepEqual(o.live, { machines: 1, connections: 1 });
+            assert.deepEqual(o.after, { machines: 0, connections: 0 });
+            assert.deepEqual([o.aFree, o.bFree], [true, true], "neither store is left marked open in the realm");
+        });
+        test(`open + close, the open held at its ${hold}: the close waits, then ends the open (not-open); nothing left`, async () => {
+            const o = await openPlusClose(real, hold);
+            assert.deepEqual(o.answers, ["not-open", "ok"]);
+            assert.deepEqual(o.live, { machines: 0, connections: 0 });
+            assert.equal(o.aFree, true);
+        });
+        test(`open + destroy of its store, the open held at its ${hold}: the destroy waits, ends the open (not-open) and deletes the store`, async () => {
+            const o = await openPlusDestroy(real, hold);
+            assert.deepEqual(o.answers, ["not-open", "ok"]);
+            assert.deepEqual(o.live, { machines: 0, connections: 0 });
+            assert.equal(o.storeLeft, false, "the destroyed store is gone");
+            assert.equal(o.aFree, true);
+        });
+        test(`open + recreate, the open held at its ${hold}: the recreate waits, ends the open (not-open) and opens again; one machine, one connection`, async () => {
+            const o = await openPlusRecreate(real, hold);
+            assert.deepEqual(o.answers, ["not-open", "ok"]);
+            assert.deepEqual(o.live, { machines: 1, connections: 1 });
+            assert.deepEqual(o.after, { machines: 0, connections: 0 });
+        });
+    }
+
+    test("controls: without the lifecycle turn (and, for destroy and recreate, without the open's own number too) each open pair goes wrong (the first open held at its storage)", async () => {
+        const oo = await openPlusOpen(unserialised, "storage-open");
+        assert.ok(oo.answers[1] !== "already-open" || oo.live.machines !== 1 || !oo.aFree || !oo.bFree, `open + open: ${JSON.stringify(oo)}`);
+        const oc = await openPlusClose(unserialised, "storage-open");
+        assert.ok(oc.answers[0] !== "not-open" || oc.live.machines !== 0 || oc.live.connections !== 0, `open + close: ${JSON.stringify(oc)}`);
+        // Here the open's own number is a second guard (a destroy ends it at its next wait): the control takes both away.
+        const od = await openPlusDestroy(unguarded, "storage-open");
+        assert.ok(od.storeLeft || od.answers[0] === "ok" || od.live.connections !== 0, `open + destroy: ${JSON.stringify(od)}`);
+        const or = await openPlusRecreate(unguarded, "storage-open");
+        assert.ok(or.live.machines !== 1 || or.live.connections !== 1 || or.after.machines !== 0 || or.after.connections !== 0, `open + recreate: ${JSON.stringify(or)}`);
+    });
+
+    test("an open ended part way by its store deleted under it (seen by a call meanwhile) closes the machine it made and its connection", async () => {
+        const r = rig();
+        const name = `a-${stores++}`;
+        r.arm("machine");
+        const opening = r.d.open(at(name));
+        await r.reached;
+        r.deleteUnder();
+        failed(await r.d.health(), "store-deleted");
+        r.release();
+        failed(await opening, "not-open");
+        assert.deepEqual(r.live(), { machines: 0, connections: 0 }, "nothing the ended open made is left");
+        assert.equal(await freeInRealm(r.mem, name), true, "and the store is free in the realm: another instance opens it");
+    });
+
+    test("a lifecycle call that throws does not hold up the next one", async () => {
+        let throwOnClose = true;
+        const d = new CryptoDriver({
+            core: async () => {
+                const c = new ScriptedCore();
+                // Not a promise: the drop's own catch cannot take it, so close() itself throws.
+                (c as unknown as { close: () => Promise<void> }).close = () => {
+                    if (throwOnClose) throw new Error("close refused (test)");
+                    return Promise.resolve();
+                };
+                return c;
+            },
+            transport: { send: async () => ({ ok: true, body: "{}" }) },
+            storage: memoryStorageFactory(),
+            recreateAfterStop: true,
+        });
+        must(await d.open(at(`t-${stores++}`)));
+        const closing = d.close();
+        const next = d.open(at(`t-${stores++}`));
+        await assert.rejects(closing, /close refused/);
+        throwOnClose = false;
+        must(await next);
+    });
+
+    async function destroyPlusOpen(make: Make) {
+        const r = rig(make);
+        const a = `a-${stores++}`;
+        must(await r.d.open(at(a)));
+        // A mark the old store holds: a later open of a new store has none.
+        await r.mem.stores.get(a)?.write([["old-mark", true]]);
+        r.arm("destroy");
+        const destroying = r.d.destroy(a);
+        await r.reached;
+        const opening = r.d.open(at(a));
+        r.release();
+        const answers = [code(await destroying), code(await opening)];
+        const fresh = r.mem.stores.has(a) && (await r.mem.stores.get(a)?.get("old-mark")) === undefined;
+        const live = r.live();
+        return { answers, fresh, live };
+    }
+
+    test("destroy + open of the same store, the destroy held at the deletion: the open waits, then opens a new store", async () => {
+        const o = await destroyPlusOpen(real);
+        assert.deepEqual(o.answers, ["ok", "ok"]);
+        assert.equal(o.fresh, true, "the open's store is a new one, made after the deletion");
+        assert.deepEqual(o.live, { machines: 1, connections: 1 });
+        const c = await destroyPlusOpen(unserialised);
+        assert.ok(!c.fresh || c.answers.join() !== "ok,ok", `control: the open ran during the deletion: ${JSON.stringify(c)}`);
+    });
+
+    async function recreatePlusRecreate(make: Make) {
+        const r = rig(make);
+        const a = `a-${stores++}`;
+        must(await r.d.open(at(a)));
+        r.arm("machine");
+        const first = r.d.recreate();
+        await r.reached;
+        const second = r.d.recreate();
+        r.release();
+        const answers = [code(await first), code(await second)];
+        const live = r.live();
+        await r.d.close();
+        return { answers, live, after: r.live() };
+    }
+
+    test("recreate + recreate, the first held at its new machine: the second waits, ends the first's open (not-open) and opens again; one machine", async () => {
+        const o = await recreatePlusRecreate(real);
+        assert.deepEqual(o.answers, ["not-open", "ok"]);
+        assert.deepEqual(o.live, { machines: 1, connections: 1 });
+        assert.deepEqual(o.after, { machines: 0, connections: 0 });
+        // The first open's own number is a second guard here too: the control takes both away.
+        const c = await recreatePlusRecreate(unguarded);
+        assert.ok(c.answers.join() !== "not-open,ok" || c.live.machines !== 1 || c.after.machines !== 0, `control: ${JSON.stringify(c)}`);
+    });
+
+    async function recreatePlusOpen(make: Make) {
+        const r = rig(make);
+        const a = `a-${stores++}`;
+        must(await r.d.open(at(a)));
+        r.arm("machine");
+        const recreating = r.d.recreate();
+        await r.reached;
+        const opening = r.d.open(at(a));
+        r.release();
+        const answers = [code(await recreating), code(await opening)];
+        const live = r.live();
+        await r.d.close();
+        return { answers, live };
+    }
+
+    test("recreate + open, the recreate held at its new machine: the open waits, then answers already-open", async () => {
+        const o = await recreatePlusOpen(real);
+        assert.deepEqual(o.answers, ["ok", "already-open"]);
+        assert.deepEqual(o.live, { machines: 1, connections: 1 });
+        const c = await recreatePlusOpen(unserialised);
+        assert.notDeepEqual(c.answers, o.answers, `control: the open ran during the recreate: ${JSON.stringify(c)}`);
+    });
+
+    async function closePlusClose(make: Make, twice: boolean) {
+        const r = rig(make);
+        must(await r.d.open(at(`a-${stores++}`)));
+        r.arm("machine-close");
+        const first = r.d.close();
+        await r.reached;
+        const second = twice ? r.d.close() : null;
+        r.release();
+        return { answers: [code(await first), ...(second ? [code(await second)] : [])], live: r.live() };
+    }
+
+    test("close + close, the first held at its machine's close: the second waits, then answers not-open (nothing is open)", async () => {
+        const o = await closePlusClose(real, true);
+        assert.deepEqual(o.answers, ["ok", "not-open"]);
+        assert.deepEqual(o.live, { machines: 0, connections: 0 });
+        // The control: one close alone answers ok, so the second's not-open is the first's doing.
+        const c = await closePlusClose(real, false);
+        assert.deepEqual(c.answers, ["ok"]);
+    });
+});
+
+// ---------------------------------------------------------------- per-open state
+
+describe("nothing of one open reaches the next (another user's included): every per-open field is reset in one place", () => {
+    /** The instance's own fields that outlive an open, each for a stated reason. */
+    const INSTANCE_FIELDS = new Set([
+        // Fixed at construction.
+        "options",
+        "limits",
+        "now",
+        "roomAlgorithm",
+        // The number of the current open: it only ever grows.
+        "session",
+        // What recreate() reopens; cleared by close() and destroy().
+        "params",
+        "mode",
+        // The module's stop: only recreate() (with recreateAfterStop) clears it.
+        "dead",
+        // Latched until close().
+        "deletedStore",
+        // A failed sync must be fed again after recreate(): cleared by close().
+        "failedSince",
+        // The order of lifecycle calls.
+        "lifecycleTurn",
+    ]);
+    /** Every port method is an own field too (the gate wraps each at construction). */
+    const isPortMethod = (k: string) => (PORT_METHODS as readonly string[]).includes(k);
+    /** Set by an open itself (the open's machine, storage and replay records): null before any open. */
+    const SET_BY_OPEN = new Set(["core", "rawCore", "storage", "replay"]);
+
+    const dirty = (v: unknown): unknown => {
+        if (v instanceof Map) return new Map([["dirty", "dirty"]]);
+        if (v instanceof Set) return new Set(["dirty"]);
+        if (Array.isArray(v)) return [{ dirty: true }];
+        if (v instanceof Promise) return new Promise(() => undefined);
+        if (typeof v === "number") return v + 7;
+        if (typeof v === "boolean") return !v;
+        if (typeof v === "string") return `${v}-dirty`;
+        if (v === null) return { dirty: true };
+        return { dirty: true };
+    };
+    const shape = async (v: unknown): Promise<unknown> => {
+        if (v instanceof Map) return ["Map", [...v]];
+        if (v instanceof Set) return ["Set", [...v]];
+        // A promise field is reset to a settled one: told apart from a pending one without any wait on work.
+        if (v instanceof Promise) return ["Promise", await Promise.race([v.then(() => "settled", () => "settled"), Promise.resolve().then(() => Promise.resolve()).then(() => "pending")])];
+        return v;
+    };
+
+    /** The fields that keep an ended open's value after close(), each made to differ from its value before any open first. */
+    async function walk(make: Make): Promise<{ left: string[]; perOpen: number }> {
+        const h = await setup(make, { params: ALICE_STORE() });
+        const fresh = new CryptoDriver({ core: async () => new ScriptedCore(), transport: { send: async () => ({ ok: true, body: "{}" }) }, storage: memoryStorageFactory(), recreateAfterStop: true }) as unknown as Record<string, unknown>;
+        const d = h.d as unknown as Record<string, unknown>;
+        const perOpen = Object.keys(d).filter((k) => !INSTANCE_FIELDS.has(k) && !isPortMethod(k));
+        // The open's own resources already differ; every other per-open field is made to.
+        for (const k of perOpen) if (!SET_BY_OPEN.has(k)) d[k] = dirty(fresh[k]);
+        must(await h.d.close());
+        const left: string[] = [];
+        for (const k of perOpen) {
+            const [now, before] = [await shape(d[k]), await shape(fresh[k])];
+            if (JSON.stringify(now) !== JSON.stringify(before)) left.push(k);
+        }
+        return { left, perOpen: perOpen.length };
+    }
+
+    test("every own field is either reset by close() to its value before any open, or named here as the instance's own with its reason", async () => {
+        const w = await walk(real);
+        assert.deepEqual(w.left, [], "fields that keep an ended open's value: reset them in resetOpenState, or name them in INSTANCE_FIELDS with a reason");
+        assert.ok(w.perOpen > 20, `the walk found the per-open fields (${w.perOpen})`);
+        // The control: a field left out of the reset is found.
+        assert.deepEqual((await walk(keeping("lastCounts"))).left, ["lastCounts"], "control");
+    });
+
+    /** Alice's open (on her machine), something done in it, closed; then Bob opened on the same instance (his own machine). */
+    async function aliceThenBob(make: Make, inAlice: (h: Harness) => Promise<void>, limits: Partial<DriverOptions["limits"]> = {}) {
+        const alice = new ScriptedCore();
+        const bob = new ScriptedCore("@bob:test", "BOB");
+        const h = await setup((o) => make({ ...o, limits: { ...o.limits, ...limits }, core: async (p) => (p.userId === "@bob:test" ? bob : alice) }), { params: ALICE_STORE(), core: alice });
+        await inAlice(h);
+        must(await h.d.close());
+        must(await h.d.open({ userId: "@bob:test", deviceId: "BOB", storeName: `bob-${machines++}`, passphrase: "p" }));
+        return { h, alice, bob };
+    }
+
+    /** The reset taken away for some fields (the control). */
+    const keeping =
+        (...fields: string[]): Make =>
+        (o) =>
+            new (class extends CryptoDriver {
+                protected override resetOpenState(): void {
+                    const self = this as unknown as Record<string, unknown>;
+                    const kept = fields.map((f) => [f, self[f] instanceof Map ? new Map(self[f] as Map<unknown, unknown>) : Array.isArray(self[f]) ? [...(self[f] as unknown[])] : self[f]] as const);
+                    super.resetOpenState();
+                    for (const [f, v] of kept) {
+                        if (self[f] instanceof Map) for (const [k, x] of v as Map<unknown, unknown>) (self[f] as Map<unknown, unknown>).set(k, x);
+                        else self[f] = v;
+                    }
+                }
+            })(o);
+
+    async function aliceIdentityChangedThenBob(make: Make) {
+        const { h } = await aliceThenBob(make, async (h) => {
+            const ownQuery = () => h.core.queue.push(h.core.request("keys-query", { device_keys: { "@alice:test": [] } }));
+            h.core.identities.set("@alice:test", ownIdentity("OLD"));
+            ownQuery();
+            must(await h.d.receiveSync(sync(null, "s1")));
+            must(await h.d.takeEvents());
+            h.core.identities.set("@alice:test", ownIdentity("NEW"));
+            ownQuery();
+            must(await h.d.receiveSync(sync("s1", "s2")));
+            // Alice's identity-changed event is queued, not taken, when her store closes.
+        });
+        return must(await h.d.takeEvents()).map((e) => e.type);
+    }
+
+    test("events not taken when an open ends are dropped: Bob never receives Alice's identity-changed event", async () => {
+        assert.deepEqual((await aliceIdentityChangedThenBob(real)).filter((t) => t === "identity-changed"), []);
+        assert.ok((await aliceIdentityChangedThenBob(keeping("events"))).includes("identity-changed"), "control: kept, Bob receives it");
+    });
+
+    async function aliceFlowThenBob(make: Make) {
+        const { h } = await aliceThenBob(make, async (h) => {
+            // A verification of her own other devices (no device named): a flow of Alice's open.
+            must(await h.d.startVerification("@alice:test", null));
+        });
+        const listed = must(await h.d.verifications()).length;
+        must(await h.d.receiveSync(sync(null, "b1")));
+        const events = must(await h.d.takeEvents()).filter((e) => e.type === "verification").length;
+        return { listed, events };
+    }
+
+    test("Alice's verification flow is not Bob's: Bob lists none, and his first sync reports none", async () => {
+        assert.deepEqual(await aliceFlowThenBob(real), { listed: 0, events: 0 });
+        const c = await aliceFlowThenBob(keeping("flows", "flowSnapshots"));
+        assert.ok(c.listed > 0 || c.events > 0, `control: Alice's flow reaches Bob: ${JSON.stringify(c)}`);
+    });
+
+    test("Alice's key counts never feed Bob's machine: the earlier slices of Bob's first sync carry none", async () => {
+        const check = async (make: Make) => {
+            const alice = new ScriptedCore();
+            const b = new ScriptedCore("@bob:test", "BOB");
+            const h = await setup((o) => make({ ...o, limits: { ...o.limits, sliceEvents: 1 }, core: async (p) => (p.userId === "@bob:test" ? b : alice) }), { params: ALICE_STORE(), core: alice });
+            must(await h.d.receiveSync({ ...sync(null, "s1"), oneTimeKeyCounts: { signed_curve25519: 7 } }));
+            must(await h.d.close());
+            must(await h.d.open({ userId: "@bob:test", deviceId: "BOB", storeName: `bob-${machines++}`, passphrase: "p" }));
+            must(await h.d.receiveSync({ ...sync(null, "b1", pings(2)), oneTimeKeyCounts: { signed_curve25519: 50 } }));
+            return b.syncInputs[0]?.counts;
+        };
+        assert.deepEqual(await check(real), {}, "Bob's first slice carries no counts of Alice's");
+        assert.deepEqual(await check(keeping("lastCounts")), { signed_curve25519: 7 }, "control: Alice's counts reach Bob's machine");
+    });
+});
+
+// ---------------------------------------------------------------- an open that ended: each remaining guard on its own
+
+describe("an open that ended, each remaining guard on its own: nothing waits for it and nothing of it lands in the next open", () => {
+    test("a bootstrap waiting for the old open's key upload stops when that upload answers; it never waits on the next open's upload", async () => {
+        const h = await setup(real);
+        h.core.bootstrap = { keysUpload: { kind: "keys-upload", id: "boot-keys", body: "{}" }, signingKeys: { kind: "signing-keys-upload", id: null, body: signingKeysBody("NEW-1") }, signatures: { kind: "signature-upload", id: "sig", body: "{}" } };
+        const gates = new Map<string, ReturnType<typeof deferred>>([
+            ["old-upload", deferred()],
+            ["next-upload", deferred()],
+        ]);
+        h.respond = async (r) => {
+            const g = r.id ? gates.get(r.id) : undefined;
+            if (g) await g.promise;
+            return serverAnswer(h.core, r);
+        };
+        // While the machine makes the identity (past the bootstrap's own drain), a drain starts a key upload.
+        let oldFlush: Promise<unknown> = Promise.resolve();
+        h.core.beforeBootstrap = async () => {
+            h.core.beforeBootstrap = null;
+            h.core.queue = [{ kind: "keys-upload", id: "old-upload", body: "{}" }];
+            oldFlush = h.d.flushRequests();
+            await sentWhen(h, (r) => r.id === "old-upload");
+        };
+        const boot = h.d.bootstrapCrossSigning();
+        await sentWhen(h, (r) => r.id === "old-upload");
+        // The bootstrap's device keys now wait for that upload's answer (its record written first).
+        await settledRecord(h);
+        must(await h.d.close());
+        h.core.queue = [];
+        must(await h.d.open(ALICE));
+        h.core.queue = [{ kind: "keys-upload", id: "next-upload", body: "{}" }];
+        const nextFlush = h.d.flushRequests();
+        await sentWhen(h, (r) => r.id === "next-upload");
+        (gates.get("old-upload") as { resolve: () => void }).resolve();
+        // Were it to wait on the next open's upload, this would never end (the test's timeout reports it).
+        failed(await boot, "not-open");
+        await oldFlush;
+        assert.equal(h.sent.filter((r) => r.id === "boot-keys").length, 0, "the old bootstrap's device keys never went out");
+        (gates.get("next-upload") as { resolve: () => void }).resolve();
+        must(await nextFlush);
+    });
+
+    test("a drain queued in the old open stops when the old drain ends; it never joins the next open's", async () => {
+        const h = await setup(real);
+        const gates = new Map<string, ReturnType<typeof deferred>>([
+            ["old", deferred()],
+            ["next", deferred()],
+        ]);
+        h.respond = async (r) => {
+            const g = r.id ? gates.get(r.id) : undefined;
+            if (g) await g.promise;
+            return serverAnswer(h.core, r);
+        };
+        h.core.queue = [h.core.toDevice()];
+        h.core.queue[0] = { ...h.core.queue[0], id: "old" } as OutgoingRequest;
+        const running = h.d.flushRequests();
+        await sentWhen(h, (r) => r.id === "old");
+        const queued = h.d.flushRequests();
+        must(await h.d.close());
+        h.core.queue = [];
+        must(await h.d.open(ALICE));
+        h.core.queue = [{ ...h.core.toDevice(), id: "next" } as OutgoingRequest];
+        const next = h.d.flushRequests();
+        await sentWhen(h, (r) => r.id === "next");
+        (gates.get("old") as { resolve: () => void }).resolve();
+        failed(await running, "not-open");
+        // Were it to join the next open's drain, this would wait for it, which is still held.
+        failed(await queued, "not-open");
+        (gates.get("next") as { resolve: () => void }).resolve();
+        must(await next);
+    });
+
+    test("a sync whose release write is held when the store closes: its failure is the end, and nothing of it is kept for the next open", async () => {
+        const storage = memoryStorageFactory();
+        const h = await setup(real, { storage });
+        const mem = storage.stores.get("(memory)") as MemoryDriverStorage;
+        const write = mem.write.bind(mem);
+        const held = deferred();
+        const atRelease = deferred();
+        mem.write = async (entries) => {
+            if (entries.some(([k]) => k === "sync:last")) {
+                atRelease.resolve();
+                await held.promise;
+                // The write itself fails (a storage error) once the open has ended.
+                throw new Error("refused");
+            }
+            return write(entries);
+        };
+        const s = h.d.receiveSync(sync(null, "s1"));
+        await atRelease.promise;
+        must(await h.d.close());
+        mem.write = write;
+        must(await h.d.open(ALICE));
+        held.resolve();
+        failed(await s, "not-open");
+        assert.equal((h.d as unknown as { unsaved: unknown }).unsaved, null, "the old sync's result is not kept in the next open");
+    });
+
+    test("the identity record is written before the first request of a bootstrap leaves: while the device keys upload, the gate is shut", async () => {
+        const h = await setup(real, { params: ALICE_STORE() });
+        h.core.bootstrap = { keysUpload: { kind: "keys-upload", id: "boot-keys", body: "{}" }, signingKeys: { kind: "signing-keys-upload", id: null, body: signingKeysBody("NEW-1") }, signatures: { kind: "signature-upload", id: "sig", body: "{}" } };
+        const gate = deferred();
+        h.respond = async (r) => {
+            if (r.id === "boot-keys") await gate.promise;
+            return serverAnswer(h.core, r);
+        };
+        await hybridRoom(h);
+        const boot = h.d.bootstrapCrossSigning();
+        await sentWhen(h, (r) => r.id === "boot-keys");
+        const refused = failed(await h.d.encryptRoomEvent(encryptInput()), "own-identity-not-ready");
+        assert.equal(refused.code === "own-identity-not-ready" && refused.reason, "identity-not-accepted");
+        gate.resolve();
+        await boot;
+    });
+
+    test("a machine call of an ended open that fails is answered not-open, not as the machine's failure, and leaves no failed sync behind", async () => {
+        const h = await setup(real);
+        const inMachine = deferred();
+        const gate = deferred();
+        h.core.beforeSync = async () => {
+            inMachine.resolve();
+            await gate.promise;
+        };
+        h.core.syncs = [new CoreError("failed", "the machine refused the sync")];
+        const s = h.d.receiveSync(sync(null, "s1"));
+        await inMachine.promise;
+        must(await h.d.close());
+        h.core.beforeSync = null;
+        must(await h.d.open(ALICE));
+        gate.resolve();
+        failed(await s, "not-open");
+        assert.equal((h.d as unknown as { failedSince: unknown }).failedSince, null, "no failed sync of the old open in the next");
+    });
+
+    test("a room's share held in the old open: the next open's encryption in the same room does not wait for it", async () => {
+        const h = await setup(real);
+        await hybridRoom(h);
+        h.core.shareRequests = [];
+        const inShare = deferred();
+        const gate = deferred();
+        h.core.shareGate = async () => {
+            h.core.shareGate = null;
+            inShare.resolve();
+            await gate.promise;
+        };
+        const old = h.d.encryptRoomEvent(encryptInput());
+        await inShare.promise;
+        must(await h.d.close());
+        must(await h.d.open(ALICE));
+        // Were it queued behind the old share, this would never end (the test's timeout reports it).
+        must(await h.d.encryptRoomEvent(encryptInput()));
+        gate.resolve();
+        failed(await old, "not-open");
+    });
+
+    test("a request in flight in the old open does not keep the next open from sending one with the same id", async () => {
+        const h = await setup(real);
+        const gate = deferred();
+        let sends = 0;
+        h.respond = async (r) => {
+            if (r.id === "same") {
+                sends += 1;
+                if (sends === 1) await gate.promise;
+            }
+            return serverAnswer(h.core, r);
+        };
+        h.core.queue = [{ ...h.core.toDevice(), id: "same" } as OutgoingRequest];
+        const old = h.d.flushRequests();
+        await sentWhen(h, (r) => r.id === "same");
+        must(await h.d.close());
+        h.core.queue = [];
+        must(await h.d.open(ALICE));
+        h.core.queue = [{ ...h.core.toDevice(), id: "same" } as OutgoingRequest];
+        must(await h.d.flushRequests());
+        assert.equal(sends, 2, "the next open's request went out");
+        gate.resolve();
+        failed(await old, "not-open");
+    });
+});
+
+// ---------------------------------------------------------------- room events of the machine's
+
+rule(
+    "a room event the machine hands out (an in-room verification's, plaintext) never reaches the transport, for an encrypted room or any other",
+    async (make) => {
+        const h = await setup(make);
+        await hybridRoom(h);
+        const roomEvent = (id: string, eventType: string, body: Record<string, unknown>): OutgoingRequest => ({ kind: "room-message", id, roomId: ROOM, eventType, txnId: id, body: JSON.stringify(body) });
+        h.core.queue = [
+            roomEvent("r1", "m.room.message", { msgtype: "m.key.verification.request", to: "@bob:test", from_device: "ALICE", methods: ["m.sas.v1"] }),
+            roomEvent("r2", "m.key.verification.start", { method: "m.sas.v1" }),
+            h.core.toDevice("m.key.verification.request"),
+        ];
+        const report = must(await h.d.flushRequests());
+        assert.deepEqual(h.sent.filter((r) => r.kind === "room-message"), [], "no room event was handed to the transport");
+        assert.equal(h.sent.filter((r) => r.kind === "to-device").length, 1, "the to-device request still went");
+        assert.deepEqual([report.refusedRoomEvents, report.failed, report.failedKinds], [2, 0, []], "reported apart from failures to deliver");
+        assert.equal(h.core.log.filter((l) => l.startsWith("markRequestAsSent:r")).length, 0, "and none is marked sent");
+        // Never marked sent, the machine hands the same two out again: counted once each, by id.
+        assert.deepEqual(h.core.queue.map((r) => r.id), ["r1", "r2"]);
+        assert.equal(must(await h.d.flushRequests()).refusedRoomEvents, 2, "each drain reports what it did not send");
+        const health = must(await h.d.health());
+        assert.equal(health.refusedRoomEvents, 2, "health counts distinct requests, not drains");
+        assert.equal(JSON.parse(JSON.stringify(health)).refusedRoomEvents, 2, "JSON-safe");
+    },
+    {
+        "room events sent as given": (o) =>
+            new (class extends CryptoDriver {
+                protected override refusedRequest(): string | null {
+                    return null;
+                }
+            })(o),
+    },
+);
+
+// ---------------------------------------------------------------- the identity gate while an open restores it
+
+describe("while an open restores the identity gate, no call gets through: the machine is in place only after the restore", () => {
+    /** Keys held and no record (so the gate must shut); the reopen held inside its restore; three calls made then. */
+    async function callsDuringRestore(make: Make) {
+        const params = ALICE_STORE();
+        const storage = memoryStorageFactory();
+        const h = await setup(make, { params, storage });
+        await hybridRoom(h);
+        must(await h.d.close());
+        h.core.heldMaster = "HELD-1";
+        h.core.bootstrap = { keysUpload: null, signingKeys: { kind: "signing-keys-upload", id: null, body: signingKeysBody("HELD-1") }, signatures: { kind: "signature-upload", id: "sig", body: "{}" } };
+        h.core.queue = [h.core.toDevice()];
+        const inRestore = deferred();
+        const gate = deferred();
+        const status = h.core.crossSigningStatus.bind(h.core);
+        let first = true;
+        h.core.crossSigningStatus = async () => {
+            if (first) {
+                first = false;
+                inRestore.resolve();
+                await gate.promise;
+            }
+            return status();
+        };
+        const sentBefore = h.sent.length;
+        const opening = h.d.open(params);
+        await inRestore.promise;
+        const answers = [await h.d.encryptRoomEvent(encryptInput()), await h.d.startVerification("@alice:test", null), await h.d.flushRequests()].map((r) => (r.ok ? "ok" : r.error.code));
+        const sentInWindow = h.sent.slice(sentBefore).map((r) => r.kind);
+        gate.resolve();
+        must(await opening);
+        return { answers, sentInWindow, held: must(await h.d.crossSigningStatus()).heldIdentity };
+    }
+
+    test("encryptRoomEvent, startVerification and flushRequests during the restore answer not-open, and nothing is sent", async () => {
+        const o = await callsDuringRestore(real);
+        assert.deepEqual(o.answers, ["not-open", "not-open", "not-open"]);
+        assert.deepEqual(o.sentInWindow, []);
+        assert.equal(o.held, "unaccepted", "after the open, the gate is shut");
+        // The control: the machine put in place before the restore (the two lines swapped): calls get through the gate.
+        const c = await callsDuringRestore(
+            (o) =>
+                new (class extends CryptoDriver {
+                    protected override async restoreOwnIdentity(core: CryptoCore): Promise<void> {
+                        this.core = core;
+                        return super.restoreOwnIdentity(core);
+                    }
+                })(o),
+        );
+        assert.ok(c.answers.includes("ok") || c.sentInWindow.length > 0, `control: a call got through during the restore: ${JSON.stringify(c)}`);
+    });
+});

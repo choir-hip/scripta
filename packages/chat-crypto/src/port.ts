@@ -219,6 +219,14 @@ export interface HealthReport {
      * server holds"), since this port was made: a count for logs.
      */
     readonly discardedSignatures: number;
+    /**
+     * Room events the machine handed out that were never sent, since this
+     * store was opened, counted once per request (the machine hands the
+     * same one out again on every drain). This port verifies over to-device
+     * only, so it is 0 unless the machine makes an in-room verification:
+     * see "The transport never sends a room event for the port".
+     */
+    readonly refusedRoomEvents: number;
 }
 
 // ---------------------------------------------------------------- sync
@@ -325,6 +333,8 @@ export interface FlushReport {
     readonly failed: number;
     /** The kinds of the requests that failed (for example "keys-query"). */
     readonly failedKinds: readonly string[];
+    /** Room events the machine handed out in this drain and the driver never sent (not failures: never sent by rule; see `HealthReport.refusedRoomEvents`). */
+    readonly refusedRoomEvents: number;
 }
 
 // ---------------------------------------------------------------- rooms

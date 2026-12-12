@@ -3,7 +3,8 @@
 // replaced it (README, "The replay records", "Large syncs", "Timeouts").
 
 import assert from "node:assert/strict";
-import { before, describe, test } from "node:test";
+import { before, describe } from "node:test";
+import { raceIdle, test } from "./support/bounded.ts";
 import { CoreError, type CoreSyncInput, type CryptoCore } from "../src/core.ts";
 import { CryptoDriver, type DriverLimits } from "../src/driver.ts";
 import { PORT_METHODS, type DecryptOutcome, type RoomEncryptionContent, type SyncInput, type SyncOutput } from "../src/port.ts";
@@ -13,6 +14,7 @@ import type { HybridBinding } from "../src/wasm/binding.ts";
 import { WasmCore } from "../src/wasm/core.ts";
 import { WasmCrypto } from "../src/wasm/index.ts";
 import { Net, roomEvent } from "./support/net.ts";
+import { deferred } from "./support/scripted-core.ts";
 import { loadBinding, must, Party, settle, until } from "./support/parties.ts";
 
 let b: HybridBinding;
@@ -408,6 +410,33 @@ describe("a first identity the server has not accepted (its upload failed), on t
         assert.deepEqual([after.status, after.heldIdentity], ["verify-this-device", "none"], "the next sync's check moves C1 to C2's identity");
     });
 
+    test("(j) a bootstrap held at its identity upload, then close() and open() on the same port: the open answers without the old request; the old bootstrap answers not-open and its late answer changes nothing", async (t) => {
+        const { net, c1 } = await carolUnaccepted();
+        const held = deferred();
+        let reached!: () => void;
+        const atUpload = new Promise<void>((resolve) => (reached = resolve));
+        net.gate = async (r, user, device) => {
+            if (user !== CAROL || device !== "C1" || r.kind !== "signing-keys-upload") return;
+            reached();
+            await held.promise;
+        };
+        const boot = c1.port.bootstrapCrossSigning();
+        await atUpload;
+        must(await c1.port.close());
+        const reopening = c1.open();
+        // Done while the old request is held, or waiting once nothing else is left to run.
+        const openedWhileHeld = (await raceIdle(reopening)).done;
+        held.resolve();
+        net.gate = null;
+        await reopening;
+        const old = await boot;
+        const state = must(await c1.port.crossSigningStatus());
+        t.diagnostic(JSON.stringify({ openedWhileHeld, oldBootstrap: old.ok ? old.value.status : old.error.code, after: `${state.status}/${state.heldIdentity}` }));
+        assert.equal(openedWhileHeld, true, "the open did not wait for the old session's request");
+        assert.equal(!old.ok && old.error.code, "not-open");
+        assert.deepEqual([state.status, state.heldIdentity], ["needs-bootstrap", "none"], "a new store: nothing of the old bootstrap reached it");
+    });
+
     test("(f) the upload delivered, its answer lost, and the server then demanding interactive auth: the next bootstrap reads the server and uploads nothing", async (t) => {
         const { net, alice, c1 } = await carolUnaccepted(true);
         const tried = carolsMasters(net);
@@ -440,10 +469,8 @@ describe("a first identity the server has not accepted (its upload failed), on t
         const syncing = c1.sync();
         await atRead;
         net.answerGate = null;
-        let booted = false;
-        const booting = c1.port.bootstrapCrossSigning().then((r) => ((booted = true), r));
-        for (let i = 0; i < 200 && !booted; i++) await new Promise((resolve) => setImmediate(resolve));
-        const bootedDuringCheck = booted;
+        const booting = c1.port.bootstrapCrossSigning();
+        const bootedDuringCheck = (await raceIdle(booting)).done;
         (release as unknown as () => void)();
         await syncing;
         const boot = must(await booting);
