@@ -19,6 +19,18 @@
 // - A context that dies (`kill()`, a crash or a closed tab) loses its
 //   locks and its place in the queue at once, its channels close, and none
 //   of its callbacks or promises ever settle again.
+// - A context can be BLOCKED (`block()`: a busy main thread, a frozen tab, a
+//   paused worker): every task meant for it (a lock callback, a steal
+//   notice, a message, one of its timers) waits until `unblock()`, in
+//   order, while every other context runs on.
+// - `failHeld(ctx, name)`: the platform fails a held lock (its request
+//   rejects with an error that is not an AbortError).
+//
+// `journal` records, in one order, the steals and deaths here and every
+// step the store double (owner-rig.ts) records; `waitFor(pred)` settles
+// once `pred()` holds, checked after every task: an event, not a count of
+// turns, so a wait for something that never comes leaves the loop idle and
+// `bounded` fails the test.
 //
 // BroadcastChannel: a message goes to every other open channel of the same
 // name (never to the one that posted it), structured-cloned, in order per
@@ -62,6 +74,10 @@ export class Origin {
     /** Every message posted, for assertions. */
     readonly posted: Envelope[] = [];
     readonly contexts = new Map<string, Context>();
+    /** Steals, deaths and the store's steps, in one order. */
+    readonly journal: string[] = [];
+    private readonly watchers = new Set<() => void>();
+    private checking = false;
 
     readonly clock: OwnershipClock;
 
@@ -103,9 +119,59 @@ export class Origin {
     }
 
     task(ctx: Context, fn: () => void): void {
+        if (ctx.blocked) {
+            ctx.waiting.push(fn);
+            return;
+        }
         setImmediate(() => {
-            if (ctx.alive) fn();
+            if (!ctx.alive || ctx.closing) return;
+            if (ctx.blocked) {
+                ctx.waiting.push(fn);
+                return;
+            }
+            fn();
+            this.changed();
         });
+    }
+
+    note(entry: string): void {
+        this.journal.push(entry);
+        this.changed();
+    }
+
+    /** Something may have changed: the watchers look, once the promise callbacks it set off have run. */
+    changed(): void {
+        if (this.checking || this.watchers.size === 0) return;
+        this.checking = true;
+        setImmediate(() => {
+            this.checking = false;
+            for (const w of [...this.watchers]) w();
+        });
+    }
+
+    /** Settles once `pred()` holds (looked at after every task of the origin and every journal entry). */
+    waitFor(pred: () => boolean): Promise<void> {
+        if (pred()) return Promise.resolve();
+        return new Promise((resolve) => {
+            const w = () => {
+                if (!pred()) return;
+                this.watchers.delete(w);
+                resolve();
+            };
+            this.watchers.add(w);
+            this.changed();
+        });
+    }
+
+    /** The platform fails `ctx`'s hold of `name`. */
+    failHeld(ctx: string, name: string): void {
+        const held = this.held.get(name) ?? [];
+        for (const h of held.filter((r) => r.ctx.id === ctx)) {
+            held.splice(held.indexOf(h), 1);
+            h.stolen = true;
+            this.task(h.ctx, () => h.reject(Object.assign(new Error("the lock failed"), { name: "UnknownError" })));
+        }
+        this.process(name);
     }
 
     request(ctx: Context, name: string, options: LockRequestOptions, callback: (lock: LockLike | null) => unknown): Promise<unknown> {
@@ -118,6 +184,7 @@ export class Origin {
         return new Promise((resolve, reject) => {
             const r: Request = { name, mode, ctx, callback, resolve, reject, stolen: false };
             if (options.steal) {
+                this.note(`steal ${name} by ${ctx.id} from ${(this.held.get(name) ?? []).map((h) => h.ctx.id).join(",") || "nobody"}`);
                 for (const h of this.held.get(name) ?? []) {
                     h.stolen = true;
                     const notify = () => this.task(h.ctx, () => h.reject(abortError("Lock broken by another request with the 'steal' option.")));
@@ -208,6 +275,7 @@ export class Origin {
 
     /** The context is gone: its locks and queue places go with it, at once. */
     drop(ctx: Context): void {
+        this.note(`${ctx.id}:gone`);
         for (const [name, held] of this.held) {
             this.held.set(
                 name,
@@ -238,6 +306,13 @@ export class Origin {
 
 export class Context {
     alive = true;
+    /** `self.close()` was called: no further task runs; it dies once the current task (and its promise callbacks) ends. */
+    closing = false;
+    blocked = false;
+    /** Tasks that came while blocked. */
+    readonly waiting: Array<() => void> = [];
+    private readonly deaths: Array<() => void> = [];
+    private readonly timers = new Set<object>();
     private ending: Array<() => void> = [];
     private n = 0;
     readonly env: OwnershipEnv;
@@ -256,7 +331,26 @@ export class Context {
         this.env = {
             locks: this.locks,
             openChannel: (name) => new Channel(origin, this, name),
-            clock: origin.clock,
+            // Its timers fire as its own tasks (held while it is blocked); a timer cleared after its task was queued does not run (HTML's map of active timers).
+            clock: {
+                setTimeout: (fn, ms) => {
+                    const id = { inner: null as unknown };
+                    this.timers.add(id);
+                    id.inner = origin.clock.setTimeout(
+                        () =>
+                            origin.task(this, () => {
+                                if (this.timers.delete(id)) fn();
+                            }),
+                        ms,
+                    );
+                    return id;
+                },
+                clearTimeout: (h) => {
+                    const id = h as { inner: unknown };
+                    this.timers.delete(id);
+                    origin.clock.clearTimeout(id?.inner);
+                },
+            },
             randomId: () => `${id}-${++this.n}`,
             onContextEnding: (fn) => {
                 this.ending.push(fn);
@@ -267,11 +361,37 @@ export class Context {
         };
     }
 
-    /** A crash or a killed tab: nothing of it runs again, and the platform frees what it held. */
+    /** A crash, a killed tab, a terminated or closed worker: nothing of it runs again, and the platform frees what it held. */
     kill(): void {
         if (!this.alive) return;
         this.alive = false;
+        this.waiting.length = 0;
         this.origin.drop(this);
+        for (const fn of this.deaths.splice(0)) fn();
+    }
+
+    /** A worker's `self.close()`: what it posts in the current task still goes out; no task of it runs after. */
+    close(): void {
+        if (this.closing || !this.alive) return;
+        this.closing = true;
+        this.waiting.length = 0;
+        setImmediate(() => this.kill());
+    }
+
+    /** Calls `fn` (outside this context) when it dies. */
+    onDeath(fn: () => void): void {
+        if (!this.alive) fn();
+        else this.deaths.push(fn);
+    }
+
+    /** Its main thread busy (or the tab frozen, or the worker paused): nothing of it runs until `unblock()`. */
+    block(): void {
+        this.blocked = true;
+    }
+
+    unblock(): void {
+        this.blocked = false;
+        for (const fn of this.waiting.splice(0)) this.origin.task(this, fn);
     }
 
     /** A tab closed normally: `pagehide`, then gone. */

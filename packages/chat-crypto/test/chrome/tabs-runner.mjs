@@ -13,9 +13,23 @@
 //   3. a hand-over while a sync is in flight (a request of it held): the
 //      sync answers not-open; the next owner syncs from the same position
 //      and reads what that sync carried;
-//   4. a steal from an owner that does not answer, busy syncing: its loss
-//      fires, its worker stops before the new owner opens, none of its
-//      writes lands after, and its recreate() starts nothing;
+//   4. a steal from an owner that does not answer (its page busy), syncing
+//      (from its first sync on): its worker stops by itself before the new owner's
+//      machine is made, none of its writes lands after, and its
+//      recreate() starts nothing;
+//  4b. seat A's case, 5 runs each with the owner's main thread blocked
+//      6 s and 20 s while an encrypt flood and a decrypt flood run in its
+//      worker, and "Use here" from another tab with a 1 s answer bound: the
+//      old worker makes no transaction after its loss and commits none
+//      after the new owner's open began, posts no `ok` after its loss, and
+//      no ciphertext reaches the old page after its block began (decrypted
+//      answers the worker posted before its loss may, and are counted);
+//  4c. a frozen tab (Page.setWebLifecycleState): the new owner does not
+//      open beside its worker;
+//  4d. a paused worker (the debugger): with its page responsive, the
+//      hand-over terminates it past the close bound; with its page busy
+//      too, the new owner answers `store-in-use`, and opens once the
+//      worker runs again and stops by itself;
 //   5. the owner's tab closed, then 6. crashed: the lock is free, the next
 //      tab opens the same store;
 //   7. a decrypt-only reader: refused beside an owner; admitted when none
@@ -33,6 +47,8 @@ const CAROL = { user: "@carol:a.test", device: "CAROL1", store: "chat-crypto-tab
 const MEMBERS = [ALICE.user, BOB.user];
 // Bounds for "Use here", generous for a loaded machine (they are the owner's time to answer, not waits of the test).
 const TAKE = { answerWithinMs: 3_000, releaseWithinMs: 30_000 };
+// Seat A's bound: one second to answer.
+const TAKE_1S = { answerWithinMs: 1_000, releaseWithinMs: 30_000 };
 const J = JSON.stringify;
 
 export async function ownerLockTest({ cdp, origin }) {
@@ -44,9 +60,16 @@ export async function ownerLockTest({ cdp, origin }) {
         passed.push(what);
     };
     const sessions = new Map();
+    /** Workers attached under each tab's session: { sessionId, url }. */
+    const workersOf = new Map();
     cdp.on((msg) => {
         const id = sessions.get(msg.sessionId);
         if (!id) return;
+        if (msg.method === "Target.attachedToTarget" && msg.params.targetInfo.type === "worker") {
+            const list = workersOf.get(msg.sessionId) ?? [];
+            list.push({ sessionId: msg.params.sessionId, url: msg.params.targetInfo.url });
+            workersOf.set(msg.sessionId, list);
+        }
         if (msg.method === "Runtime.consoleAPICalled") log.push(`  [tab ${id} ${msg.params.type}] ${msg.params.args.map((a) => a.value ?? a.description).join(" ")}`);
         if (msg.method === "Runtime.exceptionThrown") log.push(`  [tab ${id} exception] ${msg.params.exceptionDetails.exception?.description ?? msg.params.exceptionDetails.text}`);
     });
@@ -75,7 +98,43 @@ export async function ownerLockTest({ cdp, origin }) {
         if (!e) throw new Error(`tab ${t.id} never noted ${what}`);
         return e.at;
     };
-    const writesOf = async (t, label) => (await t.tab("writes")).filter((w) => w.label === label);
+    const writesOf = async (t, label) => (await t.tab("writes")).filter((w) => w.label === label && w.kind === "commit");
+    /** Answers by kind and outcome: { "encrypt:ok": n, "decrypt:not-open": m, ... }. */
+    const tally = (results) => {
+        const out = {};
+        for (const x of results) {
+            const k = `${x.kind}:${x.ok ? "ok" : x.code}`;
+            out[k] = (out[k] ?? 0) + 1;
+        }
+        return out;
+    };
+    const announcedOf = async (t, label) => (await t.tab("writes")).filter((w) => w.label === label);
+    /** The debugger session of the tab's worker labelled `label` (attached on the tab's own session). */
+    const workerSession = async (t, label) => {
+        await t.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
+        const w = (workersOf.get(t.sessionId) ?? []).findLast((x) => x.url.includes(`live=${encodeURIComponent(label)}&`));
+        if (!w) throw new Error(`no worker ${label} attached under tab ${t.id}`);
+        return w.sessionId;
+    };
+    /** What the old worker `old` did around a steal by `fresh` (both labels), from what the workers announced. */
+    const aroundSteal = async (t, old, fresh, freshOpenStart) => {
+        const all = await announcedOf(t, old);
+        const lost = all.find((x) => x.kind === "lost");
+        const machine = (await announcedOf(t, fresh)).find((x) => x.kind === "machine-open");
+        const created = all.filter((x) => x.kind === "tx");
+        const done = new Set(all.filter((x) => x.kind === "commit" || x.kind === "abort").map((x) => x.n));
+        return {
+            lostAt: lost?.at ?? null,
+            machineAt: machine?.at ?? null,
+            txAfterLoss: lost ? created.filter((x) => x.at > lost.at).length : null,
+            commitsAfterMachine: machine ? all.filter((x) => x.kind === "commit" && x.at > machine.at).length : null,
+            commitsAfterOpenStart: all.filter((x) => x.kind === "commit" && x.at > freshOpenStart).length,
+            inFlightAtLoss: lost ? created.filter((x) => x.at <= lost.at && !done.has(x.n)).length : null,
+            committedAfterLoss: lost ? all.filter((x) => x.kind === "commit" && x.at > lost.at).length : null,
+            failedAtLoss: lost?.failed ?? null,
+            commits: all.filter((x) => x.kind === "commit").length,
+        };
+    };
     const catchUp = async (t, label) => {
         for (let i = 0; i < 2; i++) {
             const r = await t.tab("sync", label);
@@ -126,7 +185,7 @@ export async function ownerLockTest({ cdp, origin }) {
         const m2 = await bob.tab("send", "bob", "in the sync handed over", "$2", MEMBERS);
         await b.tab("hold", ["keys-upload", "keys-query", "keys-claim"]);
         await b.tab("startSync", "B1", { lowCounts: true });
-        await b.call(`new Promise((r) => { const t = setInterval(() => { if (tab.events().some((e) => e.what.startsWith("B1:request-held"))) { clearInterval(t); r(true); } }, 20); })`);
+        await b.tab("waitEvent", "B1:request-held");
         const taken = await a.tab("openOwned", "A2", ALICE, { takeOver: TAKE, handOver: "never" });
         check(taken.status === "opened" && taken.via === "hand-over", "a hand-over while tab B's sync waits on a request: tab A opens");
         const inFlight = await b.tab("pending", "B1");
@@ -142,22 +201,154 @@ export async function ownerLockTest({ cdp, origin }) {
 
         // 4. A steal from an owner that does not answer (its hand-over answer never comes), busy syncing.
         const c = await openTab("C");
+        const since = (await a.tab("events")).length;
         await a.tab("startSyncLoop", "A2");
+        await a.tab("waitEvent", "A2:sync-ok", since); // the loop is running: its first sync is done
+        await a.tab("blockMain", 8_000, "s4"); // and its page stops answering
+        await c.tab("waitAnnounced", "page-A", "block-start:s4");
         const stolen = await c.tab("openOwned", "C1", ALICE, { takeOver: TAKE });
-        check(stolen.status === "opened" && stolen.via === "steal" && stolen.previousStopped === true, "an owner that does not answer is stolen from; it says its worker stopped, then tab C opens");
+        check(stolen.status === "opened" && stolen.via === "steal", `an owner that does not answer (its page busy, its sync loop running) is stolen from; tab C opens (${J(stolen)})`);
         check((await a.tab("ended", "A2")) === "stolen", "tab A's hold reports the loss (stolen)");
         const loop = await a.tab("loop", "A2");
-        check(loop.syncs >= 1 && (loop.ended === "module-stopped" || loop.ended === "not-open"), `tab A was syncing when it was stolen from (${loop.syncs} syncs), and its sync loop ended with its worker (${loop.ended})`);
-        const aStopped = await when(a, "A2:terminate");
-        const cOpen = await when(c, "C1:open-start");
-        check(aStopped < cOpen, "tab A's worker was stopped before tab C began to open");
-        const aWrites = await writesOf(c, "A2");
-        const afterOpen = aWrites.filter((w) => w.at > cOpen);
-        check(afterOpen.length === 0, `none of tab A's writes landed after tab C began to open (A's committed writes: ${aWrites.length}, after: ${afterOpen.length})`);
-        check(J(await a.tab("call", "A2", "recreate")) === J({ ok: false, code: "not-open" }), "tab A's recreate() is refused: no new worker opens the store");
+        check(loop.syncs >= 1 && (loop.ended === "module-stopped" || loop.ended === "not-open"), `tab A was syncing when it was stolen from (${loop.syncs} syncs), and its sync loop ended (${loop.ended})`);
+        const s4 = await aroundSteal(c, "A2", "C1", await when(c, "C1:open-start"));
+        check(s4.lostAt !== null && s4.machineAt !== null && s4.lostAt < s4.machineAt, `tab A's worker lost the store (and stopped) before tab C's machine was made (${J(s4)})`);
+        check(s4.txAfterLoss === 0 && s4.commitsAfterMachine === 0, `tab A's worker made no transaction after its loss and committed none after tab C's machine (${J(s4)})`);
+        check(J(await a.tab("recreate", "A2")) === J({ ok: false, code: "not-open" }), "tab A's recreate() is refused: no new worker opens the store");
+        check(J(await a.tab("call", "A2", "recreate")) === J({ ok: false, code: "invalid-argument" }), "and its port refuses recreate() outright (lifecycle calls go through the owned store)");
         const r1 = await c.tab("read", "C1", m1);
         const r2 = await c.tab("read", "C1", m2);
         check(r1.replayCheck === "same" && r2.replayCheck === "same", "tab C reads the history as the same events");
+        const stores_ = { owner: { t: c, label: "C1" } };
+
+        // 4b. Seat A's case: the owner's page busy, its worker alive and flooded; "Use here" with a 1 s bound.
+        const seatA = [];
+        for (const blockMs of [6_000, 20_000]) {
+            for (let run = 1; run <= 5; run++) {
+                const n = `${blockMs / 1000}s-${run}`;
+                const prev = stores_.owner;
+                check((await prev.t.tab("close", prev.label)).ok, `${n}: the previous owner closes`);
+                const own = await a.tab("openOwned", `S${n}`, ALICE);
+                check(own.status === "opened", `${n}: tab A owns the store`);
+                const events = await bob.tab("sendMany", "bob", 1000, `flood-${n}`, MEMBERS);
+                await a.tab("startFlood", `S${n}`, { encrypt: 8_000, decrypt: 8_000, events, members: MEMBERS });
+                await a.tab("floodCount", `S${n}`, 20); // the worker is working through the queue
+                await a.tab("blockMain", blockMs, n);
+                await c.tab("waitAnnounced", "page-A", `block-start:${n}`);
+                let label = `T${n}`;
+                let taken = await c.tab("openOwned", label, ALICE, { takeOver: TAKE_1S });
+                // The new open never runs beside a live writer: if tab A's worker has not stopped within tab C's
+                // bound (a deep backlog of messages ahead of the steal's notice), tab C answers store-in-use; it
+                // opens once that worker has announced its loss.
+                const firstTry = taken.status === "opened" ? null : taken;
+                if (firstTry) {
+                    check(firstTry.status === "open-failed" && firstTry.error?.code === "store-in-use", `${n}: tab C either opens or answers store-in-use (${J(firstTry)})`);
+                    check(!(await announcedOf(c, label)).some((x) => x.kind === "machine-open"), `${n}: no machine was made by the open that answered store-in-use`);
+                    await c.tab("waitAnnounced", `S${n}`, "lost");
+                    label = `T${n}b`;
+                    taken = await c.tab("openOwned", label, ALICE, { takeOver: TAKE_1S });
+                }
+                check(taken.status === "opened", `${n}: tab C opened (${J(taken)})`);
+                const tookAt = await when(c, `${label}:openOwned:opened`);
+                const openStart = await when(c, `T${n}:open-start`); // the first attempt's open
+                // Tab A's page is still blocked (unless the retry outlasted it): what follows is only what its worker did.
+                const s = await aroundSteal(c, `S${n}`, label, openStart);
+                const results = await a.tab("flood", `S${n}`); // answers once A's page runs again and its loops end
+                const blockStart = await when(a, `block-start:${n}`);
+                const blockEnd = await when(a, `block-end:${n}`);
+                const afterBlock = results.filter((x) => x.at > blockStart);
+                const okAfter = afterBlock.filter((x) => x.ok && x.kind === "encrypt").length;
+                const codes = tally(afterBlock);
+                const ended = await a.tab("ended", `S${n}`);
+                const read = await c.tab("read", label, m1);
+                seatA.push({ n, via: firstTry ? `store-in-use, then ${taken.via}` : taken.via, lostMs: Math.round(s.lostAt - blockStart), machineMs: Math.round(s.machineAt - blockStart), openAnsweredMs: Math.round(tookAt - blockStart), blockedUntilMs: Math.round(blockEnd - blockStart), ...s, flood: results.length, pageBeforeBlock: tally(results.filter((x) => x.at <= blockStart)), pageAfterBlock: codes, okEncryptAfterBlock: okAfter, ended, readsAfter: read.replayCheck });
+                check((firstTry || taken.via === "steal") && s.lostAt < blockEnd, `${n}: tab C took the store from tab A's blocked page${firstTry ? " (after store-in-use)" : " by steal"}, tab A's worker stopping by itself ${Math.round(s.lostAt - blockStart)} ms into the block (its page blocked until ${Math.round(blockEnd - blockStart)} ms); tab C's open answered at ${Math.round(tookAt - blockStart)} ms`);
+                check(s.lostAt !== null && s.machineAt !== null && s.lostAt < s.machineAt, `${n}: tab A's worker lost the store before tab C's machine was made`);
+                check(s.failedAtLoss > 0, `${n}: tab A's worker was busy at the steal: it answered ${s.failedAtLoss} calls in flight not-open at its loss`);
+                check(s.txAfterLoss === 0, `${n}: tab A's worker made no transaction after its loss`);
+                check(s.commitsAfterMachine === 0 && s.commitsAfterOpenStart === 0, `${n}: tab A's worker committed nothing after tab C's open began (${s.commitsAfterOpenStart}) or after its machine (${s.commitsAfterMachine})`);
+                check(okAfter === 0, `${n}: no ciphertext (an ok encrypt) reached tab A's page after its block began; what reached it: ${J(codes)}`);
+                check(ended === "stolen", `${n}: tab A's hold ended as stolen`);
+                check(read.replayCheck === "same", `${n}: tab C reads the history as the same events`);
+                stores_.owner = { t: c, label };
+            }
+        }
+        passed.push(`(measured) seat A's runs: ${J(seatA)}`);
+
+        // 4c. A frozen tab: its page and its worker run nothing.
+        {
+            const prev = stores_.owner;
+            check((await prev.t.tab("close", prev.label)).ok, "frozen: the previous owner closes");
+            check((await a.tab("openOwned", "Z1", ALICE)).status === "opened", "frozen: tab A owns the store");
+            await a.send("Page.setWebLifecycleState", { state: "frozen" });
+            const r = await c.tab("openOwned", "Y1", ALICE, { takeOver: TAKE_1S, previous: 5_000 });
+            const zAnn = await announcedOf(c, "Z1");
+            const frozenWorkerHeard = zAnn.some((x) => x.kind === "lost");
+            if (frozenWorkerHeard) {
+                // The platform did not freeze the dedicated worker with its page: it stopped by itself.
+                check(r.status === "opened" && r.via === "steal", `frozen page, live worker: the worker stopped by itself, tab C opened (${J(r)})`);
+            } else {
+                check(r.status === "open-failed" && r.error?.code === "store-in-use", `frozen tab: tab C does not open beside its worker; it answers store-in-use (${J(r)})`);
+            }
+            await a.send("Page.setWebLifecycleState", { state: "active" });
+            check((await a.tab("ended", "Z1")) === "stolen", "frozen: once the tab runs again, its hold ends as stolen");
+            await c.tab("waitAnnounced", "Z1", "lost");
+            let label = "Y1";
+            if (!frozenWorkerHeard) {
+                const again = await c.tab("openOwned", "Y2", ALICE, { takeOver: TAKE_1S });
+                check(again.status === "opened", "frozen: once its worker has stopped, tab C opens");
+                label = "Y2";
+            }
+            const s = await aroundSteal(c, "Z1", label, await when(c, `${label}:open-start`));
+            check(s.commitsAfterMachine === 0 && s.txAfterLoss === 0, `frozen: the old worker wrote nothing after the new machine (${J(s)})`);
+            passed.push(`(observed) a frozen tab's dedicated worker ${frozenWorkerHeard ? "kept running (Chrome does not freeze it with the page)" : "was frozen with it"}`);
+            stores_.owner = { t: c, label };
+        }
+
+        // 4d. A paused worker (the debugger), its page responsive: the hand-over's close bound terminates it.
+        {
+            const prev = stores_.owner;
+            check((await prev.t.tab("close", prev.label)).ok, "paused: the previous owner closes");
+            check((await a.tab("openOwned", "P1", ALICE, { closeWithinMs: 3_000 })).status === "opened", "paused: tab A owns the store (close bound 3 s)");
+            const ws = await workerSession(a, "P1");
+            await cdp.send("Debugger.enable", {}, ws);
+            await cdp.send("Debugger.pause", {}, ws);
+            const r = await c.tab("openOwned", "Q1", ALICE, { takeOver: TAKE_1S });
+            check(r.status === "opened" && r.via === "hand-over", `paused worker, responsive page: handed over (${J(r)})`);
+            const term = await when(a, "P1:terminate");
+            const closeStart = await when(a, "P1:close-start");
+            check(term - closeStart >= 2_900, `the page terminated its worker at the close bound (${Math.round(term - closeStart)} ms after the close began)`);
+            check(term < (await when(c, "Q1:open-start")), "before tab C began to open");
+            check((await a.tab("ended", "P1")) === "handed-over", "and its hold ended as handed over");
+            stores_.owner = { t: c, label: "Q1" };
+        }
+
+        // 4d. A paused worker and a busy page: store-in-use, then open once the worker runs and stops by itself.
+        {
+            const prev = stores_.owner;
+            check((await prev.t.tab("close", prev.label)).ok, "paused+busy: the previous owner closes");
+            check((await a.tab("openOwned", "P2", ALICE)).status === "opened", "paused+busy: tab A owns the store");
+            const ws = await workerSession(a, "P2");
+            await cdp.send("Debugger.enable", {}, ws);
+            await cdp.send("Debugger.pause", {}, ws);
+            await a.tab("blockMain", 20_000, "paused");
+            await c.tab("waitAnnounced", "page-A", "block-start:paused");
+            const r = await c.tab("openOwned", "Q2", ALICE, { takeOver: TAKE_1S, previous: 5_000 });
+            check(r.status === "open-failed" && r.error?.code === "store-in-use", `paused worker, busy page: tab C does not open beside it (${J(r)})`);
+            check(!(await announcedOf(c, "Q2")).some((x) => x.kind === "machine-open"), "no machine was made in tab C");
+            await cdp.send("Debugger.resume", {}, ws);
+            await c.tab("waitAnnounced", "P2", "lost");
+            const again = await c.tab("openOwned", "Q3", ALICE, { takeOver: TAKE_1S });
+            check(again.status === "opened", `once the worker runs, it stops by itself; tab C opens (${J(again)}), tab A's page still blocked`);
+            const s = await aroundSteal(c, "P2", "Q3", await when(c, "Q3:open-start"));
+            check(s.txAfterLoss === 0 && s.commitsAfterMachine === 0, `the old worker wrote nothing after (${J(s)})`);
+            check((await a.tab("ended", "P2")) === "stolen", "tab A's hold ends as stolen once its page runs");
+            check((await c.tab("read", "Q3", m1)).replayCheck === "same", "tab C reads the history");
+            stores_.owner = { t: c, label: "Q3" };
+        }
+        check((await stores_.owner.t.tab("close", stores_.owner.label)).ok, "the last owner closes");
+        // Tab C owned the store last; step 5 closes a tab that owns it.
+        check((await c.tab("openOwned", "C9", ALICE)).status === "opened", "tab C owns the store again");
 
         // 5. The owner's tab closed.
         await cdp.send("Target.closeTarget", { targetId: c.targetId });
@@ -212,7 +403,7 @@ export async function ownerLockTest({ cdp, origin }) {
         await f.tab("close", "Y1");
         check((await f.tab("destroyStore", "Yd", CAROL)).status === "destroyed", "Carol's store destroyed under the lock");
         check((await bob.tab("destroyOwned", "bob")).ok, "Bob's store destroyed");
-        return { phase: "the owner lock across tabs: one owner, \"Use here\", a hand-over in a sync, a steal, a closed and a crashed tab, a reader, destroy, and the control with no lock", passed };
+        return { phase: "the owner lock across tabs: one owner, \"Use here\", a hand-over in a sync, a steal, seat A's busy page ×10, a frozen tab, a paused worker, a closed and a crashed tab, a reader, destroy, and the control with no lock", passed };
     } catch (e) {
         return { error: String(e?.stack ?? e), log };
     } finally {

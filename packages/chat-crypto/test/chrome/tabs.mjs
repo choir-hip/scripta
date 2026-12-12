@@ -9,10 +9,15 @@
 // with no lock at all for the control), sync, send, read, close, destroy,
 // and the observations: what happened when (on the clock every context of
 // the origin shares, performance.timeOrigin + now()), and what each
-// instrumented worker wrote (worker.mjs announces every committed write on
-// the channel "chat-crypto-test-writes", labelled by worker).
+// instrumented worker did (worker.mjs announces every write it makes and
+// commits, its loss and its machine's open on the channel
+// "chat-crypto-test-writes", labelled by worker). Every worker of an owned
+// store runs withStoreLocks (worker.mjs?locks=1); the control's do not.
+//
+// Waits are on events: `waitEvent(prefix)` settles when this tab notes an
+// event, `waitAnnounced(label, kind)` when a worker announces one.
 import { CryptoWorkerClient } from "/dist/worker-protocol/index.js";
-import { destroyStore, openOwned, openReader, storeLockName } from "/dist/index.js";
+import { destroyStore, openOwned, openReader, storeLockName, takeOverAndDestroy } from "/dist/index.js";
 
 const id = new URL(location.href).searchParams.get("id") ?? "?";
 const now = () => performance.timeOrigin + performance.now();
@@ -20,10 +25,40 @@ const HYBRID = { algorithm: "x.megolm.v1.aes-sha2.olm-mlkem768" };
 
 /** What happened in this tab, in order: { what, at }. */
 const events = [];
-const note = (what) => events.push({ what, at: now() });
-/** Every committed write any instrumented worker of the origin announced. */
+const watchers = new Set();
+const note = (what) => {
+    events.push({ what, at: now() });
+    for (const w of [...watchers]) w();
+};
+/** Settles with the first event whose name starts with `prefix` (noted from `since` on). */
+const eventOf = (prefix, since = 0) =>
+    new Promise((resolve) => {
+        const look = () => {
+            const e = events.slice(since).find((x) => x.what.startsWith(prefix));
+            if (!e) return false;
+            watchers.delete(look);
+            resolve(e);
+            return true;
+        };
+        if (!look()) watchers.add(look);
+    });
+/** Everything any instrumented worker of the origin announced. */
 const writes = [];
-new BroadcastChannel("chat-crypto-test-writes").onmessage = (e) => writes.push(e.data);
+new BroadcastChannel("chat-crypto-test-writes").onmessage = (e) => {
+    writes.push(e.data);
+    for (const w of [...watchers]) w();
+};
+const announced = (label, kind) =>
+    new Promise((resolve) => {
+        const look = () => {
+            const x = writes.find((m) => m.label === label && m.kind === kind);
+            if (!x) return false;
+            watchers.delete(look);
+            resolve(x);
+            return true;
+        };
+        if (!look()) watchers.add(look);
+    });
 
 const hs = async (path, body) => {
     const r = await fetch(`/hs/${path}`, { method: "POST", body: JSON.stringify(body) });
@@ -50,11 +85,12 @@ function transport(who, label) {
     };
 }
 
-/** A worker client on an instrumented worker labelled `label`; its open and terminate noted. */
-function client(who, label) {
+/** A worker client on an instrumented worker labelled `label` (with the worker's locks unless `locks` is false); its open and terminate noted. */
+function client(who, label, guard = (t) => t, { locks = true, previous } = {}) {
     const c = new CryptoWorkerClient({
         spawn: () => {
-            const worker = new Worker(`/chrome/worker.mjs?instrument=1&live=${encodeURIComponent(label)}`, { type: "module" });
+            const q = `instrument=1&live=${encodeURIComponent(label)}${locks ? "&locks=1" : ""}${previous ? `&previous=${previous}` : ""}`;
+            const worker = new Worker(`/chrome/worker.mjs?${q}`, { type: "module" });
             return {
                 endpoint: worker,
                 terminate: () => {
@@ -63,7 +99,7 @@ function client(who, label) {
                 },
             };
         },
-        transport: transport(who, label),
+        transport: guard(transport(who, label)),
     });
     const open = c.open.bind(c);
     c.open = (p) => {
@@ -81,7 +117,7 @@ function client(who, label) {
 /** Stores this tab has, by label: { store, port, who, ended }. */
 const stores = new Map();
 const params = (who, mode) => ({ userId: who.user, deviceId: who.device, storeName: who.store, passphrase: who.passphrase, ...(mode ? { mode } : {}) });
-const summary = (r) => (r.status === "opened" ? { status: r.status, via: r.via, previousStopped: r.previousStopped, identityKeys: r.info.identityKeys, mode: r.info.mode } : r);
+const summary = (r) => (r.status === "opened" ? { status: r.status, via: r.via, identityKeys: r.info.identityKeys, mode: r.info.mode } : r);
 
 function keep(label, who, r) {
     if (r.status !== "opened") return;
@@ -112,14 +148,22 @@ window.tab = {
 
     async openOwned(label, who, options = {}) {
         const handOver = options.handOver === "never" ? () => new Promise(() => {}) : options.handOver === "no" ? () => false : undefined;
-        const r = await openOwned({ params: params(who), client: client(who, label), takeOver: options.takeOver, handOver, closeWithinMs: options.closeWithinMs });
-        note(`${label}:openOwned:${r.status}`);
+        note(`${label}:openOwned-start`);
+        const r = await openOwned({
+            params: params(who),
+            newClient: (guard) => client(who, label, guard, { previous: options.previous }),
+            takeOver: options.takeOver,
+            handOver,
+            closeWithinMs: options.closeWithinMs,
+            decideWithinMs: options.decideWithinMs,
+        });
+        note(`${label}:openOwned:${r.status}${r.status === "open-failed" ? `:${r.error.code}` : ""}`);
         keep(label, who, r);
         return summary(r);
     },
 
     async openReader(label, who) {
-        const r = await openReader({ params: params(who, "decrypt-only"), client: client(who, label) });
+        const r = await openReader({ params: params(who, "decrypt-only"), newClient: (guard) => client(who, label, guard) });
         note(`${label}:openReader:${r.status}`);
         keep(label, who, r);
         return summary(r);
@@ -127,7 +171,7 @@ window.tab = {
 
     /** The control: the store opened with no lock (what two tabs do without this package's lock). */
     async openUnlocked(label, who) {
-        const c = client(who, label);
+        const c = client(who, label, undefined, { locks: false });
         const r = await c.open(params(who));
         if (r.ok) stores.set(label, { store: null, port: c, who, ended: null });
         return r.ok ? { status: "opened", identityKeys: r.value.identityKeys } : { status: "error", code: r.error.code };
@@ -197,6 +241,13 @@ window.tab = {
         return { type: "m.room.encrypted", event_id: eventId, sender: who.user, origin_server_ts: 1, room_id: "!room:a.test", content: enc.content };
     },
 
+    /** `n` messages, encrypted (the room's events a reader would get). */
+    async sendMany(label, n, tag, members) {
+        const out = [];
+        for (let i = 0; i < n; i++) out.push(await this.send(label, `${tag} ${i}`, `$${tag}-${i}`, members));
+        return out;
+    },
+
     async read(label, event) {
         const r = await port(label).port.decryptRoomEvent({ roomId: "!room:a.test", event });
         if (!r.ok) return { ok: false, code: r.error.code };
@@ -208,7 +259,14 @@ window.tab = {
         return r.ok ? { ok: true } : { ok: false, code: r.error.code };
     },
 
-    ended: (label) => port(label).ended,
+    /** The owned store's recreate() (the port refuses lifecycle calls). */
+    async recreate(label) {
+        const r = await port(label).store.recreate();
+        return r.ok ? { ok: true } : { ok: false, code: r.error.code };
+    },
+
+    /** How the store's hold ended (waits for the end). */
+    ended: (label) => port(label).store.ended,
 
     async close(label) {
         const s = port(label);
@@ -223,13 +281,75 @@ window.tab = {
 
     /** destroyStore from a tab that does not have the store. */
     async destroyStore(label, who) {
-        return destroyStore(who.store, client(who, label));
+        return destroyStore(who.store, (guard) => client(who, label, guard));
     },
 
-    /** The control's workers: what each wrote, from its own log. */
-    async workerWrites(label) {
-        const s = port(label);
-        return s.port.health().then(() => writes.filter((w) => w.label === label).length);
+    /** Sign-out from a tab that does not own the store. */
+    async takeOverAndDestroy(label, who, takeOver) {
+        return takeOverAndDestroy(who.store, { newClient: (guard) => client(who, label, guard), takeOver });
+    },
+
+    /** Settles when this tab notes an event starting with `prefix`. */
+    waitEvent: (prefix, since) => eventOf(prefix, since),
+    /** Settles when worker `label` announces `kind`. */
+    waitAnnounced: (label, kind) => announced(label, kind),
+    status_: (label) => port(label).store.status(),
+
+    /**
+     * Floods the store: `encrypt` encryptRoomEvent calls and `decrypt`
+     * decryptRoomEvent(event) calls, interleaved and all sent at once, so
+     * the worker has a queue of them to work through whatever the page
+     * does next. Every answer is kept with when it reached the caller.
+     */
+    startFlood(label, { encrypt = 1000, decrypt = 1000, event, events, members }) {
+        const entry = port(label);
+        const results = [];
+        const keep = (kind) => (r) => {
+            results.push({ kind, ok: r.ok, code: r.ok ? null : r.error.code, at: now() });
+            for (const w of [...watchers]) w();
+        };
+        const calls = [];
+        for (let n = 0; n < Math.max(encrypt, decrypt); n++) {
+            if (n < encrypt) calls.push(entry.port.encryptRoomEvent({ roomId: "!room:a.test", members, type: "m.room.message", content: { msgtype: "m.text", body: `flood ${n}` } }).then(keep("encrypt")));
+            // Distinct events, in turn (each one's first decrypt writes its replay record), else the same one again.
+            if (n < decrypt) calls.push(entry.port.decryptRoomEvent({ roomId: "!room:a.test", event: events ? events[n % events.length] : event }).then(keep("decrypt")));
+        }
+        entry.flood = { results, done: Promise.all(calls) };
+        return null;
+    },
+
+    /** Settles once the flood has `n` answers. */
+    floodCount(label, n) {
+        const { results } = port(label).flood;
+        return new Promise((resolve) => {
+            const look = () => {
+                if (results.length < n) return false;
+                watchers.delete(look);
+                resolve(results.length);
+                return true;
+            };
+            if (!look()) watchers.add(look);
+        });
+    },
+
+    async flood(label) {
+        const { results, done } = port(label).flood;
+        await done;
+        return results;
+    },
+
+    /** Blocks this page's main thread for `ms` (a busy loop), starting on the next task; announces the start on the test channel. */
+    blockMain(ms, tag) {
+        setTimeout(() => {
+            const start = now();
+            note(`block-start:${tag}`);
+            new BroadcastChannel("chat-crypto-test-writes").postMessage({ label: `page-${id}`, kind: `block-start:${tag}`, at: start });
+            while (now() < start + ms) {
+                // busy
+            }
+            note(`block-end:${tag}`);
+        }, 0);
+        return null;
     },
 
     /** Waits (in the lock's own queue, no timer) until nobody holds the store, then lets it go. */

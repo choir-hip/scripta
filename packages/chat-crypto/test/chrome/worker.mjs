@@ -12,16 +12,27 @@
 // connections, and { t: "test-drop" } closes them the way a browser does
 // (WebKit, when an app is backgrounded): closed, then a close event.
 //
-// With &live=<label> as well, each readwrite transaction that commits is
-// also announced on the BroadcastChannel "chat-crypto-test-writes" as
-// { label, db, stores, at } (`at` on the clock every context of the origin
-// shares, performance.timeOrigin + now()): how the owner-lock test sees
-// what a worker wrote, and when, from another tab.
+// With &live=<label> as well, each readwrite transaction is announced on
+// the BroadcastChannel "chat-crypto-test-writes" when it is made
+// ({ label, kind: "tx", n, db, stores, at }) and when it commits or aborts
+// ({ kind: "commit" | "abort", n, ... }), `at` on the clock every context
+// of the origin shares (performance.timeOrigin + now()): how the owner-lock
+// test sees what a worker wrote, and when, from another tab.
+//
+// With &locks=1 the port is served through withStoreLocks (the worker's
+// writer and alive locks; &previous=<ms> sets previousWriterWithinMs), and
+// the worker announces { kind: "machine-open" } when the store's machine is
+// about to be made (both locks held), and { kind: "lost", failed } at a
+// loss (`failed`: the calls in flight it answered not-open). Nothing can
+// be announced after the loss: Chrome drops a BroadcastChannel post made
+// after self.close().
 const writes = [];
 const driverConnections = [];
 const search = new URL(self.location.href).searchParams;
 const live = search.get("live");
 const announce = live ? new BroadcastChannel("chat-crypto-test-writes") : null;
+const say = (m) => announce?.postMessage({ label: live, at: performance.timeOrigin + performance.now(), ...m });
+let txCount = 0;
 if (search.get("instrument") === "1") {
     const open = IDBFactory.prototype.open;
     IDBFactory.prototype.open = function (name, ...rest) {
@@ -36,7 +47,10 @@ if (search.get("instrument") === "1") {
         if (mode === "readwrite" && announce) {
             const db = this.name;
             const names = [].concat(stores).map(String);
-            t.addEventListener("complete", () => announce.postMessage({ label: live, db, stores: names, at: performance.timeOrigin + performance.now() }));
+            const n = ++txCount;
+            say({ kind: "tx", n, db, stores: names });
+            t.addEventListener("complete", () => say({ kind: "commit", n, db, stores: names }));
+            t.addEventListener("abort", () => say({ kind: "abort", n, db, stores: names }));
         }
         return t;
     };
@@ -58,7 +72,7 @@ if (search.get("instrument") === "1") {
 }
 const binding = await import("/binding/index.mjs");
 import { WasmCrypto } from "/dist/wasm/index.js";
-import { serveCryptoPort } from "/dist/worker-protocol/index.js";
+import { serveCryptoPort, withStoreLocks } from "/dist/worker-protocol/index.js";
 
 await binding.initAsync();
 
@@ -85,4 +99,20 @@ self.addEventListener("message", async (e) => {
     self.postMessage({ t: "test-trapped", healthy: binding.hybridModuleHealthy() });
 });
 
-serveCryptoPort(self, (transport) => new WasmCrypto({ binding, transport }));
+if (search.get("locks") === "1") {
+    const previous = search.get("previous");
+    serveCryptoPort(self, (transport) => {
+        const inner = new WasmCrypto({ binding, transport });
+        const open = inner.open.bind(inner);
+        inner.open = (p) => {
+            say({ kind: "machine-open" });
+            return open(p);
+        };
+        return withStoreLocks(inner, {
+            previousWriterWithinMs: previous ? Number(previous) : undefined,
+            onLost: ({ failed }) => say({ kind: "lost", failed }),
+        });
+    });
+} else {
+    serveCryptoPort(self, (transport) => new WasmCrypto({ binding, transport }));
+}

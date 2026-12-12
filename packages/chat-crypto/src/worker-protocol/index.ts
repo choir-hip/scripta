@@ -551,3 +551,5 @@ export function isResult(x: unknown): x is Result<unknown> {
     if (x.ok === true) return "value" in x && x.value !== undefined;
     return x.ok === false && isObject(x.error) && isString(x.error.code) && isString(x.error.message);
 }
+
+export { withStoreLocks, storeWriterLockName, storeAliveLockName, type StoreLocksOptions } from "./store-locks.ts";

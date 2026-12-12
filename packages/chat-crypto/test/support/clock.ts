@@ -11,6 +11,11 @@ export class ManualClock {
     setTimeout = (fn: () => void, ms: number): unknown => {
         const id = this.next++;
         this.timers.set(id, { at: this.now + ms, fn });
+        // A timer of 0 ms (or less) fires on the next turn, as a browser's does: no `advance` needed.
+        if (!(ms > 0))
+            setImmediate(() => {
+                if (this.timers.delete(id)) fn();
+            });
         return id;
     };
 
