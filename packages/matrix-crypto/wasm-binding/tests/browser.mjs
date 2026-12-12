@@ -1,5 +1,6 @@
 // The built binding in headless Chrome: serves the package and the pages
-// (browser.html, browser-flow.mjs, browser-cases.mjs, harness.mjs) on
+// (browser.html, browser-flow.mjs, browser-cases.mjs, harness.mjs, and the
+// shared ../../test-support/homeserver.mjs) on
 // 127.0.0.1, starts Chrome with a fresh profile, loads the flow page,
 // reloads it, then loads each case of browser-cases.mjs in a fresh page (a
 // case may stop its module), and checks what each page reports. Driven
@@ -43,9 +44,9 @@ function findChrome() {
 
 const TYPES = { ".html": "text/html", ".mjs": "text/javascript", ".js": "text/javascript", ".wasm": "application/wasm", ".json": "application/json" };
 
-/** /binding/* from the package, /tests/* from this directory; nothing else. */
+/** /binding/* from the package, /tests/* from this directory, /test-support/* the shared homeserver; nothing else. */
 function serve() {
-    const roots = { binding: pkg, tests };
+    const roots = { binding: pkg, tests, "test-support": fileURLToPath(new URL("../../test-support/", import.meta.url)) };
     const server = createServer((req, res) => {
         const [, root, ...rest] = new URL(req.url, "http://x").pathname.split("/");
         const base = roots[root];
