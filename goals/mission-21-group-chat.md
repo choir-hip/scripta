@@ -211,7 +211,7 @@ stations:
     class: red
     review: two seats
     depends_on: [S3]
-    carrier: "S4a local harness on main a598934e (infra/matrix-local/, started ahead of S3 because it does not depend on the crypto work); identity bridge not started, waits on S3"
+    carrier: "S4a local harness on main a598934e (infra/matrix-local/); the identity bridge backend on main (backend/src/modules/matrix-identity/, off by default; docs/matrix-identity.md); staging blueprint not applied (owner gate)"
     status: working
   - id: S5
     name: web E2EE DM and group chat client
@@ -357,6 +357,21 @@ decisions_for_the_owner:
     why: "This repository is AGPL already; store distribution of AGPL binaries is a legal question (S3 sizing, risk 10) that S10's submission depends on."
     options: "Keep AGPL and take counsel before S10; relicense packages/pqolm"
     default: "Change no licence; build and test locally; record the question for counsel in the S10 dossier."
+  - id: D-S5-CLIENT
+    question: "Fifteen product choices the web chat client's design surfaced (docs/reports/mission-21-s5-web-client-design-2026-12-12.md, section H, H1-H15): keep or destroy the chat store on sign-out; emoji-only verification on the web; an unaccepted identity change pausing sending in shared rooms; sending to people seen but not verified; hiding unencrypted messages in encrypted rooms; receipts and typing; keeping decrypted messages on the device; Safari; browsers without Web Locks; the device display name; room names; the fingerprint contact link; the stock client used in acceptance; the replay-record valve; what the lock screen offers with no other device while reset is absent."
+    why: "Each changes what a person sees or what the servers can observe; none is forced by the protocol."
+    options: "Per item, in the report's table"
+    default: "The report's conservative default for each: destroy on sign-out; emoji only; keep the pause; sending to unverified people allowed and shown as not verified; hide unencrypted messages; private receipts only and no typing; no decrypted cache; allow Safari with a plain statement once its browser test passes; refuse chat without Web Locks; a generic device name; DMs unnamed and group names allowed with a note that servers see them; defer the fingerprint link; a stock matrix-js-sdk script in the automated acceptance with one recorded check by hand; no valve; the statement only."
+  - id: D-SIGNUP
+    question: "Sign-up is open by default, including on staging. Should it be closed by default for the self-hosting posture?"
+    why: "The owner's posture is an organisation's own server, not a public service; the public pages say accounts come from the operator only when sign-up is closed."
+    options: "Leave open by default; close by default; close on staging only"
+    default: "Leave as it is until the owner rules; the public pages make no closed-sign-up claim while it is open."
+  - id: D-SENTRY-DEFAULT
+    question: "Should error reporting to the maintainers' Sentry project stay on by default for self-hosted installs?"
+    why: "It is the one thing the software sends to a third party without the operator choosing it (docs/privacy-inventory.md)."
+    options: "On by default with the draft privacy policy stating it; off by default; on only when the operator sets an address"
+    default: "Unchanged (on by default) until the owner rules; the draft privacy policy states exactly what is sent."
 
 owner_rulings:
   - on: "2026-12-09"
