@@ -11,10 +11,23 @@
 #   release-manifest.json     every file's sha256 and size, the inputs and
 #                             the tool versions (release-manifest.mjs)
 #
-#   packages/matrix-crypto/wasm-binding/build-release.sh            regenerate the release
+#   packages/matrix-crypto/wasm-binding/build-release.sh            regenerate the release (a clean build)
 #   packages/matrix-crypto/wasm-binding/build-release.sh --out DIR  write it to DIR instead (CI's rebuild)
-#   ... --clean                                                     first delete the release build's cargo
-#                                                                   output in the volume (a build from cold)
+#   ... --clean                                                     the default, said explicitly
+#   ... --warm --out DIR                                            reuse the volume's cargo home and
+#                                                                   output (faster; never committed)
+#
+# A clean build, the default, empties the whole volume first (cargo's
+# target folder, CARGO_HOME with its unpacked crate sources and any config
+# in it, the npm cache), so every crate is downloaded again and checked
+# against its lockfile checksum, and everything is compiled from cold; its
+# manifest records "build": { "clean": true }. Only a clean build's output
+# may be committed: release-manifest.mjs check (verify.sh, CI) refuses a
+# release whose manifest does not say so, and a warm build can only write
+# to --out. Every build refuses to start if a cargo config file exists
+# anywhere cargo would read one (CARGO_HOME, or a .cargo folder in the
+# build's folder or any folder above it), since none is written by this
+# script and none would appear in the manifest.
 #
 # On the host it only runs Docker: it builds the image (linux/amd64; under
 # emulation on an Apple-silicon Mac), streams the files git sees under
@@ -25,7 +38,12 @@
 # below; reused between builds), never in a checkout. The container fetches
 # the pinned upstream commits from GitHub (apply.sh), crates from crates.io
 # (--locked against the committed Cargo.lock files) and npm packages (npm
-# ci against the committed package-lock.json files); nothing else.
+# ci against the committed package-lock.json files), plus one host this
+# script does not need: wasm-pack 0.14.0 asks crates.io's API
+# (https://crates.io/api/v1/crates/wasm-pack) whether a newer wasm-pack
+# exists, on every run in a fresh container, and prints an upgrade notice
+# if so; it has no setting to turn that off (its README and its binary's
+# options name none), and the answer changes nothing in the build.
 #
 # Inside the container (--inside, which the host side runs), the steps are
 # apply.sh, build.sh (release), the chat-crypto build, the notice and the
@@ -45,10 +63,29 @@ if [ "${1:-}" = "--inside" ]; then
 	[ "$here" = "$src/packages/matrix-crypto/wasm-binding" ] || die "--inside runs only in the container, from $src"
 	export MIKE_CARGO_TARGET_DIR=/cache/target CARGO_HOME=/cache/cargo-home npm_config_cache=/cache/npm
 	export SOURCE_DATE_EPOCH=0 TZ=UTC LC_ALL=C.UTF-8 CARGO_INCREMENTAL=0
+	mode=${2:-}
+	case $mode in
+	clean)
+		echo "• clean build: emptying the volume (cargo's target folder, CARGO_HOME, the npm cache)"
+		find /cache -mindepth 1 -delete
+		[ -z "$(ls -A /cache)" ] || die "the volume is not empty after clearing it"
+		;;
+	warm) echo "!! warm build: reusing the volume's cargo home and output; this release may not be committed" ;;
+	*) die "--inside needs clean or warm" ;;
+	esac
 	mkdir -p "$MIKE_CARGO_TARGET_DIR" "$CARGO_HOME"
-	if [ "${2:-}" = "--clean" ]; then
-		echo "• --clean: removing the release build's cargo output and the built package from the volume"
-		rm -rf "$MIKE_CARGO_TARGET_DIR/binding" "$MIKE_CARGO_TARGET_DIR/binding-pkg"
+	# No cargo configuration this script did not write (it writes none):
+	# cargo reads CARGO_HOME's and a .cargo folder's in the folder it runs in
+	# and every folder above (it runs in wasm-binding/).
+	for d in "$CARGO_HOME" "$here/.cargo" "$src/packages/matrix-crypto/.cargo" "$src/packages/.cargo" "$src/.cargo" /build/.cargo /.cargo; do
+		for f in "$d/config" "$d/config.toml"; do
+			[ ! -e "$f" ] || die "a cargo configuration exists at $f; the build would read it and the manifest would not record it: remove it"
+		done
+	done
+	if [ "$mode" = clean ]; then
+		echo '{"clean":true,"cache":"the volume (target folder, CARGO_HOME, npm cache) emptied before the build"}' >/build/build.json
+	else
+		echo '{"clean":false,"cache":"the volume reused from earlier builds"}' >/build/build.json
 	fi
 
 	# The wasm-bindgen CLI from the image, where build.sh looks for it.
@@ -92,7 +129,7 @@ if [ "${1:-}" = "--inside" ]; then
 		"$rustc_v" "$cargo_v" "$bindgen_v" "$(wasm-pack --version)" "$(wasm-opt --version)" "$(node --version)" "$(npm --version)" \
 		"$(cd "$src/packages/chat-crypto" && node_modules/.bin/tsc --version)" "$(clang --version | head -1)" \
 		"$("$(cd "$mc" && rustc --print sysroot)"/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-ar --version | grep -m1 -i version | sed "s/^ *//")" >/build/tools.json
-	node "$here/release-manifest.mjs" write "$out" /build/tools.json
+	node "$here/release-manifest.mjs" write "$out" /build/tools.json /build/build.json
 
 	# Fixed owner, mode and time in the tar; the host keeps only the bytes.
 	tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -C "$out" -cf - . >&3
@@ -101,16 +138,22 @@ fi
 
 # ---- On the host.
 repo="$(cd "$here/../../.." && pwd)"
-out="$repo/packages/chat-crypto/release"
-clean=""
+release="$repo/packages/chat-crypto/release"
+out="$release"
+mode=clean
 while [ $# -gt 0 ]; do
 	case $1 in
 	--out) out=$2; shift ;;
-	--clean) clean=--clean ;;
-	*) die "unknown argument $1 (--out DIR, --clean)" ;;
+	--clean) mode=clean ;;
+	--warm) mode=warm ;;
+	*) die "unknown argument $1 (--out DIR, --clean, --warm)" ;;
 	esac
 	shift
 done
+case $out in /*) ;; *) out="$PWD/$out" ;; esac
+if [ "$mode" = warm ] && [ "$(cd "$(dirname "$out")" 2>/dev/null && pwd)/$(basename "$out")" = "$release" ]; then
+	die "a warm build may not replace packages/chat-crypto/release (only a clean build's output may be committed): give --out DIR"
+fi
 command -v docker >/dev/null || die "docker is not on PATH"
 docker info >/dev/null 2>&1 || die "the Docker daemon is not running"
 
@@ -136,7 +179,7 @@ tar_flags=()
 case $(tar --version) in *bsdtar*) tar_flags=(--no-mac-metadata --no-xattrs) ;; esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-echo "• building in a new container (volume $volume for cargo; sources streamed to /build/src)"
+echo "• a $mode build in a new container (volume $volume for cargo; sources streamed to /build/src)"
 (cd "$repo" && git ls-files -z --cached --others --exclude-standard -- \
 	packages/matrix-crypto packages/pqolm packages/chat-crypto LICENSE |
 	while IFS= read -r -d '' f; do
@@ -146,14 +189,20 @@ echo "• building in a new container (volume $volume for cargo; sources streame
 		printf '%s\0' "$f"
 	done | COPYFILE_DISABLE=1 tar ${tar_flags[@]+"${tar_flags[@]}"} --null -T - -cf -) |
 	docker run --rm -i --platform linux/amd64 -v "$volume:/cache" "$image" \
-		bash -c 'set -e; mkdir -p /build/src; tar -xf - -C /build/src; exec bash /build/src/packages/matrix-crypto/wasm-binding/build-release.sh --inside "$@"' _ $clean \
-		>"$tmp/release.tar"
+		bash -c 'set -e; mkdir -p /build/src; tar -xf - -C /build/src; exec bash /build/src/packages/matrix-crypto/wasm-binding/build-release.sh --inside "$@"' _ "$mode" \
+		>"$tmp/release.tar" || {
+	status=("${PIPESTATUS[@]}")
+	die "the build failed (exit statuses: sources $(printf '%s' "${status[0]}"), container ${status[1]:-?}; see the messages above)"
+}
 mkdir "$tmp/release"
 tar -xf "$tmp/release.tar" -C "$tmp/release"
 [ -f "$tmp/release/release-manifest.json" ] || die "the container wrote no release-manifest.json"
 # The same check verify.sh runs: the files are the manifest's, and its
 # inputs are this checkout's (a source edited during the build fails here).
-node "$here/release-manifest.mjs" check "$tmp/release" || die "the built release does not check against this checkout; nothing was replaced"
+# (A warm build's is checked too, less the clean-build requirement.)
+allow=()
+[ "$mode" = warm ] && allow=(--allow-warm)
+node "$here/release-manifest.mjs" check ${allow[@]+"${allow[@]}"} "$tmp/release" || die "the built release does not check against this checkout; nothing was replaced"
 rm -rf "$out"
 mkdir -p "$(dirname "$out")"
 mv "$tmp/release" "$out"

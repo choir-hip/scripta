@@ -1116,10 +1116,23 @@ The one build of the binding that is checked in,
 in a pinned container, never on a laptop's own toolchain:
 
 ```bash
-packages/matrix-crypto/wasm-binding/build-release.sh          # regenerate packages/chat-crypto/release/
-packages/matrix-crypto/wasm-binding/build-release.sh --clean  # the same, cargo from cold
-packages/matrix-crypto/wasm-binding/build-release.sh --out DIR  # write elsewhere (CI's rebuild)
+packages/matrix-crypto/wasm-binding/build-release.sh                 # regenerate packages/chat-crypto/release/ (a clean build)
+packages/matrix-crypto/wasm-binding/build-release.sh --out DIR       # a clean build written elsewhere (CI's rebuild)
+packages/matrix-crypto/wasm-binding/build-release.sh --warm --out DIR  # reuse the volume (faster); never committed
 ```
+
+**Only a clean build's output may be committed.** A clean build (the
+default; `--clean` says it explicitly) empties the whole volume first:
+cargo's target folder, `CARGO_HOME` (so every crate is downloaded again
+and checked against its lockfile checksum, and no crate source unpacked
+by an earlier build or config file left in it is reused) and the npm
+cache. Its manifest records `"build": { "clean": true }`, and
+`release-manifest.mjs check` (in `verify.sh` and CI) refuses a release
+whose manifest does not. A `--warm` build reuses the volume and may only
+write to `--out`. Every build refuses to start if a cargo config file
+(`config` or `config.toml`) exists in `CARGO_HOME` or in a `.cargo`
+folder in the folder cargo runs in (`wasm-binding/`) or any folder above
+it: the script writes none, and the manifest would not record one.
 
 **The container** (`wasm-binding/Dockerfile`, `linux/amd64`, the CI
 runners' platform; under emulation on an Apple-silicon Mac). Every input
@@ -1149,11 +1162,16 @@ no `*.symbols`), the emit without `testing/`, writes
 is used for the two upstream clones (pinned commits), crates.io (every
 build `--locked` against the committed `Cargo.lock` files, whose checksums
 cargo verifies) and npm (`npm ci` against the committed
-`package-lock.json` files, whose integrity hashes npm verifies); nothing
-else. Cargo's output and download cache live in one named Docker volume
-(named in `build-release.sh`; `RELEASE_CARGO_VOLUME` overrides it), reused
-between builds (`--clean` empties the release build's part of it first),
-never in a checkout. The script refuses under 60 GB free (AGENTS.md, "Build Output
+`package-lock.json` files, whose integrity hashes npm verifies); and
+wasm-pack 0.14.0 asks crates.io's API whether a newer wasm-pack exists
+(`https://crates.io/api/v1/crates/wasm-pack`, on every run in a fresh
+container) and prints an upgrade notice if so. It has no setting to turn
+that off (its README and its binary name none; its only environment
+variable is `WASM_PACK_CACHE`), and the answer changes nothing in the
+build. Nothing else is contacted. Cargo's output and download cache live
+in one named Docker volume (named in `build-release.sh`;
+`RELEASE_CARGO_VOLUME` overrides it), emptied by a clean build, never in a
+checkout. The script refuses under 60 GB free (AGENTS.md, "Build Output
 and Disk"); CI sets `RELEASE_MIN_FREE_GB=0`.
 
 **Determinism.** The source path (`/build/src`), `CARGO_HOME`

@@ -2,16 +2,19 @@
 // release-manifest.json): every file's sha256 and size, and the inputs it
 // was built from. One definition of the inputs, used three ways:
 //
-//   node release-manifest.mjs write RELEASE TOOLS.json
+//   node release-manifest.mjs write RELEASE TOOLS.json BUILD.json
 //       (inside the build container, by build-release.sh) writes
 //       RELEASE/release-manifest.json from the files in RELEASE, the inputs
-//       of the source tree this script sits in, and the tool versions.
-//   node release-manifest.mjs check [RELEASE]
+//       of the source tree this script sits in, the tool versions, and how
+//       the build ran (BUILD.json: { clean, cache }).
+//   node release-manifest.mjs check [--allow-warm] [RELEASE]
 //       (no build: packages/chat-crypto/verify.sh and CI) fails unless the
 //       files in RELEASE (default: packages/chat-crypto/release) are exactly
-//       the manifest's, byte for byte, and the manifest's inputs are this
-//       checkout's: a changed source, lockfile, pin, patch or build script
-//       makes the release stale.
+//       the manifest's, byte for byte, the manifest's inputs are this
+//       checkout's (a changed source, lockfile, pin, patch or build script
+//       makes the release stale), and the manifest records a clean build
+//       (only a clean build's output may be committed; --allow-warm lifts
+//       that for build-release.sh's own check of a --warm build).
 //   node release-manifest.mjs compare CHECKED_IN REBUILT
 //       (CI, after a rebuild) fails unless the two manifests are identical,
 //       naming each file that differs.
@@ -28,7 +31,7 @@ import { fileURLToPath } from "node:url";
 const binding = dirname(fileURLToPath(import.meta.url));
 const repo = join(binding, "..", "..", "..");
 const MANIFEST = "release-manifest.json";
-const FORMAT = 1;
+const FORMAT = 2;
 
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 const byPath = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
@@ -184,11 +187,14 @@ function releaseFiles(dir) {
 
 const stable = (v) => JSON.stringify(v, null, 2) + "\n";
 
-function write(dir, toolsFile) {
+function write(dir, toolsFile, buildFile) {
+    const build = JSON.parse(readFileSync(buildFile, "utf8"));
+    if (typeof build.clean !== "boolean") throw new Error(`${buildFile} does not say whether the build was clean`);
     const manifest = {
         format: FORMAT,
         what: "The browser crypto module's release: binding/ (the built binding package, its package.json `files` only), js/ (packages/chat-crypto's emit without testing/), THIRD-PARTY-NOTICES.txt. Built by packages/matrix-crypto/wasm-binding/build-release.sh in its pinned container; checked by release-manifest.mjs.",
         inputs: inputs(),
+        build,
         tools: JSON.parse(readFileSync(toolsFile, "utf8")),
         files: releaseFiles(dir),
     };
@@ -218,11 +224,13 @@ function fileProblems(want, have) {
     return problems;
 }
 
-function check(dir) {
+function check(dir, allowWarm) {
     const path = join(dir, MANIFEST);
     if (!existsSync(path)) fail(`no ${MANIFEST} in ${dir}`, []);
     const manifest = JSON.parse(readFileSync(path, "utf8"));
     if (manifest.format !== FORMAT) fail(`${MANIFEST} has format ${manifest.format}, this script reads ${FORMAT}`, []);
+    if (manifest.build?.clean !== true && !allowWarm)
+        fail("the release is not from a clean build (its manifest's build.clean is not true): only a clean build's output may be committed; regenerate it with packages/matrix-crypto/wasm-binding/build-release.sh", []);
     const problems = fileProblems(manifest.files, releaseFiles(dir));
     if (problems.length) fail("the release's files do not match its manifest", problems);
     const stale = differences(manifest.inputs, inputs()).map((d) => `input ${d}  (manifest ≠ this checkout)`);
@@ -239,7 +247,7 @@ function compare(checkedIn, rebuilt) {
     const b = JSON.parse(readFileSync(join(rebuilt, MANIFEST), "utf8"));
     const problems = [
         ...fileProblems(a.files, b.files).map((p) => p.replace("file ", "rebuilt ").replace("missing", "missing from the rebuild").replace("not in the manifest", "only in the rebuild")),
-        ...differences({ format: a.format, inputs: a.inputs, tools: a.tools }, { format: b.format, inputs: b.inputs, tools: b.tools }).map((d) => `${d}  (checked in ≠ rebuilt)`),
+        ...differences({ format: a.format, inputs: a.inputs, build: a.build, tools: a.tools }, { format: b.format, inputs: b.inputs, build: b.build, tools: b.tools }).map((d) => `${d}  (checked in ≠ rebuilt)`),
     ];
     if (problems.length || stable(a) !== stable(b)) fail("the rebuilt release differs from the checked-in one", problems);
     console.log(`✓ the rebuild is byte-identical to the checked-in release (${Object.keys(a.files).length} files)`);
@@ -255,11 +263,14 @@ const [command, ...args] = process.argv.slice(2);
 const defaultRelease = join(repo, "packages/chat-crypto/release");
 switch (command) {
     case "write":
-        write(args[0], args[1]);
+        write(args[0], args[1], args[2]);
         break;
-    case "check":
-        check(args[0] ?? defaultRelease);
+    case "check": {
+        const allowWarm = args[0] === "--allow-warm";
+        const rest = allowWarm ? args.slice(1) : args;
+        check(rest[0] ?? defaultRelease, allowWarm);
         break;
+    }
     case "compare":
         compare(args[0], args[1]);
         break;
@@ -267,6 +278,6 @@ switch (command) {
         process.stdout.write(stable(inputs()));
         break;
     default:
-        console.error(`usage: ${basename(process.argv[1])} write RELEASE TOOLS.json | check [RELEASE] | compare CHECKED_IN REBUILT | inputs`);
+        console.error(`usage: ${basename(process.argv[1])} write RELEASE TOOLS.json BUILD.json | check [--allow-warm] [RELEASE] | compare CHECKED_IN REBUILT | inputs`);
         process.exit(2);
 }

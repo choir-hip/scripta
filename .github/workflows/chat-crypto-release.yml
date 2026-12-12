@@ -81,11 +81,12 @@ jobs:
       - name: Compare with the checked-in release
         run: node packages/matrix-crypto/wasm-binding/release-manifest.mjs compare packages/chat-crypto/release "$RUNNER_TEMP/rebuilt"
       # The candidate release when the bytes differ (or the build fails
-      # after writing it): review it, then commit it as
-      # packages/chat-crypto/release/.
+      # after writing it). Adopt it only from a push or workflow_dispatch
+      # run on a main commit, never from a pull request's run (built from
+      # the PR author's sources): docs/ci.md says how.
       - name: Upload the rebuilt release
         if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: chat-crypto-release-rebuilt
           path: ${{ runner.temp }}/rebuilt

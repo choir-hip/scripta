@@ -1201,8 +1201,8 @@ binding checked into the repository:
 |---|---|
 | `release/binding/` | The release binding package (`../matrix-crypto/wasm-binding/build.sh`): only the files its `package.json` `files` ships, plus `package.json`; `BUILD-INFO` inside names its pins, hashes and tools. No `*.debug.wasm` or `*.symbols` |
 | `release/js/` | This package's emit (`npm run build`), without `testing/`: `FakeCrypto` cannot be imported from the release |
-| `release/THIRD-PARTY-NOTICES.txt` | Every crate linked into the module and every crate used only to build it, with its version, source and declared licence; the licence texts the crates ship (each distinct text once); the gaps to review; and this repository's licence (AGPL-3.0-only) for the first-party crates and the combined work. A record, not a legal opinion (D-LICENCE) |
-| `release/release-manifest.json` | Every other file's sha256 and size; the inputs (the build container's base image digest and Dockerfile hash, the upstream commits and patch-series hashes, hashes of the sources the build reads in `packages/matrix-crypto`, `packages/pqolm` and this package, of the repository's `LICENSE`, and of each lockfile); and the tool versions |
+| `release/THIRD-PARTY-NOTICES.txt` | Every crate linked into the module (the Cargo graph's, and the Rust standard library's from the toolchain) and every crate used only to build it, with its version, source and declared licence; the licence texts the crates ship (each distinct text once); the Rust project's notice for the standard library's own files; the gaps to review; and this repository's licence (AGPL-3.0-only) for the first-party crates and the combined work. A record, not a legal opinion (D-LICENCE) |
+| `release/release-manifest.json` | Every other file's sha256 and size; the inputs (the build container's base image digest and Dockerfile hash, the upstream commits and patch-series hashes, hashes of the sources the build reads in `packages/matrix-crypto`, `packages/pqolm` and this package, of the repository's `LICENSE`, and of each lockfile); that the build was a clean one; and the tool versions |
 
 **Regenerate it** (one command, from the repository root; it needs Docker,
 and runs under amd64 emulation on an Apple-silicon Mac: 7 to 17 minutes
@@ -1213,13 +1213,17 @@ packages/matrix-crypto/wasm-binding/build-release.sh
 ```
 
 It builds only in the pinned container (`../matrix-crypto/README.md`,
-"The release build"), never on the host, and replaces `release/`. Commit
-the result on its own, apart from the source change that made it stale.
+"The release build"), never on the host, and replaces `release/`. It is a
+clean build: it empties its cargo volume first and compiles from cold.
+**Only a clean build's output may be committed**; `--warm` (faster) can
+only write elsewhere (`--out DIR`), and the check below refuses a release
+whose manifest does not record a clean build. Commit the result on its
+own, apart from the source change that made it stale.
 
 **What checks it.** `verify.sh` (and CI's `chat-crypto-release.yml`,
 job `stale`) runs `release-manifest.mjs check` with no build: every file
-must match the manifest, no file may be missing or extra, and the
-manifest's inputs must equal this checkout's. So a change to any source
+must match the manifest, no file may be missing or extra, the manifest
+must record a clean build, and its inputs must equal this checkout's. So a change to any source
 the release is built from (this package's `src/`, `package.json`,
 lockfile or tsconfigs; the binding crate, the patch series, the pins,
 `packages/pqolm`'s sources, the build scripts or the Dockerfile) fails
