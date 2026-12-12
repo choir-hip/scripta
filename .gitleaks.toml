@@ -245,3 +245,10 @@ regexes = [
 [[allowlists]]
 description = "chat-crypto probe fixture: the base64 of the words \"not a key\", used as a junk sender_key in a hostile to-device event (packages/chat-crypto/test/probes.test.ts)"
 regexes = ['''^bm90IGEga2V5$''']
+
+[[allowlists]]
+description = "wasm-bindgen's generated glue in the checked-in crypto module release (packages/chat-crypto/release/binding/pkg/*.cjs): its import shims are named __wbg_<name>_<16 hex digits of a content hash> and change whenever the module does, so they are matched by that exact shape rather than value; and the binding's exported class name Curve25519SecretKey. Identifiers, not credentials."
+regexes = [
+    '''^__wbg_[A-Za-z0-9]+_[0-9a-f]{16}$''',
+    '''^Curve25519SecretKey$''',
+]
