@@ -800,6 +800,7 @@ export class CryptoDriver implements CryptoPort {
             restartRealm: this.dead?.restartRealm ?? false,
             stopReason: this.dead?.reason ?? null,
             mode: this.core ? this.mode : null,
+            discardedSignatures: this.discardedSignatures,
         };
         if (this.dead || !this.core) return ok({ ...base, prekeys: null, thisDeviceTrusted: null });
         const read = await this.run(true, async (core) => ok({ prekeys: await this.prekeyHealthNow(), trusted: (await this.crossSigningNow(core)).thisDeviceTrusted }));

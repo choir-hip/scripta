@@ -23,6 +23,21 @@ import type { RequestKind } from "./transport.ts";
 export type Result<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: CryptoError };
 
 /** Why an operation failed. `code` is the discriminant; every variant carries a `message` for logs, never for people. */
+/**
+ * Why `own-identity-not-ready`: no identity yet (`cross-signing-not-set-up`),
+ * this device not verified by it (`device-not-verified`), or this device's
+ * identity made here and not accepted by the server (`identity-not-accepted`:
+ * README, "The device acts only on an identity the server holds").
+ */
+export type OwnIdentityNotReadyReason = "cross-signing-not-set-up" | "device-not-verified" | "identity-not-accepted";
+
+/**
+ * The identity keys the machine holds, as `CrossSigningState.heldIdentity`
+ * reports them: "none", "unaccepted" (made here, not seen on the server) or
+ * "accepted" (the server holds them).
+ */
+export type HeldIdentity = "none" | "unaccepted" | "accepted";
+
 export type CryptoError =
     /** The crypto module stopped (a trap, a hang past the call timeout, or a stop reported by the binding). Nothing works until `recreate()`. `restartRealm`: the module can only come back in a new worker or page. */
     | { readonly code: "module-stopped"; readonly message: string; readonly restartRealm: boolean }
@@ -82,7 +97,7 @@ export type CryptoError =
      * does not allow answers this (README, "The device acts only on an
      * identity the server holds").
      */
-    | { readonly code: "own-identity-not-ready"; readonly message: string; readonly reason: "cross-signing-not-set-up" | "device-not-verified" | "identity-not-accepted" }
+    | { readonly code: "own-identity-not-ready"; readonly message: string; readonly reason: OwnIdentityNotReadyReason }
     /** The room key could not be shared and used even after preparing again. */
     | { readonly code: "room-key-not-shared"; readonly message: string }
     /** Key claims for new devices did not settle within the bound. */
@@ -198,6 +213,12 @@ export interface HealthReport {
      * (not open, or stopped).
      */
     readonly thisDeviceTrusted: boolean | null;
+    /**
+     * Signature uploads the request loop did not send because this device's
+     * identity was not accepted ("The device acts only on an identity the
+     * server holds"), since this port was made: a count for logs.
+     */
+    readonly discardedSignatures: number;
 }
 
 // ---------------------------------------------------------------- sync
@@ -534,7 +555,7 @@ export interface CrossSigningState {
      * holds them: the upload's success, or an own-keys answer the driver
      * read itself).
      */
-    readonly heldIdentity: "none" | "unaccepted" | "accepted";
+    readonly heldIdentity: HeldIdentity;
     readonly hasMaster: boolean;
     readonly hasSelfSigning: boolean;
     readonly hasUserSigning: boolean;

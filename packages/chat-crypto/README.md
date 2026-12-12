@@ -105,6 +105,14 @@ field, `heldIdentity`:
   our devices after a verification are the server's: they are accepted
   after one read of our own keys.
 
+The type is exported as `HeldIdentity`, and the refusal's reasons as
+`OwnIdentityNotReadyReason`. The UI learns the value from
+`crossSigningStatus()` after `open` (the record restored before anything
+is sent or any call admitted), from the `own-cross-signing` event that a
+sync emits when the state changed (its `state` carries `heldIdentity`),
+and from the state `bootstrapCrossSigning` returns. Nothing else changes
+it.
+
 **The gate.** While `heldIdentity` is `"unaccepted"`, the port is limited
 by an allow-list: `UNACCEPTED_IDENTITY_POLICY` in `src/port.ts` has one
 row per port method, and the driver refuses every method whose row is not
@@ -128,7 +136,7 @@ transport:
 
 Signatures made without a call are never sent while the identity is not
 accepted: the request loop marks them sent without sending and counts
-them (`discardedSignatures`). The bootstrap's own signature goes out only
+them (`health().discardedSignatures`, since the port was made, for logs). The bootstrap's own signature goes out only
 after the identity upload was accepted. `test/rules.test.ts` enumerates
 `PORT_METHODS` against its own copy of the table and fails when a method
 is added without a row.
@@ -725,10 +733,15 @@ control broke.
 | The bootstrap sends the same keys, never a second identity | `setUpIdentity`, `CryptoCore.bootstrapCrossSigning` | "the bootstrap again sends the same keys…" (and none once accepted); probes (d); Chrome |
 | No signature upload while unaccepted | `flushNow` | "while the identity is not accepted, the request loop never sends a signature upload…" (the record not kept in memory) |
 | Never uploaded over another identity; the machine moved to it, checked | `setUpIdentity`, `checkOwnIdentity` | "another of our devices set up an identity first…"; probes (e) |
-| No identity reset in the live machine: the binding's bootstrap only ever called with `false` | `WasmCore.bootstrapCrossSigning` | `architecture.test.ts` "no forbidden call anywhere in the source" and its control |
+| No identity reset in the live machine: the binding's bootstrap only ever called with `false` | `WasmCore.bootstrapCrossSigning` | `architecture.test.ts` "the binding's bootstrap is reached only by the exact call with false" and its control (every other form) |
 | The check and the bootstrap take turns | `inIdentityTurn` | "a bootstrap accepted while a sync's check reads the server…" (with a control without the turns); probes (g) |
 | A bootstrap reads the server before uploading keys not known accepted | `setUpIdentity` | "an upload delivered whose answer was lost, then a server demanding interactive auth…"; probes (f) |
 | A failed check at open: open succeeds, keys held not accepted | `open` | "open survives a failure inside the own-identity check…" (the network, storage) |
+| Never uploaded over another identity, never blind | `setUpIdentity`, `settleWithServer` | "the bootstrap with the machine still holding its keys…" (with a control); "the bootstrap whose read of the server fails uploads nothing…"; probes (h), (i) |
+| The gate restored before open flushes or admits a call | `restoreOwnIdentity` | "open restores the gate from the record…" (with a control without the restore) |
+| Interactive auth on an identity upload is a failure, never answered | `transport.ts`, the caller's duties | "an identity upload carries no hint of interactive auth…"; probe (i) (the test homeserver demands it by default) |
+| The own-keys answer is untrusted | `serverMaster` | "the own-keys answer is untrusted…" |
+| Replay records under the store's own digest key | `open` (`ReplayGuard`) | "the driver's replay records use the store's own digest key…" |
 | A genuine change of our own identity is an event | `checkIdentities` | "a genuine change of our own identity…" |
 | A failed request named in `transport-failed`, with a fixed message | `TransportFailure` | "a transport failure's own text never reaches an answer…" (every path: queries, uploads, the identity upload) |
 | The markers written sealed first, then unsealed | `open` | "the markers are written sealed first…" (a stop between the two) |
@@ -793,7 +806,8 @@ declarations (`any`, casts through `unknown`, computed members, eval).
   | --- | --- | --- |
   | `wrong-passphrase` (from `open`) | the passphrase given is not this store's; nothing was read or written | never `destroy()`: find the right passphrase (the device keeps it) and open again. It is a bug in the client, not a state of the store |
   | `store-incomplete` (from `open`) | a crypto store without its driver storage: a `destroy()` that did not finish | `destroy()` again, then sign in as a new device |
-  | `store-unavailable` | recoverable: an open that timed out, another tab's upgrade, a connection the browser closed, or decrypt-only before the main process opened the store | `recreate()`, or close and open; do not delete anything |
+  | `store-unavailable` | recoverable: an open that timed out, another tab's upgrade, a connection the browser closed | `recreate()`, or close and open; do not delete anything |
+  | `store-unavailable` from a decrypt-only `open` | the main process has not opened this store yet | wait for the main process to open it, then open again; not `recreate()` (nothing was open), and never delete |
   | `store-deleted` | the store's databases are gone (cleared site data) | close the port, `destroy()` what is left, and sign in again as a new device |
 
 - **`own-identity-not-ready` with `reason: "identity-not-accepted"`**: this
@@ -807,10 +821,11 @@ declarations (`any`, casts through `unknown`, computed members, eval).
   copy of the identity's private keys) cannot recover the account's chat
   identity from this client: identity reset is not offered ("What the
   port does not offer"). Say so plainly rather than offer a way that does
-  not exist. **`sync-unprocessable`** means
-  start over with an initial sync ("Starting over"). After it, content may
-  be lost uncounted (the held results cleared at the bound): retry
-  decrypting the timeline's pending events.
+  not exist.
+- **`sync-unprocessable`** means start over with an initial sync
+  ("Starting over"). After it, content may be lost uncounted (the held
+  results cleared at the bound): retry decrypting the timeline's pending
+  events.
 - **`sync-failed`**: keep the old position and feed the same sync again
   (or a re-fetch from the same `since`); it resumes where it stopped.
   **`module-stopped`**: `recreate()`, then the same.

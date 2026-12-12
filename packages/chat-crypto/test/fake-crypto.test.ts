@@ -145,6 +145,12 @@ for (const via of ["in place", "over JSON"] as const) describe(`the contract (${
         assert.equal(read.kind === "decrypted" && read.trust, "unverified");
     });
 
+    test("health carries the count of signatures not sent (a number, through the channel)", async () => {
+        const [alice] = await two(via);
+        const h = must(await alice.port.health());
+        assert.equal(h.discardedSignatures, 0);
+    });
+
     test("replays, spoofed senders and unsupported rooms are refused as by the real port", async () => {
         const [alice, bob] = await two(via);
         const event = await alice.send(ROOM, [ALICE, BOB], "once", "$o");

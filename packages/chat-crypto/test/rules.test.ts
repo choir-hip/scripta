@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { CoreError, type CoreSyncInput, type CoreToDevice, type CryptoCore } from "../src/core.ts";
 import { CryptoDriver, DEFAULT_LIMITS, HYBRID_ROOM_ALGORITHM, type DriverOptions } from "../src/driver.ts";
-import { err, ok, PORT_METHODS, UNACCEPTED_IDENTITY_POLICY, type ClientToDeviceEvent, type CryptoError, type OpenParams, type PrekeyHealthReport, type Result, type RoomEncryptionSettings, type SyncInput, type SyncOutput } from "../src/port.ts";
+import { err, ok, PORT_METHODS, UNACCEPTED_IDENTITY_POLICY, type HeldIdentity, type OwnIdentityNotReadyReason, type ClientToDeviceEvent, type CryptoError, type OpenParams, type PrekeyHealthReport, type Result, type RoomEncryptionSettings, type SyncInput, type SyncOutput } from "../src/port.ts";
 import { BUCKET, MAX_INDEX, ReplayGuard } from "../src/replay.ts";
 import { driverKeys, keyedDigest, SealedDriverStorage } from "../src/sealed-storage.ts";
 import { digest } from "../src/validate.ts";
@@ -1977,7 +1977,8 @@ async function unaccepted(make: Make = real, params: OpenParams = ALICE_STORE(),
     assert.equal((e as { request: string | null }).request, "signing-keys-upload");
     h.respond = (r) => serverAnswer(h.core, r);
     const state = must(await h.d.crossSigningStatus());
-    assert.deepEqual([state.status, state.heldIdentity, h.core.heldMaster], ["needs-bootstrap", "unaccepted", "NEW-1"]);
+    const held: HeldIdentity = state.heldIdentity;
+    assert.deepEqual([state.status, held, h.core.heldMaster], ["needs-bootstrap", "unaccepted", "NEW-1"]);
     return { h, params, storage };
 }
 
@@ -2002,7 +2003,7 @@ describe("the device acts only on an identity the server holds (one row per port
             const refused = !r.ok && r.error.code === "own-identity-not-ready" && GATE_MESSAGE.test(r.error.message);
             assert.equal(refused ? "refused" : "allowed", EXPECTED_UNACCEPTED_POLICY[method], `${method}: ${JSON.stringify(r)}`);
             if (refused) {
-                const e = (r as { error: CryptoError & { reason?: string } }).error;
+                const e = (r as { error: CryptoError & { reason?: OwnIdentityNotReadyReason } }).error;
                 assert.deepEqual([e.reason, GATE_MESSAGE.exec(e.message)?.[1]], ["identity-not-accepted", method], "the answer names the reason and the method");
                 assert.deepEqual([h.core.log.length, h.sent.length], [calls, sent], `${method}: refused before reaching the machine or the transport`);
             }
@@ -2232,7 +2233,9 @@ rule(
         h.core.queue.push({ kind: "signature-upload", id: "made-while-unaccepted", body: JSON.stringify({ "@bob:test": {} }) });
         must(await h.d.flushRequests());
         assert.deepEqual(h.sent.filter((r) => r.kind === "signature-upload"), [], "nothing signed with keys the server does not hold went out");
-        assert.equal(h.d.discardedSignatures, 1);
+        const health = must(await h.d.health());
+        assert.equal(health.discardedSignatures, 1, "reported to the client in health()");
+        assert.deepEqual(JSON.parse(JSON.stringify(health)), health, "JSON-safe");
         assert.ok(!h.core.queue.some((r) => r.id === "made-while-unaccepted"), "marked sent: the machine does not hand it out again");
     },
     {
