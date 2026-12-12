@@ -10,7 +10,7 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { GATE_FILE, JOB_NAME, decide, run, touchesRelease } from "./chat-crypto-release-gate.mjs";
 
-const trusted = { base: "abc", baseIsAncestor: true, baseHasGate: true };
+const trusted = { base: "abc", baseIsAncestor: true };
 
 test("a change to the release, anything it is built from, or the gate rebuilds", () => {
     for (const path of [
@@ -45,7 +45,6 @@ test("anything uncertain rebuilds", () => {
     assert.equal(decide({ event: undefined, ...trusted, changed: [] }).rebuild, true);
     assert.equal(decide({ event: "push", base: null, changed: [] }).rebuild, true);
     assert.equal(decide({ event: "push", ...trusted, baseIsAncestor: false, changed: [] }).rebuild, true);
-    assert.equal(decide({ event: "push", ...trusted, baseHasGate: false, changed: [] }).rebuild, true);
     assert.equal(decide({ event: "push", ...trusted, changed: null }).rebuild, true);
     assert.equal(decide({ event: "pull_request", base: null, changed: [] }).rebuild, true);
 });
@@ -81,15 +80,23 @@ function makeRepo() {
     return { dir, sh, commit, git };
 }
 
-/** A recorded API: `runs` newest first, `jobs` by run id. Every call is logged. */
+/**
+ * A recorded API: `runs` newest first (or a whole answer object), `jobs` by
+ * run id (a list, or a whole answer object). It answers for any repository
+ * name, so a test of the gate's own repository check cannot pass because of
+ * the stub. Every call is logged.
+ */
 function api({ runs, jobs = {}, fail = false }) {
     const calls = [];
     const gh = (path) => {
         calls.push(path);
         if (fail) throw new Error("HTTP 502");
-        const m = /^repos\/owner\/repo\/actions\/runs\/(\d+)\/jobs/.exec(path);
-        if (m) return { jobs: jobs[m[1]] ?? [] };
-        if (path.startsWith(`repos/${REPO}/actions/workflows/ci.yml/runs?`)) return { workflow_runs: runs };
+        const m = /^repos\/.+?\/actions\/runs\/(\d+)\/jobs\?/.exec(path);
+        if (m) {
+            const answer = jobs[m[1]] ?? [];
+            return Array.isArray(answer) ? { jobs: answer } : answer;
+        }
+        if (/^repos\/.+?\/actions\/workflows\/ci\.yml\/runs\?/.test(path)) return Array.isArray(runs) ? { workflow_runs: runs } : runs;
         throw new Error(`unexpected API call ${path}`);
     };
     return { gh, calls };
@@ -167,12 +174,26 @@ test("a green run on a commit that is not an ancestor is not the base", () => {
     assert.match(decision.reason, new RegExp(`since ${r.base}`));
 });
 
-test("a base without the gate is not trusted", () => {
+test("the scan stops at the first earlier run without the gate (one API call), and rebuilds", () => {
+    const r = makeRepo();
+    const older = r.commit({ "frontend/a.ts": "a" }, "long before the gate");
+    const old = r.commit({ "frontend/a.ts": "b" }, "before the gate");
+    r.commit({ [GATE_FILE]: "gate", "frontend/a.ts": "c" }, "the gate");
+    // Even a pre-gate run whose (impossible) job answer says success is never asked about.
+    const recorded = api({ runs: [pushRun(81, old), pushRun(80, older)], jobs: { 81: okJob, 80: okJob } });
+    const decision = run(pushEnv, { git: r.git, gh: recorded.gh });
+    assert.equal(decision.rebuild, true, decision.reason);
+    assert.match(decision.reason, /run 81 \(.+\), predates this gate/);
+    assert.deepEqual(recorded.calls.filter((c) => c.includes("/jobs")), []);
+    assert.equal(recorded.calls.length, 1);
+});
+
+test("a base before the gate would rebuild anyway: the gate file itself is a change since it", () => {
     const r = makeRepo();
     const old = r.commit({ "frontend/a.ts": "a" }, "before the gate");
-    r.commit({ [GATE_FILE]: "gate", "frontend/a.ts": "b" }, "the gate");
-    const decision = run(pushEnv, { git: r.git, gh: api({ runs: [pushRun(80, old)], jobs: { 80: okJob } }).gh });
-    assert.equal(decision.rebuild, true, decision.reason);
+    r.commit({ [GATE_FILE]: "gate" }, "the gate");
+    const decision = decide({ event: "push", base: old, baseIsAncestor: true, changed: [GATE_FILE] });
+    assert.equal(decision.rebuild, true);
 });
 
 test("the API failing, or anything in the gate throwing, rebuilds", () => {
@@ -181,8 +202,13 @@ test("the API failing, or anything in the gate throwing, rebuilds", () => {
     const failed = run(pushEnv, { git: r.git, gh: api({ runs: [], fail: true }).gh });
     assert.equal(failed.rebuild, true);
     assert.match(failed.reason, /could not decide \(HTTP 502\)/);
-    // A malformed answer.
-    assert.equal(run(pushEnv, { git: r.git, gh: () => ({ message: "Not Found" }) }).rebuild, true);
+    // A malformed runs answer, and a malformed jobs answer: each refused by name.
+    const noRuns = run(pushEnv, { git: r.git, gh: api({ runs: { message: "Not Found" } }).gh });
+    assert.equal(noRuns.rebuild, true);
+    assert.match(noRuns.reason, /could not decide \(the API's answer has no workflow_runs\)/);
+    const noJobs = run(pushEnv, { git: r.git, gh: api({ runs: [pushRun(10, r.base)], jobs: { 10: { message: "Not Found" } } }).gh });
+    assert.equal(noJobs.rebuild, true);
+    assert.match(noJobs.reason, /could not decide \(the API's answer for run 10 has no jobs\)/);
     // git failing.
     const broken = run(pushEnv, {
         git: () => {
@@ -192,8 +218,12 @@ test("the API failing, or anything in the gate throwing, rebuilds", () => {
     });
     assert.equal(broken.rebuild, true);
     assert.match(broken.reason, /could not decide/);
-    // No repository named.
-    assert.equal(run({ GITHUB_EVENT_NAME: "push" }, { git: r.git, gh: api({ runs: [] }).gh }).rebuild, true);
+    // No repository named: refused, even though the stub would answer and a
+    // run whose head repository has no name would otherwise compare equal.
+    const unnamed = pushRun(10, r.base, { head_repository: {} });
+    const noRepo = run({ GITHUB_EVENT_NAME: "push" }, { git: r.git, gh: api({ runs: [unnamed], jobs: { 10: okJob } }).gh });
+    assert.equal(noRepo.rebuild, true);
+    assert.match(noRepo.reason, /GITHUB_REPOSITORY is not set/);
     // Control: the same history with a working API skips.
     assert.equal(run(pushEnv, { git: r.git, gh: api({ runs: [pushRun(10, r.base)], jobs: { 10: okJob } }).gh }).rebuild, false);
 });

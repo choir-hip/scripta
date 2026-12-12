@@ -13,13 +13,16 @@
 //                  `main` (the API's head_repository and head_branch, not a
 //                  CLI filter: a fork's pull request from its own `main` also
 //                  has head_branch "main"), (c) succeeded, and whose job
-//                  JOB_NAME succeeded, (d) is an ancestor of this commit, and
-//                  (e) already had this gate. By induction the release at such
-//                  a base is one a rebuild reproduced: that run rebuilt it, or
-//                  nothing changed since an earlier such base (a
-//                  workflow_dispatch run always rebuilds). A red run in
-//                  between does not move the base, so a release change in a
-//                  failed push is still rebuilt by the next push.
+//                  JOB_NAME succeeded, and (d) is an ancestor of this commit.
+//                  By induction the release at such a base is one a rebuild
+//                  reproduced: that run rebuilt it, or nothing changed since
+//                  an earlier such base (a workflow_dispatch run always
+//                  rebuilds). A red run in between does not move the base, so
+//                  a release change in a failed push is still rebuilt by the
+//                  next push. The scan stops at the first ancestor without
+//                  this gate: no run before the gate can have its job, so the
+//                  first push after the gate lands costs one API call, not one
+//                  per older run (and then rebuilds).
 //   pull request:  the base is the merge base with the target branch (a pull
 //                  request does not deploy; main's own run decides again).
 //   anything else (workflow_dispatch, an unknown event), no base found, the
@@ -53,15 +56,16 @@ export const touchesRelease = (path) => ROOTS.some((root) => (root.endsWith("/")
 
 /**
  * The decision, from facts the caller gathered. `base` is the trusted base
- * commit or null; `baseIsAncestor` and `baseHasGate` describe it; `changed`
- * is the list of paths changed from the base to this commit, or null when
- * git could not say.
+ * commit or null; `baseIsAncestor` describes it; `changed` is the list of
+ * paths changed from the base to this commit, or null when git could not say.
+ * (A base without the gate needs no rule of its own: the gate file is under
+ * ROOTS, so its appearance since such a base is itself a change that
+ * rebuilds.)
  */
-export function decide({ event, base, baseIsAncestor, baseHasGate, changed, why }) {
+export function decide({ event, base, baseIsAncestor, changed, why }) {
     if (event !== "push" && event !== "pull_request") return { rebuild: true, reason: `event ${event || "(none)"}: always rebuild` };
     if (!base) return { rebuild: true, reason: `no trusted base commit${why ? ` (${why})` : ""}: rebuild` };
     if (!baseIsAncestor) return { rebuild: true, reason: `the base ${base} is not an ancestor of this commit: rebuild` };
-    if (event === "push" && !baseHasGate) return { rebuild: true, reason: `the base ${base} predates this gate, so its release was never rebuilt by it: rebuild` };
     if (!Array.isArray(changed)) return { rebuild: true, reason: "git could not list the changes: rebuild" };
     const hits = changed.filter(touchesRelease);
     if (hits.length) return { rebuild: true, reason: `${hits.length} release input(s) changed since ${base}, e.g. ${hits.slice(0, 5).join(", ")}` };
@@ -120,8 +124,12 @@ export function gather(env, { git, gh }) {
                 typeof r.head_sha === "string",
         );
         for (const run of own) {
-            // A base without the gate is refused by decide() (it never rebuilt anything).
             if (run.head_sha === head || !isAncestor(git, run.head_sha, head)) continue;
+            // Older than the gate: neither this run nor any before it can have run its job.
+            if (!hasGate(git, run.head_sha)) {
+                why = `the newest earlier run on main, run ${run.id} (${run.head_sha}), predates this gate`;
+                break;
+            }
             const jobs = gh(`repos/${repo}/actions/runs/${run.id}/jobs?per_page=100`).jobs;
             if (!Array.isArray(jobs)) throw new Error(`the API's answer for run ${run.id} has no jobs`);
             const job = jobs.find((j) => j.name === JOB_NAME);
@@ -130,14 +138,13 @@ export function gather(env, { git, gh }) {
             base = run.head_sha;
             break;
         }
-        if (!base) why = `no successful push run on ${repo}'s main with a successful "${JOB_NAME}" among the last ${runs.length} green runs`;
+        if (!base && !why) why = `no successful push run on ${repo}'s main with a successful "${JOB_NAME}" among the last ${runs.length} green runs`;
     }
     if (!base) return { event, base: null, why };
     return {
         event,
         base,
         baseIsAncestor: isAncestor(git, base, head),
-        baseHasGate: hasGate(git, base),
         changed: changedPaths(git, base, head),
     };
 }

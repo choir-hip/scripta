@@ -30,7 +30,7 @@ relying on them.
 | Frontend build | `build`, `catalog:build` | same |
 | Browser spec types | `npm run typecheck:e2e` (root): the Playwright specs, which run only nightly; then `npm run brand:check` (every surface generated from `packages/brand/brand.json` is in date) and `npm run brand:test` (the rename scripts' tests and the brand guards; [renaming.md](renaming.md)) | `npm run verify` |
 | Docker images | builds the frontend, backend and add-in images (`docker-images.yml`) | `npm run verify -- --full` |
-| Crypto release reproduces | rebuilds the browser crypto release (`packages/chat-crypto/release/`, which the web image ships) from cold in the pinned container and fails unless every byte equals the checked-in one, uploading the rebuild as `chat-crypto-release-rebuilt` when it differs. It rebuilds when anything under `packages/chat-crypto/`, `packages/matrix-crypto/`, `packages/pqolm/`, `LICENSE`, the gate (`scripts/ci/chat-crypto-release-gate.mjs` and its test) or `.github/workflows/ci.yml` changed since the trusted base: on a push, the newest commit whose `CI` run was a push or a `workflow_dispatch` on this repository's own `main` (read from the API's `head_repository` and `head_branch`, so a fork's pull request from its own `main` never counts), succeeded with this job green, is an ancestor and already had the gate; on a pull request, its merge base. A shell step before the script also forces the rebuild when the push or pull request changed the gate, its test or `ci.yml`, so the gate cannot vouch for a change to itself. No base, the API or git failing, `workflow_dispatch`, or any doubt: it rebuilds. Otherwise the rebuild steps are skipped and the job passes. About 7 minutes when it rebuilds (6.5 measured on a runner), under one otherwise; watching `ci.yml` adds a rebuild to each change of it (about 14 a quarter at the recent rate) | the gate's tests run in `npm run verify`; the rebuild is `packages/matrix-crypto/wasm-binding/build-release.sh --out DIR` then `release-manifest.mjs compare`, in Docker |
+| Crypto release reproduces | rebuilds the browser crypto release (`packages/chat-crypto/release/`, which the web image ships) from cold in the pinned container and fails unless every byte equals the checked-in one, uploading the rebuild as `chat-crypto-release-rebuilt` when it differs. It rebuilds when anything under `packages/chat-crypto/`, `packages/matrix-crypto/`, `packages/pqolm/`, `LICENSE`, the gate (`scripts/ci/chat-crypto-release-gate.mjs` and its test) or `.github/workflows/ci.yml` changed since the trusted base: on a push, the newest commit whose `CI` run was a push or a `workflow_dispatch` on this repository's own `main` (read from the API's `head_repository` and `head_branch`, so a fork's pull request from its own `main` never counts), succeeded with this job green, and is an ancestor; on a pull request, its merge base. The scan of earlier runs stops at the first ancestor without the gate (no run before it can have the job), so the first push after the gate lands asks the API once and rebuilds, rather than reading the jobs of up to 100 older runs. A shell step before the script also forces the rebuild when the push or pull request changed the gate, its test or `ci.yml`, when its base is not a real ancestor, or when `git diff` fails, so the gate cannot vouch for a change to itself. No base, the API or git failing, `workflow_dispatch`, or any doubt: it rebuilds. Otherwise the rebuild steps are skipped and the job passes. About 7 minutes when it rebuilds (6.5 measured on a runner), under one otherwise; watching `ci.yml` adds a rebuild to each change of it (about 14 a quarter at the recent rate) | the gate's tests and the deploy condition's guard (`scripts/ci/deploy-condition.test.mjs`) run here and in `npm run verify`; the rebuild is `packages/matrix-crypto/wasm-binding/build-release.sh --out DIR` then `release-manifest.mjs compare`, in Docker |
 
 The repository ruleset "main: CI must pass" requires these jobs, by name, on
 pull requests into `main` (admins push directly). Renaming or adding a job
@@ -42,11 +42,25 @@ replaces `required_status_checks`.
 deploy as soon as it is on `main`; until the ruleset lists it too, a pull
 request can merge with it red or still running.
 
-What this gate cannot stop: a change to `scripts/ci/` or `.github/` that
-weakens it is caught only by code review (there is no CODEOWNERS file, and
-the admin role bypasses the ruleset); and a manual `workflow_dispatch` of
-`deploy-staging.yml` deploys `main`'s tip without waiting for `CI`, so
-without this check or any other.
+What this gate cannot stop, and only people can:
+
+- A pull request that weakens `ci.yml` and the gate script together passes
+  its own `CI` (its run uses its own `ci.yml`, which may drop the shell
+  step too) and disables the gate once merged. Only code review stops it.
+- There is no CODEOWNERS file, so no review by a particular person is
+  required for `.github/` or `scripts/ci/`.
+- The ruleset's admin bypass allows direct pushes to `main`, with no pull
+  request and no required check.
+- "Crypto release reproduces" must be added to the ruleset's required
+  checks (an owner's act, above); until then a pull request can merge with
+  it red.
+- A manual `workflow_dispatch` of `deploy-staging.yml` deploys `main`'s tip
+  without waiting for `CI`, so without this check or any other.
+
+A partial defence, for the owner to decide (not added): a CODEOWNERS entry
+naming the owner for `.github/` and `scripts/ci/`, with the ruleset's
+"require review from code owners" turned on. It does not stop the admin
+bypass.
 
 Pushes that change only documentation (`docs/**`, `*.md`) skip `CI` and
 therefore do not deploy; the next code change deploys them.
@@ -58,8 +72,18 @@ module directory, or a code-mode tool must have a page in
 `docs/capabilities-allowlist.json`. A stale map or allowlist entry fails too,
 so a removed capability cannot keep its page alive.
 
-`.github/workflows/deploy-staging.yml` runs when `CI` completes on `main` and
-deploys only a green run.
+`.github/workflows/deploy-staging.yml` runs when `CI` completes with
+`head_branch` `main`, and deploys only a run that succeeded, was a `push`
+or a `workflow_dispatch` of `CI`, and ran on this repository
+(`head_repository` is this repository). A pull request whose head branch
+is named `main` (from this repository, or a fork's `main`) also runs `CI`
+with `head_branch` `main`; before 2026-12-12 its green run deployed
+`main`'s tip even while `main`'s own run was red. A dispatch of `CI` is
+kept because `CI` has been dispatched by hand on `main` (twice, in
+October 2026) to re-test and deploy it; a dispatch on another branch has
+another `head_branch` and does not deploy.
+`scripts/ci/deploy-condition.test.mjs` pins the condition clause by clause
+and as a whole. Such a deploy shows as `skipped`.
 
 ## What does not gate the deploy
 

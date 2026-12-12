@@ -171,17 +171,27 @@ threads.
   (`"@/vendor/chat-" + "crypto/…"`) hides from that text check, and
   Turbopack still bundles it, so any `import()`, `require()` or
   `new URL(x, import.meta.url)` in production code under `src/` must name
-  its module with one string literal; two files that load a run-time URL
-  on purpose, with `turbopackIgnore`, are allowed by name and reason
-  (`browserModels.phonon.ts`, `vad.worker.ts`). It also fails when the copy is tracked or not
+  its module with one string literal, and `require` may be used only by
+  calling it directly (Turbopack also bundled `const r = require; r("…")`
+  and `(require)("…")` in a probe build). Two call sites that load a
+  run-time URL on purpose are allowed, each as one `import()` with its
+  exact argument and a `turbopackIgnore: true` comment
+  (`browserModels.phonon.ts`, `vad.worker.ts`); any other computed load
+  in those files fails. It also fails when the copy is tracked or not
   ignored; when the Dockerfile stops copying the release before the build;
   when the release, its manifest or its copy has a `testing` entry; and,
   once the release's worker-protocol entry exports `withStoreLocks` (or
   re-exports anything with `export *`), when the worker entry serves any
   port that is not wrapped: every call of the imported `serveCryptoPort`
   must take an inline factory whose returned expression is directly a call
-  of the imported `withStoreLocks`, both resolved by symbol, and
-  `serveCryptoPort` may not be used any other way. Each rule has a
+  of the imported `withStoreLocks`. Every import specifier is resolved to
+  its file in the release (a query, `./`, a missing extension or a
+  folder's index land on the same file), every name bound to either export
+  in any import statement counts, each is followed by symbol, and
+  `serveCryptoPort` may not be used any other way. The protocol may be
+  reached only by a static named import of its own file: a namespace,
+  default or dynamic import of it, or of a release module that re-exports
+  it, and a named import of either export from such a module, fail. Each rule has a
   sample in the test that must fail, and does.
 - **At run time**, the smoke script records that `/login` requests no worker,
   crypto or `.wasm` file.

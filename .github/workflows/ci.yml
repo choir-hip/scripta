@@ -265,8 +265,15 @@ jobs:
           set -euo pipefail
           if [ "$EVENT" = pull_request ]; then base="$PR_BASE"; else base="$BEFORE"; fi
           force=true
-          if [ -n "$base" ] && [ "$base" != 0000000000000000000000000000000000000000 ] \
-            && git merge-base --is-ancestor "$base" HEAD 2>/dev/null; then
+          # The list goes to a file first: a failure inside `< <(...)` would
+          # be invisible to set -e, and a failed diff must force the rebuild.
+          changed=$(mktemp)
+          if [ -z "$base" ] || [ "$base" = 0000000000000000000000000000000000000000 ] \
+            || ! git merge-base --is-ancestor "$base" HEAD 2>/dev/null; then
+            echo "no ancestor base for $EVENT (base '${base}'): forcing the rebuild"
+          elif ! git diff --name-only -z --no-renames "$base" HEAD > "$changed"; then
+            echo "git diff from $base failed: forcing the rebuild"
+          else
             force=false
             while IFS= read -r -d '' path; do
               case "$path" in
@@ -275,14 +282,15 @@ jobs:
                   force=true
                   ;;
               esac
-            done < <(git diff --name-only -z --no-renames "$base" HEAD)
-          else
-            echo "no ancestor base for $EVENT (base '${base}'): forcing the rebuild"
+            done < "$changed"
           fi
+          rm -f "$changed"
           echo "force=$force" >> "$GITHUB_OUTPUT"
 
+      # The gate's tests, and the guard on the staging deploy's condition
+      # (deploy-staging.yml deploys only a green push or dispatch on main).
       - name: The gate's own tests
-        run: node --test scripts/ci/chat-crypto-release-gate.test.mjs
+        run: node --test scripts/ci/chat-crypto-release-gate.test.mjs scripts/ci/deploy-condition.test.mjs
 
       - name: Did the release or its inputs change?
         id: gate

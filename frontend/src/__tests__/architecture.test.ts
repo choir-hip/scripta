@@ -35,7 +35,7 @@
 // test is the fast one that names the offending import.
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
@@ -275,32 +275,76 @@ function cryptoImportViolations(files: { rel: string; source: string }[]): strin
  * `import("@/vendor/chat-" + "crypto/js/worker-protocol/index.js")`), so a
  * text check of the argument is not enough: in production code under src/,
  * an import(), a require() or a new URL(x, import.meta.url) must name its
- * module with one string literal. The files below load a URL chosen at run
- * time on purpose, with the bundler told to leave it alone.
+ * module with one string literal, and `require` may not be used other than
+ * by calling it directly (an alias, `const r = require`, or a parenthesised
+ * `(require)(x)` hides the call from this check; a probe build on 2026-12-12
+ * showed Turbopack bundles the module in both forms). The call sites below load
+ * a URL chosen at run time on purpose, with the bundler told to leave it
+ * alone: each entry allows exactly one import() in its file, whose argument
+ * is exactly `argument` and carries a `turbopackIgnore: true` comment. Any
+ * other computed load in those files fails, as does an entry that matches
+ * nothing.
  */
-const COMPUTED_LOAD_ALLOWED: Record<string, string> = {
-    "src/app/lib/voice/browserModels.phonon.ts":
-        "imports the phonon-tts module from its URL under /phonon-tts/ at run time (turbopackIgnore), copied there by scripts/copy-phonon-tts.mjs",
-    "src/app/lib/voice/web/vad.worker.ts":
-        "imports ONNX Runtime Web from the URL the page sends (turbopackIgnore), under /voice-web/ort/ (scripts/copy-voice-web.mjs)",
-};
+interface AllowedLoad {
+    rel: string;
+    argument: string;
+    reason: string;
+}
+const COMPUTED_LOAD_ALLOWED: AllowedLoad[] = [
+    {
+        rel: "src/app/lib/voice/browserModels.phonon.ts",
+        argument: "PHONON_PACKAGE_URL",
+        reason: "imports the phonon-tts module from its URL under /phonon-tts/ at run time (turbopackIgnore), copied there by scripts/copy-phonon-tts.mjs",
+    },
+    {
+        rel: "src/app/lib/voice/web/vad.worker.ts",
+        argument: "message.ortUrl",
+        reason: "imports ONNX Runtime Web from the URL the page sends (turbopackIgnore), under /voice-web/ort/ (scripts/copy-voice-web.mjs)",
+    },
+];
 
-function computedLoads(rel: string, source: string): string[] {
+interface ComputedLoad {
+    /** "file:line text", for the message. */
+    where: string;
+    /** The import()'s argument text, or null for anything that is not an import() (require, new URL, a bare require). */
+    importArgument: string | null;
+    /** Whether the argument carries a `turbopackIgnore: true` comment. */
+    ignored: boolean;
+}
+
+function computedLoads(rel: string, source: string): ComputedLoad[] {
     const sf = ts.createSourceFile(rel, source, ts.ScriptTarget.Latest, true);
-    const out: string[] = [];
+    const out: ComputedLoad[] = [];
+    const where = (node: ts.Node) => `${rel}:${sf.getLineAndCharacterOfPosition(node.getStart()).line + 1} ${node.getText(sf).replace(/\s+/g, " ").slice(0, 100)}`;
+    const isLiteral = (e: ts.Expression | undefined) => !!e && (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e));
     const visit = (node: ts.Node) => {
-        let arg: ts.Expression | undefined;
-        if (
-            ts.isCallExpression(node) &&
-            (node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === "require"))
-        )
-            arg = node.arguments[0];
+        if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+            const arg = node.arguments[0];
+            if (!isLiteral(arg)) {
+                // The trivia between `(` and the argument: only comments and space.
+                const trivia = arg ? source.slice(arg.getFullStart(), arg.getStart(sf)) : "";
+                out.push({
+                    where: where(node),
+                    importArgument: arg ? arg.getText(sf) : null,
+                    ignored: /\/\*\s*turbopackIgnore:\s*true\s*\*\//.test(trivia),
+                });
+            }
+        }
+        if (ts.isIdentifier(node) && node.text === "require") {
+            const parent = node.parent;
+            const isName =
+                (ts.isPropertyAccessExpression(parent) && parent.name === node) ||
+                (ts.isPropertyAssignment(parent) && parent.name === node) ||
+                (ts.isMethodDeclaration(parent) && parent.name === node) ||
+                (ts.isPropertySignature(parent) && parent.name === node);
+            const directCall = ts.isCallExpression(parent) && parent.expression === node;
+            if (directCall ? !isLiteral(parent.arguments[0]) : !isName) out.push({ where: where(directCall ? parent : node), importArgument: null, ignored: false });
+        }
         if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "URL" && node.arguments?.[1]) {
             const base = node.arguments[1];
-            if (ts.isPropertyAccessExpression(base) && ts.isMetaProperty(base.expression) && base.name.text === "url") arg = node.arguments[0];
-        }
-        if (arg && !ts.isStringLiteral(arg) && !ts.isNoSubstitutionTemplateLiteral(arg)) {
-            out.push(`${rel}:${sf.getLineAndCharacterOfPosition(node.getStart()).line + 1} ${node.getText(sf).replace(/\s+/g, " ").slice(0, 100)}`);
+            if (ts.isPropertyAccessExpression(base) && ts.isMetaProperty(base.expression) && base.name.text === "url" && !isLiteral(node.arguments[0])) {
+                out.push({ where: where(node), importArgument: null, ignored: false });
+            }
         }
         ts.forEachChild(node, visit);
     };
@@ -308,16 +352,18 @@ function computedLoads(rel: string, source: string): string[] {
     return out;
 }
 
-function computedLoadProblems(files: { rel: string; source: string }[], allowed = COMPUTED_LOAD_ALLOWED): string[] {
+function computedLoadProblems(files: { rel: string; source: string }[], allowed: AllowedLoad[] = COMPUTED_LOAD_ALLOWED): string[] {
     const out: string[] = [];
-    const seen = new Set<string>();
+    const used = new Set<AllowedLoad>();
     for (const { rel, source } of files) {
         if (!rel.startsWith("src/") || under(rel, VENDOR)) continue;
-        const loads = computedLoads(rel, source);
-        if (loads.length && allowed[rel]) seen.add(rel);
-        else out.push(...loads.map((l) => `${l}: name the module with one string literal`));
+        for (const load of computedLoads(rel, source)) {
+            const entry = allowed.find((a) => a.rel === rel && !used.has(a) && load.ignored && load.importArgument === a.argument);
+            if (entry) used.add(entry);
+            else out.push(`${load.where}: name the module with one string literal, and call require only directly`);
+        }
     }
-    for (const rel of Object.keys(allowed)) if (!seen.has(rel)) out.push(`${rel}: allowed a computed load but has none (or is gone): remove it from COMPUTED_LOAD_ALLOWED`);
+    for (const entry of allowed) if (!used.has(entry)) out.push(`${entry.rel}: COMPUTED_LOAD_ALLOWED allows import(${entry.argument}) with turbopackIgnore, but there is none: remove or correct the entry`);
     return out;
 }
 
@@ -332,13 +378,59 @@ const testingEntries = (listed: string[]) => listed.filter((p) => /(^|\/)testing
  * take, as its factory, an arrow or function whose returned expression is
  * directly a call of the imported `withStoreLocks`, as the package documents:
  * `serveCryptoPort(self, (transport) => withStoreLocks(new WasmCrypto(...)))`.
- * Both are resolved by symbol with the TypeScript checker, so a shadowing
- * name does not count, and `serveCryptoPort` may be used only by calling it.
- * (Other production files cannot import the release at run time at all.)
- * The package's own lock refuses an unwrapped persistent store too; this is
- * the second guard. Until a regenerated release exports it, this asks nothing.
+ * Every import specifier is resolved to its file in the checked-in release
+ * (a query, `./`, a missing extension or a folder's index all land on the
+ * same file), and every name bound to either export, across all import
+ * statements and aliases, is collected; each is then followed by symbol with
+ * the TypeScript checker, so a shadowing name does not count, and a
+ * `serveCryptoPort` may be used only by calling it. The protocol may be
+ * reached only by a static named import of the protocol's own file: a
+ * namespace or default import of it, a dynamic import() or require() of it
+ * or of any release module that re-exports it, a computed import(), a named
+ * import of either export from a module that re-exports it, or a re-export
+ * from the worker entry all fail. (Other production files cannot import the
+ * release at run time at all, so no local module can re-export it.) The
+ * package's own lock refuses an unwrapped persistent store too; this is the
+ * second guard. Until a regenerated release exports it, this asks nothing.
  */
-function lockWrapperProblems(protocolDeclarations: string, workerSource: string): string[] {
+const RELEASE_DIR = realpathSync(join(REPO, "packages/chat-crypto/release"));
+/** Release files to read as other text, or to add (absolute path -> text): the rule's tests plant a re-export with it. */
+type Overlay = Record<string, string>;
+const PROTOCOL_FILE = realpathSync(join(RELEASE_DIR, "js/worker-protocol/index.js"));
+const LOCK_NAMES = new Set(["serveCryptoPort", "withStoreLocks"]);
+
+/** The release file (real path) a file in the release resolves `spec` to, the way a bundler would: extension or folder index added. */
+function releaseFileAt(path: string, overlay: Overlay = {}): string | null {
+    for (const candidate of [path, `${path}.js`, `${path}.mjs`, join(path, "index.js"), join(path, "index.mjs")]) {
+        if (candidate in overlay) return candidate;
+        if (existsSync(candidate) && statSync(candidate).isFile()) return realpathSync(candidate);
+    }
+    return null;
+}
+
+/** Where a worker entry's specifier lands in the checked-in release (real path), "unresolved" for a release path with no file, or null outside the release. */
+function workerSpecFile(spec: string, overlay: Overlay = {}): string | "unresolved" | null {
+    const at = landsAt(WORKER_ENTRY, spec.replace(/[?#][^]*$/, ""));
+    if (!at) return null;
+    const normal = posix.normalize(at);
+    if (!under(normal, VENDOR)) return null;
+    return releaseFileAt(join(RELEASE_DIR, normal.slice(VENDOR.length)), overlay) ?? "unresolved";
+}
+
+/** Whether a release file is the protocol or re-exports it, directly or through other re-exports. */
+function reachesProtocol(file: string, overlay: Overlay = {}, seen = new Set<string>()): boolean {
+    if (file === PROTOCOL_FILE) return true;
+    if (seen.has(file)) return false;
+    seen.add(file);
+    const text = overlay[file] ?? readFileSync(file, "utf8");
+    for (const m of text.matchAll(/\bexport\s*(?:\*(?:\s*as\s+[\w$]+)?|\{[^}]*\})\s*from\s*["']([^"']+)["']/g)) {
+        const target = m[1].startsWith(".") ? releaseFileAt(resolve(dirname(file), m[1].replace(/[?#][^]*$/, "")), overlay) : null;
+        if (target && reachesProtocol(target, overlay, seen)) return true;
+    }
+    return false;
+}
+
+function lockWrapperProblems(protocolDeclarations: string, workerSource: string, overlay: Overlay = {}): string[] {
     const mayExport = /\bexport\s*\*|\bexport\s+(declare\s+)?(function|const|let|var)\s+withStoreLocks\b|export\s*\{[^}]*\bwithStoreLocks\b/.test(protocolDeclarations);
     if (!mayExport) return [];
     const fileName = join(FRONTEND, "lock-rule-sample.ts");
@@ -359,29 +451,65 @@ function lockWrapperProblems(protocolDeclarations: string, workerSource: string)
         return e;
     };
 
-    let wrap: ts.Symbol | undefined;
-    let serve: ts.Symbol | undefined;
-    for (const statement of sf.statements) {
-        if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
-        if (!statement.moduleSpecifier.text.endsWith("chat-crypto/js/worker-protocol/index.js")) continue;
-        const clause = statement.importClause;
-        if (!clause || clause.isTypeOnly) continue;
-        if (clause.namedBindings && ts.isNamespaceImport(clause.namedBindings)) say("imports the worker protocol as a namespace; import serveCryptoPort and withStoreLocks by name");
-        if (!clause.namedBindings || !ts.isNamedImports(clause.namedBindings)) continue;
-        for (const element of clause.namedBindings.elements) {
-            if (element.isTypeOnly) continue;
-            const imported = (element.propertyName ?? element.name).text;
-            if (imported === "withStoreLocks") wrap = checker.getSymbolAtLocation(element.name);
-            if (imported === "serveCryptoPort") serve = checker.getSymbolAtLocation(element.name);
+    const lineOf = (node: ts.Node) => sf.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+    const wraps = new Set<ts.Symbol>();
+    const serves = new Set<ts.Symbol>();
+    const bind = (set: Set<ts.Symbol>, name: ts.Identifier) => {
+        const symbol = checker.getSymbolAtLocation(name);
+        if (symbol) set.add(symbol);
+    };
+    const visitLoads = (node: ts.Node) => {
+        if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+            const spec = node.moduleSpecifier.text;
+            const file = workerSpecFile(spec, overlay);
+            const clause = node.importClause;
+            if (file === "unresolved") say(`imports ${spec}, which is no file of the release (line ${lineOf(node)})`);
+            else if (file && clause && !clause.isTypeOnly && reachesProtocol(file, overlay)) {
+                const named = clause.namedBindings && ts.isNamedImports(clause.namedBindings) ? clause.namedBindings : undefined;
+                if (file !== PROTOCOL_FILE) {
+                    if (clause.name || (clause.namedBindings && ts.isNamespaceImport(clause.namedBindings)))
+                        say(`imports ${spec}, which re-exports the worker protocol, whole (line ${lineOf(node)}); import serveCryptoPort and withStoreLocks by name from the protocol`);
+                    for (const element of named?.elements ?? [])
+                        if (!element.isTypeOnly && LOCK_NAMES.has((element.propertyName ?? element.name).text))
+                            say(`imports ${(element.propertyName ?? element.name).text} from ${spec}, not from the worker protocol itself (line ${lineOf(node)})`);
+                } else {
+                    if (clause.name) say(`imports the worker protocol's default (line ${lineOf(node)}); import serveCryptoPort and withStoreLocks by name`);
+                    if (clause.namedBindings && ts.isNamespaceImport(clause.namedBindings))
+                        say(`imports the worker protocol as a namespace (line ${lineOf(node)}); import serveCryptoPort and withStoreLocks by name`);
+                    for (const element of named?.elements ?? []) {
+                        if (element.isTypeOnly) continue;
+                        const imported = (element.propertyName ?? element.name).text;
+                        if (imported === "withStoreLocks") bind(wraps, element.name);
+                        if (imported === "serveCryptoPort") bind(serves, element.name);
+                    }
+                }
+            }
+        } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+            const file = workerSpecFile(node.moduleSpecifier.text, overlay);
+            if (file === "unresolved" || (file && reachesProtocol(file, overlay))) say(`re-exports ${node.moduleSpecifier.text} (line ${lineOf(node)})`);
+        } else if (
+            ts.isCallExpression(node) &&
+            (node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === "require"))
+        ) {
+            const first = node.arguments[0];
+            if (!first || !ts.isStringLiteralLike(first)) say(`loads a module by a computed name (line ${lineOf(node)})`);
+            else {
+                const file = workerSpecFile(first.text, overlay);
+                if (file === "unresolved" || (file && reachesProtocol(file, overlay)))
+                    say(`loads ${first.text} at run time (line ${lineOf(node)}); import serveCryptoPort and withStoreLocks statically, by name`);
+            }
         }
-    }
-    if (!wrap) say("does not import withStoreLocks (as a value) from the worker protocol");
-    if (!serve) say("does not import serveCryptoPort from the worker protocol");
-    if (!wrap || !serve) return problems;
+        ts.forEachChild(node, visitLoads);
+    };
+    visitLoads(sf);
+    if (wraps.size === 0) say("does not import withStoreLocks (as a value) from the worker protocol");
+    if (serves.size === 0) say("does not import serveCryptoPort from the worker protocol");
+    if (wraps.size === 0 || serves.size === 0) return problems;
 
     const serveCalls: ts.CallExpression[] = [];
     const visit = (node: ts.Node) => {
-        if (ts.isIdentifier(node) && !ts.isImportSpecifier(node.parent) && checker.getSymbolAtLocation(node) === serve) {
+        const symbol = ts.isIdentifier(node) && !ts.isImportSpecifier(node.parent) ? checker.getSymbolAtLocation(node) : undefined;
+        if (symbol && serves.has(symbol)) {
             if (ts.isCallExpression(node.parent) && node.parent.expression === node) serveCalls.push(node.parent);
             else say(`uses serveCryptoPort other than by calling it (line ${sf.getLineAndCharacterOfPosition(node.getStart()).line + 1})`);
         }
@@ -400,8 +528,9 @@ function lockWrapperProblems(protocolDeclarations: string, workerSource: string)
                 if (ts.isReturnStatement(only) && only.expression) returned = strip(only.expression);
             }
         }
-        const wrapped =
-            !!returned && ts.isCallExpression(returned) && ts.isIdentifier(strip(returned.expression)) && checker.getSymbolAtLocation(strip(returned.expression)) === wrap;
+        const callee = returned && ts.isCallExpression(returned) ? strip(returned.expression) : undefined;
+        const calleeSymbol = callee && ts.isIdentifier(callee) ? checker.getSymbolAtLocation(callee) : undefined;
+        const wrapped = !!calleeSymbol && wraps.has(calleeSymbol);
         if (!wrapped) say(`serves a port that is not withStoreLocks(...) at line ${line}: write serveCryptoPort(self, (transport) => withStoreLocks(new WasmCrypto({ binding, transport })))`);
     }
     return problems;
@@ -463,7 +592,7 @@ describe("the browser crypto release (rule 4)", () => {
 
     it("production code names every dynamically loaded module with one string literal", () => {
         expect(computedLoadProblems(production)).toEqual([]);
-        const sample = (rel: string, source: string) => computedLoadProblems([{ rel, source }], {});
+        const sample = (rel: string, source: string) => computedLoadProblems([{ rel, source }], []);
         // The split string Turbopack bundled, which the text check above cannot see.
         expect(sample("src/app/lib/chat/x.ts", 'const m = await import("@/vendor/chat-" + "crypto/js/worker-protocol/index.js");')).toHaveLength(1);
         expect(cryptoImportViolations([{ rel: "src/app/lib/chat/x.ts", source: 'const m = await import("@/vendor/chat-" + "crypto/js/worker-protocol/index.js");' }])).toEqual([]);
@@ -471,14 +600,31 @@ describe("the browser crypto release (rule 4)", () => {
         expect(sample("src/app/lib/chat/x.ts", "const m = await import(name);")).toHaveLength(1);
         expect(sample("src/app/lib/chat/x.ts", "const m = require(name);")).toHaveLength(1);
         expect(sample("src/app/lib/chat/x.ts", 'new Worker(new URL("./crypto." + "worker.ts", import.meta.url));')).toHaveLength(1);
-        // One literal passes; a URL not relative to the module is not a load.
+        // require aliased or parenthesised, even with a literal.
+        expect(sample("src/app/lib/chat/x.ts", 'const r = require;\nconst m = r("@/vendor/chat-crypto/js/index.js");')).toHaveLength(1);
+        expect(sample("src/app/lib/chat/x.ts", 'const m = (require)("@/vendor/chat-crypto/js/index.js");')).toHaveLength(1);
+        expect(sample("src/app/lib/chat/x.ts", "load(require);")).toHaveLength(1);
+        // One literal passes; a URL not relative to the module is not a load; `require` as a property name is not require.
         expect(sample("src/app/lib/chat/x.ts", 'await import("@/app/lib/x"); await import(`@/app/lib/y`); require("z"); new URL("./w.ts", import.meta.url);')).toEqual([]);
         expect(sample("src/app/lib/chat/x.ts", "new URL(path, window.location.href);")).toEqual([]);
+        expect(sample("src/app/lib/chat/x.ts", "const o = { require: 1 }; o.require; interface I { require: number }")).toEqual([]);
         // Outside src/ (scripts, tests' fixtures) is not this rule's.
         expect(sample("scripts/x.mjs", "await import(name);")).toEqual([]);
-        // The allow-list: an allowed file passes; a stale entry fails.
-        expect(computedLoadProblems([{ rel: "src/a.ts", source: "await import(url);" }], { "src/a.ts": "reason" })).toEqual([]);
-        expect(computedLoadProblems([{ rel: "src/a.ts", source: 'await import("x");' }], { "src/a.ts": "reason" })).toHaveLength(1);
+        // The allow-list names one call site: its exact argument, with turbopackIgnore.
+        const entry = { rel: "src/a.ts", argument: "url", reason: "r" };
+        const ignored = "await import(/* turbopackIgnore: true */ url);";
+        expect(computedLoadProblems([{ rel: "src/a.ts", source: ignored }], [entry])).toEqual([]);
+        // Another computed load in the same file fails: a split-string import of the release, a second ignored load, a require.
+        expect(computedLoadProblems([{ rel: "src/a.ts", source: `${ignored}\nawait import("@/vendor/chat-" + "crypto/js/index.js");` }], [entry])).toHaveLength(1);
+        expect(computedLoadProblems([{ rel: "src/a.ts", source: `${ignored}\n${ignored}` }], [entry])).toHaveLength(1);
+        expect(computedLoadProblems([{ rel: "src/a.ts", source: `${ignored}\nrequire(url);` }], [entry])).toHaveLength(1);
+        // The same argument without the comment, or another argument with it, is not the allowed site (and the entry is then stale).
+        expect(computedLoadProblems([{ rel: "src/a.ts", source: "await import(url);" }], [entry])).toHaveLength(2);
+        expect(computedLoadProblems([{ rel: "src/a.ts", source: "await import(/* turbopackIgnore: true */ other);" }], [entry])).toHaveLength(2);
+        // In another file, the entry allows nothing.
+        expect(computedLoadProblems([{ rel: "src/b.ts", source: ignored }], [entry])).toHaveLength(2);
+        // A stale entry fails.
+        expect(computedLoadProblems([{ rel: "src/a.ts", source: 'await import("x");' }], [entry])).toHaveLength(1);
     });
 
     it("controls: each import rule fails on a sample that breaks it", () => {
@@ -572,6 +718,67 @@ describe("the browser crypto release (rule 4)", () => {
         fails(withLock, `import * as protocol from "@/vendor/chat-crypto/js/worker-protocol/index.js";\n${documented}`);
         fails(withLock, make(IMPORT, `${SERVE}\n// serveCryptoPort(self, (transport) => withStoreLocks(new WasmCrypto({ binding, transport })));`)); // a comment
         fails(withLock, make(IMPORT, "function withStoreLocks(p: unknown) { return p; }\nserveCryptoPort(self, (transport) => withStoreLocks(new WasmCrypto({ binding, transport })));")); // a local stand-in
+
+        // Every binding counts: a second name for serveCryptoPort, in the same import or another, serving an unwrapped port.
+        const UNWRAPPED_S2 = "s2(self, (t) => new WasmCrypto({ binding, transport: t }));";
+        const P = "@/vendor/chat-crypto/js/worker-protocol";
+        fails(withLock, `${documented.replace(both, `import { serveCryptoPort as s2, serveCryptoPort, withStoreLocks } from "${P}/index.js";`)}\n${UNWRAPPED_S2}\n`);
+        fails(withLock, `${documented.replace(both, `${both}\nimport { serveCryptoPort as s2 } from "${P}/index.js";`)}\n${UNWRAPPED_S2}\n`);
+        // The same file by another spelling: each still binds s2, so its unwrapped serve is seen.
+        for (const spelling of [P, `${P}/./index.js`, `${P}/index`, `${P}/index.js?x`, `${P}/index.js#x`, "../../../vendor/chat-crypto/js/worker-protocol/index.js"]) {
+            const source = `${documented.replace(both, `${both}\nimport { serveCryptoPort as s2 } from "${spelling}";`)}\n${UNWRAPPED_S2}\n`;
+            expect(lockWrapperProblems(withLock, source), spelling).toEqual([expect.stringMatching(/serves a port that is not withStoreLocks/)]);
+            // Control: the same spelling serving a wrapped port passes, so the spelling itself is resolved, not refused.
+            expect(lockWrapperProblems(withLock, source.replace(UNWRAPPED_S2, "s2(self, (t) => withStoreLocks(new WasmCrypto({ binding, transport: t })));")), spelling).toEqual([]);
+        }
+        // A wrapper bound under a second name counts as the wrapper (control).
+        expect(
+            lockWrapperProblems(
+                withLock,
+                documented.replace(both, `${both}\nimport { withStoreLocks as lock } from "${P}";`).replace("=> withStoreLocks(", "=> lock("),
+            ),
+        ).toEqual([]);
+        // Every binding of the wrapper counts too: the first of two names for it, in one import.
+        expect(
+            lockWrapperProblems(
+                withLock,
+                documented
+                    .replace(both, `import { serveCryptoPort, withStoreLocks as lock, withStoreLocks } from "${P}/index.js";`)
+                    .replace("=> withStoreLocks(", "=> lock("),
+            ),
+        ).toEqual([]);
+        // A path into the release that is no file.
+        fails(withLock, documented.replace(both, `${both}\nimport { serveCryptoPort as s2 } from "${P}/missing.js";`));
+        // Dynamic loads of the protocol, used directly or destructured; any computed load.
+        fails(withLock, `${documented}\n(await import("${P}/index.js")).serveCryptoPort(self, (t: never) => new WasmCrypto({ binding, transport: t }));\n`);
+        fails(withLock, `${documented}\nconst { serveCryptoPort: s3 } = await import("${P}/index.js");\ns3(self, (t: never) => new WasmCrypto({ binding, transport: t }));\n`);
+        fails(withLock, `${documented}\nconst { serveCryptoPort: s3 } = require("${P}");\n`);
+        fails(withLock, `${documented}\nconst m = await import(name);\n`);
+        // A module that re-exports the protocol (as the package's index might one day): whole, dynamically or by name.
+        expect(reachesProtocol(realpathSync(join(RELEASE_DIR, "js/index.js")))).toBe(false);
+        expect(reachesProtocol(PROTOCOL_FILE)).toBe(true);
+        // Planted: the package's index re-exports the protocol.
+        const indexFile = realpathSync(join(RELEASE_DIR, "js/index.js"));
+        const planted = { [indexFile]: `${readFileSync(indexFile, "utf8")}\nexport * from "./worker-protocol/index.js";\n` };
+        expect(reachesProtocol(indexFile, planted)).toBe(true);
+        // Through a second module: the index re-exports a relay, which re-exports the protocol.
+        const relay = join(dirname(indexFile), "relay.js");
+        const twoSteps = { [indexFile]: `${readFileSync(indexFile, "utf8")}\nexport { serveCryptoPort } from "./relay";\n`, [relay]: 'export * from "./worker-protocol/index.js";\n' };
+        expect(reachesProtocol(indexFile, twoSteps)).toBe(true);
+        expect(lockWrapperProblems(withLock, `${documented}\nimport { serveCryptoPort as s7 } from "@/vendor/chat-crypto/js/index.js";\n`, twoSteps).length).toBeGreaterThan(0);
+        const INDEX = "@/vendor/chat-crypto/js/index.js";
+        const failsPlanted = (source: string) => expect(lockWrapperProblems(withLock, source, planted).length).toBeGreaterThan(0);
+        failsPlanted(`${documented}\nimport { serveCryptoPort as s5 } from "${INDEX}";\ns5(self, (t) => withStoreLocks(new WasmCrypto({ binding, transport: t })));\n`);
+        failsPlanted(`import * as all from "${INDEX}";\n${documented}`);
+        failsPlanted(`${documented}\nconst { serveCryptoPort: s6 } = await import("${INDEX}");\n`);
+        failsPlanted(`${documented}\nexport * from "${INDEX}";\n`);
+        // Control: a harmless name from the re-exporting module passes (the real worker imports forbidTestDoubles from it).
+        expect(lockWrapperProblems(withLock, documented, planted)).toEqual([]);
+        // Re-exports from the worker entry, and a default import.
+        fails(withLock, `${documented}\nexport { serveCryptoPort as s4 } from "${P}/index.js";\n`);
+        fails(withLock, `import protocol from "${P}/index.js";\n${documented}`);
+        // Control: importing other release modules dynamically or whole is not this rule's concern when they do not reach the protocol.
+        expect(lockWrapperProblems(withLock, `${documented}\nconst g = await import("@/vendor/chat-crypto/js/index.js");\n`)).toEqual([]);
     });
 
     it("the release and its copy have no test double entry", () => {
