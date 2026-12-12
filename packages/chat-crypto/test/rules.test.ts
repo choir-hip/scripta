@@ -2036,8 +2036,11 @@ rule(
     h.core.ownAnswerDiscards = true;
     // While pending, the machine holds the reset's identity as ours and verified: reported as not verified.
     h.core.identities.set("@alice:test", { ...ownIdentity("NEW-1"), verified: true });
+    // This device signed too (the machine signs it with the reset's keys): still not trusted while pending.
+    h.core.deviceSigned = true;
     const pending = must(await h.d.crossSigningStatus());
-    assert.deepEqual([pending.ownIdentityVerified, pending.thisDeviceTrusted], [false, false]);
+    assert.deepEqual([pending.ownIdentityVerified, pending.thisDeviceSigned, pending.thisDeviceTrusted], [false, true, false]);
+    h.core.deviceSigned = false;
     const pendingOwn = must(await h.d.identityState("@alice:test"));
     assert.equal(pendingOwn.kind === "own" && pendingOwn.verified, false);
     h.core.identities.set("@alice:test", ownIdentity("OLD"));
@@ -2315,6 +2318,175 @@ test("a transport failure's own text never reaches an answer: a URL with an acce
         const all = JSON.stringify(answers);
         for (const secret of ["access_token", "SECRET", "https://", "hs.example"]) assert.ok(!all.includes(secret), `${how}: "${secret}" reached an answer: ${all}`);
     }
+});
+
+/** The driver's own storage, read in a test (by its key names, which are the driver's, not the port's). */
+const storeOf = (d: CryptoDriver) => (d as unknown as { store: { get(k: string): Promise<unknown> } }).store;
+
+test("the default bound on stops from any cause: an event in flight at eight stops not attributed to its feed is fed alone, and dropped at eight more", async () => {
+    const m = await machine(real);
+    m.hooks.before = (input, core) => {
+        if (has(input, 5)) unattributed(core);
+    };
+    const codes: string[] = [];
+    let out: SyncOutput | null = null;
+    for (let i = 0; i < 20 && !out; i++) {
+        const r = await m.d.receiveSync(sync(null, "s1", pings(10)));
+        codes.push(r.ok ? "ok" : r.error.code);
+        if (r.ok) out = r.value;
+        else must(await m.d.recreate());
+    }
+    assert.deepEqual(codes, [...Array(16).fill("module-stopped"), "ok"], `${DEFAULT_LIMITS.stopsPerEvent} in its slice, ${DEFAULT_LIMITS.stopsPerEvent} alone`);
+    assert.deepEqual(numbers(out as SyncOutput), [0, 1, 2, 3, 4, 6, 7, 8, 9]);
+    assert.equal((out as SyncOutput).droppedToDevice.trapped, 1);
+});
+
+test("the default bound on events held for a sync not released: 50,000 held fit, 50,500 are sync-unprocessable (the default slices of 500)", async () => {
+    // Held: the events of the steps before the one that stops; the event after them stops the module.
+    const STOPPER = 1_000_000;
+    const run = async (count: number) => {
+        const m = await machine(real);
+        m.hooks.before = (input, core) => {
+            if (has(input, STOPPER)) stop(core);
+        };
+        const r = await m.d.receiveSync(sync(null, "s1", [...pings(count), ping(STOPPER)]));
+        return r.ok ? "ok" : r.error.code;
+    };
+    assert.equal(await run(50_000), "module-stopped", "50,000 held: within the bound, the stop is reported");
+    assert.equal(await run(50_500), "sync-unprocessable", "50,500 held: past the bound");
+});
+
+rule(
+    "the bytes held for a sync not released are bounded too (a small configured bound): past it, sync-unprocessable",
+    async (make) => {
+        const m = await machine((o) => make({ ...o, limits: { ...o.limits, sliceEvents: 10, maxHeldEvents: 1e9, maxHeldBytes: 8 * 1024 } }));
+        // Each event's results are kept in its chunk: forty events of 1 KiB each are over 8 KiB.
+        const big = (n: number) => ping(n, { pad: "x".repeat(1024) });
+        const r = await m.d.receiveSync(sync(null, "s1", range(0, 40).map(big)));
+        assert.equal(!r.ok && r.error.code, "sync-unprocessable", "past the byte bound");
+        const small = await machine((o) => make({ ...o, limits: { ...o.limits, sliceEvents: 10, maxHeldEvents: 1e9, maxHeldBytes: 8 * 1024 } }));
+        must(await small.d.receiveSync(sync(null, "s1", range(0, 4).map(big))));
+    },
+    { "no byte bound": (o) => new CryptoDriver({ ...o, limits: { ...o.limits, maxHeldBytes: 1e12 } }) },
+);
+
+test("a sync's digest is of its canonical JSON: the same sync again, its events' fields in another order, is answered from the store", async () => {
+    const m = await machine(real);
+    const first = must(await m.d.receiveSync(sync(null, "s1", [{ sender: "@bob:test", type: "org.example.ping", content: { n: 1, m: 2 } }])));
+    assert.equal(first.fromStore, false);
+    const again = await m.d.receiveSync(sync(null, "s1", [{ content: { m: 2, n: 1 }, type: "org.example.ping", sender: "@bob:test" }]));
+    assert.ok(again.ok, `the same sync, serialized otherwise: ${again.ok ? "" : again.error.code}`);
+    assert.equal(again.value.fromStore, true, "its answer, from the store");
+});
+
+test("a trapped drop stores at most 32 details, whatever the number trapped (read from storage)", async () => {
+    // Forty events at their limit of traps at once (written into the stored isolation): all dropped in one step.
+    const m = await machine(
+        (o) =>
+            new (class extends CryptoDriver {
+                protected override async syncProgress(since: string | null): ReturnType<CryptoDriver["syncProgress"]> {
+                    const s = await super.syncProgress(since);
+                    const keys = s.progress.inFlight ?? [];
+                    if (keys.length < 40) return s;
+                    const at = Object.fromEntries(keys.map((k) => [k, DEFAULT_LIMITS.trapsPerEvent]));
+                    return { ...s, progress: { ...s.progress, inFlight: null }, isolation: { isolate: [...keys], stops: {}, traps: at } };
+                }
+            })(o),
+    );
+    let first = true;
+    m.hooks.before = (input, core) => {
+        if (first && has(input, 0)) {
+            first = false;
+            stop(core);
+        }
+        if (has(input, 99)) stop(core);
+    };
+    failed(await m.d.receiveSync(sync(null, "s1", pings(40))), "module-stopped");
+    must(await m.d.recreate());
+    // The forty are dropped together; the new event 99 stops the sync before it is released.
+    failed(await m.d.receiveSync(sync(null, "s1", [...pings(40), ping(99)])), "module-stopped");
+    must(await m.d.recreate());
+    const progress = (await storeOf(m.d).get("sync:progress")) as { chunks: number };
+    const parts: { trapped: number; details: unknown[] }[] = [];
+    for (let i = 0; i < progress.chunks; i++) parts.push(((await storeOf(m.d).get(`sync:chunk:${i}`)) as { part: { trapped: number; details: unknown[] } }).part);
+    const trapped = parts.filter((p) => p.trapped > 0);
+    assert.deepEqual(trapped.map((p) => [p.trapped, p.details.length]), [[40, 32]], "forty trapped, thirty-two details stored");
+});
+
+test("release clears the stop counts and the held chunks (read from storage)", async () => {
+    const m = await machine((o) => new CryptoDriver({ ...o, limits: { ...o.limits, sliceEvents: 2 } }));
+    // Two stops: the second sync counts the first's events in flight (the stop counts) and stops later on.
+    const left = new Set([3, 7]);
+    m.hooks.before = (input, core) => {
+        for (const n of left) {
+            if (has(input, n)) {
+                left.delete(n);
+                stop(core);
+            }
+        }
+    };
+    const input = sync(null, "s1", pings(10));
+    failed(await m.d.receiveSync(input), "module-stopped");
+    must(await m.d.recreate());
+    failed(await m.d.receiveSync(input), "module-stopped");
+    must(await m.d.recreate());
+    const held = (await storeOf(m.d).get("sync:progress")) as { chunks: number };
+    assert.ok(held.chunks > 0, "chunks held before the release");
+    const isolationBefore = (await storeOf(m.d).get("sync:isolation")) as { stops: Record<string, number> } | null;
+    assert.ok(isolationBefore && Object.keys(isolationBefore.stops).length > 0, "stop counts held before the release");
+    must(await m.d.receiveSync(input));
+    assert.equal(await storeOf(m.d).get("sync:progress"), null, "progress cleared");
+    assert.equal(await storeOf(m.d).get("sync:isolation"), null, "stop counts cleared");
+    for (let i = 0; i < held.chunks; i++) assert.equal(await storeOf(m.d).get(`sync:chunk:${i}`), undefined, `chunk ${i} cleared`);
+});
+
+test("the isolation record is written only when it changed (a stop), not with every step", async () => {
+    const writes: (string | null)[] = [];
+    const m = await machine(
+        (o) =>
+            new (class extends CryptoDriver {
+                protected override keepProgress(...a: Parameters<CryptoDriver["keepProgress"]>): Promise<void> {
+                    writes.push(a[3] === null ? null : "isolation");
+                    return super.keepProgress(...a);
+                }
+            })({ ...o, limits: { ...o.limits, sliceEvents: 2 } }),
+    );
+    must(await m.d.receiveSync(sync(null, "s1", pings(6))));
+    assert.ok(writes.length >= 3, `one write per step (${writes.length})`);
+    assert.deepEqual([...new Set(writes)], [null], "no stop: the isolation record is never written by a step");
+    let once = true;
+    m.hooks.before = (input, core) => {
+        if (once && has(input, 13)) {
+            once = false;
+            stop(core);
+        }
+    };
+    writes.length = 0;
+    const input = sync("s1", "s2", range(10, 16).map((n) => ping(n)));
+    failed(await m.d.receiveSync(input), "module-stopped");
+    must(await m.d.recreate());
+    writes.length = 0;
+    must(await m.d.receiveSync(input));
+    assert.equal(writes.filter((w) => w !== null).length, 1, `after a stop, written once, with the first step (${writes.join(",")})`);
+    assert.equal(writes[0], "isolation");
+});
+
+test("a reset pending at stage signatures whose server identity is the one it replaced again is stale (identity-changed): nothing is signed", async () => {
+    const h = await pendingAt("signatures");
+    // The server shows the old identity again (another device reset back, or a stale answer): never signed over.
+    h.core.identities.set("@alice:test", ownIdentity("OLD"));
+    const before = h.sent.length;
+    const e = failed(await h.d.resetCrossSigning(RESET_CONFIRMATION), "identity-reset-stale");
+    assert.equal((e as { reason: string }).reason, "identity-changed");
+    assert.deepEqual(h.sent.slice(before).filter((r) => r.kind === "signature-upload" || r.kind === "signing-keys-upload"), []);
+});
+
+test("the own-keys read before a pending reset resumes names its request when it fails", async () => {
+    const { h } = await resetRefused(real);
+    h.respond = (r) => (r.kind === "keys-query" ? fail() : serverAnswer(h.core, r));
+    const e = failed(await h.d.resetCrossSigning(RESET_CONFIRMATION), "transport-failed");
+    assert.equal((e as { request: string | null }).request, "keys-query");
+    assert.equal(must(await h.d.crossSigningStatus()).resetPending, "signing-keys");
 });
 
 test("the identity upload's answer must be a JSON object, like every other answer", async () => {
