@@ -225,6 +225,165 @@ describe("sending", () => {
     });
 });
 
+describe("a first identity the server has not accepted (its upload failed), on the real binding", () => {
+    /** Alice and Bob ready; Carol's first device C1 has pinned them and synced, and its first identity upload failed. */
+    async function carolUnaccepted() {
+        const net = new Net();
+        const [alice, bob] = (await users(net, [[ALICE, "A1"], [BOB, "B1"]])) as [Party, Party];
+        const c1 = party(net, CAROL, "C1");
+        await c1.open();
+        must(await c1.port.setRoomEncryption(ROOM, HYBRID));
+        await settle([alice, bob, c1], 2);
+        // C1 tracks Alice and Bob (a share it tries before its identity exists queries them; it cannot send yet),
+        // and they track Carol, so each side knows the other before C1's identity is made.
+        const early = await c1.port.prepareRoom(ROOM, [ALICE, BOB, CAROL]);
+        assert.equal(!early.ok && early.error.code, "own-identity-not-ready");
+        for (const p of [alice, bob]) must(await p.port.prepareRoom(ROOM, [ALICE, BOB, CAROL]));
+        await settle([alice, bob, c1], 2);
+        const before = {
+            alice: must(await c1.port.identityState(ALICE)),
+            bob: must(await c1.port.identityState(BOB)),
+        };
+        net.fail({ match: (r, user) => r.kind === "signing-keys-upload" && user === CAROL, times: 1, retryable: true });
+        const first = await c1.port.bootstrapCrossSigning();
+        assert.equal(!first.ok && first.error.code, "transport-failed");
+        const state = must(await c1.port.crossSigningStatus());
+        assert.deepEqual([state.status, state.heldIdentity, state.hasMaster, state.ownIdentityVerified, state.thisDeviceTrusted], ["needs-bootstrap", "unaccepted", true, false, false]);
+        assert.equal(net.hs.state.master[CAROL], undefined, "the server holds no identity for Carol");
+        return { net, alice, bob, c1, before, from: net.sent.length };
+    }
+    /** The master key of each identity upload Carol tried, in order (failed ones too). */
+    const carolsMasters = (net: Net) => net.sent.filter((s) => s.user === CAROL && s.request.kind === "signing-keys-upload").map((s) => JSON.stringify((JSON.parse(s.request.body) as { master_key: unknown }).master_key));
+    const carolsRequests = (net: Net, from: number) => net.sent.slice(from).filter((s) => s.user === CAROL).map((s) => (s.request.kind === "to-device" ? `to-device:${s.request.eventType}` : s.request.kind));
+
+    test("(a) receiving: contacts share no room key with C1 while unaccepted (as with any device no identity has signed); once accepted, new messages read and earlier ones stay unreadable", async (t) => {
+        const { net, alice, bob, c1 } = await carolUnaccepted();
+        const c2 = party(net, CAROL, "C2");
+        await c2.open();
+        must(await c2.port.setRoomEncryption(ROOM, HYBRID));
+        await settle([alice, bob, c1, c2], 2);
+        const fromAlice = await alice.send(ROOM, [ALICE, BOB, CAROL], "from Alice", "$a-1");
+        const fromBob = await bob.send(ROOM, [ALICE, BOB, CAROL], "from Bob", "$b-1");
+        const outs: SyncOutput[] = [];
+        for (let i = 0; i < 3; i++) outs.push(await c1.sync());
+        const unaccepted = {
+            alice: decryptedAs(await c1.read(ROOM, fromAlice)),
+            bob: decryptedAs(await c1.read(ROOM, fromBob)),
+            roomKeys: outs.reduce((n, o) => n + o.roomKeys.length, 0),
+            undecryptable: outs.reduce((n, o) => n + o.undecryptableToDevice, 0),
+            dropped: outs.reduce((n, o) => n + o.droppedToDevice.refused + o.droppedToDevice.trapped, 0),
+        };
+        // C2 has no identity either: it cannot send at all.
+        const c2Send = await c2.port.encryptRoomEvent({ roomId: ROOM, members: [CAROL], type: "m.room.message", content: { msgtype: "m.text", body: "x" } });
+        // The control: Carol's device with no identity made at all (no bootstrap tried) is treated the same.
+        const d1 = party(net, CAROL, "C3");
+        await d1.open();
+        must(await d1.port.setRoomEncryption(ROOM, HYBRID));
+        await settle([alice, d1], 2);
+        const toNoIdentity = await alice.send(ROOM, [ALICE, CAROL], "to a device with no identity", "$a-2");
+        await d1.catchUp();
+        const control = decryptedAs(await d1.read(ROOM, toNoIdentity));
+        // Accepted: messages after read; the ones before stay unreadable to C1.
+        must(await c1.port.bootstrapCrossSigning());
+        await settle([alice, bob, c1], 2);
+        const after = await alice.send(ROOM, [ALICE, BOB, CAROL], "after acceptance", "$a-3");
+        await c1.catchUp();
+        const accepted = { after: decryptedAs(await c1.read(ROOM, after)), before: decryptedAs(await c1.read(ROOM, fromAlice)) };
+        t.diagnostic(JSON.stringify({ c1WhileUnaccepted: unaccepted, c2Send: c2Send.ok ? "ok" : c2Send.error, controlNoIdentity: control, c1Accepted: accepted }));
+        assert.deepEqual(unaccepted, { alice: "undecryptable", bob: "undecryptable", roomKeys: 0, undecryptable: 0, dropped: 0 }, "no room key was sent to C1 (none received and dropped)");
+        assert.equal(control, "undecryptable", "the same for a device whose owner never made an identity");
+        assert.equal(!c2Send.ok && c2Send.error.code, "own-identity-not-ready");
+        assert.deepEqual(accepted, { after: "recorded", before: "undecryptable" });
+    });
+
+    test("(b) nobody's identity changes because of ours: no identity-changed event, on either side", async (t) => {
+        const { alice, bob, c1, before } = await carolUnaccepted();
+        await settle([alice, bob, c1], 3);
+        const after = { alice: must(await c1.port.identityState(ALICE)), bob: must(await c1.port.identityState(BOB)) };
+        const changes = [...alice.events, ...bob.events, ...c1.events].filter((e) => e.type === "identity-changed");
+        t.diagnostic(JSON.stringify({ before, after, changes }));
+        assert.deepEqual(after, before, "C1's view of its contacts is unchanged");
+        assert.deepEqual([after.alice.kind, after.bob.kind], ["pinned", "pinned"]);
+        assert.deepEqual(changes, []);
+    });
+
+    test("(c) what others see meanwhile: no identity for Carol, and C1 a device its owner has not signed (no room key is shared to it by policy)", async (t) => {
+        const { alice, bob, c1 } = await carolUnaccepted();
+        must(await alice.port.prepareRoom(ROOM, [ALICE, CAROL]));
+        await settle([alice, bob, c1], 2);
+        const carol = must(await alice.port.identityState(CAROL));
+        const devices = must(await alice.port.userDevices(CAROL));
+        t.diagnostic(JSON.stringify({ aliceSeesCarol: carol, aliceSeesDevices: devices }));
+        assert.equal(carol.kind, "unknown", "no identity of Carol's is known to others");
+        assert.deepEqual(
+            devices.map((d) => [d.deviceId, d.signedByOwner]),
+            [["C1", false]],
+        );
+    });
+
+    test("(d) the bootstrap again: the same keys, everything reads ready, and nothing signed while unaccepted went out", async (t) => {
+        const { net, alice, bob, c1, from } = await carolUnaccepted();
+        const tried = carolsMasters(net);
+        await settle([alice, bob, c1], 2);
+        const flow = await c1.port.startVerification(ALICE, "A1");
+        assert.equal(!flow.ok && flow.error.code, "own-identity-not-ready", "a verification is refused while unaccepted");
+        const whileUnaccepted = carolsRequests(net, from);
+        assert.ok(!whileUnaccepted.includes("signature-upload") && !whileUnaccepted.includes("signing-keys-upload"), `nothing signed went out: ${whileUnaccepted.join(", ")}`);
+        const ready = must(await c1.port.bootstrapCrossSigning());
+        assert.deepEqual(carolsMasters(net), [...tried, ...tried], "the same identity as the failed upload, sent once more");
+        await settle([alice, bob, c1], 2);
+        const state = must(await c1.port.crossSigningStatus());
+        const seen = must(await alice.port.identityState(CAROL));
+        const device = must(await alice.port.userDevices(CAROL)).find((d) => d.deviceId === "C1");
+        const signatureUploads = net.sent.filter((s) => s.user === CAROL && s.request.kind === "signature-upload" && s.ok).length;
+        t.diagnostic(JSON.stringify({ whileUnaccepted, ready: state, aliceSeesCarol: seen, signatureUploads }));
+        assert.deepEqual([ready.status, state.status, state.heldIdentity, state.thisDeviceTrusted], ["ready", "ready", "accepted", true]);
+        assert.equal(seen.kind, "pinned");
+        assert.equal(device?.signedByOwner, true);
+        assert.equal(signatureUploads, 1, "one signature upload in all: this device's, after the identity was accepted");
+        const msg = await c1.send(ROOM, [ALICE, CAROL], "from Carol", "$c-1");
+        await alice.catchUp();
+        assert.equal(await alice.body(ROOM, msg), "from Carol");
+    });
+
+    test("(e) another of Carol's devices sets up an identity first: C1 uploads nothing over it, lets go of its own, and is verified from the other", async (t) => {
+        const { net, alice, c1 } = await carolUnaccepted();
+        const c2 = party(net, CAROL, "C2");
+        await c2.open();
+        assert.equal(must(await c2.port.bootstrapCrossSigning()).status, "ready");
+        const servers = JSON.stringify(net.hs.state.master[CAROL]);
+        const uploads = net.identityUploads.length;
+        await settle([c1, c2], 2);
+        const moved = must(await c1.port.crossSigningStatus());
+        const boot = await c1.port.bootstrapCrossSigning();
+        t.diagnostic(JSON.stringify({ c1AfterC2: moved, bootstrap: boot.ok ? boot.value : boot.error }));
+        assert.deepEqual([moved.status, moved.heldIdentity, moved.hasMaster], ["verify-this-device", "none", false], "C1 is on the server's identity, holding none of its keys");
+        assert.equal(!boot.ok && boot.error.code, "identity-exists");
+        assert.equal(net.identityUploads.length, uploads, "C1 uploaded nothing over C2's identity");
+        assert.equal(JSON.stringify(net.hs.state.master[CAROL]), servers);
+        // Verified from C2 (emoji): C1 ends ready, on C2's identity.
+        const flow = must(await c1.port.startVerification(CAROL, null)).flowId;
+        const phaseOf = async (p: Party) => must(await p.port.verification(flow)).phase;
+        await until([c2], "the request arrives", () => c2.verificationEvents().some((s) => s.flowId === flow));
+        must(await c2.port.acceptVerification(flow));
+        await until([c1], "ready", async () => (await phaseOf(c1)) === "ready");
+        must(await c1.port.startSas(flow));
+        await until([c2], "sas arrives", async () => (await phaseOf(c2)) === "sas-incoming");
+        must(await c2.port.acceptSas(flow));
+        await until([c1, c2], "emoji on both", async () => (await phaseOf(c1)) === "emoji" && (await phaseOf(c2)) === "emoji");
+        must(await c1.port.confirmSas(flow));
+        must(await c2.port.confirmSas(flow));
+        await until([c1, c2], "C1 ready", async () => must(await c1.port.crossSigningStatus()).status === "ready");
+        const done = must(await c1.port.crossSigningStatus());
+        t.diagnostic(JSON.stringify({ c1AfterVerification: done }));
+        assert.deepEqual([done.status, done.heldIdentity, done.thisDeviceTrusted], ["ready", "accepted", true]);
+        const msg = await c1.send(ROOM, [ALICE, CAROL], "from C1", "$c1-1");
+        must(await alice.port.setRoomEncryption(ROOM, HYBRID));
+        await alice.catchUp();
+        assert.equal(await alice.body(ROOM, msg), "from C1");
+    });
+});
+
 describe("QR verification", () => {
     test("a new device verified by QR: the trusted device shows the code, the new one scans it, the trusted one confirms", async () => {
         const net = new Net();
