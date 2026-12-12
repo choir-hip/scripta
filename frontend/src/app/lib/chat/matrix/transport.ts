@@ -7,7 +7,7 @@
 // `auth` field to a body or reads a session id from an answer.
 
 import type { CryptoTransport, OutgoingRequest, RequestKind, TransportResponse } from "./cryptoTransportTypes";
-import type { Endpoint } from "./endpoints";
+import type { RequestEndpoint } from "./endpoints";
 import type { Failure } from "./result";
 import type { MatrixSession } from "./session";
 import { isEventType, isTxnId } from "./validate";
@@ -27,7 +27,7 @@ export const HANDLED_KINDS = {
 } as const satisfies Record<RequestKind, true>;
 
 /** The endpoint for a request, or null when its identifiers cannot be path segments. */
-export function endpointFor(request: OutgoingRequest): Endpoint | null {
+export function endpointFor(request: OutgoingRequest): RequestEndpoint | null {
     switch (request.kind) {
         case "keys-upload":
             return { name: "keys-upload" };

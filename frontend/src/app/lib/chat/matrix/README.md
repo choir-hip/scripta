@@ -103,7 +103,8 @@ What the sync loop (C2) and the session package (C3) do with each code:
 | `bad-response` | no | A success that is not a JSON object, or lacks a required field | Treat as a server fault: retry later with a long backoff; log |
 | `forbidden`, `not-found`, `refused` | no | 403, 404, other 4xx | Refused for good; show the fixed text for the action |
 | `redirect` | no | A 3xx or opaque redirect that the platform lets the layer see (fetch runs with `redirect: "manual"`; nothing is followed). In a browser that is only a redirect whose answer carries CORS headers (below) | A misconfigured server; stop and log |
-| `invalid-argument` | no | An argument failed validation; nothing was sent | A bug in the caller |
+| `invalid-argument` | no | An argument failed validation, or `request()` was given one of the session's own endpoints (`login`, `refresh`, `logout`: `argument` is `"endpoint"`); nothing was sent | A bug in the caller |
+| `device-left-over` | no | From `logout()` only: a clean-up `/logout` failed, so a device a sign-in made or brought back after the end is still on the server, with no keys. The failure carries `deviceIds` (the one failure with identifiers: log its code, never the object) | Remove each id (below, "Leftover devices") |
 | `invalid-homeserver`, `bridge-failed` | no / by status | The bridge's answer or failure (`bridge-failed` is retryable on no status, 429 and 5xx) | As `renewal-failed` |
 | `not-signed-in` | no | No sign-in yet (no homeserver address before it), or after the tokens were forgotten | `start()` first |
 | `unencrypted-refused` | no | The port's `room-message` kind | Nothing to do; the port reports `transport-failed` |
@@ -146,15 +147,16 @@ starts over.
 - **Which 400 means "start over".** Only `M_UNKNOWN` (observed: Synapse,
   malformed `since`) and `M_UNKNOWN_POS` (the position code) are
   `since-refused`: for those, the same request without `since` is the
-  remedy. Any other 400 on a sync stays `refused`. **Open:** whether
-  Synapse answers a valid `since` with a bad `filter` by 400 `M_UNKNOWN` too
-  (it would read as `since-refused`). Not checked on the real server. The
-  loop is safe either way: after `since-refused` it makes **one** initial
-  sync with the same filter; if that is refused too (`refused`, or any
-  non-retryable failure), the position was not the fault: it makes one
-  more initial sync without its filter (the filter is then suspect; log
-  it), and if that is refused as well it stops and reports. It never
-  alternates between the two forever.
+  remedy. Any other 400 on a sync stays `refused`. A bad filter does not
+  read as a refused position: on Synapse 1.167 (review seat, real server) a
+  valid `since` with a bad or unknown filter id answers 400
+  `M_INVALID_PARAM`, which is `refused`, and an initial sync with the same
+  filter answers the same. The loop's fallback fits that: after
+  `since-refused` it makes **one** initial sync with the same filter; if
+  that is refused too (`refused`, or any non-retryable failure), the
+  position was not the fault: it makes one more initial sync without its
+  filter (the filter is then suspect; log it), and if that is refused as
+  well it stops and reports. It never alternates between the two forever.
 
 **An oversized sync.** A sync answer over 64 MiB is `response-too-large`,
 not retryable: the same request would fail the same way. The loop must not
@@ -169,7 +171,8 @@ const session = new MatrixSession({ bridge, deviceId: stored ?? null, log });
 const started = await session.start();            // signs in through the bridge
 const transport = createCryptoTransport(session);  // for the crypto port
 const page = await sync(session, { since, filterId, timeoutMs: 30_000 }, { signal });
-await session.logout();                            // at sign-out; then destroy the store
+await session.logout();                            // at sign-out (device-left-over: below)
+const left = await session.leftovers();            // after ANY end; remove each, then destroy the store
 ```
 
 - **Sign-in.** `start()` asks the bridge for a 60-second login token and
@@ -218,21 +221,63 @@ await session.logout();                            // at sign-out; then destroy 
   (the session package may call it while chat is still loading), then
   posts `/logout` with the token the session held, refreshing an expired
   one for that request alone (the answer is stored nowhere). Not signed in
-  yet: it answers `ok` and a sign-in in flight stops (one whose `/login`
-  completes anyway is signed out). A hard 401 to the `/logout` means the
-  device is gone already: `ok`. On a failure (never retryable: the object is
-  spent) the device is left for removal through the bridge
-  (`DELETE /matrix/devices/:id`).
+  yet: a sign-in in flight stops. In both cases `logout()` then waits for
+  the clean-up of a sign-in that was out (its `/login` read to its end and
+  its device signed out) and answers `device-left-over` if that failed.
+  During a renewal's re-sign-in the same holds: its own `/logout`, made
+  with the expired token after the refresh token died, answers 401, but
+  the clean-up of the re-sign-in's token deletes this very device, so
+  `logout()` answers `ok` (and `device-left-over` if that clean-up failed).
+  A hard 401 to the `/logout` means the device is gone already: `ok`. On
+  any other failure (never retryable: the object is spent) this device is
+  left for removal through the bridge (`DELETE /matrix/devices/:id`).
 - **Single use.** After the end the object answers the end's code
-  (`logged-out` or `session-mismatch`) to everything and sends nothing.
-  Make a new one for a new session.
+  (`logged-out` or `session-mismatch`) to every call, the unauthenticated
+  ones (`versions`) included, and sends nothing for them. The only request
+  ever sent after an end is a clean-up `/logout` (below) and `logout()`'s
+  own sign-out. Make a new object for a new session.
+- **Only the session sends `login`, `refresh` and `logout`.** `request()`
+  does not accept them in its type (`RequestEndpoint`) and refuses them at
+  run time (`invalid-argument`, nothing sent).
+- **Leftover devices.** A sign-in still out when the session ends (or when
+  `start()` reaches its deadline) is read to its end, and the device its
+  `/login` made or brought back is signed out again with one clean-up
+  `/logout` under its own 120 s deadline; never a sign-in. If that clean-up
+  fails (network, 5xx, its deadline), the device stays on the server with
+  no keys, and a first sign-in's device id is stored nowhere else. The
+  layer logs `discard-failed` (endpoint `logout`, the code and status; no
+  id) and keeps the id. **The session package reads it, always, the same
+  way:** after any end (a `logged-out` or `session-mismatch` answer from
+  any call, or `logout()` returning), it calls `await
+  session.leftovers()`. That waits until no sign-in is out (each step
+  bounded: worst case 240 s, a `/login` and then its clean-up) and answers
+  the ids left over. `logout()` already waits for it and answers
+  `device-left-over` with `deviceIds`; `leftovers()` answers the same ids,
+  and is the one channel for an end by a hard 401 or a mismatch, which
+  return no value to anyone. For each id: remove the device through the
+  backend bridge (`DELETE /matrix/devices/:id`, or list devices through a
+  fresh session and delete it there); **never reuse that id** for a sign-in
+  and never treat it as this device. Only then destroy the store and make a
+  new session. An id equal to this session's own device id means this
+  device came back empty: remove it like the others (the store is
+  destroyed anyway after `logged-out`).
 - **Hand-over.** `abortAll()` aborts everything in flight; the session stays
   usable, a later request renews on its own and a later `start()` signs in
   anew. A `/login` answered after it stores nothing; its token is signed out
   unless it is for this session's own known device.
 - **Deadline.** 120 s per call (the crypto transport's deadline), waits and
-  renewal included; never longer. An aborted request is answered only once
+  renewal included; never longer, `start()` included (a slow bridge and a
+  `/login` that then hangs answer `deadline` at 120 s; that `/login` goes on
+  being read in the background, and its device is cleaned up and reported
+  through `leftovers()`). An aborted request is answered only once
   `fetch` has let go of it.
+- **Defence in depth.** Some guards are redundant behind the end's abort of
+  the lifetime and are kept on purpose, so a mutation that removes one alone
+  changes no test: the re-check of the end after `/login` (the aborted
+  signal already halts it), the `#ended` half of `#halted` (likewise), the
+  end check on the bridge's failure path, and the end dropping the shared
+  sign-in and renewal (every entry point checks the end first). Each site
+  says so in a comment.
 
 **What the caller persists:** the device id (`session.deviceId`, after the
 first `start()`), and each pending message's transaction id with the

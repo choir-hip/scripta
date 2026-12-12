@@ -46,7 +46,14 @@ export type FailureCode =
     | "refused"
     /** A success whose body is not a JSON object, or lacks a required field. */
     | "bad-response"
-    | "response-too-large";
+    | "response-too-large"
+    /**
+     * From `logout()`: a clean-up `/logout` (of a device a sign-in made or
+     * brought back after the session ended) failed, so that device is still
+     * on the server, with no keys. The failure carries its id in `deviceIds`
+     * (see `DeviceLeftOver`); `MatrixSession.leftovers()` answers the same.
+     */
+    | "device-left-over";
 
 /** The Matrix error codes this layer names. Any other `errcode` reads as "other". */
 export const KNOWN_ERRCODES = [
@@ -87,6 +94,16 @@ export interface Failure {
 
 export type Result<T> = { readonly ok: true; readonly value: T } | Failure;
 
+/**
+ * `logout()`'s failure when a clean-up failed. The one failure that carries
+ * identifiers: the ids of the devices left over, for the session package to
+ * remove through the backend bridge. Log its code, never the object.
+ */
+export interface DeviceLeftOver extends Failure {
+    readonly code: "device-left-over";
+    readonly deviceIds: readonly string[];
+}
+
 export function ok<T>(value: T): Result<T> {
     return { ok: true, value };
 }
@@ -120,7 +137,8 @@ export function knownErrcode(value: unknown): KnownErrcode | null {
  * and the known Matrix error code.
  */
 export interface LogEntry {
-    readonly event: "request-failed" | "token-renewed" | "renew-failed" | "rate-limited-wait";
+    /** `discard-failed`: a clean-up `/logout` failed; the device stays (its id is in `leftovers()`, never in the log). */
+    readonly event: "request-failed" | "token-renewed" | "renew-failed" | "rate-limited-wait" | "discard-failed";
     readonly endpoint: string;
     readonly code: FailureCode | null;
     readonly status: number | null;

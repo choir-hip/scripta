@@ -41,6 +41,12 @@ export type Endpoint =
     | { readonly name: "devices" };
 
 export type EndpointName = Endpoint["name"];
+
+/** The endpoints only the session itself sends (sign-in, renewal, sign-out). */
+export type SessionEndpointName = "login" | "refresh" | "logout";
+export const SESSION_ENDPOINTS: ReadonlySet<string> = new Set<SessionEndpointName>(["login", "refresh", "logout"]);
+/** What `MatrixSession.request()` accepts: every endpoint but the session's own. */
+export type RequestEndpoint = Exclude<Endpoint, { readonly name: SessionEndpointName }>;
 export type Method = "GET" | "POST" | "PUT";
 
 const MiB = 1_048_576;

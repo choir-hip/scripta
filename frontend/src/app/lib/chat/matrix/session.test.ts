@@ -343,7 +343,7 @@ describe("renewing the access token (Synapse's answers)", () => {
         const renewing = session.request({ name: "devices" }, null);
         await flush();
         hs.once("GET", DEVICES, () => ({ status: 401, json: { errcode: "M_UNKNOWN_TOKEN" } }));
-        expect(await session.request({ name: "devices" }, null)).toMatchObject({ code: "logged-out" });
+        expect(await outcome(session.request({ name: "devices" }, null))).toMatchObject({ code: "logged-out" });
         release();
         expect(await outcome(renewing)).toMatchObject({ ok: false, code: "logged-out" });
         expect(bridgeCalls).toHaveLength(1);
@@ -483,9 +483,10 @@ describe("renewing the access token (Synapse's answers)", () => {
 describe("interactive auth", () => {
     it("is a non-retryable failure; the request is not repeated and the token is not renewed", async () => {
         const { hs, session } = await started();
-        hs.on("POST", LOGOUT, () => ({ status: 401, json: { errcode: "M_UNKNOWN_TOKEN", soft_logout: true, flows: [], session: "S" } }));
-        expect(await session.request({ name: "logout" }, "{}")).toMatchObject({ ok: false, code: "interactive-auth-required", retryable: false, status: 401 });
-        expect(hs.to(LOGOUT)).toHaveLength(1);
+        const UPLOAD = "/_matrix/client/v3/keys/device_signing/upload";
+        hs.on("POST", UPLOAD, () => ({ status: 401, json: { errcode: "M_UNKNOWN_TOKEN", soft_logout: true, flows: [], session: "S" } }));
+        expect(await session.request({ name: "device-signing-upload" }, "{}")).toMatchObject({ ok: false, code: "interactive-auth-required", retryable: false, status: 401 });
+        expect(hs.to(UPLOAD)).toHaveLength(1);
         expect(hs.to(REFRESH)).toHaveLength(0);
     });
 
@@ -763,13 +764,16 @@ describe("signing out", () => {
             return { json: { user_id: USER, device_id: JSON.parse(r.body!).device_id, access_token: hs.issue() } };
         });
         hs.once("POST", LOGOUT, () => ({ json: {} }));
+        hs.on("POST", LOGOUT, () => ({ json: {} }));
         hs.expireTokens();
         const before = session.request({ name: "devices" }, null);
         await flush();
-        expect(await outcome(session.logout())).toMatchObject({ ok: true });
+        const out = session.logout();
         expect(await outcome(before)).toMatchObject({ ok: false, code: "logged-out" });
+        // logout() waits for the sign-in that was out, and its clean-up.
+        expect(await outcome(out)).toBe(PENDING);
         release();
-        await flush();
+        expect(await outcome(out)).toEqual({ ok: true, value: null });
         expect(session.signedIn).toBe(false);
         expect(hs.to(LOGOUT).map((r) => r.headers.authorization)).toEqual(["Bearer access-1-SECRET", "Bearer access-2-SECRET"]);
     });
@@ -843,7 +847,7 @@ async function holding(hold: Hold) {
     };
     expect(reached[hold]()).toBe(true);
     const release = () => (hold === "a rate-limit wait" ? clock.advance(5_000) : g.release());
-    return { ...s, held, release, late: () => late, bridgeCalls: () => bridgeCalls };
+    return { ...s, held, release, late: () => late, bridgeCalls: () => bridgeCalls, out: null as Promise<unknown> | null };
 }
 
 const ENDERS = {
@@ -852,7 +856,9 @@ const ENDERS = {
         expect(await outcome(s.session.request({ name: "devices" }, null))).toMatchObject({ ok: false, code: "logged-out", retryable: false });
     },
     "logout() runs": async (s: Awaited<ReturnType<typeof holding>>) => {
-        expect(await outcome(s.session.logout())).not.toBe(PENDING);
+        // It answers once the sign-in that was out (if any) is cleaned up: checked after the release.
+        s.out = s.session.logout();
+        await flush();
     },
 };
 
@@ -867,6 +873,8 @@ describe("the end of the session (one transition: nothing is sent or stored afte
             expect(s.session.signedIn).toBe(false);
             s.release();
             await flush();
+            if (s.out) expect(await outcome(s.out)).not.toBe(PENDING);
+            expect(await outcome(s.session.leftovers())).toEqual([]);
             const after = s.hs.seen.slice(mark);
             expect(after.filter((r) => r.path === LOGIN)).toHaveLength(0);
             expect(after.filter((r) => r.path === REFRESH && r.body?.includes("refresh-late"))).toHaveLength(0);
@@ -1001,8 +1009,182 @@ const AWAITS: Record<string, string> = {
     bridge: "re-checked after the bridge answers: no /login is sent (the bridge may ignore its signal)",
     login: "a sent /login is read to its end under its own deadline; its token is never stored and is signed out again (`discard`)",
     discard: "runs after the end on purpose: it signs out the token of a /login that completed",
-    "discard-exchange": "under its own deadline (the lifetime is over by then); its answer is ignored",
+    "discard-exchange": "under its own deadline (the lifetime is over by then); a failure is logged (discard-failed) and the device id kept for leftovers()",
+    "leftovers-wait": "waits for every sign-in still out, its clean-up included (each bounded by its deadline); then answers the devices left over",
+    "logout-leftovers": "logout() waits for the clean-up of a sign-in that was out when it ended the session, and answers device-left-over if it failed",
 };
+
+type Breakage = "network" | "5xx" | "deadline";
+const BREAKAGES: Array<[Breakage, string, number | null]> = [
+    ["network", "network", null],
+    ["5xx", "server-error", 503],
+    ["deadline", "deadline", null],
+];
+
+/** Makes every /logout with a valid token fail in `how` (a /logout with a dead token still answers 401). */
+function breakLogout(hs: FakeHomeserver, how: Breakage) {
+    hs.on("POST", LOGOUT, () => {
+        if (how === "network") throw new TypeError("Failed to fetch");
+        if (how === "5xx") return { status: 503, json: {} };
+        return new Promise<never>(() => undefined);
+    });
+}
+
+describe("a clean-up /logout that fails leaves a device: reported, never silent", () => {
+    describe.each(BREAKAGES)("the clean-up fails by %s", (how, code, status) => {
+        const settle = async (clock: FakeClock) => {
+            await flush();
+            if (how === "deadline") clock.advance(120_000);
+            await flush();
+        };
+        const expectReported = (log: LogEntry[], deviceId: string) => {
+            expect(log.filter((e) => e.event === "discard-failed")).toEqual([{ event: "discard-failed", endpoint: "logout", code, status, errcode: null }]);
+            expect(JSON.stringify(log)).not.toContain(deviceId);
+        };
+
+        it("after an end by a hard 401 during a re-sign-in: leftovers() names the device", async () => {
+            const s = await holding("/login");
+            breakLogout(s.hs, how);
+            await ENDERS["another request finds the device removed (hard 401)"](s);
+            s.release();
+            await settle(s.clock);
+            expect(await outcome(s.session.leftovers())).toEqual([DEVICE]);
+            expectReported(s.log, DEVICE);
+            // One try, never a sign-in again.
+            expect(s.hs.to(LOGIN)).toHaveLength(2);
+        });
+
+        it("after logout() during a re-sign-in: logout() answers device-left-over with the device id", async () => {
+            const s = await holding("/login");
+            breakLogout(s.hs, how);
+            const out = s.session.logout();
+            await flush();
+            expect(await outcome(out)).toBe(PENDING);
+            s.release();
+            await settle(s.clock);
+            expect(await outcome(out)).toEqual({
+                ok: false,
+                code: "device-left-over",
+                retryable: false,
+                status: null,
+                errcode: null,
+                retryAfterMs: null,
+                argument: null,
+                deviceIds: [DEVICE],
+            });
+            expect(await outcome(s.session.leftovers())).toEqual([DEVICE]);
+            expectReported(s.log, DEVICE);
+        });
+
+        it("after a mismatch (the login answer names another device): the start answers session-mismatch, leftovers() names that device", async () => {
+            const s = setup({ deviceId: "KEPT" });
+            breakLogout(s.hs, how);
+            s.hs.once("POST", LOGIN, () => ({ json: { user_id: USER, device_id: "OTHER", access_token: s.hs.issue() } }));
+            expect(await outcome(s.session.start())).toMatchObject({ ok: false, code: "session-mismatch" });
+            await settle(s.clock);
+            expect(await outcome(s.session.leftovers())).toEqual(["OTHER"]);
+            expectReported(s.log, "OTHER");
+        });
+
+        it("after logout() during the first start(): logout() answers device-left-over", async () => {
+            const g = gate();
+            const s = setup();
+            breakLogout(s.hs, how);
+            s.hs.once("POST", LOGIN, async () => {
+                await g.held;
+                return { json: { user_id: USER, device_id: "FIRSTDEVICE", access_token: s.hs.issue() } };
+            });
+            const starting = s.session.start();
+            await flush();
+            const out = s.session.logout();
+            expect(await outcome(starting)).toMatchObject({ code: "logged-out" });
+            g.release();
+            await settle(s.clock);
+            expect(await outcome(out)).toMatchObject({ ok: false, code: "device-left-over", deviceIds: ["FIRSTDEVICE"] });
+            expectReported(s.log, "FIRSTDEVICE");
+            // The device id was never this session's: only the leftover report names it.
+            expect(s.session.deviceId).toBeNull();
+        });
+    });
+
+    it("a clean-up that succeeds, or finds the device gone already (hard 401), reports nothing", async () => {
+        for (const reply of [{ json: {} }, { status: 401, json: { errcode: "M_UNKNOWN_TOKEN" } }]) {
+            const s = setup({ deviceId: "KEPT" });
+            s.hs.once("POST", LOGIN, () => ({ json: { user_id: USER, device_id: "OTHER", access_token: "access-other-SECRET" } }));
+            s.hs.once("POST", LOGOUT, () => reply);
+            expect(await outcome(s.session.start())).toMatchObject({ code: "session-mismatch" });
+            expect(await outcome(s.session.leftovers())).toEqual([]);
+            expect(await outcome(s.session.logout())).toEqual({ ok: true, value: null });
+            expect(s.log.filter((e) => e.event === "discard-failed")).toEqual([]);
+        }
+    });
+
+    it("leftovers() answers at once when no sign-in is out", async () => {
+        const s = await started();
+        expect(await outcome(s.session.leftovers())).toEqual([]);
+    });
+});
+
+describe("request() and the session's own endpoints", () => {
+    it.each(["login", "refresh", "logout"])("refuses %s (invalid-argument), sending nothing, signed in or not", async (name) => {
+        const s = setup();
+        const endpoint = { name } as unknown as Parameters<MatrixSession["request"]>[0];
+        expect(await s.session.request(endpoint, "{}")).toMatchObject({ ok: false, code: "invalid-argument", argument: "endpoint" });
+        expect((await s.session.start()).ok).toBe(true);
+        const before = s.hs.seen.length;
+        expect(await s.session.request(endpoint, "{}")).toMatchObject({ ok: false, code: "invalid-argument", argument: "endpoint" });
+        await s.session.logout();
+        expect(await s.session.request(endpoint, "{}")).toMatchObject({ ok: false, code: "invalid-argument" });
+        expect(s.hs.seen.slice(before).filter((r) => r.path === LOGIN || r.path === REFRESH)).toHaveLength(0);
+        expect(s.hs.seen.slice(before).filter((r) => r.path === LOGOUT)).toHaveLength(1);
+    });
+
+    it("answers the end's code for an unauthenticated endpoint too, sending nothing", async () => {
+        const s = await started();
+        await s.session.logout();
+        const before = s.hs.seen.length;
+        expect(await s.session.request({ name: "versions" }, null)).toMatchObject({ ok: false, code: "logged-out" });
+        expect(s.hs.seen).toHaveLength(before);
+    });
+});
+
+describe("start() as a whole is bounded by the deadline", () => {
+    it("answers deadline at 120 s while a slow bridge's /login is still out; that /login is read to its end and its device signed out", async () => {
+        const clock = new FakeClock();
+        const hs = new FakeHomeserver();
+        hs.on("POST", LOGOUT, () => ({ json: {} }));
+        const g = gate();
+        let late: string | null = null;
+        hs.once("POST", LOGIN, async () => {
+            await g.held;
+            late = hs.issue();
+            return { json: { user_id: USER, device_id: DEVICE, access_token: late } };
+        });
+        const session = new MatrixSession({
+            bridge: {
+                session: () =>
+                    new Promise((resolve) => clock.setTimeout(() => resolve({ homeserver_base_url: BASE, user_id: USER, login_token: LOGIN_TOKEN }), 100_000)),
+            },
+            fetch: hs.fetch,
+            clock,
+        });
+        const starting = session.start();
+        await flush();
+        clock.advance(100_000);
+        await flush();
+        expect(hs.to(LOGIN)).toHaveLength(1);
+        clock.advance(19_999);
+        expect(await outcome(starting)).toBe(PENDING);
+        clock.advance(1);
+        expect(await outcome(starting)).toMatchObject({ ok: false, code: "deadline", retryable: true });
+        // The /login answers later, within its own 120 s: nothing kept, the new device signed out.
+        g.release();
+        await flush();
+        expect(session.signedIn).toBe(false);
+        expect(hs.to(LOGOUT).map((r) => r.headers.authorization)).toEqual([`Bearer ${late}`]);
+        expect(await outcome(session.leftovers())).toEqual([]);
+    });
+});
 
 describe("the awaits of session.ts", () => {
     it("each is named in the table of what the end does there", () => {
@@ -1046,15 +1228,26 @@ describe("logout() at any time", () => {
         await flush();
         expect(await outcome(starting)).toBe(PENDING);
         expect(s.hs.to(LOGIN)).toHaveLength(at === "/login" ? 1 : 0);
-        expect(await outcome(s.session.logout())).toEqual({ ok: true, value: null });
+        const out = s.session.logout();
         expect(await outcome(starting)).toMatchObject({ ok: false, code: "logged-out", retryable: false });
+        // Held at a bridge that ignores its signal, logout() still answers at once; held at /login, it waits for the clean-up.
+        expect(await outcome(out)).toEqual(at === "the bridge" ? { ok: true, value: null } : PENDING);
         g.release();
-        await flush();
+        expect(await outcome(out)).toEqual({ ok: true, value: null });
         expect(s.session.signedIn).toBe(false);
         expect(s.session.deviceId).toBeNull();
         if (at === "the bridge") expect(s.hs.seen).toHaveLength(0);
         // A /login that completed anyway is signed out: the device it made does not stay.
         else expect(s.hs.to(LOGOUT).map((r) => r.headers.authorization)).toEqual([`Bearer ${late}`]);
+    });
+
+    it("during a renewal's re-sign-in: its own /logout fails (expired token, dead refresh token), the clean-up removes this device: ok", async () => {
+        const s = await holding("/login");
+        const out = s.session.logout();
+        s.release();
+        expect(await outcome(out)).toEqual({ ok: true, value: null });
+        const logouts = s.hs.to(LOGOUT);
+        expect(logouts.map((r) => r.headers.authorization)).toEqual(["Bearer access-1-SECRET", `Bearer ${s.late()}`]);
     });
 
     it("control: without logout(), that first start() signs in", async () => {
@@ -1087,8 +1280,10 @@ describe("abortAll() and the sign-in in flight", () => {
         const first = s.session.start();
         await flush();
         s.session.abortAll();
+        // Called at once, before the aborted sign-in has settled.
+        const second = s.session.start();
         expect(await outcome(first)).toMatchObject({ ok: false, code: "aborted" });
-        expect(await outcome(s.session.start())).toMatchObject({ ok: true });
+        expect(await outcome(second)).toMatchObject({ ok: true });
         expect(calls).toBe(2);
         g.release();
         await flush();

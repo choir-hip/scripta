@@ -4,7 +4,7 @@
 // malformed required field is `bad-response`, and malformed entries of a
 // list are skipped. Login, refresh and logout are the session's.
 
-import type { Endpoint } from "./endpoints";
+import type { RequestEndpoint } from "./endpoints";
 import { own, type JsonObject } from "./http";
 import { failure, invalid, ok, type Failure, type KnownErrcode, type Result } from "./result";
 import type { Answer, MatrixSession } from "./session";
@@ -25,7 +25,7 @@ const badResponse = (answer: Answer): Failure => failure("bad-response", false, 
 
 async function call<T>(
     session: MatrixSession,
-    endpoint: Endpoint,
+    endpoint: RequestEndpoint,
     body: unknown,
     options: CallOptions | undefined,
     parse: (json: JsonObject) => T | null,
@@ -203,7 +203,7 @@ export function forget(session: MatrixSession, args: { roomId: string }, options
 }
 
 /** A room call whose answer is `{}`: any JSON object is success. */
-function roomOnly(session: MatrixSession, endpoint: Endpoint & { roomId: string }, body: JsonObject, options?: CallOptions): Promise<Result<null>> {
+function roomOnly(session: MatrixSession, endpoint: RequestEndpoint & { roomId: string }, body: JsonObject, options?: CallOptions): Promise<Result<null>> {
     if (!isRoomId(endpoint.roomId)) return Promise.resolve(invalid("roomId"));
     return call(session, endpoint, body, options, () => true).then((r) => (r.ok ? ok(null) : r));
 }
