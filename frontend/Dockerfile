@@ -1,8 +1,10 @@
 # Build from the repository root: `docker build -f frontend/Dockerfile .`
 # (docker-compose.yml does the same). The image needs the frontend plus the
 # one sibling directory production code reaches through a tsconfig `paths`
-# alias: `@mike/contracts` -> /packages/contracts, and the brand that
-# next.config.ts reads from /packages/brand. Nothing else. `next build`
+# alias: `@mike/contracts` -> /packages/contracts, the brand that
+# next.config.ts reads from /packages/brand, and the browser crypto release
+# that scripts/copy-chat-crypto.mjs checks and copies from
+# /packages/chat-crypto/release. Nothing else. `next build`
 # type-checks tsconfig.build.json, which leaves test files -- and their
 # imports of shared fixtures and add-in sources -- out of the image.
 #
@@ -24,6 +26,11 @@ RUN npm ci
 COPY frontend/ ./
 COPY packages/contracts /packages/contracts
 COPY packages/brand /packages/brand
+# The browser crypto release. `npm run build`'s prebuild step
+# (scripts/copy-chat-crypto.mjs) checks every file against its manifest and
+# copies it into src/vendor/chat-crypto; a changed, missing or extra file
+# fails the image build. ../packages from /app is /packages, as on a laptop.
+COPY packages/chat-crypto/release /packages/chat-crypto/release
 
 # Browser-side Sentry DSN (optional). Inlined by next build, so it must be
 # present here rather than at container start. See docs/observability.md.

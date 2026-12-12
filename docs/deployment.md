@@ -445,6 +445,15 @@ pages show a draft line until
 site still applies. See [public-pages.md](public-pages.md), including what to
 settle before turning it on (sign-up, error reports, the legal review).
 
+### Chat client (off by default)
+
+`CHAT_CLIENT_ENABLED` (frontend, read at request time; Compose passes it,
+default `false`) is the web app's half of the chat's switch; the backend's
+`MATRIX_IDENTITY_ENABLED` is the other. Nothing reads it yet: no chat page
+exists, and the web app loads no chat code with it on or off. The image does
+carry the browser crypto module, checked against its manifest when the image
+is built. See [chat-client.md](chat-client.md).
+
 ## Authentication email
 
 GoTrue sends signup, email-change, and password-recovery messages. Configure

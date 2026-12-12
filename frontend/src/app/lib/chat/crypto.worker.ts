@@ -1,0 +1,33 @@
+// The chat's crypto worker: the release's driver (WasmCrypto) over the
+// release's WebAssembly binding, served to the page over the package's
+// worker protocol (packages/chat-crypto/README.md, "The worker protocol").
+// Wiring only: the rules live in the package.
+//
+// Nothing starts it yet (docs/chat-client.md). The page will, through
+// `CryptoWorkerClient` from the same release, with
+// `new Worker(new URL("./crypto.worker.ts", import.meta.url), { type: "module" })`.
+//
+// The release is copied and hash-checked into src/vendor/chat-crypto by
+// scripts/copy-chat-crypto.mjs; this is the only production file that may
+// import it at run time (src/__tests__/architecture.test.ts). The binding's
+// loader asks for its .wasm with `new URL("./pkg/…_bg.wasm", import.meta.url)`,
+// which Turbopack emits fingerprinted under /_next/static/media/ and serves
+// as application/wasm.
+//
+// The binding is imported without an extension on purpose: TypeScript then
+// reads its declarations (binding/index.d.ts) and the bundler loads
+// binding/index.mjs. With ".mjs" TypeScript would look for index.d.mts,
+// which the binding does not ship, and type the module from its JavaScript
+// instead (allowJs), which `next build`'s TypeScript rejects as a
+// HybridBinding. No cast: the declarations satisfy it as they are.
+import * as binding from "@/vendor/chat-crypto/binding/index";
+import { forbidTestDoubles } from "@/vendor/chat-crypto/js/index.js";
+import { WasmCrypto } from "@/vendor/chat-crypto/js/wasm/index.js";
+import { serveCryptoPort } from "@/vendor/chat-crypto/js/worker-protocol/index.js";
+
+// First, in this realm: no test double may be constructed here.
+forbidTestDoubles();
+// Then the module, before the worker says "ready", so no call meets an
+// unloaded binding.
+await binding.initAsync();
+serveCryptoPort(self, (transport) => new WasmCrypto({ binding, transport }));

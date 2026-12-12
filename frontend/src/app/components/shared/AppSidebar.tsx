@@ -341,22 +341,25 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                     className="shrink-0 [-webkit-app-region:drag]"
                     style={{ height: "var(--mike-titlebar-inset, 0px)" }}
                 />
-                {/* Toggle + Logo */}
+                {/* Toggle + Logo. The product's name is a per-install
+                    setting: a long one wraps and the row grows with it. */}
                 <div
-                    className={`h-11 shrink-0 items-center justify-between px-1.5 ${
+                    className={`min-h-11 shrink-0 items-center justify-between gap-1 px-1.5 ${
                         !open ? "hidden md:flex" : "flex"
                     }`}
                 >
                     {open && (
-                        <div className="px-1.5">
+                        <div className="min-w-0 px-1.5 py-1">
                             <Link
                                 href="/assistant"
                                 onClick={dismissOnPhone}
-                                className="flex items-center gap-1.5 hover:opacity-80 transition-opacity"
+                                className="flex min-w-0 items-center gap-1.5 hover:opacity-80 transition-opacity"
                             >
-                                <MikeIcon size={20} />
+                                <span className="flex shrink-0">
+                                    <MikeIcon size={20} />
+                                </span>
                                 <span
-                                    className={`text-[22px] font-light font-serif ${
+                                    className={`min-w-0 break-words text-[22px] leading-tight font-light font-serif ${
                                         shouldAnimate ? "sidebar-fade-in" : ""
                                     }`}
                                 >
