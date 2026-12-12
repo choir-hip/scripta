@@ -86,6 +86,13 @@ export type CryptoError =
      * the same keys again (README, "Identity reset").
      */
     | { readonly code: "identity-reset-pending"; readonly message: string }
+    /**
+     * A pending reset was dropped, nothing sent: the identity on the server
+     * changed since it began (another device reset it), or this device no
+     * longer holds the keys of the identity it would send. Read
+     * `crossSigningStatus` and go on from there (README, "Identity reset").
+     */
+    | { readonly code: "identity-reset-stale"; readonly message: string; readonly reason: "identity-changed" | "keys-lost" }
     /** No identity is known for this user yet. */
     | { readonly code: "unknown-identity"; readonly message: string }
     /** The driver's own storage refused a read or write: nothing was handed out; try again. */
@@ -204,12 +211,32 @@ export interface SyncOutput {
     /** To-device events that could not be decrypted (held or refused), counted. */
     readonly undecryptableToDevice: number;
     /**
-     * To-device events never given to the machine, counted (README, "Large
-     * syncs"): larger than 1 MiB as JSON, not an event (no sender, type or
-     * content), or refused by the machine on their own after the sync's
-     * processing failed three times. A sync never stops on its events.
+     * To-device events fed again after the module stopped while they were
+     * being processed, that came back undecryptable: their first processing
+     * may have been stored by the machine without being reported (an Olm
+     * message decrypts once). What they carried is lost to the client: a
+     * room key still reached the machine (so retry decrypting the timeline's
+     * pending events), but its arrival notice, an encrypted app event or a
+     * verification step did not (a verification may need restarting).
+     * Distinct from `undecryptableToDevice` (README, "Large syncs").
      */
-    readonly droppedToDevice: { readonly tooLarge: number; readonly malformed: number; readonly refused: number };
+    readonly possiblyProcessedToDevice: number;
+    /**
+     * To-device events not kept, counted (README, "Large syncs"): larger
+     * than 1 MiB as JSON, not an event (no sender, type or content) or not
+     * well-formed Unicode (`malformed`), refused by the machine on their own
+     * after the sync was refused three times (`refused`), or alone in flight
+     * at two stops of the module (`trapped`). A sync never stops on its
+     * events. `details` names up to 32 of them (sender and type when they had
+     * them, and the reason), for the log.
+     */
+    readonly droppedToDevice: {
+        readonly tooLarge: number;
+        readonly malformed: number;
+        readonly refused: number;
+        readonly trapped: number;
+        readonly details: readonly DropDetail[];
+    };
     /** What happened to the requests sent after the sync. */
     readonly requests: FlushReport;
     /**
@@ -447,20 +474,43 @@ export interface AcknowledgeOutcome {
     readonly syncWithinMs: number;
 }
 
+/** Why a to-device event was dropped. */
+export type DropReason = "too-large" | "malformed" | "lone-surrogate" | "refused" | "trapped";
+
+/** One dropped to-device event: its sender and type when they were well-formed strings, and why. */
+export interface DropDetail {
+    readonly sender: string | null;
+    readonly type: string | null;
+    readonly reason: DropReason;
+}
+
+/** Dropped events named per sync (the counts are always complete). */
+export const MAX_DROP_DETAILS = 32;
+
 /** What `resetCrossSigning` must be given: the person confirmed replacing the identity. */
 export const RESET_CONFIRMATION = "reset-identity";
+
+/** What `abandonIdentityReset` must be given: the person chose not to finish a pending reset. */
+export const ABANDON_RESET_CONFIRMATION = "abandon-reset";
 
 export interface CrossSigningState {
     /**
      * - "needs-bootstrap": no identity on the server; call `bootstrapCrossSigning` (first login);
      * - "verify-this-device": an identity exists that this device holds no keys of; verify it from another device;
      * - "waiting-for-secrets": verified from another device, waiting for the identity's keys to arrive;
-     * - "ready": this device holds the keys, the identity is verified and this device is signed;
-     * - "reset-pending": a reset of the identity was started here and its upload did not go
-     *   through; call `resetCrossSigning(RESET_CONFIRMATION)` once, to send the same keys again
-     *   (no new keys; the transport's interactive auth runs again).
+     * - "ready": this device holds the keys, the identity is verified and this device is signed.
      */
-    readonly status: "needs-bootstrap" | "verify-this-device" | "waiting-for-secrets" | "ready" | "reset-pending";
+    readonly status: "needs-bootstrap" | "verify-this-device" | "waiting-for-secrets" | "ready";
+    /**
+     * A reset of the identity started here that did not finish, beside the
+     * status (which it never hides): "signing-keys" (the new identity was
+     * not accepted yet: finishing runs the interactive auth again, and costs
+     * one of the backend's resets) or "signatures" (accepted; only this
+     * device's signatures are left). Finish it with
+     * `resetCrossSigning(RESET_CONFIRMATION)`, or drop it with
+     * `abandonIdentityReset(ABANDON_RESET_CONFIRMATION)`. Null: none.
+     */
+    readonly resetPending: "signing-keys" | "signatures" | null;
     readonly hasMaster: boolean;
     readonly hasSelfSigning: boolean;
     readonly hasUserSigning: boolean;
@@ -600,11 +650,22 @@ export interface CryptoPort {
      * `invalid-argument`. Its signing-keys upload carries
      * `interactiveAuth: "identity-reset"`: the transport runs the
      * homeserver's interactive auth for it (README, "Identity reset") and
-     * answers only once the upload is accepted. The upload is kept until it
-     * is: if it fails, status reads "reset-pending", and calling this again
-     * sends the same keys rather than new ones.
+     * answers once the upload is accepted. The uploads are kept until they
+     * are: if one fails, `resetPending` says which is left, and calling this
+     * again sends the same keys rather than new ones, after checking that
+     * the server's identity is still the one the reset set out to replace
+     * and that this device still holds the new keys (else
+     * `identity-reset-stale`, and the pending reset is dropped).
      */
     resetCrossSigning(confirmation: typeof RESET_CONFIRMATION): Promise<Result<CrossSigningState>>;
+
+    /**
+     * Drops a pending reset without sending anything (the person chose
+     * another way, such as verifying this device from another one). Takes
+     * `ABANDON_RESET_CONFIRMATION` (the literal "abandon-reset"); anything
+     * else is `invalid-argument`. With no reset pending it changes nothing.
+     */
+    abandonIdentityReset(confirmation: typeof ABANDON_RESET_CONFIRMATION): Promise<Result<CrossSigningState>>;
 
     /**
      * Starts an emoji verification with one device: another of ours, or
@@ -662,6 +723,7 @@ export const PORT_METHODS = [
     "crossSigningStatus",
     "bootstrapCrossSigning",
     "resetCrossSigning",
+    "abandonIdentityReset",
     "startVerification",
     "acceptVerification",
     "startSas",

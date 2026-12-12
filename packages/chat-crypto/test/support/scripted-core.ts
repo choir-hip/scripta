@@ -28,6 +28,8 @@ export class ScriptedCore implements CryptoCore {
     readonly syncInputs: CoreSyncInput[] = [];
     /** Called before each sync (its number, from 0, and its input); may throw or wait. */
     beforeSync: ((n: number, input: CoreSyncInput) => Promise<void> | void) | null = null;
+    /** Called after each sync's processing (the machine's write done), before its answer; may throw (a stop then). */
+    afterSync: ((n: number, input: CoreSyncInput) => Promise<void> | void) | null = null;
     /**
      * When set, a sync with no scripted answer answers each event through
      * this (the machine's processing of it), instead of nothing.
@@ -87,6 +89,7 @@ export class ScriptedCore implements CryptoCore {
         const echo = this.echo;
         const next = this.syncs.shift() ?? (echo ? input.toDevice.map((e) => echo(e as Record<string, unknown>)) : []);
         if (next instanceof CoreError) throw next;
+        if (this.afterSync) await this.afterSync(this.syncInputs.length - 1, input);
         return next;
     }
     async outgoingRequests(): Promise<readonly OutgoingRequest[]> {
@@ -161,16 +164,23 @@ export class ScriptedCore implements CryptoCore {
         this.alive(`devices:${userId}`);
         return [];
     }
+    /** The master key whose private keys this machine holds (all three), as the machine stores them; null: none. */
+    heldMaster: string | null = null;
     async crossSigningStatus() {
         this.alive("crossSigningStatus");
-        return { hasMaster: false, hasSelfSigning: false, hasUserSigning: false };
+        const held = this.heldMaster !== null;
+        return { hasMaster: held, hasSelfSigning: held, hasUserSigning: held };
     }
     /** Called while the identity is made (to start something else meanwhile). */
     beforeBootstrap: (() => Promise<void>) | null = null;
+    /** As the machine: without reset, keys held are reused; otherwise the scripted bootstrap's keys are made (and held). */
     async bootstrapCrossSigning(reset: boolean): Promise<CoreBootstrap> {
         this.alive(`bootstrapCrossSigning:${reset}`);
         if (this.beforeBootstrap) await this.beforeBootstrap();
         if (!this.bootstrap) throw new CoreError("failed", "no bootstrap scripted");
+        if (!reset && this.heldMaster !== null) return { ...this.bootstrap, signingKeys: { ...this.bootstrap.signingKeys, body: signingKeysBody(this.heldMaster) } };
+        const made = masterIn(this.bootstrap.signingKeys.body);
+        if (made !== null) this.heldMaster = made;
         return this.bootstrap;
     }
     async requestMissingSecrets(): Promise<boolean> {
@@ -252,4 +262,18 @@ export function deferred(): { promise: Promise<void>; resolve: () => void } {
     let resolve = () => undefined as void;
     const promise = new Promise<void>((r) => (resolve = r));
     return { promise, resolve };
+}
+
+/** A signing-keys upload's body naming this master key (as the machine's does). */
+export function signingKeysBody(master: string): string {
+    return JSON.stringify({ master_key: { user_id: "@alice:test", usage: ["master"], keys: { [`ed25519:${master}`]: master } } });
+}
+
+function masterIn(body: string): string | null {
+    try {
+        const keys = (JSON.parse(body) as { master_key?: { keys?: Record<string, string> } }).master_key?.keys ?? {};
+        return Object.values(keys)[0] ?? null;
+    } catch {
+        return null;
+    }
 }

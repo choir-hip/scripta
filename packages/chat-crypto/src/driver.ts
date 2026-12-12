@@ -50,6 +50,7 @@ import {
     type AcknowledgeOutcome,
     type ClientToDeviceEvent,
     type CrossSigningState,
+    ABANDON_RESET_CONFIRMATION,
     RESET_CONFIRMATION,
     type CryptoError,
     type CryptoEvent,
@@ -57,6 +58,9 @@ import {
     type DecryptInput,
     type DecryptOutcome,
     type DeviceInfo,
+    type DropDetail,
+    type DropReason,
+    MAX_DROP_DETAILS,
     type EncryptedContent,
     type EncryptInput,
     type FlushReport,
@@ -109,8 +113,13 @@ export interface DriverLimits {
     readonly sliceBytes: number;
     /** A to-device event larger than this as JSON is dropped (and counted). */
     readonly maxEventBytes: number;
-    /** Failed attempts of the same sync after which a refused slice is fed event by event. */
+    /** The machine's refusals of a sync (from one `since`) after which the refused step's events are fed one at a time. */
     readonly isolateAfterFailures: number;
+    /**
+     * Stops of the module with an event in flight after which it is fed
+     * alone (in a slice), or dropped as `trapped` (alone).
+     */
+    readonly stopsPerEvent: number;
 }
 
 export const DEFAULT_LIMITS: DriverLimits = {
@@ -124,6 +133,7 @@ export const DEFAULT_LIMITS: DriverLimits = {
     sliceBytes: 4 * v.MAX_JSON,
     maxEventBytes: v.MAX_JSON,
     isolateAfterFailures: 3,
+    stopsPerEvent: 2,
 };
 
 export interface DriverOptions {
@@ -160,10 +170,27 @@ const OPENED_KEY = "store:opened";
 const PROGRESS_KEY = "sync:progress";
 const RESET_PENDING_KEY = "identity:reset-pending";
 
-/** A reset's uploads, kept until the server accepted them. */
+/** A reset's uploads, kept until the server accepted them, with what it set out to replace. */
 interface PendingReset {
     readonly signingKeys: OutgoingRequest;
     readonly signatures: OutgoingRequest;
+    /** The new identity's master key (public). */
+    readonly master: string;
+    /** The master key on the server when the reset began (null: none). */
+    readonly replaces: string | null;
+    /** What is left to send: the signing keys (with interactive auth), or only this device's signatures. */
+    readonly stage: "signing-keys" | "signatures";
+}
+
+/** The master key (public) in a signing-keys upload's body, or null. */
+function masterOfUpload(body: string): string | null {
+    try {
+        const keys = (JSON.parse(body) as { master_key?: { keys?: Record<string, unknown> } }).master_key?.keys ?? {};
+        const first = Object.values(keys)[0];
+        return typeof first === "string" ? first : null;
+    } catch {
+        return null;
+    }
 }
 const acceptedKey = (user: string) => `identity:accepted:${user}`;
 const unsupportedKey = (room: string) => `room:unsupported:${room}`;
@@ -184,41 +211,100 @@ interface StoredSync extends SyncId {
     readonly output: SyncOutput;
 }
 
-/** What the slices of one sync handed back so far, for the client. */
+/** What a feed of the machine handed back, for the client. */
 interface SyncPart {
     readonly candidates: ClientToDeviceEvent[];
     readonly roomKeys: RoomKeyArrival[];
     undecryptable: number;
+    /** Undecryptable on a feed after a stop: their first processing may have happened unreported. */
+    possiblyProcessed: number;
     refused: number;
+    trapped: number;
+    readonly details: DropDetail[];
     readonly verificationRequests: Readonly<Record<string, unknown>>[];
     readonly flows: [string, string][];
 }
 
-/** A sync fed in slices: how many the machine has stored, and their part. */
-interface SyncProgress extends SyncId {
-    readonly done: number;
-    /** Attempts of this sync so far (each failure adds one). */
-    readonly attempts: number;
+/** One stored step of a feed: the events it settled, by key, and what they handed back. */
+interface SyncChunk {
+    readonly fed: readonly string[];
     readonly part: SyncPart;
 }
 
-/** To-device events dropped before the machine, by reason. */
+/**
+ * The events fed to the machine and not yet released with a sync, in
+ * chunks (`chunkKey(i)`), and how the feed stands. Not tied to one
+ * response: a re-fetch for the same `since` (another `nextBatch`, more
+ * events) or a start over skips every event fed, and hands out what each
+ * gave once (README, "Large syncs").
+ */
+interface SyncProgress {
+    /** The `since` the refusals are counted for. */
+    readonly since: string | null;
+    /** The machine's refusals for that `since` (stops and storage failures do not count). */
+    readonly attempts: number;
+    /** Chunks stored. */
+    readonly chunks: number;
+    /** Event keys fed one at a time. */
+    readonly isolate: readonly string[];
+    /** Event key → stops of the module while it was in flight. */
+    readonly stops: Readonly<Record<string, number>>;
+    /** The keys being fed, written before the machine sees them: found after a stop, their outcome is unknown. */
+    readonly inFlight: readonly string[] | null;
+}
+
+/** The progress with its chunks, as held in memory (`stored` of them written). */
+interface FeedState {
+    readonly progress: SyncProgress;
+    readonly chunks: readonly SyncChunk[];
+    readonly stored: number;
+}
+
+/** To-device events dropped before the machine. */
 export interface Dropped {
     readonly tooLarge: number;
     readonly malformed: number;
+    readonly details: readonly DropDetail[];
 }
 
-const emptyPart = (): SyncPart => ({ candidates: [], roomKeys: [], undecryptable: 0, refused: 0, verificationRequests: [], flows: [] });
+/** The pseudo key of a feed of the device lists and counts alone. */
+const LISTS = "#lists";
+const chunkKey = (i: number) => `sync:chunk:${i}`;
+
+const emptyPart = (): SyncPart => ({ candidates: [], roomKeys: [], undecryptable: 0, possiblyProcessed: 0, refused: 0, trapped: 0, details: [], verificationRequests: [], flows: [] });
 
 function mergeParts(a: SyncPart, b: SyncPart): SyncPart {
     return {
         candidates: [...a.candidates, ...b.candidates],
         roomKeys: [...a.roomKeys, ...b.roomKeys],
         undecryptable: a.undecryptable + b.undecryptable,
+        possiblyProcessed: a.possiblyProcessed + b.possiblyProcessed,
         refused: a.refused + b.refused,
+        trapped: a.trapped + b.trapped,
+        details: [...a.details, ...b.details].slice(0, MAX_DROP_DETAILS),
         verificationRequests: [...a.verificationRequests, ...b.verificationRequests],
         flows: [...a.flows, ...b.flows],
     };
+}
+
+/** A dropped event's detail: its sender and type, when they are well-formed strings. */
+function dropDetail(event: unknown, reason: DropReason): DropDetail {
+    const e = v.isPlainObject(event) ? event : {};
+    const str = (x: unknown) => (typeof x === "string" && x.length <= 255 && v.wellFormed(x) ? x : null);
+    return { sender: str(e.sender), type: str(e.type), reason };
+}
+
+/** A key for each event: a digest of its JSON and its occurrence (two identical events are two). */
+async function eventKeys(events: readonly ToDeviceEventJson[]): Promise<string[]> {
+    const seen = new Map<string, number>();
+    const keys: string[] = [];
+    for (const e of events) {
+        const d = await v.digest(v.canonicalJson(e), 22);
+        const n = seen.get(d) ?? 0;
+        seen.set(d, n + 1);
+        keys.push(`${d}.${n}`);
+    }
+    return keys;
 }
 
 const sameSync = (a: SyncId, b: SyncId) => a.since === b.since && a.nextBatch === b.nextBatch && a.digest === b.digest;
@@ -277,22 +363,6 @@ class GuardedStorage implements DriverStorage {
 
 class ReadOnly extends Error {}
 
-/**
- * An isolated slice whose events went through (one by one) but whose
- * device lists and key counts the machine refused: the events are the
- * machine's now and must be handed out; only the lists remain.
- */
-class ListsRefused extends Error {
-    readonly processed: CoreToDevice[];
-    readonly refused: number;
-    readonly reason: unknown;
-    constructor(processed: CoreToDevice[], refused: number, cause: unknown) {
-        super("the machine refused the sync's device lists");
-        this.processed = processed;
-        this.refused = refused;
-        this.reason = cause;
-    }
-}
 
 /** To-device event types that belong to the crypto protocol, never handed to the client. */
 const INTERNAL_TO_DEVICE = new Set([
@@ -326,7 +396,7 @@ export class CryptoDriver implements CryptoPort {
     /** A processed sync whose result could not be stored: the same sync, fed again, gets it. */
     protected unsaved: { readonly sync: StoredSync; readonly entries: ReadonlyArray<readonly [string, unknown]> } | null = null;
     /** The slices of a sync processed so far (ahead of storage when a progress write failed). */
-    protected partial: SyncProgress | null = null;
+    protected partial: FeedState | null = null;
 
     // The sync pump.
     protected syncing = false;
@@ -636,10 +706,10 @@ export class CryptoDriver implements CryptoPort {
     }
 
     /** A sync whose crypto processing failed: no position is released, and the same sync must come again (or an initial one). */
-    protected syncFailed(sync: SyncInput, error: CryptoError, isolated = false): Result<SyncOutput> {
+    protected syncFailed(sync: SyncInput, error: CryptoError, unprocessable = false): Result<SyncOutput> {
         this.failedSince = { since: sync.since };
         if (error.code === "module-stopped" || error.code === "storage-failed" || error.code === "store-deleted") return err(error);
-        if (isolated) {
+        if (unprocessable) {
             return err({ code: "sync-unprocessable", message: `the sync failed even event by event (${error.code}): start over with an initial sync (since: null)` });
         }
         return err({ code: "sync-failed", message: `the sync's crypto processing failed (${error.code})` });
@@ -660,49 +730,7 @@ export class CryptoDriver implements CryptoPort {
                 const position = ((await this.store.get(POSITION_KEY)) as StoredPosition | undefined) ?? null;
                 const refused = this.syncGate(input, position);
                 if (refused) return err(refused);
-                const progress = await this.syncProgress();
-                const id = { since: input.since, nextBatch: input.nextBatch, digest };
-                const resume = progress !== null && sameSync(progress, id);
-                // An abandoned sync's part (a reset, or other contents under the same position): handed out with this one, never lost.
-                const carried = resume ? emptyPart() : mergeParts(progress?.part ?? emptyPart(), this.unsavedPart());
-                let part = resume ? progress.part : emptyPart();
-                const slices: (readonly ToDeviceEventJson[])[] = sliceToDevice(input.toDevice, this.limits.sliceEvents, this.limits.sliceBytes);
-                const attempt = resume ? progress.attempts + 1 : 1;
-                const start = resume ? progress.done : 0;
-                // Every slice's events went through, but not the lists (an isolated feed): only the lists are left.
-                if (start === slices.length) slices.push([]);
-                for (let k = start; k < slices.length; k++) {
-                    const last = k === slices.length - 1;
-                    let got: { processed: CoreToDevice[]; refused: number };
-                    const isolated = attempt > this.limits.isolateAfterFailures;
-                    try {
-                        got = await this.feedSlice(core, input, slices[k] as ToDeviceEventJson[], last, isolated);
-                    } catch (e) {
-                        // Events the machine took before its lists were refused are the machine's: handed out, never fed again.
-                        const done = e instanceof ListsRefused ? k + 1 : k;
-                        if (e instanceof ListsRefused) part = await this.collect(part, e.processed, e.refused);
-                        const error = this.failure(e instanceof ListsRefused ? e.reason : e);
-                        // How far the machine got is remembered, in memory even if storage refuses it, for the same sync fed again.
-                        await this.keepProgress({ ...id, done, attempts: attempt, part: mergeParts(carried, part) }).catch(() => undefined);
-                        return this.syncFailed(input, error, isolated);
-                    }
-                    part = await this.collect(part, got.processed, got.refused);
-                    if (!last) {
-                        try {
-                            await this.keepProgress({ ...id, done: k + 1, attempts: attempt, part: mergeParts(carried, part) });
-                        } catch (e) {
-                            return this.syncFailed(input, this.failure(e));
-                        }
-                    }
-                }
-                // Stored by the machine: from here on the position is released, whatever follows fails.
-                this.failedSince = null;
-                this.partial = null;
-                this.unsaved = null;
-                if (input.oneTimeKeyCounts) this.lastCounts = { ...input.oneTimeKeyCounts };
-                const whole = mergeParts(carried, part);
-                const { output, window } = await this.afterSync(core, input, whole, dropped);
-                return this.releaseSync(input, digest, output, window);
+                return await this.feedSync(core, input, digest, dropped, await this.syncProgress(input.since));
             } finally {
                 this.syncing = false;
             }
@@ -710,62 +738,197 @@ export class CryptoDriver implements CryptoPort {
     }
 
     /**
-     * One slice to the machine. Device lists and key counts go with the last
-     * slice only (earlier ones carry the last known counts, which never read
-     * as "no keys"). After `isolateAfterFailures` failed attempts of the
-     * same sync, a slice the machine refuses is fed event by event, and the
-     * events it still refuses on their own are dropped and counted.
+     * Feeds a sync's events to the machine, skipping every event fed
+     * before (by key), in steps: slices of at most `sliceEvents` events and
+     * `sliceBytes` of JSON, an isolated event alone, and the device lists
+     * with the last step (or alone, once anything is isolated). Before each
+     * step the driver stores what was settled so far and the step's keys
+     * as in flight; a stop finds them there:
+     * - a step in flight at a stop is fed again first, and what comes back
+     *   undecryptable from it is counted as possibly processed (its first
+     *   processing may have been stored by the machine and not reported);
+     * - an event in flight at two stops in a slice is fed alone from then
+     *   on; alone at two stops, it is dropped (`trapped`);
+     * - a refusal by the machine counts toward the sync's attempts; at
+     *   `isolateAfterFailures`, the refused step's events are fed alone,
+     *   and one refused alone is dropped (`refused`); the lists refused
+     *   alone after that answer `sync-unprocessable`.
      */
-    protected async feedSlice(core: CryptoCore, input: SyncInput, events: readonly ToDeviceEventJson[], last: boolean, isolate: boolean): Promise<{ processed: CoreToDevice[]; refused: number }> {
+    protected async feedSync(core: CryptoCore, input: SyncInput, digest: string, dropped: Dropped, state: FeedState): Promise<Result<SyncOutput>> {
+        const limit = this.limits.isolateAfterFailures;
+        let chunks = [...state.chunks];
+        let stored = state.stored;
+        let attempts = state.progress.attempts;
+        const isolate = new Set(state.progress.isolate);
+        const stops: Record<string, number> = { ...state.progress.stops };
+        const unknown = new Set<string>();
+        const inFlight = state.progress.inFlight;
+        if (inFlight) {
+            for (const k of inFlight) stops[k] = (stops[k] ?? 0) + 1;
+            if (inFlight.length === 1) isolate.add(inFlight[0] as string);
+            else
+                for (const k of inFlight) {
+                    if ((stops[k] ?? 0) >= this.limits.stopsPerEvent) {
+                        isolate.add(k);
+                        stops[k] = 0;
+                    }
+                }
+            for (const k of inFlight) unknown.add(k);
+        }
+        const save = async (keys: readonly string[] | null, add: readonly SyncChunk[]): Promise<void> => {
+            chunks = [...chunks, ...add];
+            const progress: SyncProgress = { since: input.since, attempts, chunks: chunks.length, isolate: [...isolate], stops: { ...stops }, inFlight: keys };
+            // In memory, nothing is in flight unless the machine is being fed (a failed write does not make a stop).
+            this.partial = { progress: { ...progress, inFlight: null }, chunks, stored };
+            await this.keepProgress(progress, chunks, stored);
+            stored = chunks.length;
+            this.partial = { progress: { ...progress, inFlight: null }, chunks, stored };
+        };
+
+        const fed = new Set(chunks.flatMap((c) => c.fed));
+        const keys = await eventKeys(input.toDevice);
+        const pending = input.toDevice.map((event, i) => ({ key: keys[i] as string, event })).filter((x) => !fed.has(x.key));
+        // An event alone in flight at two stops stops the module: dropped, so that the sync goes on.
+        const trapped = pending.filter((x) => isolate.has(x.key) && (stops[x.key] ?? 0) >= this.limits.stopsPerEvent);
+        let carry: SyncChunk[] = [];
+        if (trapped.length > 0) {
+            const part = emptyPart();
+            part.trapped = trapped.length;
+            for (const x of trapped) if (part.details.length < MAX_DROP_DETAILS) part.details.push(dropDetail(x.event, "trapped"));
+            carry = [{ fed: trapped.map((x) => x.key), part }];
+        }
+        if ((stops[LISTS] ?? 0) >= this.limits.stopsPerEvent) {
+            // The lists alone stopped the module twice: only a start over leaves them.
+            await save(null, carry).catch(() => undefined);
+            return this.syncFailed(input, { code: "internal", message: "the device lists stopped the module" }, true);
+        }
+        const live = pending.filter((x) => !trapped.includes(x));
+        // What was in flight at a stop goes first, as it was.
+        const ordered = [...live.filter((x) => unknown.has(x.key)), ...live.filter((x) => !unknown.has(x.key))];
+        type Item = (typeof ordered)[number];
+        const steps: { items: Item[]; alone: boolean; unknown: boolean; lists: boolean }[] = [];
+        let run: Item[] = [];
+        const flush = () => {
+            if (run.length === 0) return;
+            for (const unk of [true, false]) {
+                const group = run.filter((x) => unknown.has(x.key) === unk);
+                const slices = sliceToDevice(
+                    group.map((x) => x.event),
+                    this.limits.sliceEvents,
+                    this.limits.sliceBytes,
+                );
+                let at = 0;
+                for (const sl of slices) {
+                    if (sl.length === 0) continue;
+                    steps.push({ items: group.slice(at, at + sl.length), alone: false, unknown: unk, lists: false });
+                    at += sl.length;
+                }
+            }
+            run = [];
+        };
+        for (const x of ordered) {
+            if (isolate.has(x.key)) {
+                flush();
+                steps.push({ items: [x], alone: true, unknown: unknown.has(x.key), lists: false });
+            } else run.push(x);
+        }
+        flush();
+        const listsAlone = isolate.size > 0 || attempts >= limit || steps.length === 0 || (steps.at(-1) as { alone: boolean }).alone;
+        if (listsAlone) steps.push({ items: [], alone: true, unknown: false, lists: true });
+        else (steps.at(-1) as { lists: boolean }).lists = true;
+
+        for (const step of steps) {
+            const stepKeys = step.items.length === 0 ? [LISTS] : step.items.map((x) => x.key);
+            try {
+                await save(stepKeys, carry);
+            } catch (e) {
+                return this.syncFailed(input, this.failure(e));
+            }
+            carry = [];
+            let got: readonly CoreToDevice[];
+            try {
+                got = await this.feedSlice(
+                    core,
+                    input,
+                    step.items.map((x) => x.event),
+                    step.lists,
+                );
+            } catch (e) {
+                // A stop: the step stays in flight in storage, for the feed after recreate() to find.
+                if ((e instanceof CoreError && e.code === "module-stopped") || !core.healthy()) return this.syncFailed(input, this.failure(e));
+                const error = this.failure(e);
+                if (step.alone && step.items.length === 1 && !step.lists) {
+                    // Refused on its own: dropped and counted; the sync goes on.
+                    const item = step.items[0] as Item;
+                    const part = emptyPart();
+                    part.refused = 1;
+                    part.details.push(dropDetail(item.event, "refused"));
+                    carry = [{ fed: [item.key], part }];
+                    continue;
+                }
+                attempts += 1;
+                if (attempts >= limit) for (const x of step.items) isolate.add(x.key);
+                await save(null, []).catch(() => undefined);
+                return this.syncFailed(input, error, step.lists && step.items.length === 0 && attempts > limit);
+            }
+            carry = [{ fed: step.items.map((x) => x.key), part: await this.collect(emptyPart(), got, step.unknown) }];
+        }
+
+        // Stored by the machine: from here on the position is released, whatever follows fails.
+        chunks = [...chunks, ...carry];
+        const whole = chunks.reduce((a, c) => mergeParts(a, c.part), emptyPart());
+        this.failedSince = null;
+        this.partial = null;
+        this.unsaved = null;
+        if (input.oneTimeKeyCounts) this.lastCounts = { ...input.oneTimeKeyCounts };
+        const { output, window } = await this.afterSync(core, input, whole, dropped);
+        return this.releaseSync(input, digest, output, window, { progress: { since: input.since, attempts: 0, chunks: chunks.length, isolate: [], stops: {}, inFlight: null }, chunks, stored });
+    }
+
+    /**
+     * One feed of the machine. The device lists and key counts go with the
+     * last step only (earlier ones carry the last known counts, which never
+     * read as "no keys").
+     */
+    protected async feedSlice(core: CryptoCore, input: SyncInput, events: readonly ToDeviceEventJson[], withLists: boolean): Promise<readonly CoreToDevice[]> {
         const known = this.lastCounts ?? {};
-        const feed = (toDevice: readonly ToDeviceEventJson[], withLists: boolean) =>
-            core.receiveSyncChanges({
-                toDevice,
-                changed: withLists ? input.deviceLists.changed : [],
-                left: withLists ? input.deviceLists.left : [],
-                // A sync without counts must not read as "zero keys": the last known counts stand in.
-                counts: withLists ? (input.oneTimeKeyCounts ?? known) : known,
-                unusedFallback: withLists ? input.unusedFallbackKeyTypes : null,
-            });
-        if (!isolate) return { processed: [...(await feed(events, last))], refused: 0 };
-        const processed: CoreToDevice[] = [];
-        let refused = 0;
-        for (const event of events) {
-            try {
-                processed.push(...(await feed([event], false)));
-            } catch (e) {
-                if (e instanceof CoreError && e.code === "module-stopped") throw e;
-                if (!core.healthy()) throw e;
-                refused += 1;
+        return core.receiveSyncChanges({
+            toDevice: events,
+            changed: withLists ? input.deviceLists.changed : [],
+            left: withLists ? input.deviceLists.left : [],
+            // A sync without counts must not read as "zero keys": the last known counts stand in.
+            counts: withLists ? (input.oneTimeKeyCounts ?? known) : known,
+            unusedFallback: withLists ? input.unusedFallbackKeyTypes : null,
+        });
+    }
+
+    /** The feed's progress (the in-memory copy first: it may be ahead of storage), for a sync from `since`. */
+    protected async syncProgress(since: string | null): Promise<FeedState> {
+        let s = this.partial;
+        if (!s) {
+            const p = (await this.store.get(PROGRESS_KEY)) as SyncProgress | null | undefined;
+            if (p) {
+                const chunks: SyncChunk[] = [];
+                for (let i = 0; i < p.chunks; i++) chunks.push(((await this.store.get(chunkKey(i))) as SyncChunk | undefined) ?? { fed: [], part: emptyPart() });
+                s = { progress: p, chunks, stored: p.chunks };
+            } else {
+                s = { progress: { since, attempts: 0, chunks: 0, isolate: [], stops: {}, inFlight: null }, chunks: [], stored: 0 };
             }
         }
-        if (last) {
-            try {
-                processed.push(...(await feed([], true)));
-            } catch (e) {
-                throw new ListsRefused(processed, refused, e);
-            }
+        // Another position (a start over): what was fed stays fed (a server delivers the same events again); the refusals, and the lists' stops, start over.
+        if (s.progress.since !== since) {
+            const { [LISTS]: _lists, ...stops } = s.progress.stops;
+            s = { ...s, progress: { ...s.progress, since, attempts: 0, stops } };
         }
-        return { processed, refused };
+        return s;
     }
 
-    /** The stored progress of a sync fed in slices (the in-memory copy first: it may be ahead of storage). */
-    protected async syncProgress(): Promise<SyncProgress | null> {
-        if (this.partial) return this.partial;
-        const stored = (await this.store.get(PROGRESS_KEY)) as SyncProgress | null | undefined;
-        return stored ?? null;
-    }
-
-    protected async keepProgress(progress: SyncProgress): Promise<void> {
-        this.partial = progress;
-        await this.store.write([[PROGRESS_KEY, progress]]);
-    }
-
-    /** A processed sync whose result could not be stored, as a part (for a reset that abandons it). */
-    private unsavedPart(): SyncPart {
-        const out = this.unsaved?.sync.output;
-        if (!out) return emptyPart();
-        return { candidates: [...out.toDevice], roomKeys: [...out.roomKeys], undecryptable: out.undecryptableToDevice, refused: out.droppedToDevice.refused, verificationRequests: [], flows: [] };
+    /** Stores the progress and the chunks not stored yet, in one write. */
+    protected async keepProgress(progress: SyncProgress, chunks: readonly SyncChunk[], stored: number): Promise<void> {
+        const entries: [string, unknown][] = [];
+        for (let i = stored; i < chunks.length; i++) entries.push([chunkKey(i), chunks[i]]);
+        entries.push([PROGRESS_KEY, progress]);
+        await this.store.write(entries);
     }
 
     /** A result stored (or kept after a failed write) for exactly this sync: same position, same contents. */
@@ -789,7 +952,7 @@ export class CryptoDriver implements CryptoPort {
      * result returned. A failed write keeps the result in memory for the
      * same sync fed again.
      */
-    protected async releaseSync(input: SyncInput, digest: string, output: SyncOutput, window: readonly string[]): Promise<Result<SyncOutput>> {
+    protected async releaseSync(input: SyncInput, digest: string, output: SyncOutput, window: readonly string[], feed: FeedState): Promise<Result<SyncOutput>> {
         const stored: StoredSync = { since: input.since, nextBatch: input.nextBatch, digest, output };
         const entries: [string, unknown][] = [
             [POSITION_KEY, { expected: input.nextBatch } satisfies StoredPosition],
@@ -797,11 +960,13 @@ export class CryptoDriver implements CryptoPort {
             [DEDUPE_KEY, window],
             [PROGRESS_KEY, null],
         ];
+        for (let i = 0; i < feed.chunks.length; i++) entries.push([chunkKey(i), undefined]);
         try {
             await this.store.write(entries);
         } catch (e) {
-            // Kept for the same sync fed again; no other sync is taken before it (but an initial one).
+            // Kept for the same sync fed again; another (an initial one) carries what was fed instead, never lost.
             this.unsaved = { sync: stored, entries };
+            this.partial = feed;
             this.failedSince = { since: input.since };
             return err(this.failure(e));
         }
@@ -810,18 +975,13 @@ export class CryptoDriver implements CryptoPort {
     }
 
     /** What the machine handed back for one slice, added to the sync's part. */
-    protected async collect(part: SyncPart, processed: readonly CoreToDevice[], refused: number): Promise<SyncPart> {
-        const next: SyncPart = {
-            candidates: [...part.candidates],
-            roomKeys: [...part.roomKeys],
-            undecryptable: part.undecryptable,
-            refused: part.refused + refused,
-            verificationRequests: [...part.verificationRequests],
-            flows: [...part.flows],
-        };
+    protected async collect(part: SyncPart, processed: readonly CoreToDevice[], afterStop: boolean): Promise<SyncPart> {
+        const next: SyncPart = { ...part, candidates: [...part.candidates], roomKeys: [...part.roomKeys], details: [...part.details], verificationRequests: [...part.verificationRequests], flows: [...part.flows] };
         for (const p of processed) {
             if (p.kind === "undecryptable" || p.kind === "invalid") {
-                next.undecryptable += 1;
+                // Fed again after a stop: the machine may have taken it the first time (an Olm message decrypts once).
+                if (afterStop) next.possiblyProcessed += 1;
+                else next.undecryptable += 1;
                 continue;
             }
             const event = p.event;
@@ -877,7 +1037,14 @@ export class CryptoDriver implements CryptoPort {
                 toDevice,
                 roomKeys: part.roomKeys,
                 undecryptableToDevice: part.undecryptable,
-                droppedToDevice: { tooLarge: dropped.tooLarge, malformed: dropped.malformed, refused: part.refused },
+                possiblyProcessedToDevice: part.possiblyProcessed,
+                droppedToDevice: {
+                    tooLarge: dropped.tooLarge,
+                    malformed: dropped.malformed,
+                    refused: part.refused,
+                    trapped: part.trapped,
+                    details: [...dropped.details, ...part.details].slice(0, MAX_DROP_DETAILS),
+                },
                 requests,
                 followUpError,
                 fromStore: false,
@@ -1451,9 +1618,10 @@ export class CryptoDriver implements CryptoPort {
         else if (!allKeys) status = "waiting-for-secrets";
         else if (!thisDeviceSigned) status = "needs-bootstrap";
         else status = "ready";
-        if (status !== "ready" && this.storage && (await this.pendingReset())) status = "reset-pending";
+        const pending = this.storage ? await this.pendingReset() : null;
         return {
             status,
+            resetPending: pending ? pending.stage : null,
             hasMaster: cs.hasMaster,
             hasSelfSigning: cs.hasSelfSigning,
             hasUserSigning: cs.hasUserSigning,
@@ -1483,6 +1651,18 @@ export class CryptoDriver implements CryptoPort {
         });
     }
 
+    async abandonIdentityReset(confirmation: typeof ABANDON_RESET_CONFIRMATION): Promise<Result<CrossSigningState>> {
+        return this.run(true, async (core) => {
+            if (confirmation !== ABANDON_RESET_CONFIRMATION) throw new v.InvalidArgument("confirmation", `must be "${ABANDON_RESET_CONFIRMATION}" (the person chose not to finish the reset)`);
+            this.writable();
+            // Nothing is sent: the uploads kept are forgotten, and the identity on the server stays as it is.
+            await this.store.write([[RESET_PENDING_KEY, null]]);
+            const state = await this.crossSigningNow(core);
+            this.crossSigningSnapshot = JSON.stringify(state);
+            return ok(state);
+        });
+    }
+
     /**
      * Makes our identity: the device keys first, then the identity, then
      * this device's signature. Without `reset`, an identity on the server
@@ -1493,26 +1673,46 @@ export class CryptoDriver implements CryptoPort {
     private async setUpIdentity(core: CryptoCore, reset: boolean): Promise<Result<CrossSigningState>> {
         this.writable();
         try {
-            const pending = await this.pendingReset();
+            let pending = await this.pendingReset();
             if (pending) {
-                if (!reset) return err({ code: "identity-reset-pending", message: "a reset of the identity did not finish: finish it with resetCrossSigning, which sends the same keys again" });
-                // The same keys again: the machine stored the new identity before handing out its upload.
-                await this.uploadIdentity(core, pending);
+                if (!reset) return err({ code: "identity-reset-pending", message: "a reset of the identity did not finish: finish it with resetCrossSigning (the same keys), or abandon it" });
+                const gate = await this.resumable(core, pending);
+                if (gate.stale) {
+                    await this.store.write([[RESET_PENDING_KEY, null]]);
+                    const message =
+                        gate.stale === "identity-changed"
+                            ? "the identity on the server changed since this reset began (another device reset it): the reset was dropped, nothing was sent"
+                            : "this device no longer holds the keys of the reset's identity: the reset was dropped, nothing was sent";
+                    return err({ code: "identity-reset-stale", message, reason: gate.stale });
+                }
+                pending = gate.pending;
             } else {
                 // What the server holds now, not what we last heard.
                 await this.sendRequired(await core.queryKeysForUsers([core.userId]));
                 const cs = await core.crossSigningStatus();
-                if (!reset && (await core.identity(core.userId)) && !cs.hasMaster) {
+                const current = await core.identity(core.userId);
+                if (!reset && current && !cs.hasMaster) {
                     return err({ code: "identity-exists", message: "an identity exists and this device holds none of its keys: verify this device from another one, or reset the identity" });
                 }
                 await this.flush();
                 const b = await core.bootstrapCrossSigning(reset);
-                const upload: PendingReset = { signingKeys: b.signingKeys, signatures: b.signatures };
+                const master = masterOfUpload(b.signingKeys.body);
+                // A reset is checked against its master key before it is resumed: one without is not made.
+                if (reset && master === null) throw new CoreError("failed", "the identity upload names no master key");
+                pending = { signingKeys: b.signingKeys, signatures: b.signatures, master: master ?? "", replaces: current?.masterKey ?? null, stage: "signing-keys" };
                 // Kept before anything is sent: a failure, or a stop, resumes with these keys rather than making others.
-                if (reset) await this.store.write([[RESET_PENDING_KEY, upload]]);
+                if (reset) await this.store.write([[RESET_PENDING_KEY, pending]]);
                 if (b.keysUpload) await this.sendUploadWaiting(b.keysUpload);
-                await this.uploadIdentity(core, upload);
             }
+            if (pending.stage === "signing-keys") {
+                await this.sendSigningKeys(pending);
+                pending = { ...pending, stage: "signatures" };
+                // Accepted: a retry from here sends only the signatures (another interactive auth would cost another reset).
+                if (reset) await this.store.write([[RESET_PENDING_KEY, pending]]);
+            }
+            await this.sendRequired(pending.signatures);
+            await this.sendRequired(await core.queryKeysForUsers([core.userId]));
+            await this.flush();
             if (reset) await this.store.write([[RESET_PENDING_KEY, null]]);
         } catch (e) {
             if (e instanceof TransportFailure) return err({ code: "transport-failed", message: e.message, retryable: e.retryable });
@@ -1523,14 +1723,62 @@ export class CryptoDriver implements CryptoPort {
         return ok(state);
     }
 
+    /**
+     * Whether a pending reset may go on, read now: the server's identity is
+     * still the one it set out to replace (or already its own: the upload
+     * went through and its answer was lost, so only the signatures are
+     * left), and this device still holds the keys of the identity it sends.
+     */
+    protected async resumable(core: CryptoCore, pending: PendingReset): Promise<{ stale: null; pending: PendingReset } | { stale: "identity-changed" | "keys-lost" }> {
+        const server = await this.serverMaster(core);
+        if (server === pending.master) return { stale: null, pending: { ...pending, stage: "signatures" } };
+        if (pending.stage === "signatures" || server !== pending.replaces) return { stale: "identity-changed" };
+        if ((await this.heldMaster(core)) !== pending.master) return { stale: "keys-lost" };
+        return { stale: null, pending };
+    }
+
+    /**
+     * Our master key on the server now, read from an own-keys query whose
+     * answer is NOT given to the machine: given an answer that still shows
+     * the old identity, the machine discards the new identity's private
+     * keys (measured on the release binding), which would make the pending
+     * reset impossible to finish.
+     */
+    protected async serverMaster(core: CryptoCore): Promise<string | null> {
+        const query = await core.queryKeysForUsers([core.userId]);
+        let res: TransportResponse;
+        try {
+            res = await this.options.transport.send(query);
+        } catch (e) {
+            res = { ok: false, retryable: true, message: e instanceof Error ? e.message : String(e) };
+        }
+        if (!res.ok) throw new TransportFailure(res.message, res.retryable);
+        if (!this.isAnswer(res.body)) throw new TransportFailure("the server's answer to the key query is not a JSON object", true);
+        const master = (JSON.parse(res.body) as { master_keys?: Record<string, unknown> }).master_keys?.[core.userId];
+        if (!v.isPlainObject(master)) return null;
+        return masterOfUpload(JSON.stringify({ master_key: master }));
+    }
+
+    /**
+     * The master key whose private part the machine holds, or null. Read
+     * from a bootstrap without reset, which reuses the keys held and makes
+     * none when all three are held (it is only called then); its requests
+     * are not sent.
+     */
+    protected async heldMaster(core: CryptoCore): Promise<string | null> {
+        const cs = await core.crossSigningStatus();
+        if (!cs.hasMaster || !cs.hasSelfSigning || !cs.hasUserSigning) return null;
+        return masterOfUpload((await core.bootstrapCrossSigning(false)).signingKeys.body);
+    }
+
     /** A reset whose upload has not gone through, or null. */
     protected async pendingReset(): Promise<PendingReset | null> {
         const p = (await this.store.get(RESET_PENDING_KEY)) as PendingReset | null | undefined;
         return p ?? null;
     }
 
-    /** The identity's keys, then this device's signature with them, then our keys as the server now holds them. */
-    private async uploadIdentity(core: CryptoCore, upload: PendingReset): Promise<void> {
+    /** The identity's keys (for a reset, the transport runs the interactive auth). */
+    private async sendSigningKeys(upload: PendingReset): Promise<void> {
         let res: TransportResponse;
         try {
             res = await this.options.transport.send(upload.signingKeys);
@@ -1540,9 +1788,6 @@ export class CryptoDriver implements CryptoPort {
         if (!res.ok) throw new TransportFailure(res.message, res.retryable);
         // The same check as every other answer: only a JSON object is one.
         if (!this.isAnswer(res.body)) throw new TransportFailure("the server's answer to the identity upload is not a JSON object", true);
-        await this.sendRequired(upload.signatures);
-        await this.sendRequired(await core.queryKeysForUsers([core.userId]));
-        await this.flush();
     }
 
     /** A key upload an operation needs: waits for one in flight to get its answer instead of sending a second. */
@@ -1891,17 +2136,27 @@ function checkSync(sync: SyncInput, maxEventBytes: number): { input: SyncInput; 
     if (!Array.isArray(sync.toDevice)) throw new v.InvalidArgument("toDevice", "must be an array");
     let tooLarge = 0;
     let malformed = 0;
+    const details: DropDetail[] = [];
+    const drop = (e: unknown, reason: DropReason) => {
+        if (reason === "too-large") tooLarge += 1;
+        else malformed += 1;
+        if (details.length < MAX_DROP_DETAILS) details.push(dropDetail(e, reason));
+    };
     const toDevice: ToDeviceEventJson[] = [];
     for (const e of sync.toDevice as unknown[]) {
         if (!v.isPlainObject(e) || typeof e.sender !== "string" || typeof e.type !== "string" || !v.isPlainObject(e.content)) {
-            malformed += 1;
+            drop(e, "malformed");
             continue;
         }
         try {
             v.jsonObject(e, "toDevice[]", maxEventBytes);
         } catch (x) {
-            if (x instanceof v.InvalidArgument && /longer than/.test(x.message)) tooLarge += 1;
-            else malformed += 1;
+            drop(e, x instanceof v.InvalidArgument && /longer than/.test(x.message) ? "too-large" : "malformed");
+            continue;
+        }
+        // A lone surrogate is not Unicode: the machine cannot take it as UTF-8, and it would vanish uncounted.
+        if (!v.wellFormedDeep(e)) {
+            drop(e, "lone-surrogate");
             continue;
         }
         toDevice.push(e as ToDeviceEventJson);
@@ -1922,6 +2177,6 @@ function checkSync(sync: SyncInput, maxEventBytes: number): { input: SyncInput; 
             oneTimeKeyCounts: checkedCounts,
             unusedFallbackKeyTypes: fallback === null ? null : fallback.map((t, i) => v.eventType(t, `unusedFallbackKeyTypes[${i}]`)),
         },
-        dropped: { tooLarge, malformed },
+        dropped: { tooLarge, malformed, details },
     };
 }

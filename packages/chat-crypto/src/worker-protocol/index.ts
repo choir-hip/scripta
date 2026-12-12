@@ -43,10 +43,10 @@
 // `restartRealm: true` terminates the worker, starts a new one and opens
 // the same store with the parameters of the last successful `open`.
 
-import { err, PORT_METHODS, type CryptoError, type CryptoPort, type OpenInfo, type OpenParams, type PortMethod, type RESET_CONFIRMATION, type Result } from "../port.ts";
+import { err, PORT_METHODS, type CryptoError, type CryptoPort, type OpenInfo, type OpenParams, type PortMethod, type RESET_CONFIRMATION, type ABANDON_RESET_CONFIRMATION, type Result } from "../port.ts";
 import type { CryptoTransport, OutgoingRequest, TransportResponse } from "../transport.ts";
 
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 type V = typeof PROTOCOL_VERSION;
 
@@ -488,6 +488,7 @@ export class CryptoWorkerClient implements CryptoPort {
     crossSigningStatus = () => this.call("crossSigningStatus", []);
     bootstrapCrossSigning = () => this.call("bootstrapCrossSigning", []);
     resetCrossSigning = (confirmation: typeof RESET_CONFIRMATION) => this.call("resetCrossSigning", [confirmation]);
+    abandonIdentityReset = (confirmation: typeof ABANDON_RESET_CONFIRMATION) => this.call("abandonIdentityReset", [confirmation]);
     startVerification = (...a: Parameters<CryptoPort["startVerification"]>) => this.call("startVerification", a);
     acceptVerification = (...a: Parameters<CryptoPort["acceptVerification"]>) => this.call("acceptVerification", a);
     startSas = (...a: Parameters<CryptoPort["startSas"]>) => this.call("startSas", a);

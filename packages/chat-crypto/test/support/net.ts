@@ -61,6 +61,10 @@ export class Net {
     resetBackend: (user: string, session: string) => boolean = (user, session) => this.hs.approveReset(user, session);
     /** The session the transport retries with (a test can give a wrong one). */
     resetSession: (session: string) => string = (session) => session;
+    /** The app's backend told a reset finished (POST /matrix/identity-reset/finish); a test can make it fail. */
+    resetFinish: (user: string, session: string) => void = (user, session) => this.hs.finishReset(user, session);
+    /** Finish calls that failed (recorded by the transport, not reported). */
+    finishFailures = 0;
     /** Every identity upload body the transport tried, in order. */
     readonly identityUploads: Record<string, unknown>[] = [];
 
@@ -75,7 +79,11 @@ export class Net {
                 const fault = this.faults.find((f) => f.times > 0 && f.match(r, user, device));
                 if (fault) {
                     fault.times -= 1;
-                    if (fault.afterDelivery) this.answer(r, user, device);
+                    if (fault.afterDelivery) {
+                        // Delivered as the transport would have (a reset's interactive auth included); only the answer is lost.
+                        if (r.kind === "signing-keys-upload") this.identityUpload(r, user, device);
+                        else this.answer(r, user, device);
+                    }
                     this.sent.push({ user, device, request: r, ok: false });
                     return { ok: false, retryable: fault.retryable, message: "injected transport failure" };
                 }
@@ -102,7 +110,9 @@ export class Net {
      * The identity upload, as the app's transport must send it (README,
      * "Identity reset"): as it is; for a reset, on the homeserver's 401 the
      * app's backend approves the session, the upload goes again with
-     * `auth: { session }`, and the backend is told it finished.
+     * `auth: { session }`, and the backend is told it finished. That last
+     * step is best effort: once the upload is accepted the reset happened,
+     * so a failure to tell the backend is recorded, never reported.
      */
     private identityUpload(r: Extract<OutgoingRequest, { kind: "signing-keys-upload" }>, user: string, device: string): Record<string, unknown> {
         const body = JSON.parse(r.body) as Record<string, unknown>;
@@ -114,7 +124,11 @@ export class Net {
             const session = e.body.session;
             if (!this.resetBackend(user, session)) throw new ResetRefused("the app's backend refused the identity reset");
             const answer = this.hs.answer(r.kind, user, device, { ...body, auth: { session: this.resetSession(session) } });
-            this.hs.finishReset(user, session);
+            try {
+                this.resetFinish(user, session);
+            } catch {
+                this.finishFailures += 1;
+            }
             return answer;
         }
     }

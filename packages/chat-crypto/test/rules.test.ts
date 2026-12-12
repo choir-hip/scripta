@@ -6,16 +6,16 @@
 
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { CoreError, type CoreToDevice, type CryptoCore } from "../src/core.ts";
+import { CoreError, type CoreSyncInput, type CoreToDevice, type CryptoCore } from "../src/core.ts";
 import { CryptoDriver, HYBRID_ROOM_ALGORITHM, type DriverOptions } from "../src/driver.ts";
-import { err, ok, RESET_CONFIRMATION, type ClientToDeviceEvent, type CryptoError, type OpenParams, type PrekeyHealthReport, type Result, type RoomEncryptionSettings, type SyncInput, type SyncOutput } from "../src/port.ts";
+import { ABANDON_RESET_CONFIRMATION, err, ok, RESET_CONFIRMATION, type ClientToDeviceEvent, type CryptoError, type OpenParams, type PrekeyHealthReport, type Result, type RoomEncryptionSettings, type SyncInput, type SyncOutput } from "../src/port.ts";
 import { BUCKET, MAX_INDEX, ReplayGuard } from "../src/replay.ts";
 import { driverKeys } from "../src/sealed-storage.ts";
 import { digest } from "../src/validate.ts";
 import { memoryStorageFactory, MemoryDriverStorage, StoreDeleted } from "../src/storage.ts";
 import type { OutgoingRequest, TransportResponse } from "../src/transport.ts";
 import { settled } from "./support/clock.ts";
-import { decrypted, deferred, ScriptedCore } from "./support/scripted-core.ts";
+import { decrypted, deferred, ScriptedCore, signingKeysBody } from "./support/scripted-core.ts";
 
 type Make = (options: DriverOptions) => CryptoDriver;
 const real: Make = (o) => new CryptoDriver(o);
@@ -57,7 +57,7 @@ async function setup(make: Make, extra: { params?: OpenParams; storage?: ReturnT
     const h: Harness = {
         core,
         sent: [],
-        respond: () => ({ ok: true, body: "{}" }),
+        respond: (r) => serverAnswer(core, r),
         storage,
         d: null as unknown as CryptoDriver,
     };
@@ -75,6 +75,13 @@ async function setup(make: Make, extra: { params?: OpenParams; storage?: ReturnT
     (h as { d: CryptoDriver }).d = d;
     must(await d.open(extra.params ?? ALICE));
     return h;
+}
+
+/** The server's answer: `{}`, except an own-keys query, answered with the identities the core knows (as the server holds them). */
+function serverAnswer(core: ScriptedCore, r: OutgoingRequest): TransportResponse {
+    if (r.kind !== "keys-query") return { ok: true, body: "{}" };
+    const master_keys = Object.fromEntries([...core.identities].filter(([, id]) => id.own).map(([u, id]) => [u, { user_id: u, usage: ["master"], keys: { [`ed25519:${id.masterKey}`]: id.masterKey } }]));
+    return { ok: true, body: JSON.stringify({ master_keys }) };
 }
 
 function must<T>(r: Result<T>): T {
@@ -151,7 +158,7 @@ rule(
         "the position is released after a failure": (o) =>
             new (class extends CryptoDriver {
                 protected override syncFailed(s: SyncInput): Result<SyncOutput> {
-                    return ok({ nextBatch: s.nextBatch, toDevice: [], roomKeys: [], undecryptableToDevice: 0, droppedToDevice: { tooLarge: 0, malformed: 0, refused: 0 }, requests: { sent: 0, failed: 0, failedKinds: [] }, followUpError: null, fromStore: false });
+                    return ok({ nextBatch: s.nextBatch, toDevice: [], roomKeys: [], undecryptableToDevice: 0, possiblyProcessedToDevice: 0, droppedToDevice: { tooLarge: 0, malformed: 0, refused: 0, trapped: 0, details: [] }, requests: { sent: 0, failed: 0, failedKinds: [] }, followUpError: null, fromStore: false });
                 }
             })(o),
         "the failed sync is not remembered": (o) =>
@@ -691,8 +698,12 @@ test("a failed write of the sync's result: storage-failed, and the same sync fed
     const event = { kind: "decrypted" as const, event: { type: "org.example.ping", content: { n: 2 } }, sender: "@bob:test", senderDevice: "BOB" };
     h.core.syncs = [[event]];
     const store = h.storage.stores.get("(memory)") as MemoryDriverStorage;
-    store.failWrites = 1;
+    // The release write fails (the one after the machine's processing).
+    h.core.beforeSync = () => {
+        store.failWrites = 1;
+    };
     failed(await h.d.receiveSync(sync(null, "s1")), "storage-failed");
+    h.core.beforeSync = null;
     failed(await h.d.receiveSync(sync("s1", "s2")), "sync-out-of-order");
     const out = must(await h.d.receiveSync(sync(null, "s1")));
     assert.deepEqual([out.fromStore, out.toDevice.length], [true, 1]);
@@ -781,12 +792,256 @@ rule(
     },
 );
 
-test("a to-device event too large or not an event is dropped and counted; the sync goes on", async () => {
+/**
+ * A driver whose every open (and `recreate()`) gets a new scripted core,
+ * all on one machine store (`taken`): an event processed once comes back
+ * undecryptable when fed again, as an Olm message does. `stop(core)` stops
+ * the module the way a trap does.
+ */
+let machines = 0;
+async function machine(make: Make, storage = memoryStorageFactory()) {
+    const name = `machine-${machines++}`;
+    const taken = new Set<string>();
+    const cores: ScriptedCore[] = [];
+    const hooks: {
+        before: ((input: CoreSyncInput, core: ScriptedCore) => Promise<void> | void) | null;
+        after: ((input: CoreSyncInput, core: ScriptedCore) => Promise<void> | void) | null;
+    } = { before: null, after: null };
+    const echo = (e: Record<string, unknown>): CoreToDevice => {
+        const id = JSON.stringify(e.content);
+        if (taken.has(id)) return { kind: "undecryptable", event: e };
+        taken.add(id);
+        return { kind: "decrypted", event: e, sender: "@bob:test", senderDevice: "BOB" };
+    };
+    const d = make({
+        core: async () => {
+            const c = new ScriptedCore();
+            c.echo = echo;
+            c.beforeSync = (_n, input) => hooks.before?.(input, c);
+            c.afterSync = (_n, input) => hooks.after?.(input, c);
+            cores.push(c);
+            return c;
+        },
+        transport: { send: async () => ({ ok: true, body: "{}" }) },
+        storage,
+        recreateAfterStop: true,
+    });
+    must(await d.open({ ...ALICE, storeName: name, passphrase: "p" }));
+    return {
+        d,
+        /** The driver's storage of this store. */
+        store: () => storage.stores.get(name) as MemoryDriverStorage,
+        taken,
+        cores,
+        hooks,
+        storage,
+        /** Events the machines were given, in all. */
+        fed: () => cores.reduce((n, c) => n + c.syncInputs.reduce((m, i) => m + i.toDevice.length, 0), 0),
+        /** The sizes of each feed, in order. */
+        feeds: () => cores.flatMap((c) => c.syncInputs.map((i) => i.toDevice.length)),
+    };
+}
+
+const stop = (core: ScriptedCore): never => {
+    core.stopped = "trap (test)";
+    throw new CoreError("module-stopped", "trap (test)");
+};
+const has = (input: CoreSyncInput, n: number) => input.toDevice.some((e) => (e as { content: { n?: number } }).content.n === n);
+const numbers = (out: SyncOutput) => out.toDevice.map((e) => (e.content as { n: number }).n).sort((a, b) => a - b);
+const range = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => from + i);
+
+/** A driver that keys the feed's progress on the response itself (the round-2 driver): a re-fetch starts again. */
+const progressPerResponse: Make = (o) =>
+    new (class extends CryptoDriver {
+        private response = "";
+        protected override async feedSync(...a: Parameters<CryptoDriver["feedSync"]>): ReturnType<CryptoDriver["feedSync"]> {
+            const [core, input, digest, dropped, state] = a;
+            const fresh = state.progress.since !== null && this.response !== `${input.nextBatch}|${digest}`;
+            this.response = `${input.nextBatch}|${digest}`;
+            return super.feedSync(core, input, digest, dropped, fresh ? { progress: { ...state.progress, chunks: 0, inFlight: null }, chunks: [], stored: 0 } : state);
+        }
+    })(o);
+
+rule(
+    "a re-fetch for the same since (a new nextBatch, more events) skips what was fed and hands each event out once",
+    async (make) => {
+        const m = await machine(make);
+        must(await m.d.receiveSync(sync(null, "s0")));
+        let refuse = true;
+        m.hooks.before = (input) => {
+            if (refuse && has(input, 500)) {
+                refuse = false;
+                throw new CoreError("failed", "the machine refused the slice (test)");
+            }
+        };
+        failed(await m.d.receiveSync(sync("s0", "s1", pings(1_000))), "sync-failed");
+        // The client fetches again: the server answers with another nextBatch and 100 more events.
+        const out = must(await m.d.receiveSync(sync("s0", "s1-again", pings(1_100))));
+        assert.deepEqual(numbers(out), range(0, 1_100), "every event handed out exactly once");
+        assert.deepEqual([out.undecryptableToDevice, out.possiblyProcessedToDevice], [0, 0]);
+        assert.equal(m.fed(), 500 + 500 + 600, "the slice taken is never fed again");
+        // A re-fetch that leaves out events already fed: their results are still handed out.
+        const n = await machine(make);
+        must(await n.d.receiveSync(sync(null, "s0")));
+        refuse = true;
+        n.hooks.before = m.hooks.before;
+        failed(await n.d.receiveSync(sync("s0", "s1", pings(1_000))), "sync-failed");
+        const short = must(await n.d.receiveSync(sync("s0", "s1-short", pings(1_000).slice(500))));
+        assert.deepEqual(numbers(short), range(0, 1_000));
+    },
+    { "progress kept per response": progressPerResponse },
+);
+
+rule(
+    "a re-fetch after the module stopped and recreate(): each event once, nothing fed twice that the machine took",
+    async (make) => {
+        const m = await machine(make);
+        must(await m.d.receiveSync(sync(null, "s0")));
+        let trap = true;
+        m.hooks.before = (input, core) => {
+            if (trap && has(input, 500)) {
+                trap = false;
+                stop(core);
+            }
+        };
+        failed(await m.d.receiveSync(sync("s0", "s1", pings(1_000))), "module-stopped");
+        must(await m.d.recreate());
+        const out = must(await m.d.receiveSync(sync("s0", "s1-again", pings(1_000))));
+        assert.deepEqual(numbers(out), range(0, 1_000));
+        assert.deepEqual([out.undecryptableToDevice, out.possiblyProcessedToDevice], [0, 0]);
+        assert.equal(m.fed(), 500 + 500 + 500);
+    },
+    { "progress kept per response": progressPerResponse },
+);
+
+rule(
+    "a stop after the machine stored a slice: fed again, what comes back undecryptable is counted as possibly processed",
+    async (make) => {
+        // After the machine's write.
+        const m = await machine(make);
+        let after = true;
+        m.hooks.after = (input, core) => {
+            if (after && has(input, 0)) {
+                after = false;
+                stop(core);
+            }
+        };
+        const input = sync(null, "s1", pings(1_200));
+        failed(await m.d.receiveSync(input), "module-stopped");
+        must(await m.d.recreate());
+        const out = must(await m.d.receiveSync(input));
+        assert.deepEqual(numbers(out), range(500, 1_200));
+        assert.deepEqual([out.possiblyProcessedToDevice, out.undecryptableToDevice], [500, 0], "the 500 the machine took unreported are counted apart");
+        // Before the machine's write: nothing is lost.
+        const n = await machine(make);
+        let before = true;
+        n.hooks.before = (i, core) => {
+            if (before && has(i, 500)) {
+                before = false;
+                stop(core);
+            }
+        };
+        failed(await n.d.receiveSync(input), "module-stopped");
+        must(await n.d.recreate());
+        const whole = must(await n.d.receiveSync(input));
+        assert.deepEqual(numbers(whole), range(0, 1_200));
+        assert.deepEqual([whole.possiblyProcessedToDevice, whole.undecryptableToDevice], [0, 0]);
+    },
+    {
+        "no in-flight record": (o) =>
+            new (class extends CryptoDriver {
+                protected override keepProgress(...a: Parameters<CryptoDriver["keepProgress"]>): Promise<void> {
+                    return super.keepProgress({ ...a[0], inFlight: null }, a[1], a[2]);
+                }
+            })(o),
+    },
+);
+
+rule(
+    "a to-device event that stops the module: fed alone after two stops, dropped as trapped after two more; the events before it are kept",
+    async (make) => {
+        const m = await machine(make);
+        m.hooks.before = (input, core) => {
+            if (has(input, 5)) stop(core);
+        };
+        const input = sync(null, "s1", pings(10));
+        const codes: string[] = [];
+        let out: SyncOutput | null = null;
+        for (let i = 0; i < 8 && !out; i++) {
+            const r = await m.d.receiveSync(input);
+            codes.push(r.ok ? "ok" : r.error.code);
+            if (r.ok) out = r.value;
+            else if (r.error.code === "module-stopped") must(await m.d.recreate());
+        }
+        assert.deepEqual(codes, ["module-stopped", "module-stopped", "module-stopped", "module-stopped", "ok"]);
+        const done = out as SyncOutput;
+        assert.deepEqual(numbers(done), [0, 1, 2, 3, 4, 6, 7, 8, 9]);
+        assert.deepEqual([done.undecryptableToDevice, done.possiblyProcessedToDevice], [0, 0]);
+        assert.deepEqual(done.droppedToDevice, { tooLarge: 0, malformed: 0, refused: 0, trapped: 1, details: [{ sender: "@bob:test", type: "org.example.ping", reason: "trapped" }] });
+    },
+    { "never dropped": (o) => new CryptoDriver({ ...o, limits: { stopsPerEvent: 1e9 } }) },
+);
+
+rule(
+    "only the machine's refusals count toward isolation, and only the refused slice is fed one event at a time",
+    async (make) => {
+        const m = await machine(make);
+        let stopOnce = false;
+        m.hooks.before = (input, core) => {
+            if (!has(input, 700)) return;
+            if (stopOnce) {
+                stopOnce = false;
+                stop(core);
+            }
+            throw new CoreError("failed", "the machine refused the event (test)");
+        };
+        const input = sync(null, "s1", pings(1_200));
+        const codes: string[] = [];
+        const step = async () => {
+            const r = await m.d.receiveSync(input);
+            codes.push(r.ok ? "ok" : r.error.code);
+            return r;
+        };
+        await step(); // refused (1)
+        stopOnce = true;
+        await step(); // a stop: not a refusal
+        must(await m.d.recreate());
+        m.store().failWrites = 1;
+        await step(); // a storage failure: not a refusal
+        await step(); // refused (2)
+        const before = m.feeds().length;
+        await step(); // refused (3): from here the refused slice goes one event at a time
+        const last = await step();
+        assert.deepEqual(codes, ["sync-failed", "module-stopped", "storage-failed", "sync-failed", "sync-failed", "ok"]);
+        assert.ok(last.ok);
+        const out = (last as { value: SyncOutput }).value;
+        assert.deepEqual(numbers(out), range(0, 1_200).filter((n) => n !== 700));
+        assert.equal(out.droppedToDevice.refused, 1);
+        // The last call: the refused slice's 500 events one by one, then the last slice whole, then the lists.
+        const lastFeeds = m.feeds().slice(before + 1);
+        assert.deepEqual([lastFeeds.length, lastFeeds.filter((n) => n === 1).length, lastFeeds.at(-2), lastFeeds.at(-1)], [502, 500, 200, 0]);
+    },
+    { "every failure counts": (o) => new CryptoDriver({ ...o, limits: { isolateAfterFailures: 1 } }) },
+);
+
+test("a to-device event too large, not an event, or not Unicode is dropped, counted and named; the sync goes on", async () => {
     const h = await setup(real);
     h.core.echo = plain;
     const huge = ping(1, { pad: "x".repeat(2 * 1_048_576) });
-    const out = must(await h.d.receiveSync(sync(null, "s1", [huge, { type: 1 } as unknown as SyncInput["toDevice"][number], ping(2)])));
-    assert.deepEqual([out.nextBatch, out.toDevice.length, out.droppedToDevice], ["s1", 1, { tooLarge: 1, malformed: 1, refused: 0 }]);
+    const lone = { sender: "@carol:test", type: "org.example.text", content: { body: "a\ud800b" } };
+    const out = must(await h.d.receiveSync(sync(null, "s1", [huge, { type: 1 } as unknown as SyncInput["toDevice"][number], lone, ping(2)])));
+    assert.deepEqual([out.nextBatch, out.toDevice.length], ["s1", 1]);
+    assert.deepEqual(out.droppedToDevice, {
+        tooLarge: 1,
+        malformed: 2,
+        refused: 0,
+        trapped: 0,
+        details: [
+            { sender: "@bob:test", type: "org.example.ping", reason: "too-large" },
+            { sender: null, type: null, reason: "malformed" },
+            { sender: "@carol:test", type: "org.example.text", reason: "lone-surrogate" },
+        ],
+    });
     assert.equal(h.core.syncInputs.flatMap((i) => i.toDevice).length, 1, "only the event that fits reached the machine");
 });
 
@@ -1234,7 +1489,7 @@ test("an identity reset makes a new identity, and its upload asks the transport 
     const h = await setup(real);
     h.core.bootstrap = {
         keysUpload: null,
-        signingKeys: { kind: "signing-keys-upload", id: null, body: "{}", interactiveAuth: "identity-reset" },
+        signingKeys: { kind: "signing-keys-upload", id: null, body: signingKeysBody("NEW-1"), interactiveAuth: "identity-reset" },
         signatures: { kind: "signature-upload", id: "sig", body: "{}" },
     };
     // An identity exists that this device holds no keys of: a bootstrap is refused, a reset is not.
@@ -1249,34 +1504,45 @@ test("an identity reset makes a new identity, and its upload asks the transport 
     assert.equal(upload?.kind === "signing-keys-upload" && upload.interactiveAuth, "identity-reset");
 });
 
+const ownIdentity = (masterKey: string) => ({ own: true, masterKey, verified: false, needsApproval: false, verificationViolation: false });
+
+/** A reset scripted to make the identity NEW-1 over OLD, whose signing-keys upload the transport refuses until `h.respond` changes. */
+async function resetRefused(make: Make, params: OpenParams = { ...ALICE, storeName: `reset-${machines++}`, passphrase: "p" }, storage = memoryStorageFactory()) {
+    const h = await setup(make, { storage, params });
+    h.core.bootstrap = {
+        keysUpload: null,
+        signingKeys: { kind: "signing-keys-upload", id: null, body: signingKeysBody("NEW-1"), interactiveAuth: "identity-reset" },
+        signatures: { kind: "signature-upload", id: "sig", body: "{}" },
+    };
+    h.core.identities.set("@alice:test", ownIdentity("OLD"));
+    h.respond = (r) => (r.kind === "signing-keys-upload" ? fail("the person did not finish the interactive auth") : serverAnswer(h.core, r));
+    failed(await h.d.resetCrossSigning(RESET_CONFIRMATION), "transport-failed");
+    h.respond = (r) => serverAnswer(h.core, r);
+    return { h, params, storage };
+}
+
+const signingUploads = (h: Harness) => h.sent.filter((r) => r.kind === "signing-keys-upload").map((r) => Object.values((JSON.parse(r.body) as { master_key: { keys: Record<string, string> } }).master_key.keys)[0]);
+
 rule(
     "a reset whose upload failed is finished with the same keys, never new ones; across a restart too",
     async (make) => {
-        const storage = memoryStorageFactory();
-        const params = { ...ALICE, storeName: "reset", passphrase: "p" };
-        const h = await setup(make, { storage, params });
-        h.core.bootstrap = {
-            keysUpload: null,
-            signingKeys: { kind: "signing-keys-upload", id: null, body: JSON.stringify({ master_key: "NEW-1" }), interactiveAuth: "identity-reset" },
-            signatures: { kind: "signature-upload", id: "sig", body: "{}" },
-        };
-        h.core.identities.set("@alice:test", { own: true, masterKey: "OLD", verified: false, needsApproval: false, verificationViolation: false });
-        h.respond = (r) => (r.kind === "signing-keys-upload" ? fail("the person did not finish the interactive auth") : { ok: true, body: "{}" });
-        failed(await h.d.resetCrossSigning(RESET_CONFIRMATION), "transport-failed");
-        assert.equal(must(await h.d.crossSigningStatus()).status, "reset-pending");
+        const { h, params, storage } = await resetRefused(make);
+        const pending = must(await h.d.crossSigningStatus());
+        // The pending reset is its own field: the status underneath is not hidden.
+        assert.deepEqual([pending.status, pending.resetPending], ["verify-this-device", "signing-keys"]);
         failed(await h.d.bootstrapCrossSigning(), "identity-reset-pending");
-        // The process stops and comes back (a reload): the reset is still pending, with its keys.
+        // The process stops and comes back (a reload): the machine kept the new identity's keys; the driver, the uploads.
         must(await h.d.close());
         const core = new ScriptedCore();
-        core.identities.set("@alice:test", { own: true, masterKey: "OLD", verified: false, needsApproval: false, verificationViolation: false });
-        core.bootstrap = { ...(h.core.bootstrap as NonNullable<ScriptedCore["bootstrap"]>), signingKeys: { kind: "signing-keys-upload", id: null, body: JSON.stringify({ master_key: "NEW-2" }), interactiveAuth: "identity-reset" } };
+        core.identities.set("@alice:test", ownIdentity("OLD"));
+        core.heldMaster = "NEW-1";
+        core.bootstrap = { ...(h.core.bootstrap as NonNullable<ScriptedCore["bootstrap"]>), signingKeys: { kind: "signing-keys-upload", id: null, body: signingKeysBody("NEW-2"), interactiveAuth: "identity-reset" } };
         const again = await setup(make, { storage, params, core });
-        assert.equal(must(await again.d.crossSigningStatus()).status, "reset-pending");
+        assert.equal(must(await again.d.crossSigningStatus()).resetPending, "signing-keys");
         must(await again.d.resetCrossSigning(RESET_CONFIRMATION));
         assert.equal(core.calls("bootstrapCrossSigning:true"), 0, "no second identity was made");
-        const sent = again.sent.filter((r) => r.kind === "signing-keys-upload").map((r) => JSON.parse(r.body).master_key);
-        assert.deepEqual(sent, ["NEW-1"], "the same keys were sent again");
-        assert.notEqual(must(await again.d.crossSigningStatus()).status, "reset-pending");
+        assert.deepEqual(signingUploads(again), ["NEW-1"], "the same keys were sent again");
+        assert.equal(must(await again.d.crossSigningStatus()).resetPending, null);
         must(await again.d.close());
     },
     {
@@ -1288,6 +1554,84 @@ rule(
             })(o),
     },
 );
+
+rule(
+    "a pending reset is dropped, nothing sent, when the server's identity changed since (another device's reset) or the new keys are gone",
+    async (make) => {
+        // Another device of ours reset the identity meanwhile.
+        const a = await resetRefused(make);
+        a.h.core.identities.set("@alice:test", ownIdentity("OTHER-DEVICE"));
+        const changed = failed(await a.h.d.resetCrossSigning(RESET_CONFIRMATION), "identity-reset-stale");
+        assert.equal((changed as { reason: string }).reason, "identity-changed");
+        assert.deepEqual(signingUploads(a.h), ["NEW-1"], "only the first, refused, attempt went out");
+        assert.equal(must(await a.h.d.crossSigningStatus()).resetPending, null, "the pending reset is dropped");
+        // This device's machine discarded the new keys (a sync saw them unmatched).
+        const b = await resetRefused(make);
+        b.h.core.heldMaster = null;
+        const lost = failed(await b.h.d.resetCrossSigning(RESET_CONFIRMATION), "identity-reset-stale");
+        assert.equal((lost as { reason: string }).reason, "keys-lost");
+        assert.deepEqual(signingUploads(b.h), ["NEW-1"]);
+    },
+    {
+        "resumed without the checks": (o) =>
+            new (class extends CryptoDriver {
+                protected override async resumable(_core: CryptoCore, pending: Parameters<CryptoDriver["resumable"]>[1]): ReturnType<CryptoDriver["resumable"]> {
+                    return { stale: null, pending };
+                }
+            })(o),
+    },
+);
+
+rule(
+    "a reset whose identity was accepted is finished with the signatures only: the interactive auth (one of the daily resets) is not run again",
+    async (make) => {
+        // The signatures fail after the identity was accepted.
+        const h = await setup(make, { params: { ...ALICE, storeName: `reset-${machines++}`, passphrase: "p" } });
+        h.core.bootstrap = {
+            keysUpload: null,
+            signingKeys: { kind: "signing-keys-upload", id: null, body: signingKeysBody("NEW-1"), interactiveAuth: "identity-reset" },
+            signatures: { kind: "signature-upload", id: "sig", body: "{}" },
+        };
+        h.core.identities.set("@alice:test", ownIdentity("OLD"));
+        h.respond = (r) => {
+            if (r.kind === "signing-keys-upload") h.core.identities.set("@alice:test", ownIdentity("NEW-1"));
+            return r.kind === "signature-upload" ? fail("the network dropped") : serverAnswer(h.core, r);
+        };
+        failed(await h.d.resetCrossSigning(RESET_CONFIRMATION), "transport-failed");
+        assert.equal(must(await h.d.crossSigningStatus()).resetPending, "signatures");
+        h.respond = (r) => serverAnswer(h.core, r);
+        must(await h.d.resetCrossSigning(RESET_CONFIRMATION));
+        assert.deepEqual(signingUploads(h), ["NEW-1"], "the identity went up once");
+        assert.equal(h.sent.filter((r) => r.kind === "signature-upload").length, 2);
+        // Accepted, and the answer lost: the server already holds the new identity; only the signatures go.
+        const { h: g } = await resetRefused(make);
+        g.core.identities.set("@alice:test", ownIdentity("NEW-1"));
+        must(await g.d.resetCrossSigning(RESET_CONFIRMATION));
+        assert.deepEqual(signingUploads(g), ["NEW-1"]);
+    },
+    {
+        "the accepted stage not kept": (o) =>
+            new (class extends CryptoDriver {
+                protected override async resumable(_core: CryptoCore, pending: Parameters<CryptoDriver["resumable"]>[1]): ReturnType<CryptoDriver["resumable"]> {
+                    return { stale: null, pending: { ...pending, stage: "signing-keys" } };
+                }
+            })(o),
+    },
+);
+
+test("abandoning a pending reset: confirmed by a literal, sends nothing, and bootstrap is no longer refused", async () => {
+    const { h } = await resetRefused(real);
+    const before = h.sent.length;
+    for (const wrong of [undefined, "yes", RESET_CONFIRMATION]) failed(await h.d.abandonIdentityReset(wrong as unknown as typeof ABANDON_RESET_CONFIRMATION), "invalid-argument");
+    assert.equal(must(await h.d.crossSigningStatus()).resetPending, "signing-keys", "a wrong confirmation changes nothing");
+    const state = must(await h.d.abandonIdentityReset(ABANDON_RESET_CONFIRMATION));
+    assert.equal(state.resetPending, null);
+    assert.equal(h.sent.length, before, "nothing was sent");
+    const r = await h.d.bootstrapCrossSigning();
+    assert.notEqual(!r.ok && r.error.code, "identity-reset-pending");
+    // With nothing pending, abandoning changes nothing.
+    assert.equal(must(await h.d.abandonIdentityReset(ABANDON_RESET_CONFIRMATION)).resetPending, null);
+});
 
 test("the identity upload's answer must be a JSON object, like every other answer", async () => {
     const h = await setup(real);

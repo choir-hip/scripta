@@ -61,6 +61,14 @@ export function wellFormed(value: string): boolean {
     return !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(value);
 }
 
+/** Whether every string (and key) in a JSON value is well-formed Unicode. */
+export function wellFormedDeep(value: unknown): boolean {
+    if (typeof value === "string") return wellFormed(value);
+    if (Array.isArray(value)) return value.every(wellFormedDeep);
+    if (value !== null && typeof value === "object") return Object.entries(value).every(([k, x]) => wellFormed(k) && wellFormedDeep(x));
+    return true;
+}
+
 /** An opaque identifier: no control characters, and no whitespace unless allowed. */
 function opaque(value: unknown, argument: string, what: string, pattern: RegExp | null, whitespace = false): string {
     const s = string(value, argument, MAX_ID);
