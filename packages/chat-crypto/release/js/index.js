@@ -1,0 +1,11 @@
+// chat-crypto: the crypto interface the chat client codes against, and the
+// driver that keeps the hybrid build's caller rules. See README.md.
+export * from "./port.js";
+export { CoreError, } from "./core.js";
+export { CryptoDriver, DEFAULT_LIMITS, HOLD_MS, HYBRID_ROOM_ALGORITHM } from "./driver.js";
+export { MemoryDriverStorage, memoryStorageFactory, StorageFailure, StorageUnavailable, StoreDeleted } from "./storage.js";
+export { IndexedDbDriverStorage, indexedDbStorageFactory, deleteDatabase, driverDatabaseName } from "./idb-storage.js";
+export { SealedDriverStorage, driverKeys } from "./sealed-storage.js";
+export { BUCKET, MAX_INDEX, ReplayGuard } from "./replay.js";
+export { WINDOW as DEDUPE_WINDOW } from "./dedupe.js";
+export { forbidTestDoubles, testDoublesForbidden } from "./guard.js";

@@ -299,9 +299,12 @@ export class WasmCore implements CryptoCore {
     async receiveSyncChanges(input: CoreSyncInput): Promise<readonly CoreToDevice[]> {
         const events = JSON.stringify(input.toDevice);
         if (events.length > 16 * v.MAX_JSON) throw new CoreError("invalid-argument", "the to-device events are too large");
+        // DeviceLists takes only the binding's own UserId objects, which this.user() makes (binding.ts, DeviceLists).
+        // The narrowing stays because checking it would need WasmCrypto and WasmCore generic over the binding's
+        // UserId; test/consumer pins the real constructor's parameters instead, so a change there fails verify.sh.
         const lists = new this.b.DeviceLists(
-            v.users(input.changed, "changed").map((u) => this.user(u)),
-            v.users(input.left, "left").map((u) => this.user(u)),
+            v.users(input.changed, "changed").map((u) => this.user(u)) as never[],
+            v.users(input.left, "left").map((u) => this.user(u)) as never[],
         );
         const counts = new Map<string, number>();
         for (const [k, n] of Object.entries(input.counts)) counts.set(v.eventType(k, "counts key"), v.count(n, "count"));
