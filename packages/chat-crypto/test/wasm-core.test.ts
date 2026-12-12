@@ -10,6 +10,7 @@ import type { SenderTrust } from "../src/port.ts";
 import type { HybridBinding } from "../src/wasm/binding.ts";
 import { stopModule, WasmCore, type WasmCoreOptions } from "../src/wasm/core.ts";
 import { WasmCrypto } from "../src/wasm/index.ts";
+import { ManualClock, settled } from "./support/clock.ts";
 
 class Id {
     readonly s: string;
@@ -88,7 +89,7 @@ function fakeBinding(): { b: HybridBinding; s: Script } {
 }
 
 const params = { userId: "@alice:test", deviceId: "ALICE", storeName: null, passphrase: null };
-const fast: WasmCoreOptions = { callTimeoutMs: 20, syncTimeoutMs: 20 };
+const fast: WasmCoreOptions = { callTimeoutMs: 20, syncTimeoutMs: 20, openTimeoutMs: 20 };
 const never = () => new Promise<never>(() => undefined);
 
 async function rejectsWith(p: Promise<unknown>, code: CoreError["code"]): Promise<CoreError> {
@@ -199,11 +200,32 @@ describe("trust is mapped explicitly, and anything unknown is least trusted", ()
     });
 });
 
+describe("shields: a colour this build does not know reads as red", () => {
+    for (const [color, expected] of [["red", "red"], ["grey", "grey"], ["none", "none"], ["purple", "red"], ["", "red"]] as const) {
+        test(`"${color}" -> ${expected}`, async () => {
+            const { b, s } = fakeBinding();
+            const core = await WasmCore.open(b, params, fast);
+            const shield = { color, code: null, message: null };
+            s.decrypt = async () => ({
+                algorithm: "x.megolm.v1.aes-sha2.olm-mlkem768",
+                decrypted: { event: "{}", sender: new Id("@bob:test"), senderDevice: new Id("BOB") },
+                trust: "verified",
+                shieldStrict: shield,
+                shieldLax: shield,
+                sessionId: "S",
+                messageIndex: 0,
+            });
+            const out = await core.decryptRoomEvent("!r:test", "{}");
+            assert.deepEqual([out.shieldStrict.color, out.shieldLax.color], [expected, expected]);
+        });
+    }
+});
+
 describe("a stopped module is fatal", () => {
     test("a call that does not settle stops the module: it, the calls pending and every later call reject", async () => {
         const { b, s } = fakeBinding();
         const one = await WasmCore.open(b, params, fast);
-        const two = await WasmCore.open(b, params, { callTimeoutMs: 10_000, syncTimeoutMs: 10_000 });
+        const two = await WasmCore.open(b, params, { callTimeoutMs: 10_000, syncTimeoutMs: 10_000, openTimeoutMs: 10_000 });
         s.encrypt = never;
         const pending = two.encryptRoomEvent("!r:test", "m.room.message", "{}");
         s.outgoing = never;
@@ -218,13 +240,55 @@ describe("a stopped module is fatal", () => {
         assert.match(one.stopReason() ?? "", /did not settle/);
     });
 
-    test("without the timeout the hung call never comes back (the control)", async () => {
+    test("a stop's reason names the call and the error's class, never the module's text", async () => {
         const { b, s } = fakeBinding();
-        const core = await WasmCore.open(b, params, { callTimeoutMs: 60_000, syncTimeoutMs: 60_000 });
+        const core = await WasmCore.open(b, params, fast);
+        s.encrypt = () => Promise.reject(Object.assign(new Error("panicked at 'attack at dawn'"), { name: "RuntimeError" }));
+        await rejectsWith(core.encryptRoomEvent("!r:test", "m.room.message", "{}"), "module-stopped");
+        assert.equal(core.stopReason(), "encryptRoomEventChecked: RuntimeError");
+    });
+
+    // On a clock the test moves: the guard's deadline is what stops a hung call.
+    const hungCallStops = async (callTimeoutMs: number) => {
+        const { b, s } = fakeBinding();
+        const clock = new ManualClock();
+        const core = await WasmCore.open(b, params, { callTimeoutMs, syncTimeoutMs: callTimeoutMs, openTimeoutMs: 1_000, clock });
         s.outgoing = never;
-        const outcome = await Promise.race([core.outgoingRequests().then(() => "settled", () => "rejected"), new Promise((r) => setTimeout(() => r("still hung"), 200))]);
-        assert.equal(outcome, "still hung");
+        let outcome = "pending";
+        core.outgoingRequests().then(
+            () => (outcome = "settled"),
+            (e: unknown) => (outcome = e instanceof CoreError ? e.code : "other"),
+        );
+        await clock.advance(59_999);
+        assert.equal(outcome, "pending", "stopped before its deadline");
+        await clock.advance(1);
         stopModule(b, "test cleanup");
+        assert.equal(outcome, "module-stopped", "the hung call was not stopped at its deadline");
+    };
+    test("a hung call is stopped at its deadline, not before (on a test clock)", () => hungCallStops(60_000));
+    test("fails without it: a guard whose deadline never comes", async () => {
+        await assert.rejects(hungCallStops(Number.MAX_SAFE_INTEGER), assert.AssertionError);
+    });
+
+    test("a store that does not open in time is store-unavailable, the module keeps running, and the late machine is closed", async () => {
+        const { b, s } = fakeBinding();
+        const clock = new ManualClock();
+        let open: (m: unknown) => void = () => undefined;
+        const original = b.OlmMachine.initialize;
+        (b.OlmMachine as { initialize: unknown }).initialize = () => new Promise((resolve) => (open = resolve));
+        let outcome = "pending";
+        WasmCore.open(b, params, { ...fast, openTimeoutMs: 5_000, clock }).then(
+            () => (outcome = "opened"),
+            (e: unknown) => (outcome = e instanceof CoreError ? e.code : "other"),
+        );
+        await clock.advance(5_000);
+        assert.equal(outcome, "store-unavailable");
+        assert.equal(s.healthy, true);
+        open(await (original as unknown as () => Promise<unknown>)());
+        await settled();
+        assert.ok(s.calls.includes("close"), "the machine that opened late was closed");
+        (b.OlmMachine as { initialize: unknown }).initialize = original;
+        assert.ok(await WasmCore.open(b, params, fast));
     });
 
     for (const [name, trap] of [

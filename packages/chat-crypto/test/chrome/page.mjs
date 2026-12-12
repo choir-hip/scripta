@@ -5,8 +5,11 @@
 // both ways. After a real reload: both reopened from their stores (same
 // identities, cross-signing still ready, the earlier messages still read,
 // a replay recorded before the reload still caught), a new message both
-// ways; then Alice's module traps, every call answers module-stopped, and
-// recreate() starts a new worker that continues from the store.
+// ways; a second, decrypt-only port on Bob's store (a third worker, as a
+// notification extension would be) reads with the keys there, sends and
+// writes nothing; then Alice's module traps, every call answers
+// module-stopped, and recreate() starts a new worker that continues from
+// the store; last, destroy() deletes every database of both stores.
 import { CryptoWorkerClient } from "/dist/worker-protocol/index.js";
 import { Homeserver, newHomeserverState } from "/test-support/homeserver.mjs";
 
@@ -127,13 +130,38 @@ async function afterReload() {
     const again = await read(b, saved.first);
     check(again.kind === "decrypted" && again.content.body === "before the reload", "Bob still reads the message from before the reload");
     const copy = await read(b, { ...saved.first, event_id: "$copy-after" });
-    check(copy.kind === "replay" && copy.firstEventId === "$1", "the replay record from before the reload still catches a replay");
+    check(copy.kind === "replay" && again.kind === "decrypted" && copy.sessionId === again.sessionId && copy.messageIndex === again.messageIndex, "the replay record from before the reload still catches a replay");
+    check(again.replayCheck === "same", "the same event again reads as itself, from the sealed records");
     const second = await send(a, ALICE, "after the reload", "$3");
     await catchUp(b, BOB);
     check((await read(b, second)).kind === "decrypted", "a new message after the reload, Alice to Bob");
     const back = await send(b, BOB, "Bob after the reload", "$4");
     await catchUp(a, ALICE);
     check((await read(a, back)).kind === "decrypted", "and Bob to Alice");
+
+    // A second process on Bob's store: decrypt-only, in its own worker.
+    const fresh = await send(a, ALICE, "first read by the decrypt-only port", "$6");
+    await catchUp(b, BOB);
+    const sent = [];
+    const reader = new CryptoWorkerClient({
+        spawn: () => {
+            const worker = new Worker("/chrome/worker.mjs", { type: "module" });
+            return { endpoint: worker, terminate: () => worker.terminate() };
+        },
+        transport: { send: async (r) => (sent.push(r), { ok: false, retryable: false, message: "a decrypt-only port must not send" }) },
+    });
+    check(must(await reader.open({ userId: BOB.user, deviceId: BOB.device, storeName: BOB.store, passphrase: BOB.passphrase, mode: "decrypt-only" }), "reader open").mode === "decrypt-only", "a decrypt-only port opened on Bob's store");
+    const seen = await read(reader, second);
+    check(seen.kind === "decrypted" && seen.replayCheck === "same", "it reads a message the main port read, as the same event");
+    const unseen = await read(reader, fresh);
+    check(unseen.kind === "decrypted" && unseen.content.body === "first read by the decrypt-only port" && unseen.replayCheck === "not-recorded", "it reads one the main port has not, without recording it");
+    const refused = await reader.receiveSync({ since: null, nextBatch: "x1", toDevice: [], deviceLists: { changed: [], left: [] }, oneTimeKeyCounts: null, unusedFallbackKeyTypes: null });
+    check(!refused.ok && refused.error.code === "read-only", "it refuses a sync");
+    check(sent.length === 0, "it sent nothing");
+    must(await reader.close(), "reader close");
+    reader.terminate();
+    const recorded = await read(b, fresh);
+    check(recorded.kind === "decrypted" && recorded.replayCheck === "recorded", "the main port records it when it reads it");
 
     // A trap in Alice's worker.
     const worker = workers[0];
@@ -154,8 +182,15 @@ async function afterReload() {
     check((await read(b, third)).kind === "decrypted", "and sends again");
     must(await a.close(), "close");
     must(await b.close(), "close");
+
+    // Sign-out: every database of both stores deleted.
+    must(await a.destroy(ALICE.store), "destroy Alice");
+    must(await b.destroy(BOB.store), "destroy Bob");
+    must(await b.destroy(BOB.store), "destroy Bob again");
+    const left = (await indexedDB.databases()).map((d) => d.name ?? "").filter((n) => n.startsWith(ALICE.store) || n.startsWith(BOB.store));
+    check(left.length === 0, `destroy() deleted every database of both stores (left: ${left.join(", ") || "none"})`);
     sessionStorage.removeItem(KEY);
-    return { phase: "after a reload: reopened from the stores; then a trap, module-stopped, and a new worker from the store", passed };
+    return { phase: "after a reload: reopened from the stores; a decrypt-only port; a trap, module-stopped, and a new worker from the store; then destroy()", passed };
 }
 
 (saved ? afterReload() : firstLoad()).then(

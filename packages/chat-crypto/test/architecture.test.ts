@@ -3,6 +3,11 @@
 // main and `wasm` entry points never import the test double. Comments are
 // stripped before matching, so the documentation may name what the code
 // must not call. A control sample shows the scanner finds each pattern.
+//
+// Two more locks on the binding's surface: the members declared in
+// wasm/binding.ts are exactly the list below (adding one is a reviewed
+// change to this test), and src/wasm/ has no escape hatch around those
+// declarations (`any`, a cast through `unknown`, a computed member, eval).
 
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
@@ -30,7 +35,8 @@ const FORBIDDEN: [string, RegExp][] = [
     ["secrets bundles", /\b(exportSecretsBundle|importSecretsBundle|SecretsBundle)\b/],
     ["dehydrated devices", /\b(dehydratedDevices|DehydratedDevice|rehydrate)\b/],
     ["history sharing", /\b(buildRoomKeyBundle|shareRoomKeyBundleData|receiveRoomKeyBundle|RoomKeyBundle)\b/],
-    ["QR login and QR verification", /\b(QrCode|QrCodeScan|generateQrCode|scanQrCode|loginWithQrCode|Qr\b)/],
+    // QR verification (generateQrCode, scanQrCode, QrCodeScan, Qr) is permitted; QR login is not.
+    ["QR login", /\b(QrCodeData|QrCodeIntent|QrCodeMode|loginWithQrCode|newMsc4388|Rendezvous\w*|QrLogin\w*)\b/],
     ["forwarded room keys and key requests", /\b(forwardedRoomKey|ForwardedRoomKey|requestRoomKey|queryKeysForSession)\b/],
     ["callbacks into JavaScript", /\bregister\w*Callback\b/],
 ];
@@ -39,6 +45,67 @@ function violations(text: string): string[] {
     const c = code(text);
     return FORBIDDEN.filter(([, re]) => re.test(c)).map(([name]) => name);
 }
+
+/** Every member the binding types declare, per interface: the binding surface this package can reach. */
+const DECLARED: Record<string, string[]> = {
+    BindingUserId: ["toString"],
+    BindingRequest: ["id", "type", "body", "event_type", "txn_id", "room_id"],
+    BindingProcessedToDevice: ["type", "rawEvent", "encryptionInfo"],
+    BindingEmoji: ["symbol", "description"],
+    BindingSas: ["accept", "canBePresented", "cancelInfo", "cancelWithCode", "cancel", "confirm", "emoji", "hasBeenAccepted", "haveWeConfirmed", "isCancelled", "isDone", "weStarted", "flowId"],
+    BindingQr: ["cancel", "cancelWithCode", "cancelInfo", "confirmScanning", "hasBeenScanned", "isCancelled", "isDone", "reciprocate", "reciprocated", "state", "toBytes", "weStarted", "flowId"],
+    BindingVerificationRequest: ["acceptWithMethods", "cancel", "generateQrCode", "getVerification", "scanQrCode", "isCancelled", "isDone", "phase", "startSas", "weStarted", "cancelInfo", "flowId", "otherDeviceId", "otherUserId"],
+    BindingDevice: ["deviceId", "displayName", "isCrossSignedByOwner", "isVerified", "isBlacklisted", "isDeleted", "requestVerification"],
+    BindingIdentity: ["hasVerificationViolation", "isVerified", "wasPreviouslyVerified", "withdrawVerification", "identityNeedsUserApproval", "pinCurrentMasterKey", "requestVerification", "masterKey"],
+    BindingMachine: [
+        "bootstrapCrossSigning", "close", "crossSigningStatus", "getDevice", "getIdentity", "getMissingSessions", "getUserDevices", "getVerificationRequest",
+        "getVerification", "markRequestAsSent", "outgoingRequests", "queryKeysForUsers", "receiveSyncChanges", "requestMissingSecretsIfNeeded", "shareRoomKey",
+        "updateTrackedUsers", "identityKeys",
+    ],
+    HybridDecrypted: ["decrypted", "algorithm", "trust", "shieldStrict", "shieldLax", "sessionId", "messageIndex"],
+    HybridBinding: [
+        "initAsync", "OlmMachine", "UserId", "DeviceId", "RoomId", "DeviceLists", "EncryptionSettings", "DecryptionSettings", "RequestType", "ProcessedToDeviceEventType",
+        "VerificationMethod", "QrState", "QrCodeScan", "VerificationRequestPhase", "TrustRequirement", "hybridModuleHealthy", "hybridPrekeyHealth", "hybridRetireAfterRestore",
+        "hybridRoomAlgorithm", "hybridEncryptionAlgorithm", "hybridSetRoomEncryption", "hybridGetRoomEncryption", "encryptRoomEventChecked", "decryptRoomEventChecked",
+    ],
+};
+
+/** The members each interface in a declarations file declares (four-space indented lines of its body). */
+function declared(text: string): Record<string, string[]> {
+    const out: Record<string, string[]> = {};
+    for (const m of code(text).matchAll(/export interface (\w+)\s*\{([\s\S]*?)\n\}/g)) {
+        const [, name, body] = m as unknown as [string, string, string];
+        out[name] = [...body.matchAll(/^ {4}(?:readonly )?(\w+)\??\s*[(:<]/gm)].map((x) => x[1] as string);
+    }
+    return out;
+}
+
+/** Ways around the declared types. */
+const ESCAPES: [string, RegExp][] = [
+    ["any", /\bany\b/],
+    ["a cast through unknown", /as unknown as/],
+    ["a computed member of the binding or a machine", /\b(b|this\.b|this\.m|m|binding|machine)\s*\[/],
+    ["reflection or eval", /\b(Reflect\.\w+|eval|Function)\s*\(/],
+];
+
+const escapes = (text: string) => ESCAPES.filter(([, re]) => re.test(code(text))).map(([name]) => name);
+
+describe("the binding's surface", () => {
+    test("wasm/binding.ts declares exactly the members listed here", () => {
+        assert.deepEqual(declared(readFileSync(join(src, "wasm/binding.ts"), "utf8")), DECLARED);
+    });
+
+    test("src/wasm/ has no escape hatch around those declarations", () => {
+        for (const f of files(join(src, "wasm"))) assert.deepEqual(escapes(readFileSync(f, "utf8")), [], relative(src, f));
+    });
+
+    test("the control: the scanners find a new member and each escape hatch", () => {
+        const added = declared("export interface BindingMachine {\n    exportRoomKeys(): Promise<string>;\n    readonly flowId: string;\n}");
+        assert.deepEqual(added, { BindingMachine: ["exportRoomKeys", "flowId"] });
+        const sample = ["const x = b as any;", "const y = m as unknown as Other;", "this.m[\"exportRoomKeys\"]();", "Reflect.get(b, name);"].join("\n");
+        assert.deepEqual(escapes(sample), ESCAPES.map(([name]) => name));
+    });
+});
 
 describe("only src/wasm/ touches the binding, and only its permitted calls", () => {
     const all = files(src);
@@ -83,7 +150,7 @@ describe("only src/wasm/ touches the binding, and only its permitted calls", () 
             "b.exportSecretsBundle();",
             "this.m.dehydratedDevices();",
             "this.m.buildRoomKeyBundle(room);",
-            "this.m.generateQrCode();",
+            "b.QrCodeData.fromBytes(bytes);",
             "this.m.requestRoomKey(event, room);",
             "this.m.registerRoomKeyUpdatedCallback(f);",
         ].join("\n");

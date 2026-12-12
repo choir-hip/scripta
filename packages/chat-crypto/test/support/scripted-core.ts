@@ -109,8 +109,14 @@ export class ScriptedCore implements CryptoCore {
         this.alive(`getRoomEncryption:${roomId}`);
         return this.rooms.get(roomId) ?? null;
     }
-    async shareRoomKey(roomId: string): Promise<readonly OutgoingRequest[]> {
+    /** The settings each share was given. */
+    readonly shareSettings: RoomEncryptionSettings[] = [];
+    /** Blocks each share until resolved (to hold one in flight). */
+    shareGate: (() => Promise<void>) | null = null;
+    async shareRoomKey(roomId: string, _users: readonly string[], settings: RoomEncryptionSettings): Promise<readonly OutgoingRequest[]> {
         this.alive(`shareRoomKey:${roomId}`);
+        this.shareSettings.push(settings);
+        if (this.shareGate) await this.shareGate();
         const e = this.shareErrors.shift();
         if (e) throw e;
         return this.shareRequests.map((r) => ({ ...r, id: `${r.id}-${this.ids++}` }) as OutgoingRequest);
@@ -147,8 +153,8 @@ export class ScriptedCore implements CryptoCore {
         this.alive("crossSigningStatus");
         return { hasMaster: false, hasSelfSigning: false, hasUserSigning: false };
     }
-    async bootstrapCrossSigning(): Promise<CoreBootstrap> {
-        this.alive("bootstrapCrossSigning");
+    async bootstrapCrossSigning(reset: boolean): Promise<CoreBootstrap> {
+        this.alive(`bootstrapCrossSigning:${reset}`);
         if (!this.bootstrap) throw new CoreError("failed", "no bootstrap scripted");
         return this.bootstrap;
     }
@@ -183,6 +189,18 @@ export class ScriptedCore implements CryptoCore {
     async cancelVerification() {
         this.alive("cancelVerification");
         return null;
+    }
+    async showQrCode() {
+        this.alive("showQrCode");
+        return false;
+    }
+    async scanQrCode() {
+        this.alive("scanQrCode");
+        return null;
+    }
+    async confirmQrScanned() {
+        this.alive("confirmQrScanned");
+        return [];
     }
     async prekeyHealth(): Promise<CorePrekeyHealth> {
         this.alive("prekeyHealth");

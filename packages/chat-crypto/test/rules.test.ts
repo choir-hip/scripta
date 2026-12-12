@@ -8,10 +8,12 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { CoreError, type CryptoCore } from "../src/core.ts";
 import { CryptoDriver, HYBRID_ROOM_ALGORITHM, type DriverOptions } from "../src/driver.ts";
-import { err, ok, type CryptoError, type OpenParams, type PrekeyHealthReport, type Result, type RoomEncryptionSettings, type SyncInput, type SyncOutput } from "../src/port.ts";
-import { ReplayGuard } from "../src/replay.ts";
+import { err, ok, type ClientToDeviceEvent, type CryptoError, type OpenParams, type PrekeyHealthReport, type Result, type RoomEncryptionSettings, type SyncInput, type SyncOutput } from "../src/port.ts";
+import { BUCKET, MAX_INDEX, ReplayGuard } from "../src/replay.ts";
+import { driverKeys } from "../src/sealed-storage.ts";
 import { memoryStorageFactory, MemoryDriverStorage } from "../src/storage.ts";
 import type { OutgoingRequest, TransportResponse } from "../src/transport.ts";
+import { settled } from "./support/clock.ts";
 import { decrypted, deferred, ScriptedCore } from "./support/scripted-core.ts";
 
 type Make = (options: DriverOptions) => CryptoDriver;
@@ -122,7 +124,7 @@ rule(
     {
         "no single-flight gate": (o) =>
             new (class extends CryptoDriver {
-                protected override syncGate(): CryptoError | null {
+                protected override syncSingleFlight(): CryptoError | null {
                     return null;
                 }
             })(o),
@@ -148,7 +150,7 @@ rule(
         "the position is released after a failure": (o) =>
             new (class extends CryptoDriver {
                 protected override syncFailed(s: SyncInput): Result<SyncOutput> {
-                    return ok({ nextBatch: s.nextBatch, toDevice: [], roomKeys: [], undecryptableToDevice: 0, requests: { sent: 0, failed: 0, failedKinds: [] }, followUpError: null });
+                    return ok({ nextBatch: s.nextBatch, toDevice: [], roomKeys: [], undecryptableToDevice: 0, requests: { sent: 0, failed: 0, failedKinds: [] }, followUpError: null, fromStore: false });
                 }
             })(o),
         "the failed sync is not remembered": (o) =>
@@ -184,7 +186,7 @@ rule(
         };
         h.core.bootstrap = {
             keysUpload: { kind: "keys-upload", id: "boot-upload", body: "{}" },
-            signingKeys: { kind: "signing-keys-upload", id: null, body: "{}" },
+            signingKeys: { kind: "signing-keys-upload", id: null, body: "{}", interactiveAuth: null },
             signatures: { kind: "signature-upload", id: "sig", body: "{}" },
         };
         const boot = h.d.bootstrapCrossSigning();
@@ -465,9 +467,11 @@ rule(
         // The same event again (a re-render) is not a replay.
         assert.equal(must(await h.d.decryptRoomEvent(roomEvent("$first"))).kind, "decrypted");
         const replay = must(await h.d.decryptRoomEvent(roomEvent("$copy")));
-        assert.deepEqual([replay.kind, (replay as { firstEventId?: string }).firstEventId], ["replay", "$first"]);
+        assert.equal(replay.kind, "replay");
+        // The client finds the other copy by session and index, and is told which claims to be earlier.
+        assert.deepEqual(replay.kind === "replay" && [replay.sessionId, replay.messageIndex, replay.earlierThanFirstSeen, replay.earlierCopy], ["S", 7, false, null]);
         const events = must(await h.d.takeEvents());
-        assert.ok(events.some((e) => e.type === "replay-detected"));
+        assert.ok(events.some((e) => e.type === "replay-detected" && e.eventId === "$copy" && e.messageIndex === 7));
         must(await h.d.close());
 
         const core = new ScriptedCore();
@@ -486,31 +490,148 @@ rule(
     },
 );
 
-describe("the replay records are bounded and fail closed", () => {
-    const fill = async (guard: ReplayGuard, sessions: number, indices: number) => {
-        let t = 0;
-        for (let s = 0; s < sessions; s++) for (let i = 0; i < indices; i++) await guard.check(ROOM, `S${s}`, i, `$e${s}-${i}-${t++}`);
-    };
-    const check = async (limits: { perSession: number; sessions: number } | undefined) => {
-        const storage = new MemoryDriverStorage();
-        let now = 0;
-        const guard = new ReplayGuard(storage, () => now++, limits);
-        await fill(guard, 30, 12);
-        const metas = (await storage.keys("replay:m:")).length;
-        assert.ok(metas <= 10, `${metas} sessions kept records (bound 10)`);
-        // A session past its bound, or evicted, never decrypts as new: its events are refused.
-        assert.equal((await guard.check(ROOM, "S0", 0, "$again")).verdict, "window-passed");
-        assert.equal((await guard.check(ROOM, "S29", 11, "$late")).verdict, "window-passed");
-    };
-    test("holds with the bounds", () => check({ perSession: 10, sessions: 10 }));
-    test("fails without it: the default (larger) bounds kept for this many sessions", async (t) => {
-        const failure = await check(undefined).then(
-            () => null,
-            (e: unknown) => e,
-        );
-        assert.ok(failure instanceof assert.AssertionError);
-        t.diagnostic(failure.message.split("\n")[0] ?? "");
-    });
+test("the replay records: a flood of other sessions hides nothing, and the size per session is bounded", async () => {
+    const storage = new MemoryDriverStorage();
+    const key = (await driverKeys(null)).digests;
+    const guard = new ReplayGuard(storage, key);
+    assert.equal((await guard.check(ROOM, "S0", 0, "$a", 1_000)).verdict, "first");
+    // 2,000 other sessions (one sender rotating every message): nothing is evicted.
+    for (let i = 1; i <= 2_000; i++) await guard.check(ROOM, `S${i}`, 0, `$x${i}`, 1_000);
+    assert.equal((await guard.check(ROOM, "S0", 0, "$a", 1_000)).verdict, "same", "the same event, re-rendered after the flood");
+    assert.equal((await guard.check(ROOM, "S0", 1, "$b", 2_000)).verdict, "first", "a new message in the old session");
+    assert.equal((await guard.check(ROOM, "S0", 0, "$copy", 500)).verdict, "replay");
+    // A full session (10,000 messages) is 40 records of at most 256 entries; each entry is about 20 characters.
+    const full = new ReplayGuard(new MemoryDriverStorage(), key);
+    const fullStorage = new MemoryDriverStorage();
+    const big = new ReplayGuard(fullStorage, key);
+    for (let i = 0; i < MAX_INDEX; i += 1) await big.check(ROOM, "S", i, `$e${i}`, 1_700_000_000_000 + i);
+    const bytes = [...fullStorage.data.values()].reduce((n, v) => n + v.length, 0);
+    assert.equal(fullStorage.data.size, Math.ceil(MAX_INDEX / BUCKET));
+    assert.ok(bytes / MAX_INDEX < 24, `${(bytes / MAX_INDEX).toFixed(1)} bytes per message`);
+    assert.equal((await full.check(ROOM, "S", MAX_INDEX, "$past", 1)).verdict, "unverifiable");
+});
+
+rule(
+    "an index past the records' bound decrypts with the verdict unverifiable, never as recorded",
+    async (make) => {
+        const h = await setup(make);
+        h.core.decrypt = () => decrypted("S", MAX_INDEX + 5);
+        const out = must(await h.d.decryptRoomEvent(roomEvent("$far")));
+        assert.equal(out.kind, "decrypted");
+        assert.equal(out.kind === "decrypted" && out.replayCheck, "unverifiable");
+    },
+    {
+        "the verdict not honoured": (o) =>
+            new (class extends CryptoDriver {
+                protected override async replayCheck() {
+                    return { verdict: "first" as const };
+                }
+            })(o),
+    },
+);
+
+rule(
+    "a failed replay-record write hands out no plaintext: storage-failed, and the same event decrypts once storage works",
+    async (make) => {
+        const h = await setup(make);
+        h.core.decrypt = () => decrypted("S", 3);
+        const store = h.storage.stores.get("(memory)") as MemoryDriverStorage;
+        store.failWrites = 1;
+        failed(await h.d.decryptRoomEvent(roomEvent("$w")), "storage-failed");
+        const out = must(await h.d.decryptRoomEvent(roomEvent("$w")));
+        assert.equal(out.kind === "decrypted" && out.replayCheck, "recorded");
+    },
+    {
+        "a write failure swallowed": (o) =>
+            new (class extends CryptoDriver {
+                protected override async replayCheck(room: string, session: string, index: number, eventId: string, ts: number | null) {
+                    return super.replayCheck(room, session, index, eventId, ts).catch(() => ({ verdict: "first" as const }));
+                }
+            })(o),
+    },
+);
+
+rule(
+    "a share's rotation stays within what the replay records cover",
+    async (make) => {
+        const h = await setup(make);
+        must(await h.d.setRoomEncryption(ROOM, { ...HYBRID, rotation_period_msgs: 50_000 }));
+        must(await h.d.prepareRoom(ROOM, ["@bob:test"]));
+        assert.equal(h.core.shareSettings[0]?.rotationPeriodMessages, MAX_INDEX);
+    },
+    {
+        "the room's rotation passed as it is": (o) =>
+            new (class extends CryptoDriver {
+                protected override shareSettings(s: RoomEncryptionSettings): RoomEncryptionSettings {
+                    return s;
+                }
+            })(o),
+    },
+);
+
+rule(
+    "syncs in order: an older or a skipped sync is refused; an initial sync is accepted",
+    async (make) => {
+        const h = await setup(make);
+        must(await h.d.receiveSync(sync(null, "s1")));
+        must(await h.d.receiveSync(sync("s1", "s2")));
+        const older = failed(await h.d.receiveSync(sync("s1", "s2b")), "sync-out-of-order") as Extract<CryptoError, { code: "sync-out-of-order" }>;
+        assert.equal(older.expectedSince, "s2");
+        failed(await h.d.receiveSync(sync("s9", "s10")), "sync-out-of-order");
+        assert.equal(h.core.calls("receiveSyncChanges"), 2);
+        must(await h.d.receiveSync(sync("s2", "s3")));
+        must(await h.d.receiveSync(sync(null, "t1")));
+    },
+    {
+        "the stored position ignored": (o) =>
+            new (class extends CryptoDriver {
+                protected override syncGate(input: SyncInput): CryptoError | null {
+                    return super.syncGate(input, null);
+                }
+            })(o),
+    },
+);
+
+rule(
+    "a sync fed again after its answer was lost gets the same events, from storage, across a restart",
+    async (make) => {
+        const storage = memoryStorageFactory();
+        const params = { ...ALICE, storeName: "lost-answer", passphrase: "p" };
+        const event = { kind: "decrypted" as const, event: { type: "org.example.ping", content: { n: 1 } }, sender: "@bob:test", senderDevice: "BOB" };
+        const h = await setup(make, { storage, params });
+        h.core.syncs = [[event]];
+        assert.equal(must(await h.d.receiveSync(sync(null, "s1"))).toDevice.length, 1);
+        // The answer never reached the client (the worker was stopped): it feeds the same sync again, in a new instance.
+        must(await h.d.close());
+        const core = new ScriptedCore();
+        const again = await setup(make, { storage, params, core });
+        const out = must(await again.d.receiveSync(sync(null, "s1")));
+        assert.deepEqual([out.fromStore, out.toDevice.map((e) => e.content)], [true, [{ n: 1 }]]);
+        assert.equal(core.calls("receiveSyncChanges"), 0, "the machine did not see it twice");
+        must(await again.d.receiveSync(sync("s1", "s2")));
+        must(await again.d.close());
+    },
+    {
+        "no stored result": (o) =>
+            new (class extends CryptoDriver {
+                protected override async storedResult(): Promise<null> {
+                    return null;
+                }
+            })(o),
+    },
+);
+
+test("a failed write of the sync's result: storage-failed, and the same sync fed again gets the result", async () => {
+    const h = await setup(real);
+    const event = { kind: "decrypted" as const, event: { type: "org.example.ping", content: { n: 2 } }, sender: "@bob:test", senderDevice: "BOB" };
+    h.core.syncs = [[event]];
+    const store = h.storage.stores.get("(memory)") as MemoryDriverStorage;
+    store.failWrites = 1;
+    failed(await h.d.receiveSync(sync(null, "s1")), "storage-failed");
+    failed(await h.d.receiveSync(sync("s1", "s2")), "sync-out-of-order");
+    const out = must(await h.d.receiveSync(sync(null, "s1")));
+    assert.deepEqual([out.fromStore, out.toDevice.length], [true, 1]);
+    assert.equal(h.core.calls("receiveSyncChanges"), 1);
 });
 
 rule(
@@ -518,7 +639,7 @@ rule(
     async (make) => {
         const storage = memoryStorageFactory();
         const params = { ...ALICE, storeName: "to-device", passphrase: "p" };
-        const event = { kind: "plaintext" as const, event: { sender: "@bob:test", type: "org.example.ping", content: { n: 1 } } };
+        const event = { kind: "decrypted" as const, event: { type: "org.example.ping", content: { n: 1 } }, sender: "@bob:test", senderDevice: "BOB" };
         const h = await setup(make, { storage, params });
         h.core.syncs = [[event], [event]];
         assert.equal(must(await h.d.receiveSync(sync(null, "s1"))).toDevice.length, 1);
@@ -533,12 +654,113 @@ rule(
     {
         "no dedupe": (o) =>
             new (class extends CryptoDriver {
-                protected override async dedupeToDevice(events: readonly import("../src/port.ts").ClientToDeviceEvent[]) {
-                    return [...events];
+                protected override dedupeToDevice(events: readonly ClientToDeviceEvent[], window: readonly string[]) {
+                    return { events: [...events], window };
                 }
             })(o),
     },
 );
+
+test("plaintext to-device events are never merged, even with identical content", async () => {
+    const h = await setup(real);
+    const event = { kind: "plaintext" as const, event: { sender: "@bob:test", type: "org.example.ping", content: { n: 1 } } };
+    h.core.syncs = [[event, event], [event]];
+    assert.equal(must(await h.d.receiveSync(sync(null, "s1"))).toDevice.length, 2);
+    assert.equal(must(await h.d.receiveSync(sync("s1", "s2"))).toDevice.length, 1);
+});
+
+rule(
+    "a response body that is not a JSON object is a failure, never handed to the machine",
+    async (make) => {
+        const h = await setup(make);
+        const message = h.core.toDevice();
+        h.core.queue = [message];
+        h.respond = () => ({ ok: true, body: "[1]" });
+        const report = must(await h.d.flushRequests());
+        assert.equal(report.failed, 1);
+        assert.equal(h.core.calls(`markRequestAsSent:${message.id}`), 0);
+    },
+    {
+        "any body accepted": (o) =>
+            new (class extends CryptoDriver {
+                protected override isAnswer(): boolean {
+                    return true;
+                }
+            })(o),
+    },
+);
+
+rule(
+    "one share at a time per room",
+    async (make) => {
+        const h = await setup(make);
+        await hybridRoom(h);
+        let inShare = 0;
+        let most = 0;
+        h.core.shareGate = async () => {
+            inShare += 1;
+            most = Math.max(most, inShare);
+            // Held across several turns, long enough for a second preparation to reach its share.
+            await settled(10);
+            inShare -= 1;
+        };
+        const [a, b] = await Promise.all([h.d.encryptRoomEvent(encryptInput()), h.d.encryptRoomEvent(encryptInput())]);
+        must(a);
+        must(b);
+        assert.equal(most, 1, "two shares in one room at once");
+    },
+    {
+        "no room queue": (o) =>
+            new (class extends CryptoDriver {
+                protected override inRoom<T>(_room: string, fn: () => Promise<T>): Promise<T> {
+                    return fn();
+                }
+            })(o),
+    },
+);
+
+rule(
+    "decrypt-only sends nothing and writes nothing",
+    async (make) => {
+        const storage = memoryStorageFactory();
+        const params = { ...ALICE, storeName: "shared", passphrase: "p" };
+        const main = await setup(real, { storage, params });
+        main.core.decrypt = () => decrypted("S", 1);
+        must(await main.d.setRoomEncryption(ROOM, HYBRID));
+        must(await main.d.decryptRoomEvent(roomEvent("$seen")));
+        const store = storage.stores.get("shared") as MemoryDriverStorage;
+        const before = JSON.stringify([...store.data]);
+        const core = new ScriptedCore();
+        core.decrypt = (_room, event) => decrypted("S", JSON.parse(event).event_id === "$seen" ? 1 : 2);
+        const sent: OutgoingRequest[] = [];
+        const reader = make({ core: async () => core, transport: { send: async (r) => (sent.push(r), { ok: true, body: "{}" }) }, storage, recreateAfterStop: true });
+        assert.equal(must(await reader.open({ ...params, mode: "decrypt-only" })).mode, "decrypt-only");
+        failed(await reader.receiveSync(sync("s1", "s2")), "read-only");
+        failed(await reader.encryptRoomEvent(encryptInput()), "read-only");
+        failed(await reader.flushRequests(), "read-only");
+        failed(await reader.bootstrapCrossSigning(), "read-only");
+        const seen = must(await reader.decryptRoomEvent(roomEvent("$seen")));
+        assert.equal(seen.kind === "decrypted" && seen.replayCheck, "same");
+        const unseen = must(await reader.decryptRoomEvent(roomEvent("$new")));
+        assert.equal(unseen.kind === "decrypted" && unseen.replayCheck, "not-recorded");
+        assert.deepEqual(sent, [], "decrypt-only sent a request");
+        assert.equal(JSON.stringify([...store.data]), before, "decrypt-only wrote to the storage");
+        must(await reader.close());
+        must(await main.d.close());
+    },
+    {
+        "the mode not enforced": (o) =>
+            new (class extends CryptoDriver {
+                protected override writable(): void {}
+            })(o),
+    },
+);
+
+test("decrypt-only refuses a store the main process never opened", async () => {
+    const storage = memoryStorageFactory();
+    const d = new CryptoDriver({ core: async () => new ScriptedCore(), transport: { send: async () => ({ ok: true, body: "{}" }) }, storage, recreateAfterStop: true });
+    failed(await d.open({ ...ALICE, storeName: "never", passphrase: "p", mode: "decrypt-only" }), "store-unavailable");
+});
 
 // ---------------------------------------------------------------- prekeys
 
@@ -683,4 +905,104 @@ test("arguments are checked before anything reaches the core", async () => {
         assert.equal((e as { argument: string }).argument, argument);
     }
     assert.deepEqual(h.core.log, []);
+});
+
+// ---------------------------------------------------------------- identity, errors, deletion
+
+test("a changed identity carries the master key last accepted here", async () => {
+    const h = await setup(real);
+    h.core.identities.set("@bob:test", { own: false, masterKey: "M1", verified: false, needsApproval: false, verificationViolation: false });
+    assert.equal(must(await h.d.identityState("@bob:test")).kind, "pinned");
+    h.core.identities.set("@bob:test", { own: false, masterKey: "M2", verified: false, needsApproval: true, verificationViolation: false });
+    const changed = must(await h.d.identityState("@bob:test"));
+    assert.deepEqual(changed.kind === "changed" && [changed.previousMasterKey, changed.masterKey, changed.was], ["M1", "M2", "pinned"]);
+    must(await h.d.acknowledgeIdentityChange("@bob:test"));
+    assert.equal(must(await h.d.identityState("@bob:test")).kind, "pinned");
+    h.core.identities.set("@bob:test", { own: false, masterKey: "M3", verified: false, needsApproval: true, verificationViolation: false });
+    const again = must(await h.d.identityState("@bob:test"));
+    assert.equal(again.kind === "changed" && again.previousMasterKey, "M2");
+});
+
+test("an unexpected failure is named by its kind only: no text from the crypto module reaches the client", async () => {
+    const h = await setup(real);
+    for (const thrown of [new CoreError("failed", "upstream says: the plaintext was 'attack at dawn'"), new Error("upstream says: the plaintext was 'attack at dawn'")]) {
+        h.core.decrypt = () => {
+            throw thrown;
+        };
+        const e = failed(await h.d.decryptRoomEvent(roomEvent("$x")), "internal");
+        assert.doesNotMatch(e.message, /dawn|plaintext|upstream/);
+    }
+    h.core.syncs = [new CoreError("failed", "a store error quoting 'attack at dawn'")];
+    const s = failed(await h.d.receiveSync(sync(null, "s1")), "sync-failed");
+    assert.doesNotMatch(s.message, /dawn/);
+});
+
+test("an identity reset makes a new identity, and its upload asks the transport for interactive auth", async () => {
+    const h = await setup(real);
+    h.core.bootstrap = {
+        keysUpload: null,
+        signingKeys: { kind: "signing-keys-upload", id: null, body: "{}", interactiveAuth: "identity-reset" },
+        signatures: { kind: "signature-upload", id: "sig", body: "{}" },
+    };
+    // An identity exists that this device holds no keys of: a bootstrap is refused, a reset is not.
+    h.core.identities.set("@alice:test", { own: true, masterKey: "OLD", verified: false, needsApproval: false, verificationViolation: false });
+    failed(await h.d.bootstrapCrossSigning(), "identity-exists");
+    must(await h.d.resetCrossSigning());
+    assert.equal(h.core.calls("bootstrapCrossSigning:true"), 1);
+    const upload = h.sent.find((r) => r.kind === "signing-keys-upload");
+    assert.equal(upload?.kind === "signing-keys-upload" && upload.interactiveAuth, "identity-reset");
+});
+
+test("cross-signing status and health say whether this device is trusted", async () => {
+    const h = await setup(real);
+    const cs = must(await h.d.crossSigningStatus());
+    assert.equal(cs.thisDeviceTrusted, false);
+    const health = must(await h.d.health());
+    assert.deepEqual([health.thisDeviceTrusted, health.mode], [false, "full"]);
+});
+
+test("destroy() deletes the crypto store and the driver's storage; idempotent; never calls a stopped module", async () => {
+    const storage = memoryStorageFactory();
+    const deleted: string[] = [];
+    const core = new ScriptedCore();
+    const d = new CryptoDriver({
+        core: async () => core,
+        destroyCoreStore: async (name) => void deleted.push(name),
+        transport: { send: async () => ({ ok: true, body: "{}" }) },
+        storage,
+        recreateAfterStop: false,
+    });
+    must(await d.open({ ...ALICE, storeName: "doomed", passphrase: "p" }));
+    assert.ok(storage.stores.has("doomed"));
+    core.stopped = "trap (test)";
+    failed(await d.flushRequests(), "module-stopped");
+    const reached = core.log.length;
+    must(await d.destroy("doomed"));
+    must(await d.destroy("doomed"));
+    assert.deepEqual(deleted, ["doomed", "doomed"]);
+    assert.equal(storage.stores.has("doomed"), false);
+    assert.equal(core.log.length, reached, "destroy() called into the stopped module");
+    failed(await d.destroy(null as unknown as string), "invalid-argument");
+});
+
+test("the driver's storage is sealed under the passphrase: no name or value in the clear", async () => {
+    const storage = memoryStorageFactory();
+    const h = await setup(real, { storage, params: { ...ALICE, storeName: "sealed", passphrase: "a random per-device secret" } });
+    // Long markers: random ciphertext cannot contain them by chance.
+    h.core.decrypt = () => decrypted("session-id-in-the-clear", 4);
+    must(await h.d.setRoomEncryption("!room-id-in-the-clear:test", { algorithm: "algorithm-in-the-clear" }));
+    must(await h.d.decryptRoomEvent(roomEvent("$visible")));
+    must(await h.d.receiveSync(sync(null, "sync-token-in-the-clear")));
+    const dump = JSON.stringify([...(storage.stores.get("sealed") as MemoryDriverStorage).data]);
+    for (const clear of ["in-the-clear", "replay:", "sync:", "room:unsupported", "dedupe:"]) assert.ok(!dump.includes(clear), `"${clear}" is stored in the clear`);
+    must(await h.d.close());
+    // The same passphrase reads it back; another does not.
+    const again = await setup(real, { storage, params: { ...ALICE, storeName: "sealed", passphrase: "a random per-device secret" } });
+    assert.equal(must(await again.d.roomSupport("!room-id-in-the-clear:test")).status, "unsupported");
+    must(await again.d.close());
+    // Another passphrase finds nothing: the names are keyed too.
+    const wrong = new CryptoDriver({ core: async () => new ScriptedCore(), transport: { send: async () => ({ ok: true, body: "{}" }) }, storage, recreateAfterStop: true });
+    must(await wrong.open({ ...ALICE, storeName: "sealed", passphrase: "another" }));
+    assert.equal(must(await wrong.roomSupport("!room-id-in-the-clear:test")).status, "not-encrypted");
+    must(await wrong.close());
 });

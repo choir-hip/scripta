@@ -20,12 +20,20 @@ export class InvalidArgument extends Error {
     }
 }
 
-// No whitespace or control characters anywhere in an identifier.
+// The Matrix grammars, loosened only where the spec says clients must accept
+// more (historical user ids), and tightened only against what could harm
+// the binding or our records (control characters, unbounded length).
+// Every identifier crosses to the binding as a string, which it copies;
+// nothing here relies on a value's shape beyond these checks.
 // eslint-disable-next-line no-control-regex
-const PLAIN = /^[^\s\u0000-\u001f\u007f]+$/;
-const USER = /^@[^:]+:.+$/;
-const ROOM = /^![^:]+:.+$/;
-const EVENT = /^\$.+$/;
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+const WHITESPACE = /\s/;
+// A server name: a DNS name, an IPv4 address, or an IPv6 literal in brackets, with an optional port.
+const SERVER = /^(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?$/;
+// Room ids are opaque ("!" + anything printable): v1-v11 "!opaque:server", v12 "!" + a hash with no server part.
+const ROOM = /^!\S+$/;
+// Event ids are opaque too: "$opaque:server" (v1, v2), "$" + base64 (v3), "$" + URL-safe base64 (v4 and later).
+const EVENT = /^\$\S+$/;
 
 /** A non-empty string within `max` code units. */
 export function text(value: unknown, argument: string, max = MAX_ID): string {
@@ -39,19 +47,36 @@ function string(value: unknown, argument: string, max: number): string {
     return value;
 }
 
-function plain(value: unknown, argument: string, pattern: RegExp | null, what: string): string {
+/** An opaque identifier: no control characters, and no whitespace unless allowed. */
+function opaque(value: unknown, argument: string, what: string, pattern: RegExp | null, whitespace = false): string {
     const s = string(value, argument, MAX_ID);
-    if (!PLAIN.test(s) || (pattern && !pattern.test(s))) throw new InvalidArgument(argument, `is not ${what}`);
+    if (CONTROL.test(s) || (!whitespace && WHITESPACE.test(s)) || (pattern && !pattern.test(s))) throw new InvalidArgument(argument, `is not ${what}`);
     return s;
 }
 
-export const userId = (value: unknown, argument = "userId"): string => plain(value, argument, USER, "a user id (@local:server)");
-export const roomId = (value: unknown, argument = "roomId"): string => plain(value, argument, ROOM, "a room id (!opaque:server)");
-export const eventId = (value: unknown, argument = "eventId"): string => plain(value, argument, EVENT, "an event id ($...)");
-export const deviceId = (value: unknown, argument = "deviceId"): string => plain(value, argument, null, "a device id");
-export const eventType = (value: unknown, argument = "type"): string => plain(value, argument, null, "an event type");
-export const flowId = (value: unknown, argument = "flowId"): string => plain(value, argument, null, "a verification flow id");
-export const syncToken = (value: unknown, argument: string): string => string(value, argument, 4096);
+/**
+ * A user id: "@" localpart ":" server name. The localpart may be historical
+ * (any character but ":" and control characters, as older servers allowed);
+ * the server name is the spec's grammar.
+ */
+export function userId(value: unknown, argument = "userId"): string {
+    const s = opaque(value, argument, "a user id (@localpart:server)", null);
+    const colon = s.indexOf(":");
+    if (!s.startsWith("@") || colon < 2 || !SERVER.test(s.slice(colon + 1))) throw new InvalidArgument(argument, "is not a user id (@localpart:server)");
+    return s;
+}
+
+export const roomId = (value: unknown, argument = "roomId"): string => opaque(value, argument, "a room id (!...)", ROOM);
+export const eventId = (value: unknown, argument = "eventId"): string => opaque(value, argument, "an event id ($...)", EVENT);
+/** Device ids are opaque strings in the spec: anything without control characters. */
+export const deviceId = (value: unknown, argument = "deviceId"): string => opaque(value, argument, "a device id", null, true);
+export const eventType = (value: unknown, argument = "type"): string => opaque(value, argument, "an event type", null);
+export const flowId = (value: unknown, argument = "flowId"): string => opaque(value, argument, "a verification flow id", null);
+export const syncToken = (value: unknown, argument: string): string => {
+    const s = string(value, argument, 4096);
+    if (CONTROL.test(s)) throw new InvalidArgument(argument, "holds control characters");
+    return s;
+};
 
 export function storeName(value: unknown): string | null {
     if (value === null) return null;
@@ -139,4 +164,33 @@ export async function digest(text: string, chars = 22): Promise<string> {
     let bin = "";
     for (const b of bytes) bin += String.fromCharCode(b);
     return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "").slice(0, chars);
+}
+
+/** Bytes as unpadded base64url (how binary data crosses the port: README, "The JSON rule"). */
+export function base64url(bytes: Uint8Array): string {
+    let bin = "";
+    for (const b of bytes) bin += String.fromCharCode(b);
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/** Unpadded base64url text back to bytes; anything else is an invalid argument. */
+export function bytes(value: unknown, argument: string, max = 4096): Uint8Array {
+    const s = string(value, argument, Math.ceil((max * 4) / 3));
+    if (!/^[A-Za-z0-9_-]+$/.test(s) || s.length % 4 === 1) throw new InvalidArgument(argument, "must be unpadded base64url");
+    const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/"));
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+}
+
+/** The open mode: left out or null means "full". */
+export function openMode(value: unknown): "full" | "decrypt-only" {
+    if (value === undefined || value === null || value === "full") return "full";
+    if (value === "decrypt-only") return "decrypt-only";
+    throw new InvalidArgument("mode", 'must be "full" or "decrypt-only"');
+}
+
+/** An event's origin_server_ts, if it is a plausible one. */
+export function originTs(value: unknown): number | null {
+    return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }

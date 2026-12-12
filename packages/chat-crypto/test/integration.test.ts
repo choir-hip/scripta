@@ -51,7 +51,7 @@ describe("first login", () => {
         assert.equal(must(await alice.port.crossSigningStatus()).status, "needs-bootstrap");
         const kinds = () => net.sentBy(ALICE, "ALICE1").map((s) => s.request.kind);
         const cs = must(await alice.port.bootstrapCrossSigning());
-        assert.deepEqual(cs, { status: "ready", hasMaster: true, hasSelfSigning: true, hasUserSigning: true, ownIdentityVerified: true, thisDeviceSigned: true });
+        assert.deepEqual(cs, { status: "ready", hasMaster: true, hasSelfSigning: true, hasUserSigning: true, ownIdentityVerified: true, thisDeviceSigned: true, thisDeviceTrusted: true });
         const order = kinds();
         assert.ok(order.indexOf("keys-upload") < order.indexOf("signing-keys-upload"), "device keys before the identity");
         assert.ok(order.indexOf("signing-keys-upload") < order.indexOf("signature-upload"), "the identity before the signature");
@@ -126,8 +126,14 @@ describe("refusals", () => {
         await bob.catchUp();
         assert.equal(await bob.body(ROOM, event), "once");
         assert.equal(await bob.body(ROOM, event), "once", "the same event again is not a replay");
+        const original = await bob.read(ROOM, event);
         const copy = await bob.read(ROOM, { ...event, event_id: "$copy" });
-        assert.deepEqual([copy.kind, copy.kind === "replay" && copy.firstEventId], ["replay", "$orig"]);
+        assert.equal(copy.kind, "replay");
+        // The client finds the other copy by session and index.
+        assert.deepEqual(
+            copy.kind === "replay" && original.kind === "decrypted" && [copy.sessionId, copy.messageIndex],
+            original.kind === "decrypted" && [original.sessionId, original.messageIndex],
+        );
         assert.ok(must(await bob.port.takeEvents()).some((e) => e.type === "replay-detected"));
     });
 
@@ -372,7 +378,10 @@ describe("identity changes", () => {
         await settle([alice], 2);
         const changed = alice.events.find((e) => e.type === "identity-changed");
         assert.ok(changed && changed.type === "identity-changed" && changed.userId === BOB, "the change is an event");
-        assert.deepEqual(must(await alice.port.identityState(BOB)).kind, "changed");
+        const state = must(await alice.port.identityState(BOB));
+        assert.equal(state.kind, "changed");
+        // The old key beside the new one, for the person to compare.
+        assert.ok(state.kind === "changed" && state.previousMasterKey !== null && state.previousMasterKey !== state.masterKey, JSON.stringify(state));
 
         const blocked = await alice.port.encryptRoomEvent({ roomId: ROOM, members: [ALICE, BOB], type: "m.room.message", content: { body: "x" } });
         assert.equal(!blocked.ok && blocked.error.code, "identity-needs-acknowledgement");
@@ -430,4 +439,3 @@ describe("a stopped module", () => {
         assert.ok(h.moduleStopped);
     });
 });
-

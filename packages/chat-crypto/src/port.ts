@@ -5,9 +5,17 @@
 // to a native plugin on mobile. Every method is async and resolves to a
 // `Result`: a typed value or a typed error, never a thrown string.
 //
+// The JSON rule, so that a bridge which carries JSON (a native plugin)
+// carries the port unchanged: no value is ever `undefined`. A method with
+// nothing to return answers `{ ok: true, value: null }`; an output field
+// with no value is `null`, never missing; an optional input field may be
+// left out or set to null, with the same meaning. Binary data (a QR code)
+// crosses as unpadded base64url text, never as a `Uint8Array`.
+//
 // What is deliberately not here, and why, is listed in README.md ("What the
 // port does not offer"): key backup, key export and import, history sharing,
-// dehydrated devices, QR login, forwarded room keys and libolm migration.
+// dehydrated devices, QR login, forwarded room keys, libolm migration and
+// attachment encryption.
 
 /** A typed success or a typed failure. Methods of the port never reject. */
 export type Result<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: CryptoError };
@@ -24,7 +32,11 @@ export type CryptoError =
     | { readonly code: "invalid-argument"; readonly message: string; readonly argument: string }
     /** A sync is being processed; feed the next one after it resolves. */
     | { readonly code: "sync-in-flight"; readonly message: string }
-    /** The last sync failed: feed that same sync again (`expectedSince`) before any newer one. */
+    /**
+     * Not the sync expected next: the last one failed and must be fed again,
+     * or this one's `since` is not the position last released (an older
+     * sync, or one skipped). `expectedSince` is what is expected.
+     */
     | { readonly code: "sync-out-of-order"; readonly message: string; readonly expectedSince: string | null }
     /** This sync's crypto processing failed: keep the old sync position and feed the same sync again. */
     | { readonly code: "sync-failed"; readonly message: string }
@@ -54,7 +66,19 @@ export type CryptoError =
     | { readonly code: "identity-exists"; readonly message: string }
     /** No identity is known for this user yet. */
     | { readonly code: "unknown-identity"; readonly message: string }
-    /** Anything else; the message says what, for logs. */
+    /** The driver's own storage refused a read or write: nothing was handed out; try again. */
+    | { readonly code: "storage-failed"; readonly message: string }
+    /** A store could not be opened in time (another tab holds it, or the open hung). */
+    | { readonly code: "store-unavailable"; readonly message: string }
+    /** Opened in decrypt-only mode: this call would send or write, so it is refused. */
+    | { readonly code: "read-only"; readonly message: string }
+    /** The two sides of the worker protocol speak different versions. */
+    | { readonly code: "protocol-mismatch"; readonly message: string; readonly expected: number; readonly received: number | null }
+    /**
+     * Anything else. The message is a fixed description with the failing
+     * call's name, never the crypto module's own text (which could quote
+     * plaintext); for logs only.
+     */
     | { readonly code: "internal"; readonly message: string };
 
 export type CryptoErrorCode = CryptoError["code"];
@@ -70,15 +94,28 @@ export interface OpenParams {
      * store in memory that is lost with the instance (tests only).
      */
     readonly storeName: string | null;
-    /** The key the store is encrypted with at rest; required with a `storeName`. */
+    /**
+     * The key the store (and the driver's own records) are encrypted with at
+     * rest; required with a `storeName`. A random per-device secret the
+     * client keeps on this device only (README, "The caller's duties").
+     */
     readonly passphrase: string | null;
+    /**
+     * "full" (the default; left out or null means it) or "decrypt-only": a
+     * second process on the same store (a notification extension) that
+     * sends nothing, writes nothing, and only decrypts with the keys it has.
+     */
+    readonly mode?: OpenMode | null;
 }
+
+export type OpenMode = "full" | "decrypt-only";
 
 export interface OpenInfo {
     readonly userId: string;
     readonly deviceId: string;
     /** This device's public identity keys, unpadded base64. */
     readonly identityKeys: { readonly ed25519: string; readonly curve25519: string };
+    readonly mode: OpenMode;
 }
 
 export interface HealthReport {
@@ -89,6 +126,14 @@ export interface HealthReport {
     /** Why it stopped, for logs. */
     readonly stopReason: string | null;
     readonly prekeys: PrekeyHealthReport | null;
+    readonly mode: OpenMode | null;
+    /**
+     * Whether this device is trusted by its own identity (signed by it, and
+     * the identity verified here). False: it cannot send, and nobody shares
+     * room keys with it, so reading yields `missing-key`. Null when unknown
+     * (not open, or stopped).
+     */
+    readonly thisDeviceTrusted: boolean | null;
 }
 
 // ---------------------------------------------------------------- sync
@@ -128,6 +173,12 @@ export interface SyncOutput {
     /** What happened to the requests sent after the sync. */
     readonly requests: FlushReport;
     /**
+     * True when this sync was processed before and its result is handed out
+     * again from the driver's storage (the earlier answer never reached the
+     * caller, for example because the worker was stopped): the same events.
+     */
+    readonly fromStore: boolean;
+    /**
      * The sync's crypto processing is stored, so `nextBatch` is released;
      * the work after it (requests, claims, verification, health) failed with
      * this, or null. A `module-stopped` here means: persist `nextBatch`, then
@@ -137,7 +188,11 @@ export interface SyncOutput {
 }
 
 export interface ClientToDeviceEvent {
-    /** A stable id: the same event delivered twice has the same id, and is delivered to the client once. */
+    /**
+     * A stable id. A decrypted event the crypto crate releases a second time
+     * (after a restart) has the same id and is delivered once; see the
+     * README for the limit (identical content from one device).
+     */
     readonly id: string;
     readonly sender: string;
     /** The sending device, when the event was encrypted (and so its device is known). */
@@ -237,6 +292,10 @@ export type SenderTrust =
     /** The room key came from a source that cannot vouch for it. */
     | "insecure-source";
 
+/**
+ * Upstream's shield. Clients use `color` and `code` only: `message` is
+ * upstream's English, for logs. A colour the binding adds later reads as red.
+ */
 export interface Shield {
     readonly color: "red" | "grey" | "none";
     readonly code: string | null;
@@ -257,14 +316,29 @@ export type DecryptOutcome =
           readonly shieldLax: Shield;
           readonly sessionId: string;
           readonly messageIndex: number;
+          /**
+           * The replay check: "recorded" (first seen, now recorded), "same"
+           * (this event seen before), "unverifiable" (past the per-session
+           * bound: show it, with a caution), "not-recorded" (a decrypt-only
+           * process saw it first; the main process records it).
+           */
+          readonly replayCheck: ReplayCheck;
       }
-    /** The same ciphertext (session, index) as an earlier event under another event id: never render it. */
+    /**
+     * Another event already carried this (session, message index). The
+     * client finds that copy by `sessionId` and `messageIndex` (it was given
+     * them when it decrypted it) and shows, of the copies, only the one with
+     * the earliest origin_server_ts: when `earlierThanFirstSeen`, that is
+     * this one, and `earlierCopy` holds its plaintext.
+     */
     | {
           readonly kind: "replay";
           readonly eventId: string;
-          readonly firstEventId: string;
           readonly sessionId: string;
           readonly messageIndex: number;
+          readonly firstSeenOriginServerTs: number | null;
+          readonly earlierThanFirstSeen: boolean;
+          readonly earlierCopy: { readonly type: string; readonly content: Readonly<Record<string, unknown>>; readonly trust: SenderTrust } | null;
       }
     | {
           readonly kind: "undecryptable";
@@ -274,6 +348,8 @@ export type DecryptOutcome =
           readonly withheldCode: string | null;
       };
 
+export type ReplayCheck = "recorded" | "same" | "unverifiable" | "not-recorded";
+
 export type UndecryptableReason =
     /** The room key (or this message index of it) is not here; retry when it arrives. */
     | "missing-key"
@@ -281,8 +357,6 @@ export type UndecryptableReason =
     | "not-hybrid"
     /** The claimed sender does not own the device that sent the room key, even after fetching the sender's devices. */
     | "sender-mismatch"
-    /** Its session's replay records were retired (bounded storage), so a replay could not be ruled out. */
-    | "replay-window-passed"
     /** Anything else the module refused. */
     | "failed";
 
@@ -311,7 +385,15 @@ export type IdentityState =
      * "verified"`): nothing is sent to or taken from this user until
      * `acknowledgeIdentityChange`.
      */
-    | { readonly kind: "changed"; readonly userId: string; readonly masterKey: string; readonly was: "pinned" | "verified" }
+    | {
+          readonly kind: "changed";
+          readonly userId: string;
+          /** The new master key (unpadded base64), to show beside the old one. */
+          readonly masterKey: string;
+          /** The master key last accepted here (pinned or verified), or null if this device never saw it. */
+          readonly previousMasterKey: string | null;
+          readonly was: "pinned" | "verified";
+      }
     /** Our own identity: verified here (we hold its keys, or verified it from another device) or not. */
     | { readonly kind: "own"; readonly userId: string; readonly masterKey: string; readonly verified: boolean };
 
@@ -338,6 +420,12 @@ export interface CrossSigningState {
     readonly hasUserSigning: boolean;
     readonly ownIdentityVerified: boolean;
     readonly thisDeviceSigned: boolean;
+    /**
+     * Signed by our identity, and that identity verified here. False: this
+     * device cannot send (`own-identity-not-ready`), and no other device
+     * shares room keys with it, so reading yields `missing-key`.
+     */
+    readonly thisDeviceTrusted: boolean;
 }
 
 // ---------------------------------------------------------------- verification
@@ -357,6 +445,12 @@ export type VerificationPhase =
     | "emoji"
     /** We confirmed; waiting for the other side. */
     | "confirmed"
+    /** We show a QR code (`qrCode`) for the other device to scan. */
+    | "qr-shown"
+    /** The other device says it scanned our code: confirm it (`confirmQrScanned`) if it did. */
+    | "qr-scanned-by-other"
+    /** We scanned the other device's code; waiting for it to confirm. */
+    | "qr-reciprocated"
     | "done"
     | "cancelled";
 
@@ -374,6 +468,8 @@ export interface VerificationState {
     readonly phase: VerificationPhase;
     /** The seven emoji, in the "emoji" and "confirmed" phases. */
     readonly emoji: readonly VerificationEmoji[] | null;
+    /** The QR code to show (its bytes, unpadded base64url), in the "qr-shown" phase. */
+    readonly qrCode: string | null;
     readonly cancelReason: string | null;
 }
 
@@ -399,7 +495,7 @@ export type CryptoEvent =
     | { readonly type: "identity-changed"; readonly userId: string; readonly state: IdentityState }
     | { readonly type: "prekey-health"; readonly health: PrekeyHealthReport }
     | { readonly type: "prekeys-retired"; readonly reason: "health" | "restore" }
-    | { readonly type: "replay-detected"; readonly roomId: string; readonly eventId: string; readonly firstEventId: string }
+    | { readonly type: "replay-detected"; readonly roomId: string; readonly eventId: string; readonly sessionId: string; readonly messageIndex: number }
     | { readonly type: "module-stopped"; readonly reason: string; readonly restartRealm: boolean }
     | { readonly type: "own-cross-signing"; readonly state: CrossSigningState }
     /** The queue was full: this many older events were dropped. */
@@ -410,7 +506,14 @@ export type CryptoEvent =
 export interface CryptoPort {
     /** Opens the machine on its store (one machine per store) and the driver's own storage beside it. */
     open(params: OpenParams): Promise<Result<OpenInfo>>;
-    close(): Promise<Result<void>>;
+    close(): Promise<Result<null>>;
+    /**
+     * Closes the store if it is open, and deletes it: the crypto store's
+     * databases and the driver's own. For sign-out and for "this browser's
+     * data was lost". Idempotent; works when the module stopped (it never
+     * calls into a stopped module).
+     */
+    destroy(storeName: string): Promise<Result<null>>;
     health(): Promise<Result<HealthReport>>;
     /**
      * Drops the machine and opens it again from the store with the same
@@ -439,10 +542,17 @@ export interface CryptoPort {
     identityState(userId: string): Promise<Result<IdentityState>>;
     /** Accepts a changed identity: pins it, or withdraws the earlier verification. */
     acknowledgeIdentityChange(userId: string): Promise<Result<AcknowledgeOutcome>>;
-    withdrawVerification(userId: string): Promise<Result<void>>;
+    withdrawVerification(userId: string): Promise<Result<null>>;
     crossSigningStatus(): Promise<Result<CrossSigningState>>;
     /** First login: uploads the device keys, then the new identity, then this device's signature. */
     bootstrapCrossSigning(): Promise<Result<CrossSigningState>>;
+    /**
+     * Replaces our identity with a new one made here (every device lost).
+     * Its signing-keys upload carries `interactiveAuth: "identity-reset"`:
+     * the transport runs the homeserver's interactive auth for it (README,
+     * "Identity reset") and answers only once the upload is accepted.
+     */
+    resetCrossSigning(): Promise<Result<CrossSigningState>>;
 
     /**
      * Starts an emoji verification with one device: another of ours, or
@@ -458,6 +568,12 @@ export interface CryptoPort {
     /** The emoji do not match: cancels with the mismatch code. */
     rejectSas(flowId: string): Promise<Result<VerificationState>>;
     cancelVerification(flowId: string): Promise<Result<VerificationState>>;
+    /** Shows a QR code for a ready flow ("qr-shown", with `qrCode`). */
+    showQrCode(flowId: string): Promise<Result<VerificationState>>;
+    /** Scans the other device's QR code (its bytes, unpadded base64url) and tells it so ("qr-reciprocated"). */
+    scanQrCode(flowId: string, data: string): Promise<Result<VerificationState>>;
+    /** The other device scanned our code: confirm, if the person saw it do so. */
+    confirmQrScanned(flowId: string): Promise<Result<VerificationState>>;
     verification(flowId: string): Promise<Result<VerificationState>>;
     verifications(): Promise<Result<readonly VerificationState[]>>;
 
@@ -467,7 +583,7 @@ export interface CryptoPort {
      * `needsRetirement` or `afterKnownRestore` says this device was restored
      * from a copy of its store: it is destructive.
      */
-    retireAfterRestore(options: { readonly afterKnownRestore: boolean }): Promise<Result<void>>;
+    retireAfterRestore(options: { readonly afterKnownRestore: boolean }): Promise<Result<null>>;
 
     /** Takes (and clears) the queued events. */
     takeEvents(): Promise<Result<readonly CryptoEvent[]>>;
@@ -477,6 +593,7 @@ export interface CryptoPort {
 export const PORT_METHODS = [
     "open",
     "close",
+    "destroy",
     "health",
     "recreate",
     "receiveSync",
@@ -492,6 +609,7 @@ export const PORT_METHODS = [
     "withdrawVerification",
     "crossSigningStatus",
     "bootstrapCrossSigning",
+    "resetCrossSigning",
     "startVerification",
     "acceptVerification",
     "startSas",
@@ -499,6 +617,9 @@ export const PORT_METHODS = [
     "confirmSas",
     "rejectSas",
     "cancelVerification",
+    "showQrCode",
+    "scanQrCode",
+    "confirmQrScanned",
     "verification",
     "verifications",
     "prekeyHealth",

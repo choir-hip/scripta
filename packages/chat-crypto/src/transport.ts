@@ -14,7 +14,13 @@
  * - `keys-claim`: POST /_matrix/client/v3/keys/claim
  * - `to-device`: PUT /_matrix/client/v3/sendToDevice/{eventType}/{txnId}
  * - `signature-upload`: POST /_matrix/client/v3/keys/signatures/upload
- * - `signing-keys-upload`: POST /_matrix/client/v3/keys/device_signing/upload (may need interactive auth)
+ * - `signing-keys-upload`: POST /_matrix/client/v3/keys/device_signing/upload.
+ *   `interactiveAuth` null: a first identity; send it as is (a homeserver
+ *   lets a first upload through without auth). "identity-reset": it
+ *   replaces an identity, so the homeserver asks for interactive auth (a
+ *   401 with a `session`); the transport completes that exchange and
+ *   answers ok only once the upload itself is accepted (README, "Identity
+ *   reset").
  * - `room-message`: PUT /_matrix/client/v3/rooms/{roomId}/send/{eventType}/{txnId}
  */
 export type OutgoingRequest =
@@ -23,7 +29,7 @@ export type OutgoingRequest =
     | { readonly kind: "keys-claim"; readonly id: string; readonly body: string }
     | { readonly kind: "to-device"; readonly id: string; readonly eventType: string; readonly txnId: string; readonly body: string }
     | { readonly kind: "signature-upload"; readonly id: string | null; readonly body: string }
-    | { readonly kind: "signing-keys-upload"; readonly id: null; readonly body: string }
+    | { readonly kind: "signing-keys-upload"; readonly id: null; readonly body: string; readonly interactiveAuth: "identity-reset" | null }
     | {
           readonly kind: "room-message";
           readonly id: string;
@@ -41,7 +47,13 @@ export type TransportResponse =
     /** `retryable`: a network failure or a 5xx/429, as opposed to a refusal (4xx). */
     | { readonly ok: false; readonly retryable: boolean; readonly message: string };
 
-/** Supplied by the client. A rejection is taken as a retryable failure. */
+/**
+ * Supplied by the client. A rejection is taken as a retryable failure.
+ * Every `send` must settle: the driver keeps its one-key-upload gate closed
+ * until it does. `signal`, when given, is aborted when the driver gives up
+ * on the request (the worker protocol's transport deadline): stop the HTTP
+ * request then, and answer (a failure) once it has stopped.
+ */
 export interface CryptoTransport {
-    send(request: OutgoingRequest): Promise<TransportResponse>;
+    send(request: OutgoingRequest, options?: { readonly signal?: AbortSignal }): Promise<TransportResponse>;
 }

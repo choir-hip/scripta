@@ -1,15 +1,17 @@
-// The port over the worker protocol: the whole port across a
-// `MessageChannel`, the protocol's refusals, and a real trap in a worker
-// thread ending in `recreate()` starting a new worker.
+// The port over the worker protocol with the real binding: the whole port
+// across a `MessageChannel`, a slow network and a late key upload, and a
+// real trap in a worker thread ending in `recreate()` starting a new
+// worker. The protocol's own rules, without the binding, are in
+// protocol.test.ts.
 
 import assert from "node:assert/strict";
 import { before, describe, test } from "node:test";
 import { Worker } from "node:worker_threads";
-import { PORT_METHODS, type CryptoPort } from "../src/port.ts";
-import { FakeCrypto } from "../src/testing/index.ts";
+import { once } from "node:events";
+import type { CryptoTransport } from "../src/transport.ts";
 import type { HybridBinding } from "../src/wasm/binding.ts";
 import { WasmCrypto } from "../src/wasm/index.ts";
-import { CryptoWorkerClient, serveCryptoPort, type Endpoint, type SpawnedCryptoSide } from "../src/worker-protocol/index.ts";
+import { CryptoWorkerClient, serveCryptoPort, type Endpoint, type ServeOptions, type SpawnedCryptoSide } from "../src/worker-protocol/index.ts";
 import { Net } from "./support/net.ts";
 import { bindingDir, loadBinding, must, Party, settle } from "./support/parties.ts";
 
@@ -24,10 +26,10 @@ const ROOM = "!room:a.test";
 const HYBRID = { algorithm: "x.megolm.v1.aes-sha2.olm-mlkem768" };
 
 /** A crypto side on an in-process MessageChannel. */
-function channelSide(makePort: Parameters<typeof serveCryptoPort>[1]): () => SpawnedCryptoSide {
+function channelSide(makePort: Parameters<typeof serveCryptoPort>[1], options: ServeOptions = {}): () => SpawnedCryptoSide {
     return () => {
         const { port1, port2 } = new MessageChannel();
-        const served = serveCryptoPort(port1 as unknown as Endpoint, makePort);
+        const served = serveCryptoPort(port1 as unknown as Endpoint, makePort, options);
         return {
             endpoint: port2 as unknown as Endpoint,
             terminate() {
@@ -71,81 +73,68 @@ describe("the whole port over a MessageChannel", () => {
         client.terminate();
     });
 
-    test("every method of the port is carried (FakeCrypto on the other side)", async () => {
-        const calls: string[] = [];
+    // P7: a slow but healthy network, scaled (each request 150 ms; transport deadline 400 ms, call timeout 600 ms).
+    test("a slow network does not stop a healthy crypto side: network time does not count against a call", async () => {
+        const net = new Net();
+        const bob = new Party(net, BOB, "BOB1", new WasmCrypto({ binding: b, transport: net.transport(BOB, "BOB1") }));
+        await bob.open();
+        must(await bob.port.bootstrapCrossSigning());
+        must(await bob.port.setRoomEncryption(ROOM, HYBRID));
+        let slow = false;
+        let requests = 0;
+        const base = net.transport(ALICE, "ALICE1");
+        const transport: CryptoTransport = {
+            async send(r) {
+                if (slow) {
+                    requests += 1;
+                    await new Promise((resolve) => setTimeout(resolve, 150));
+                }
+                return base.send(r);
+            },
+        };
         const client = new CryptoWorkerClient({
-            spawn: channelSide((transport) => {
-                const port = new FakeCrypto({ transport });
-                return new Proxy(port, {
-                    get(target, name, receiver) {
-                        const value = Reflect.get(target, name, receiver) as unknown;
-                        if (typeof name === "string" && typeof value === "function" && (PORT_METHODS as readonly string[]).includes(name)) calls.push(name);
-                        return typeof value === "function" ? value.bind(target) : value;
-                    },
-                }) as CryptoPort;
-            }),
-            transport: { send: async () => ({ ok: true, body: "{}" }) },
+            spawn: channelSide((t) => new WasmCrypto({ binding: b, transport: t }), { transportTimeoutMs: 400 }),
+            transport,
+            callTimeoutMs: 600,
         });
-        for (const method of PORT_METHODS) {
-            const fn = client[method] as (...args: unknown[]) => Promise<unknown>;
-            const r = (await fn.call(client, ...(method === "open" ? [{ userId: ALICE, deviceId: "A", storeName: null, passphrase: null }] : []))) as { ok: boolean };
-            assert.equal(typeof r.ok, "boolean", `${method} answered a Result`);
-        }
-        assert.deepEqual(calls, [...PORT_METHODS]);
+        const alice = new Party(net, ALICE, "ALICE1", client);
+        await alice.open();
+        must(await client.bootstrapCrossSigning());
+        must(await client.setRoomEncryption(ROOM, HYBRID));
+        await settle([alice, bob], 1);
+        slow = true;
+        const sent = await client.encryptRoomEvent({ roomId: ROOM, members: [ALICE, BOB], type: "m.room.message", content: { body: "over a slow network" } });
+        assert.ok(sent.ok, !sent.ok ? `${sent.error.code}: ${sent.error.message}` : "");
+        assert.ok(requests >= 3, `only ${requests} slow requests: the test did not exercise the slow path`);
+        assert.equal(client.spawned, 1, "the crypto side was replaced");
+        slow = false;
+        must(await client.close());
         client.terminate();
     });
 
-    test("malformed messages are refused, not thrown", async () => {
-        const { port1, port2 } = new MessageChannel();
-        serveCryptoPort(port1 as unknown as Endpoint, (transport) => new FakeCrypto({ transport }));
-        const answers: unknown[] = [];
-        port2.onmessage = (e) => answers.push(e.data);
-        port2.postMessage({ v: 1, t: "call", id: 1, method: "constructor", args: [] });
-        port2.postMessage({ v: 1, t: "call", id: 2, method: "health", args: "no" });
-        port2.postMessage({ v: 2, t: "call", id: 3, method: "health", args: [] });
-        port2.postMessage({ v: 1, t: "call", id: 4, method: "health", args: [] });
-        await new Promise((r) => setTimeout(r, 50));
-        const results = answers.filter((a): a is { t: string; id: number; result: { ok: boolean; error?: { code: string } } } => (a as { t: string }).t === "result");
-        assert.deepEqual(
-            results.map((r) => [r.id, r.result.ok, r.result.error?.code]),
-            [
-                [1, false, "invalid-argument"],
-                [2, false, "invalid-argument"],
-                [4, true, undefined],
-            ],
-        );
-        port1.close();
-        port2.close();
-    });
-
-    test("a call with no answer counts as a stopped crypto side; recreate() starts a new one and opens it again", async () => {
-        let spawned = 0;
-        let mute = false;
-        const side = (): SpawnedCryptoSide => {
-            spawned += 1;
-            const { port1, port2 } = new MessageChannel();
-            const first = spawned === 1;
-            // The first side goes silent when told (a worker hung in a call); the second answers.
-            const end: Endpoint = {
-                postMessage: (m) => (first && mute ? undefined : port1.postMessage(m)),
-                addEventListener: (t, l) => port1.addEventListener(t, l as (e: MessageEvent) => void),
-                removeEventListener: (t, l) => port1.removeEventListener(t, l as (e: MessageEvent) => void),
-                start: () => port1.start(),
-            };
-            serveCryptoPort(end, (transport) => new FakeCrypto({ transport }));
-            return { endpoint: port2 as unknown as Endpoint, terminate: () => (port1.close(), port2.close()) };
+    // P8: a key upload that outlives the transport deadline; the machine must not get a second one out meanwhile.
+    test("at most one key upload on the network, even past the transport deadline", async () => {
+        const net = new Net();
+        let inFlight = 0;
+        let most = 0;
+        let uploads = 0;
+        const base = net.transport(ALICE, "ALICE1");
+        const transport: CryptoTransport = {
+            async send(r) {
+                if (r.kind !== "keys-upload") return base.send(r);
+                uploads += 1;
+                inFlight += 1;
+                most = Math.max(most, inFlight);
+                await new Promise((resolve) => setTimeout(resolve, 300));
+                inFlight -= 1;
+                return base.send(r);
+            },
         };
-        const client = new CryptoWorkerClient({ spawn: side, transport: { send: async () => ({ ok: true, body: "{}" }) }, callTimeoutMs: 100 });
-        must(await client.open({ userId: ALICE, deviceId: "A", storeName: null, passphrase: null }));
-        mute = true;
-        const r = await client.flushRequests();
-        assert.deepEqual(!r.ok && [r.error.code, r.error.code === "module-stopped" && r.error.restartRealm], ["module-stopped", true]);
-        const later = await client.health();
-        assert.equal(!later.ok && later.error.code, "module-stopped", "nothing is sent to a side that stopped answering");
-        const reopened = must(await client.recreate());
-        assert.equal(reopened.userId, ALICE);
-        assert.equal(spawned, 2);
-        must(await client.flushRequests());
+        const client = new CryptoWorkerClient({ spawn: channelSide((t) => new WasmCrypto({ binding: b, transport: t }), { transportTimeoutMs: 50 }), transport, callTimeoutMs: 10_000 });
+        must(await client.open({ userId: ALICE, deviceId: "ALICE1", storeName: null, passphrase: null }));
+        await Promise.all([client.flushRequests(), client.flushRequests(), client.flushRequests()]);
+        assert.ok(uploads >= 1, "no key upload was made");
+        assert.equal(most, 1, `${most} key uploads were on the network at once`);
         must(await client.close());
         client.terminate();
     });
@@ -208,7 +197,8 @@ describe("a real trap in a worker thread", () => {
         // store (IndexedDB, with a passphrase) is run in Chrome (test/chrome/).
         must(await client.flushRequests());
         must(await client.close());
+        const exits = sides.map((s) => once(s.worker, "exit"));
         client.terminate();
-        await new Promise((r) => setTimeout(r, 20));
+        await Promise.all(exits);
     });
 });

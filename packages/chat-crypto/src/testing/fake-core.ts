@@ -14,15 +14,20 @@
 // uses. It does not claim keys (there are no sessions to set up).
 
 import { CoreError, type CoreBootstrap, type CoreDecrypted, type CoreDevice, type CoreIdentity, type CoreOpenParams, type CorePrekeyHealth, type CoreSyncInput, type CoreToDevice, type CoreVerification, type CryptoCore } from "../core.ts";
-import { HOLD_MS, HYBRID_ROOM_ALGORITHM } from "../driver.ts";
+import { HOLD_MS } from "../driver.ts";
 import type { RoomEncryptionSettings, SenderTrust, VerificationPhase } from "../port.ts";
 import type { OutgoingRequest, RequestKind } from "../transport.ts";
 import * as v from "../validate.ts";
 
 /** The field that carries a "ciphertext"'s plaintext, named so nobody can mistake it for encryption. */
 export const NOT_ENCRYPTED_FIELD = "chat_crypto_test_double_NOT_ENCRYPTED";
-/** The to-device algorithm name the fake writes (the hybrid build's), with the plaintext beside it. */
-export const FAKE_OLM_ALGORITHM = "x.olm-mlkem768.v3";
+/**
+ * The algorithm names the fake writes: its own, never the hybrid build's, so
+ * nothing the fake writes can be taken for the real thing (and a fake and a
+ * real client never share a room).
+ */
+export const FAKE_OLM_ALGORITHM = "x.test-double.not-encrypted.olm";
+export const FAKE_ROOM_ALGORITHM = "x.test-double.not-encrypted.megolm";
 
 const EMOJI: readonly [string, string][] = [
     ["🐶", "Dog"], ["🐱", "Cat"], ["🦁", "Lion"], ["🐎", "Horse"], ["🦄", "Unicorn"], ["🐷", "Pig"], ["🐘", "Elephant"], ["🐰", "Rabbit"],
@@ -194,7 +199,7 @@ export class FakeCore implements CryptoCore {
         return {
             user_id: this.userId,
             device_id: this.deviceId,
-            algorithms: [FAKE_OLM_ALGORITHM, HYBRID_ROOM_ALGORITHM],
+            algorithms: [FAKE_OLM_ALGORITHM, FAKE_ROOM_ALGORITHM],
             keys: { [`ed25519:${this.deviceId}`]: `${this.s.deviceKey}-ed25519`, [`curve25519:${this.deviceId}`]: this.s.deviceKey },
             signatures: { [this.userId]: { [`ed25519:${this.deviceId}`]: "fake-signature-NOT-A-SIGNATURE" } },
             [NOT_ENCRYPTED_FIELD]: "test double: these are not keys",
@@ -390,10 +395,10 @@ export class FakeCore implements CryptoCore {
     async setRoomEncryption(roomId: string, settings: RoomEncryptionSettings): Promise<void> {
         this.alive();
         const stored = this.s.rooms.get(roomId);
-        if (stored && JSON.stringify(stored) !== JSON.stringify({ ...settings, algorithm: HYBRID_ROOM_ALGORITHM })) {
+        if (stored && JSON.stringify(stored) !== JSON.stringify({ ...settings, algorithm: FAKE_ROOM_ALGORITHM })) {
             throw new CoreError("settings-written", "the new settings would cause a downgrade of encryption security");
         }
-        this.s.rooms.set(roomId, { ...settings, algorithm: HYBRID_ROOM_ALGORITHM });
+        this.s.rooms.set(roomId, { ...settings, algorithm: FAKE_ROOM_ALGORITHM });
     }
 
     async getRoomEncryption(roomId: string): Promise<RoomEncryptionSettings | null> {
@@ -428,7 +433,7 @@ export class FakeCore implements CryptoCore {
             const k = `${u}|${d}`;
             if (o.sharedWith.has(k)) continue;
             o.sharedWith.add(k);
-            const r = this.encryptedToDevice(u, d, "m.room_key", { algorithm: HYBRID_ROOM_ALGORITHM, room_id: roomId, session_id: o.sessionId, index: o.index });
+            const r = this.encryptedToDevice(u, d, "m.room_key", { algorithm: FAKE_ROOM_ALGORITHM, room_id: roomId, session_id: o.sessionId, index: o.index });
             o.pendingRequests.add(r.id as string);
             requests.push(r);
         }
@@ -442,7 +447,7 @@ export class FakeCore implements CryptoCore {
         if (!o || !o.shared) throw new CoreError("room-key-not-shared", "no room key was shared in this room: share first");
         const index = o.index++;
         return JSON.stringify({
-            algorithm: HYBRID_ROOM_ALGORITHM,
+            algorithm: FAKE_ROOM_ALGORITHM,
             session_id: o.sessionId,
             device_id: this.deviceId,
             fake_message_index: index,
@@ -454,7 +459,7 @@ export class FakeCore implements CryptoCore {
         this.alive();
         const event = JSON.parse(eventText) as Record<string, unknown>;
         const content = (event.content ?? {}) as Record<string, unknown>;
-        if (content.algorithm !== HYBRID_ROOM_ALGORITHM || !v.isPlainObject(content[NOT_ENCRYPTED_FIELD])) throw new CoreError("not-hybrid", "not labelled with the hybrid room algorithm");
+        if (content.algorithm !== FAKE_ROOM_ALGORITHM || !v.isPlainObject(content[NOT_ENCRYPTED_FIELD])) throw new CoreError("not-hybrid", "not labelled with the test double's room algorithm");
         const inbound = this.s.inbound.get(`${roomId}|${String(content.session_id)}`);
         if (!inbound) throw new CoreError("missing-key", "the room key is not here");
         if (inbound.sender !== event.sender) throw new CoreError("sender-mismatch", "the event's sender does not own the device that sent its room key");
@@ -467,7 +472,7 @@ export class FakeCore implements CryptoCore {
             event: { type: plain.type, content: plain.content, room_id: roomId },
             sender: inbound.sender,
             senderDevice: inbound.senderDevice,
-            algorithm: HYBRID_ROOM_ALGORITHM,
+            algorithm: FAKE_ROOM_ALGORITHM,
             trust: inbound.trust,
             shieldStrict: inbound.trust === "verified" ? none : red,
             shieldLax: inbound.trust === "verified" || inbound.trust === "unverified" ? none : red,
@@ -528,8 +533,9 @@ export class FakeCore implements CryptoCore {
         return { hasMaster: Boolean(k), hasSelfSigning: Boolean(k), hasUserSigning: Boolean(k) };
     }
 
-    async bootstrapCrossSigning(): Promise<CoreBootstrap> {
+    async bootstrapCrossSigning(reset: boolean): Promise<CoreBootstrap> {
         this.alive();
+        if (reset) this.s.privateKeys = null;
         this.s.privateKeys ??= { master: fakeId("fake-master-NOT-A-KEY"), selfSigning: fakeId("fake-ssk-NOT-A-KEY"), userSigning: fakeId("fake-usk-NOT-A-KEY") };
         const k = this.s.privateKeys;
         const identity = this.s.identities.get(this.userId);
@@ -538,7 +544,7 @@ export class FakeCore implements CryptoCore {
         const key = (usage: string, value: string) => ({ user_id: this.userId, usage: [usage], keys: { [`ed25519:${value}`]: value }, [NOT_ENCRYPTED_FIELD]: "test double: not a key" });
         return {
             keysUpload: this.s.uploaded ? null : this.queue({ kind: "keys-upload", id: fakeId("upload"), body: JSON.stringify({ device_keys: this.deviceKeys(), one_time_keys: {} }) }),
-            signingKeys: { kind: "signing-keys-upload", id: null, body: JSON.stringify({ master_key: key("master", k.master), self_signing_key: key("self_signing", k.selfSigning), user_signing_key: key("user_signing", k.userSigning) }) },
+            signingKeys: { kind: "signing-keys-upload", id: null, interactiveAuth: reset ? "identity-reset" : null, body: JSON.stringify({ master_key: key("master", k.master), self_signing_key: key("self_signing", k.selfSigning), user_signing_key: key("user_signing", k.userSigning) }) },
             signatures: { kind: "signature-upload", id: fakeId("sig"), body: JSON.stringify({ [this.userId]: { [this.deviceId]: signed } }) },
         };
     }
@@ -597,7 +603,7 @@ export class FakeCore implements CryptoCore {
                 break;
             case "m.key.verification.cancel":
                 flow.phase = "cancelled";
-                flow.cancelReason = `${String(content.code)}: ${String(content.reason ?? "")}`;
+                flow.cancelReason = typeof content.code === "string" ? content.code : "m.unknown";
                 break;
         }
     }
@@ -646,6 +652,7 @@ export class FakeCore implements CryptoCore {
             weStarted: f.weStarted,
             phase: f.phase,
             emoji: f.phase === "emoji" || f.phase === "confirmed" ? this.emojiFor(flowId) : null,
+            qrCode: null,
             cancelReason: f.cancelReason,
         };
     }
@@ -693,8 +700,24 @@ export class FakeCore implements CryptoCore {
         this.alive();
         const f = this.flow(flowId);
         f.phase = "cancelled";
-        f.cancelReason = `${code ?? "m.user"}: cancelled here`;
+        f.cancelReason = code ?? "m.user";
         return this.sendVerification(f, "m.key.verification.cancel", { code: code ?? "m.user", reason: "cancelled" });
+    }
+
+    // The fake has no QR codes: it offers emoji comparison only, so a ready flow cannot show one.
+    async showQrCode(): Promise<boolean> {
+        this.alive();
+        return false;
+    }
+
+    async scanQrCode(): Promise<OutgoingRequest | null> {
+        this.alive();
+        throw new CoreError("unknown-verification", "the test double has no QR verification");
+    }
+
+    async confirmQrScanned(): Promise<readonly OutgoingRequest[]> {
+        this.alive();
+        throw new CoreError("unknown-verification", "the test double has no QR verification");
     }
 
     // ------------------------------------------------------------ prekeys

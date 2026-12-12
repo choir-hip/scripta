@@ -7,7 +7,8 @@
 // encryptRoomEvent / encryptStateEvent / decryptRoomEvent, setRoomSettings /
 // getRoomSettings, Migration, PickledInboundGroupSession, the key import,
 // export and backup calls, secrets bundles, dehydrated devices, history
-// bundles and the register*Callback calls (README, "What WasmCrypto never
+// bundles, QR login (QrCodeData, QrCodeIntent, Rendezvous) and the
+// register*Callback calls (README, "What WasmCrypto never
 // calls"; test/architecture.test.ts checks the source).
 
 export interface BindingUserId {
@@ -50,10 +51,29 @@ export interface BindingSas {
     readonly flowId: string;
 }
 
+/** A QR verification (not QR login, which this package never touches). */
+export interface BindingQr {
+    cancel(): BindingRequest | undefined;
+    cancelWithCode(code: string): BindingRequest | undefined;
+    cancelInfo(): { reason(): string; cancelCode(): string } | undefined;
+    confirmScanning(): BindingRequest | undefined;
+    hasBeenScanned(): boolean;
+    isCancelled(): boolean;
+    isDone(): boolean;
+    reciprocate(): BindingRequest | undefined;
+    reciprocated(): boolean;
+    state(): number;
+    toBytes(): Uint8ClampedArray;
+    weStarted(): boolean;
+    readonly flowId: string;
+}
+
 export interface BindingVerificationRequest {
     acceptWithMethods(methods: number[]): BindingRequest | undefined;
     cancel(): BindingRequest | undefined;
-    getVerification(): BindingSas | object | undefined;
+    generateQrCode(): Promise<BindingQr | undefined>;
+    getVerification(): BindingSas | BindingQr | object | undefined;
+    scanQrCode(data: unknown): Promise<BindingQr>;
     isCancelled(): boolean;
     isDone(): boolean;
     phase(): number;
@@ -99,7 +119,7 @@ export interface BindingMachine {
     getMissingSessions(users: BindingUserId[]): Promise<BindingRequest | null | undefined>;
     getUserDevices(user: BindingUserId): Promise<{ devices(): BindingDevice[] }>;
     getVerificationRequest(user: BindingUserId, flowId: string): BindingVerificationRequest | undefined;
-    getVerification(user: BindingUserId, flowId: string): BindingSas | object | undefined;
+    getVerification(user: BindingUserId, flowId: string): BindingSas | BindingQr | object | undefined;
     markRequestAsSent(id: string, type: number, response: string): Promise<unknown>;
     outgoingRequests(): Promise<BindingRequest[]>;
     queryKeysForUsers(users: BindingUserId[]): BindingRequest;
@@ -132,7 +152,9 @@ export interface HybridBinding {
     readonly DecryptionSettings: new (trust: number) => unknown;
     readonly RequestType: { readonly [name: string]: number | string };
     readonly ProcessedToDeviceEventType: { readonly [name: string]: number | string };
-    readonly VerificationMethod: { readonly SasV1: number };
+    readonly VerificationMethod: { readonly SasV1: number; readonly QrCodeScanV1: number; readonly QrCodeShowV1: number; readonly ReciprocateV1: number };
+    readonly QrState: { readonly [name: string]: number | string };
+    readonly QrCodeScan: { fromBytes(bytes: Uint8ClampedArray): unknown };
     readonly VerificationRequestPhase: { readonly [name: string]: number | string };
     readonly TrustRequirement: { readonly Untrusted: number };
     hybridModuleHealthy(): boolean;

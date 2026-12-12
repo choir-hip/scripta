@@ -5,7 +5,9 @@
 // S5 and S7 use it"). It keeps no caller rule: the driver (driver.ts) does.
 //
 // A core reports failure by throwing a `CoreError` with a `CoreErrorCode`;
-// anything else it throws is treated as `failed`.
+// anything else it throws is treated as `failed`. A core's messages are for
+// logs inside the driver only: the driver never hands them to the client,
+// since a binding's text could quote what it was given.
 
 import type { RoomEncryptionSettings, SenderTrust, Shield, VerificationPhase, VerificationEmoji } from "./port.ts";
 import type { OutgoingRequest, RequestKind } from "./transport.ts";
@@ -28,6 +30,8 @@ export type CoreErrorCode =
     /** A room's settings were already written and differ. */
     | "settings-written"
     | "unknown-verification"
+    /** The store could not be opened in time (blocked by another connection, or hung); the module is fine. */
+    | "store-unavailable"
     | "failed";
 
 export class CoreError extends Error {
@@ -118,6 +122,8 @@ export interface CoreVerification {
     readonly weStarted: boolean;
     readonly phase: VerificationPhase;
     readonly emoji: readonly VerificationEmoji[] | null;
+    /** The QR code we show (unpadded base64url of its bytes), in the "qr-shown" phase. */
+    readonly qrCode: string | null;
     readonly cancelReason: string | null;
 }
 
@@ -158,7 +164,8 @@ export interface CryptoCore {
     withdrawVerification(userId: string): Promise<void>;
     devices(userId: string): Promise<readonly CoreDevice[]>;
     crossSigningStatus(): Promise<CoreCrossSigning>;
-    bootstrapCrossSigning(): Promise<CoreBootstrap>;
+    /** `reset`: a new identity even if this device holds one (an identity reset); otherwise keys held are reused. */
+    bootstrapCrossSigning(reset: boolean): Promise<CoreBootstrap>;
     requestMissingSecrets(): Promise<boolean>;
 
     requestVerification(userId: string, deviceId: string): Promise<{ readonly flowId: string; readonly request: OutgoingRequest }>;
@@ -168,6 +175,12 @@ export interface CryptoCore {
     acceptSas(userId: string, flowId: string): Promise<OutgoingRequest | null>;
     confirmSas(userId: string, flowId: string): Promise<readonly OutgoingRequest[]>;
     cancelVerification(userId: string, flowId: string, code: string | null): Promise<OutgoingRequest | null>;
+    /** Shows a QR code for a ready flow (nothing is sent). False: the flow cannot use QR (the other side cannot scan, or no identity). */
+    showQrCode(userId: string, flowId: string): Promise<boolean>;
+    /** Scans the other side's code (its bytes) and answers the request that says so. */
+    scanQrCode(userId: string, flowId: string, data: Uint8Array): Promise<OutgoingRequest | null>;
+    /** The other side scanned our code: confirms it. */
+    confirmQrScanned(userId: string, flowId: string): Promise<readonly OutgoingRequest[]>;
 
     prekeyHealth(): Promise<CorePrekeyHealth>;
     retireAfterRestore(force: boolean): Promise<void>;
@@ -175,3 +188,6 @@ export interface CryptoCore {
 
 /** Opens a core on a store. A second call (a re-creation) must give an instance that shares nothing in memory with the first. */
 export type CoreFactory = (params: CoreOpenParams) => Promise<CryptoCore>;
+
+/** Deletes a crypto store by name (no machine of this realm has it open). Idempotent. */
+export type CoreStoreDestroyer = (storeName: string) => Promise<void>;

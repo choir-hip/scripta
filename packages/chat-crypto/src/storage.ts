@@ -1,21 +1,40 @@
 // The driver's own storage, beside the crypto store: the replay records,
-// the to-device dedupe window, rooms marked unsupported and the sync it
-// waits to see again. Values are plain JSON. A browser uses IndexedDB
-// (idb-storage.ts); a native plugin supplies its own; tests use memory.
+// the to-device dedupe window, rooms marked unsupported, and the sync
+// position with the last sync's client-facing result. Values are plain
+// JSON. A browser uses IndexedDB (idb-storage.ts); a native app supplies
+// its own; tests use memory. With a store passphrase, everything is sealed
+// before it reaches the storage (sealed-storage.ts): names hashed, values
+// encrypted.
+//
+// The contract for an implementation, including one shared by two
+// processes (README, "Two processes on one store"):
+// - `write` applies all of its entries or none (one transaction);
+// - a `get` after a resolved `write` sees it, in this process and any
+//   other on the same storage;
+// - only one process writes (the main one); a decrypt-only process opens
+//   it read-only and never calls `write`.
+
+/** The storage could not be opened (or deleted) in time: blocked by another connection, or hung. */
+export class StorageUnavailable extends Error {}
+
+/** A read or write of the driver's storage failed (a quota, a closed database, a broken record). */
+export class StorageFailure extends Error {}
 
 export interface DriverStorage {
     get(key: string): Promise<unknown>;
     /** Writes every entry, all or none. A value of `undefined` deletes the key. */
     write(entries: ReadonlyArray<readonly [string, unknown]>): Promise<void>;
-    /** The keys under a prefix, in no particular order. */
-    keys(prefix: string): Promise<string[]>;
     close(): Promise<void>;
 }
 
-/** Opens the driver's storage for a crypto store (by its name; null for a store in memory). */
-export type DriverStorageFactory = (storeName: string | null) => Promise<DriverStorage>;
+/** Opens (and deletes) the driver's storage for a crypto store, by the store's name (null: a store in memory). */
+export interface DriverStorageFactory {
+    open(storeName: string | null): Promise<DriverStorage>;
+    /** Deletes everything stored for that store name. Idempotent. */
+    destroy(storeName: string | null): Promise<void>;
+}
 
-/** Storage in memory. Shared between opens of the same name in this process, like a store would be. */
+/** Storage in memory. */
 export class MemoryDriverStorage implements DriverStorage {
     readonly data = new Map<string, string>();
     /** Fails the next N writes (tests). */
@@ -37,24 +56,25 @@ export class MemoryDriverStorage implements DriverStorage {
         }
     }
 
-    async keys(prefix: string): Promise<string[]> {
-        return [...this.data.keys()].filter((k) => k.startsWith(prefix));
-    }
-
     async close(): Promise<void> {}
 }
 
 /** A factory that keeps one memory storage per store name, so a reopened driver finds what it wrote. */
-export function memoryStorageFactory(): DriverStorageFactory & { stores: Map<string, MemoryDriverStorage> } {
+export function memoryStorageFactory(): DriverStorageFactory & { readonly stores: Map<string, MemoryDriverStorage> } {
     const stores = new Map<string, MemoryDriverStorage>();
-    const factory = async (name: string | null) => {
-        const key = name ?? "(memory)";
-        let s = stores.get(key);
-        if (!s) {
-            s = new MemoryDriverStorage();
-            stores.set(key, s);
-        }
-        return s;
+    const key = (name: string | null) => name ?? "(memory)";
+    return {
+        stores,
+        async open(name) {
+            let s = stores.get(key(name));
+            if (!s) {
+                s = new MemoryDriverStorage();
+                stores.set(key(name), s);
+            }
+            return s;
+        },
+        async destroy(name) {
+            stores.delete(key(name));
+        },
     };
-    return Object.assign(factory, { stores });
 }

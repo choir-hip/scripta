@@ -7,6 +7,7 @@ export {
     CoreError,
     type CoreErrorCode,
     type CoreFactory,
+    type CoreStoreDestroyer,
     type CoreOpenParams,
     type CryptoCore,
     type CoreSyncInput,
@@ -20,8 +21,9 @@ export {
     type CorePrekeyHealth,
 } from "./core.ts";
 export { CryptoDriver, DEFAULT_LIMITS, HOLD_MS, HYBRID_ROOM_ALGORITHM, type DriverLimits, type DriverOptions } from "./driver.ts";
-export { MemoryDriverStorage, memoryStorageFactory, type DriverStorage, type DriverStorageFactory } from "./storage.ts";
-export { IndexedDbDriverStorage, indexedDbStorageFactory } from "./idb-storage.ts";
-export { BUCKET, MAX_INDICES_PER_SESSION, MAX_SESSIONS } from "./replay.ts";
+export { MemoryDriverStorage, memoryStorageFactory, StorageFailure, StorageUnavailable, type DriverStorage, type DriverStorageFactory } from "./storage.ts";
+export { IndexedDbDriverStorage, indexedDbStorageFactory, deleteDatabase, driverDatabaseName } from "./idb-storage.ts";
+export { SealedDriverStorage, driverKeys, type DriverKeys } from "./sealed-storage.ts";
+export { BUCKET, MAX_INDEX, ReplayGuard, type ReplayVerdict } from "./replay.ts";
 export { WINDOW as DEDUPE_WINDOW } from "./dedupe.ts";
 export { forbidTestDoubles, testDoublesForbidden } from "./guard.ts";

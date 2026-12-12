@@ -9,7 +9,7 @@
 // client starts a new worker and opens the store again there.
 
 import { CryptoDriver, type DriverLimits } from "../driver.ts";
-import { indexedDbStorageFactory } from "../idb-storage.ts";
+import { deleteDatabase, indexedDbStorageFactory } from "../idb-storage.ts";
 import { memoryStorageFactory, type DriverStorageFactory } from "../storage.ts";
 import type { CryptoTransport } from "../transport.ts";
 import type { HybridBinding } from "./binding.ts";
@@ -33,12 +33,20 @@ export class WasmCrypto extends CryptoDriver {
         const binding = options.binding;
         const timeouts = { ...DEFAULT_WASM_OPTIONS, ...options.timeouts };
         const memory = memoryStorageFactory();
-        const storage = options.storage ?? (typeof indexedDB === "undefined" ? memory : indexedDbStorageFactory(memory));
+        const storage = options.storage ?? (typeof indexedDB === "undefined" ? memory : indexedDbStorageFactory(memory, timeouts.openTimeoutMs));
         super({
             core: async (params) => {
                 await binding.initAsync?.();
                 return WasmCore.open(binding, params, timeouts);
             },
+            // The crypto store's two databases (upstream's IndexedDB store names them so).
+            destroyCoreStore:
+                typeof indexedDB === "undefined"
+                    ? undefined
+                    : async (name) => {
+                          await deleteDatabase(`${name}::matrix-sdk-crypto`, timeouts.openTimeoutMs);
+                          await deleteDatabase(`${name}::matrix-sdk-crypto-meta`, timeouts.openTimeoutMs);
+                      },
             transport: options.transport,
             storage,
             // A stopped module stays stopped in its realm: re-creation is a new worker.

@@ -30,16 +30,38 @@ import {
 import type { RoomEncryptionSettings, SenderTrust, Shield, VerificationPhase } from "../port.ts";
 import type { OutgoingRequest, RequestKind } from "../transport.ts";
 import * as v from "../validate.ts";
-import type { BindingMachine, BindingRequest, BindingSas, BindingVerificationRequest, HybridBinding } from "./binding.ts";
+import type { BindingMachine, BindingQr, BindingRequest, BindingSas, BindingVerificationRequest, HybridBinding } from "./binding.ts";
 
 export interface WasmCoreOptions {
     /** A call that has not settled by then stops the module (it may be hung on a trap). */
     readonly callTimeoutMs: number;
     /** The same for a sync's processing, which writes the store. */
     readonly syncTimeoutMs: number;
+    /**
+     * Opening the store: past this, with the module still healthy, the open
+     * answers `store-unavailable` (another tab holds the database) and the
+     * module keeps running; a machine that opens later is closed.
+     */
+    readonly openTimeoutMs: number;
+    /** Timers (tests inject one); the realm's own by default. */
+    readonly clock?: Clock;
 }
 
-export const DEFAULT_WASM_OPTIONS: WasmCoreOptions = { callTimeoutMs: 60_000, syncTimeoutMs: 120_000 };
+export interface Clock {
+    setTimeout(fn: () => void, ms: number): unknown;
+    clearTimeout(handle: unknown): void;
+}
+
+const realClock: Clock = {
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
+};
+
+// Measured on the release binding (README, "Timeouts"): a 200-member share
+// with every claim and query answered takes under 2 s, a first sync with
+// 1,000 to-device events under 5 s. The guards sit an order of magnitude
+// above that; a call past them is treated as a hung module.
+export const DEFAULT_WASM_OPTIONS: WasmCoreOptions = { callTimeoutMs: 60_000, syncTimeoutMs: 120_000, openTimeoutMs: 20_000 };
 
 interface Realm {
     stopped: string | null;
@@ -108,14 +130,44 @@ export class WasmCore implements CryptoCore {
         const device = v.deviceId(params.deviceId);
         const store = v.storeName(params.storeName);
         const pass = v.passphrase(params.passphrase, store);
-        const machine = await guard(b, "initialize", options.callTimeoutMs, () =>
-            b.OlmMachine.initialize(new b.UserId(user), new b.DeviceId(device), store ?? undefined, pass ?? undefined),
-        );
+        const stopped = moduleStopped(b);
+        if (stopped) throw new CoreError("module-stopped", stopped);
+        let late = false;
+        const opening = Promise.resolve().then(() => b.OlmMachine.initialize(new b.UserId(user), new b.DeviceId(device), store ?? undefined, pass ?? undefined));
+        const clock = options.clock ?? realClock;
+        const machine = await new Promise<BindingMachine>((resolve, reject) => {
+            const timer = clock.setTimeout(() => {
+                late = true;
+                if (!healthy(b)) {
+                    stopModule(b, "initialize: the module stopped while opening the store");
+                    reject(new CoreError("module-stopped", "initialize: the module stopped while opening the store"));
+                } else {
+                    reject(new CoreError("store-unavailable", `the store did not open within ${options.openTimeoutMs} ms`));
+                }
+            }, options.openTimeoutMs);
+            opening.then(
+                (m) => {
+                    clock.clearTimeout(timer);
+                    if (late) {
+                        // Opened after we gave up: release it, so the store is free for the next attempt.
+                        try {
+                            m.close();
+                        } catch {
+                            // A machine that cannot close leaves nothing we can do here.
+                        }
+                    } else resolve(m);
+                },
+                (e: unknown) => {
+                    clock.clearTimeout(timer);
+                    if (!late) reject(convert(b, "initialize", e));
+                },
+            );
+        });
         return new WasmCore(b, machine, params, options);
     }
 
     private call<T>(name: string, fn: () => T | Promise<T>, timeoutMs = this.options.callTimeoutMs): Promise<T> {
-        return guard(this.b, name, timeoutMs, fn);
+        return guard(this.b, name, timeoutMs, fn, this.options.clock ?? realClock);
     }
 
     healthy(): boolean {
@@ -363,12 +415,13 @@ export class WasmCore implements CryptoCore {
         return { hasMaster: s.hasMaster, hasSelfSigning: s.hasSelfSigning, hasUserSigning: s.hasUserSigning };
     }
 
-    async bootstrapCrossSigning(): Promise<CoreBootstrap> {
+    async bootstrapCrossSigning(reset: boolean): Promise<CoreBootstrap> {
         // reset = false: keys this device already holds are reused, so a bootstrap interrupted before its upload can run again.
-        const b = await this.call("bootstrapCrossSigning", () => this.m.bootstrapCrossSigning(false));
+        // reset = true: a new identity (an identity reset), whose upload needs interactive auth.
+        const b = await this.call("bootstrapCrossSigning", () => this.m.bootstrapCrossSigning(reset === true));
         return {
             keysUpload: b.uploadKeysRequest ? this.request(b.uploadKeysRequest) : null,
-            signingKeys: { kind: "signing-keys-upload", id: null, body: b.uploadSigningKeysRequest.body },
+            signingKeys: { kind: "signing-keys-upload", id: null, body: b.uploadSigningKeysRequest.body, interactiveAuth: reset ? "identity-reset" : null },
             signatures: this.required(b.uploadSignaturesRequest, "signature upload"),
         };
     }
@@ -379,18 +432,21 @@ export class WasmCore implements CryptoCore {
 
     // ------------------------------------------------------------ verification
 
-    private sasMethods(): number[] {
-        return [this.b.VerificationMethod.SasV1];
+    /** The methods offered and accepted: emoji comparison, and QR codes both ways. */
+    private methods(): number[] {
+        const M = this.b.VerificationMethod;
+        return [M.SasV1, M.QrCodeShowV1, M.QrCodeScanV1, M.ReciprocateV1];
     }
 
-    private lookup(userId: string, flowId: string): { req: BindingVerificationRequest | undefined; sas: BindingSas | undefined } {
+    private lookup(userId: string, flowId: string): { req: BindingVerificationRequest | undefined; sas: BindingSas | undefined; qr: BindingQr | undefined } {
         const user = this.user(userId);
         const flow = v.flowId(flowId);
         const req = this.m.getVerificationRequest(user, flow);
         const fromReq = req?.getVerification();
         const verification = fromReq ?? this.m.getVerification(user, flow);
         const sas = verification && typeof (verification as BindingSas).emoji === "function" ? (verification as BindingSas) : undefined;
-        return { req, sas };
+        const qr = verification && typeof (verification as BindingQr).toBytes === "function" ? (verification as BindingQr) : undefined;
+        return { req, sas, qr };
     }
 
     async requestVerification(userId: string, deviceId: string): Promise<{ readonly flowId: string; readonly request: OutgoingRequest }> {
@@ -401,12 +457,12 @@ export class WasmCore implements CryptoCore {
             const own = await this.call("getIdentity", () => this.m.getIdentity(this.user(user)));
             if (!own || typeof own.requestVerification !== "function") throw new CoreError("failed", "our own identity is not known yet");
             pair = (await this.call("requestVerification", () =>
-                (own.requestVerification as (m: number[]) => Promise<[BindingVerificationRequest, BindingRequest]>).call(own, this.sasMethods()),
+                (own.requestVerification as (m: number[]) => Promise<[BindingVerificationRequest, BindingRequest]>).call(own, this.methods()),
             )) as [BindingVerificationRequest, BindingRequest];
         } else {
             const device = await this.call("getDevice", () => this.m.getDevice(this.user(user), new this.b.DeviceId(v.deviceId(deviceId))));
             if (!device) throw new CoreError("invalid-argument", "unknown device");
-            pair = await this.call("requestVerification", () => device.requestVerification(this.sasMethods()));
+            pair = await this.call("requestVerification", () => device.requestVerification(this.methods()));
         }
         const [req, out] = pair;
         return { flowId: req.flowId, request: this.required(out, "verification") };
@@ -414,18 +470,19 @@ export class WasmCore implements CryptoCore {
 
     async verification(userId: string, flowId: string): Promise<CoreVerification | null> {
         return this.call("verification", () => {
-            const { req, sas } = this.lookup(userId, flowId);
-            if (!req && !sas) return null;
-            const phase = phaseOf(this.b, req, sas);
-            const cancel = req?.cancelInfo ?? sas?.cancelInfo();
+            const { req, sas, qr } = this.lookup(userId, flowId);
+            if (!req && !sas && !qr) return null;
+            const phase = phaseOf(this.b, req, sas, qr);
+            const cancel = req?.cancelInfo ?? sas?.cancelInfo() ?? qr?.cancelInfo();
             return {
                 flowId,
                 otherUserId: req ? req.otherUserId.toString() : userId,
                 otherDeviceId: req?.otherDeviceId?.toString() ?? null,
-                weStarted: req ? req.weStarted() : Boolean(sas?.weStarted()),
+                weStarted: req ? req.weStarted() : Boolean(sas?.weStarted() ?? qr?.weStarted()),
                 phase,
                 emoji: (phase === "emoji" || phase === "confirmed") && sas ? (sas.emoji() ?? []).map((e) => ({ symbol: e.symbol, description: e.description })) : null,
-                cancelReason: cancel ? `${cancel.cancelCode()}: ${cancel.reason()}` : null,
+                qrCode: phase === "qr-shown" && qr ? v.base64url(new Uint8Array(qr.toBytes())) : null,
+                cancelReason: cancel ? cancel.cancelCode() : null,
             };
         });
     }
@@ -434,7 +491,7 @@ export class WasmCore implements CryptoCore {
         const r = await this.call("acceptVerification", () => {
             const { req } = this.lookup(userId, flowId);
             if (!req) throw new CoreError("unknown-verification", "no verification request with this id");
-            return req.acceptWithMethods(this.sasMethods());
+            return req.acceptWithMethods(this.methods());
         });
         return r ? this.request(r) : null;
     }
@@ -463,12 +520,39 @@ export class WasmCore implements CryptoCore {
 
     async cancelVerification(userId: string, flowId: string, code: string | null): Promise<OutgoingRequest | null> {
         const r = await this.call("cancel", () => {
-            const { req, sas } = this.lookup(userId, flowId);
+            const { req, sas, qr } = this.lookup(userId, flowId);
             if (sas && !sas.isCancelled() && !sas.isDone()) return code ? sas.cancelWithCode(v.eventType(code, "code")) : sas.cancel();
+            if (qr && !qr.isCancelled() && !qr.isDone()) return code ? qr.cancelWithCode(v.eventType(code, "code")) : qr.cancel();
             if (req) return req.cancel();
             throw new CoreError("unknown-verification", "no verification with this id");
         });
         return r ? this.request(r) : null;
+    }
+
+    async showQrCode(userId: string, flowId: string): Promise<boolean> {
+        const { req } = await this.call("lookup", () => this.lookup(userId, flowId));
+        if (!req) throw new CoreError("unknown-verification", "no verification request with this id");
+        const qr = await this.call("generateQrCode", () => req.generateQrCode());
+        return qr !== undefined;
+    }
+
+    async scanQrCode(userId: string, flowId: string, data: Uint8Array): Promise<OutgoingRequest | null> {
+        const { req } = await this.call("lookup", () => this.lookup(userId, flowId));
+        if (!req) throw new CoreError("unknown-verification", "no verification request with this id");
+        if (!(data instanceof Uint8Array) || data.length === 0 || data.length > 4096) throw new CoreError("invalid-argument", "not a QR code's bytes");
+        const scan = await this.call("QrCodeScan.fromBytes", () => this.b.QrCodeScan.fromBytes(new Uint8ClampedArray(data)));
+        const qr = await this.call("scanQrCode", () => req.scanQrCode(scan));
+        const r = await this.call("reciprocate", () => qr.reciprocate());
+        return r ? this.request(r) : null;
+    }
+
+    async confirmQrScanned(userId: string, flowId: string): Promise<readonly OutgoingRequest[]> {
+        const r = await this.call("confirmScanning", () => {
+            const { qr } = this.lookup(userId, flowId);
+            if (!qr) throw new CoreError("unknown-verification", "no QR verification with this id");
+            return qr.confirmScanning();
+        });
+        return r ? this.requests([r]) : [];
     }
 
     // ------------------------------------------------------------ prekeys
@@ -495,7 +579,7 @@ export class WasmCore implements CryptoCore {
  * with `module-stopped` if it does not settle in time (the module then
  * stops), and with a typed `CoreError` otherwise.
  */
-async function guard<T>(b: HybridBinding, name: string, timeoutMs: number, fn: () => T | Promise<T>): Promise<T> {
+async function guard<T>(b: HybridBinding, name: string, timeoutMs: number, fn: () => T | Promise<T>, clock: Clock): Promise<T> {
     const stopped = moduleStopped(b);
     if (stopped) throw new CoreError("module-stopped", stopped);
     const realm = realmOf(b);
@@ -504,13 +588,13 @@ async function guard<T>(b: HybridBinding, name: string, timeoutMs: number, fn: (
         const settle = (f: () => void) => {
             if (settled) return;
             settled = true;
-            clearTimeout(timer);
+            clock.clearTimeout(timer);
             realm.pending.delete(onStop);
             f();
         };
         const onStop = (e: CoreError) => settle(() => reject(e));
         realm.pending.add(onStop);
-        const timer = setTimeout(() => stopModule(b, `${name} did not settle within ${timeoutMs} ms`), timeoutMs);
+        const timer = clock.setTimeout(() => stopModule(b, `${name} did not settle within ${timeoutMs} ms`), timeoutMs);
         let p: Promise<T>;
         try {
             p = Promise.resolve(fn());
@@ -531,8 +615,9 @@ function convert(b: HybridBinding, name: string, e: unknown): CoreError {
     const errorName = typeof e === "object" && e !== null ? String((e as { name?: unknown }).name ?? "") : "";
     const message = typeof e === "object" && e !== null ? String((e as { message?: unknown; description?: unknown }).message ?? (e as { description?: unknown }).description ?? "") : String(e);
     if (errorName === "ModuleStoppedError" || isRuntimeError(e) || !healthy(b)) {
-        stopModule(b, `${name}: ${errorName || "error"}: ${message}`);
-        return new CoreError("module-stopped", realmOf(b).stopped ?? message);
+        // The reason names the call and the error's class, not its text: a trap's message is not ours to hand on.
+        stopModule(b, `${name}: ${errorName || "error"}`);
+        return new CoreError("module-stopped", realmOf(b).stopped ?? name);
     }
     // upstream's MegolmDecryptionError: a class with a numeric code, not an Error.
     if (typeof e === "object" && e !== null && typeof (e as { code?: unknown }).code === "number" && "description" in e) {
@@ -562,9 +647,17 @@ function convert(b: HybridBinding, name: string, e: unknown): CoreError {
     return new CoreError("failed", `${name}: ${errorName ? `${errorName}: ` : ""}${message}`);
 }
 
-function phaseOf(b: HybridBinding, req: BindingVerificationRequest | undefined, sas: BindingSas | undefined): VerificationPhase {
-    if (req?.isCancelled() || sas?.isCancelled()) return "cancelled";
-    if (sas?.isDone() || req?.isDone()) return "done";
+function phaseOf(b: HybridBinding, req: BindingVerificationRequest | undefined, sas: BindingSas | undefined, qr: BindingQr | undefined): VerificationPhase {
+    if (req?.isCancelled() || sas?.isCancelled() || qr?.isCancelled()) return "cancelled";
+    if (sas?.isDone() || qr?.isDone() || req?.isDone()) return "done";
+    if (qr) {
+        const S = b.QrState;
+        const state = qr.state();
+        if (state === S.Scanned) return "qr-scanned-by-other";
+        if (state === S.Confirmed) return "confirmed";
+        if (state === S.Reciprocated || qr.reciprocated()) return "qr-reciprocated";
+        return "qr-shown";
+    }
     if (sas) {
         if (sas.haveWeConfirmed()) return "confirmed";
         if (sas.canBePresented()) return "emoji";
@@ -599,7 +692,8 @@ function senderTrust(t: string): SenderTrust {
 }
 
 function shield(s: { color: string; code: string | null; message: string | null }): Shield {
-    const color = s.color === "red" || s.color === "grey" ? s.color : "none";
+    // A colour this build does not know (a newer pin) reads as red: never as no warning.
+    const color = s.color === "red" || s.color === "grey" || s.color === "none" ? s.color : "red";
     return { color, code: s.code ?? null, message: s.message ?? null };
 }
 

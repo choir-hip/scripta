@@ -1,9 +1,16 @@
 // The driver's storage on IndexedDB, in a database of its own next to the
-// crypto store's (`<store name>::chat-crypto-driver`). It holds no key and
-// no plaintext: session ids, message indices, digests of event ids, room
-// flags and a sync position (README, "What the driver stores").
+// crypto store's (`<store name>::chat-crypto-driver`, object store `kv`).
+// What it holds, and how it is sealed, is in the README ("What the driver
+// stores"): with a store passphrase the driver seals every name and value
+// before they reach this class (sealed-storage.ts).
+//
+// Opening is bounded: a database blocked by another connection (another
+// tab still holding an older version) or a hung open answers
+// `StorageUnavailable` after `openTimeoutMs`, instead of waiting forever.
 
-import type { DriverStorage, DriverStorageFactory } from "./storage.ts";
+import { StorageUnavailable, type DriverStorage, type DriverStorageFactory } from "./storage.ts";
+
+export { StorageUnavailable } from "./storage.ts";
 
 const STORE = "kv";
 
@@ -14,6 +21,27 @@ function request<T>(r: IDBRequest<T>): Promise<T> {
     });
 }
 
+function bounded<T>(p: Promise<T>, ms: number, what: string, onLate: (value: T) => void = () => undefined): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+        let done = false;
+        const timer = setTimeout(() => {
+            done = true;
+            reject(new StorageUnavailable(`${what} did not finish within ${ms} ms (another tab may hold the database)`));
+        }, ms);
+        p.then(
+            (v) => {
+                clearTimeout(timer);
+                if (done) onLate(v);
+                else resolve(v);
+            },
+            (e: unknown) => {
+                clearTimeout(timer);
+                if (!done) reject(e);
+            },
+        );
+    });
+}
+
 export class IndexedDbDriverStorage implements DriverStorage {
     private readonly db: IDBDatabase;
 
@@ -21,12 +49,15 @@ export class IndexedDbDriverStorage implements DriverStorage {
         this.db = db;
     }
 
-    static async open(name: string, factory: IDBFactory = indexedDB): Promise<IndexedDbDriverStorage> {
+    static async open(name: string, openTimeoutMs = 10_000, factory: IDBFactory = indexedDB): Promise<IndexedDbDriverStorage> {
         const open = factory.open(name, 1);
         open.onupgradeneeded = () => {
             if (!open.result.objectStoreNames.contains(STORE)) open.result.createObjectStore(STORE);
         };
-        return new IndexedDbDriverStorage(await request(open));
+        const db = await bounded(request(open), openTimeoutMs, "opening the driver's database", (late) => late.close());
+        // Another connection asking for a new version: give way rather than block it.
+        db.onversionchange = () => db.close();
+        return new IndexedDbDriverStorage(db);
     }
 
     async get(key: string): Promise<unknown> {
@@ -48,18 +79,31 @@ export class IndexedDbDriverStorage implements DriverStorage {
         });
     }
 
-    async keys(prefix: string): Promise<string[]> {
-        const tx = this.db.transaction(STORE, "readonly");
-        const range = IDBKeyRange.bound(prefix, `${prefix}￿`);
-        return ((await request(tx.objectStore(STORE).getAllKeys(range))) as IDBValidKey[]).map(String);
-    }
-
     async close(): Promise<void> {
         this.db.close();
     }
 }
 
+/** Deletes an IndexedDB database by name, bounded (a blocked delete waits for other connections to close). */
+export async function deleteDatabase(name: string, timeoutMs = 10_000, factory: IDBFactory = indexedDB): Promise<void> {
+    const r = factory.deleteDatabase(name);
+    await bounded(
+        new Promise<void>((resolve, reject) => {
+            r.onsuccess = () => resolve();
+            r.onerror = () => reject(r.error ?? new Error("IndexedDB delete failed"));
+        }),
+        timeoutMs,
+        `deleting ${name}`,
+    );
+}
+
+/** The driver's database name for a crypto store. */
+export const driverDatabaseName = (storeName: string) => `${storeName}::chat-crypto-driver`;
+
 /** The driver's storage for a crypto store on IndexedDB; a store in memory gets storage in memory. */
-export function indexedDbStorageFactory(memory: DriverStorageFactory): DriverStorageFactory {
-    return async (storeName) => (storeName === null ? memory(null) : IndexedDbDriverStorage.open(`${storeName}::chat-crypto-driver`));
+export function indexedDbStorageFactory(memory: DriverStorageFactory, openTimeoutMs = 10_000): DriverStorageFactory {
+    return {
+        open: async (storeName) => (storeName === null ? memory.open(null) : IndexedDbDriverStorage.open(driverDatabaseName(storeName), openTimeoutMs)),
+        destroy: async (storeName) => (storeName === null ? memory.destroy(null) : deleteDatabase(driverDatabaseName(storeName))),
+    };
 }

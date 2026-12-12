@@ -1,45 +1,37 @@
-// To-device events handed to the client once. The crate may release a kept
-// event a second time (after a restart between its handling and its
-// forget, or from a second process on the store: README of matrix-crypto,
-// "Handlers may see a kept event twice"). Each event the client gets has a
-// stable id; the last WINDOW ids are kept in the driver's storage, so a
-// repeat within the window, across restarts too, is not delivered again.
+// Decrypted to-device events handed to the client once. The crate can
+// release a kept event (one a first message carried) a second time: after
+// a restart between its handling and its forget, or from a second process
+// on the store (packages/matrix-crypto/README.md, "Handlers may see a kept
+// event twice"). Only decrypted events can repeat that way; plaintext ones
+// are never kept, so they are not deduplicated.
+//
+// The binding gives no stable id for a kept event (its `ProcessedToDeviceEvent`
+// carries the decrypted event and the sender's identity, not the Olm
+// message), so the id is a digest of (sender, sender device, type,
+// canonical content). Two genuinely distinct decrypted events with the
+// same content from the same device within the window are therefore
+// handed out once: a client must put a unique field (a request or
+// transaction id) in every to-device event it sends (README, "The caller's
+// duties").
+//
+// The window of the last WINDOW ids is stored in the same write as the
+// sync's result (driver.ts, `releaseSync`), so an id is recorded as handed
+// out only together with the result that hands it out.
 
-import type { DriverStorage } from "./storage.ts";
 import { canonicalJson, digest } from "./validate.ts";
 
 export const WINDOW = 2_048;
-const KEY = "dedupe:window";
+export const DEDUPE_KEY = "dedupe:window";
 
-/** The stable id of a to-device event: verification steps by their flow, anything else by its whole content. */
-export async function toDeviceId(sender: string, type: string, content: Readonly<Record<string, unknown>>): Promise<string> {
-    const flow = typeof content.transaction_id === "string" ? content.transaction_id : null;
-    const basis = type.startsWith("m.key.verification.") && flow ? ["v", sender, type, flow] : ["c", sender, type, canonicalJson(content)];
-    return digest(canonicalJson(basis));
+/** The id of a to-device event: "d" for a decrypted one, "p" for plaintext (never deduplicated). */
+export function toDeviceId(kind: "d" | "p", sender: string, senderDevice: string | null, type: string, content: Readonly<Record<string, unknown>>): Promise<string> {
+    return digest(canonicalJson([kind, sender, senderDevice ?? "", type, canonicalJson(content)]));
 }
 
-export class ToDeviceDedupe {
-    private window: string[] | null = null;
-    private readonly storage: DriverStorage;
-    private readonly size: number;
-
-    constructor(storage: DriverStorage, size = WINDOW) {
-        this.storage = storage;
-        this.size = size;
-    }
-
-    /** The ids not seen before, recorded (durably, before the caller hands them out). */
-    async fresh(ids: readonly string[]): Promise<Set<string>> {
-        if (ids.length === 0) return new Set();
-        this.window ??= ((await this.storage.get(KEY)) as string[] | undefined) ?? [];
-        const seen = new Set(this.window);
-        const fresh = new Set<string>();
-        for (const id of ids) if (!seen.has(id) && !fresh.has(id)) fresh.add(id);
-        if (fresh.size > 0) {
-            const next = [...this.window, ...fresh].slice(-this.size);
-            await this.storage.write([[KEY, next]]);
-            this.window = next;
-        }
-        return fresh;
-    }
+/** Which of `ids` are not in `window`, and the window with them added. Pure: the caller stores the window. */
+export function freshIds(window: readonly string[], ids: readonly string[], size = WINDOW): { readonly fresh: Set<string>; readonly window: string[] } {
+    const seen = new Set(window);
+    const fresh = new Set<string>();
+    for (const id of ids) if (!seen.has(id) && !fresh.has(id)) fresh.add(id);
+    return { fresh, window: fresh.size > 0 ? [...window, ...fresh].slice(-size) : [...window] };
 }

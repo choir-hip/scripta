@@ -1,118 +1,113 @@
 // Replay protection for room events. The crypto crate has none for Megolm
 // at this pin: the same ciphertext under another event id decrypts again.
-// So each decryption's (session id, message index) is recorded with the
-// event id that first carried it, in the driver's storage, before the
-// plaintext is handed out; a second event id for the same pair is a replay.
+// So each decryption's (room, session id, message index) is recorded with a
+// keyed digest of the event id that first carried it and that event's
+// origin_server_ts, before the plaintext is handed out.
 //
-// Bounds (README, "The replay records"):
-// - per session at most MAX_INDICES_PER_SESSION indices; a session that
-//   reaches it is retired;
-// - at most MAX_SESSIONS sessions with records; past that the least recently
-//   used tenth are retired;
-// - records are written in buckets of BUCKET indices, so one decryption
-//   writes at most one bucket and the session's small meta record.
-// A retired session keeps only a marker (its room and id), and its events
-// are reported `replay-window-passed`, never rendered: eviction fails
-// closed. Inbound Megolm sessions are never deleted, so an old ciphertext
-// always decrypts again; forgetting its record without the marker would let
-// a replay through. The markers grow by one short key per retired session.
+// The design (README, "The replay records"):
+// - Bounded per session by construction, with no global bound: an honest
+//   sender rotates its session after at most 10,000 messages (upstream
+//   clamps the rotation to 10,000; the driver clamps its own shares too),
+//   so indices 0..MAX_INDEX-1 are recorded and nothing else. Nothing one
+//   sender does can evict another sender's records, and nothing is pruned
+//   except by `destroy()`.
+// - "The same event again" is checked first and always holds: an event
+//   accepted under (session, index) reads as itself for as long as the
+//   records exist.
+// - An index at or past MAX_INDEX (only a sender who ignores the rotation
+//   limit gets there) is not recorded: its events decrypt with the verdict
+//   `unverifiable`, which the client shows with a caution. It never hides
+//   a message, and only that sender's own messages can get it.
+// - Records are written in buckets of BUCKET indices: one decryption
+//   writes one bucket. An entry is `<index base36>:<digest>:<origin seconds
+//   base36>`, about 20 bytes per message received.
+// - The digest is an HMAC of the event id under a key derived from the store
+//   passphrase (sealed-storage.ts), 48 bits: a server cannot grind an event
+//   id to collide with a recorded one without the key.
 
+import { keyedDigest } from "./sealed-storage.ts";
 import type { DriverStorage } from "./storage.ts";
 
-export const MAX_INDICES_PER_SESSION = 10_000;
-export const MAX_SESSIONS = 2_000;
+/** Indices recorded per session: 0 to MAX_INDEX - 1. */
+export const MAX_INDEX = 10_000;
 export const BUCKET = 256;
+const DIGEST_CHARS = 8;
 
 export type ReplayVerdict =
     | { readonly verdict: "first" }
-    /** The same event again (a re-sync, a re-render): not a replay. */
+    /** The same event again (a re-sync, a re-render, a reload): not a replay. */
     | { readonly verdict: "same" }
-    | { readonly verdict: "replay"; readonly firstEventId: string }
-    | { readonly verdict: "window-passed" };
-
-interface Meta {
-    /** Indices recorded. */
-    n: number;
-    /** Last use (milliseconds), for eviction. */
-    u: number;
-    /** Buckets written. */
-    b: number[];
-}
+    /**
+     * Another event already carried this (session, index). `firstSeenOriginServerTs`
+     * is that event's origin_server_ts; `earlier` says this copy claims an earlier one.
+     */
+    | { readonly verdict: "replay"; readonly firstSeenOriginServerTs: number | null; readonly earlier: boolean }
+    /** Beyond the per-session bound: decrypts, but its replay status cannot be checked. */
+    | { readonly verdict: "unverifiable" }
+    /** A read-only process (decrypt-only) saw an index nobody recorded yet. */
+    | { readonly verdict: "not-recorded" };
 
 const sep = "\u0001";
-const metaKey = (s: string) => `replay:m:${s}`;
-const bucketKey = (s: string, b: number) => `replay:b:${s}${sep}${b}`;
-const retiredKey = (s: string) => `replay:r:${s}`;
+const bucketKey = (room: string, session: string, b: number) => `replay:${room}${sep}${session}${sep}${b}`;
+
+interface Entry {
+    readonly digest: string;
+    readonly seconds: number | null;
+}
+
+function parse(text: unknown): Map<number, Entry> {
+    const out = new Map<number, Entry>();
+    if (typeof text !== "string" || text === "") return out;
+    for (const part of text.split(";")) {
+        const [i, d, t] = part.split(":");
+        if (i === undefined || d === undefined) continue;
+        out.set(parseInt(i, 36), { digest: d, seconds: t ? parseInt(t, 36) : null });
+    }
+    return out;
+}
+
+function format(entries: Map<number, Entry>): string {
+    return [...entries].map(([i, e]) => `${i.toString(36)}:${e.digest}:${e.seconds === null ? "" : e.seconds.toString(36)}`).join(";");
+}
 
 export class ReplayGuard {
     private chain: Promise<unknown> = Promise.resolve();
-    private sessions: number | null = null;
     private readonly storage: DriverStorage;
-    private readonly now: () => number;
-    private readonly limits: { readonly perSession: number; readonly sessions: number };
+    private readonly digestKey: CryptoKey;
+    private readonly readOnly: boolean;
 
-    constructor(
-        storage: DriverStorage,
-        now: () => number = () => Date.now(),
-        limits = { perSession: MAX_INDICES_PER_SESSION, sessions: MAX_SESSIONS },
-    ) {
+    constructor(storage: DriverStorage, digestKey: CryptoKey, options: { readonly readOnly?: boolean } = {}) {
         this.storage = storage;
-        this.now = now;
-        this.limits = limits;
+        this.digestKey = digestKey;
+        this.readOnly = options.readOnly ?? false;
     }
 
-    /** Records (or checks) one decryption. Serialised: two checks never interleave their read and write. */
-    check(roomId: string, sessionId: string, index: number, eventId: string): Promise<ReplayVerdict> {
-        const run = this.chain.then(() => this.checkNow(roomId, sessionId, index, eventId));
+    /**
+     * Checks one decryption and, when it is the first, records it (durably,
+     * before the caller hands out the plaintext). Serialised in this process.
+     * A failed write rejects: the caller must not hand out the plaintext.
+     */
+    check(roomId: string, sessionId: string, index: number, eventId: string, originServerTs: number | null): Promise<ReplayVerdict> {
+        const run = this.chain.then(() => this.checkNow(roomId, sessionId, index, eventId, originServerTs));
         this.chain = run.catch(() => undefined);
         return run;
     }
 
-    private async checkNow(roomId: string, sessionId: string, index: number, eventId: string): Promise<ReplayVerdict> {
-        const s = `${roomId}${sep}${sessionId}`;
-        if ((await this.storage.get(retiredKey(s))) !== undefined) return { verdict: "window-passed" };
-        const b = Math.floor(index / BUCKET);
-        const bucket = ((await this.storage.get(bucketKey(s, b))) as Record<string, string> | undefined) ?? {};
-        const first = bucket[String(index)];
-        if (first !== undefined) return first === eventId ? { verdict: "same" } : { verdict: "replay", firstEventId: first };
-
-        const meta = ((await this.storage.get(metaKey(s))) as Meta | undefined) ?? null;
-        if (meta && meta.n >= this.limits.perSession) {
-            await this.retire([s]);
-            return { verdict: "window-passed" };
+    private async checkNow(roomId: string, sessionId: string, index: number, eventId: string, originServerTs: number | null): Promise<ReplayVerdict> {
+        if (!Number.isSafeInteger(index) || index < 0 || index >= MAX_INDEX) return { verdict: "unverifiable" };
+        const key = bucketKey(roomId, sessionId, Math.floor(index / BUCKET));
+        const entries = parse(await this.storage.get(key));
+        const digest = await keyedDigest(this.digestKey, eventId, DIGEST_CHARS);
+        const seconds = originServerTs === null ? null : Math.floor(originServerTs / 1000);
+        const found = entries.get(index);
+        if (found) {
+            if (found.digest === digest) return { verdict: "same" };
+            const firstMs = found.seconds === null ? null : found.seconds * 1000;
+            return { verdict: "replay", firstSeenOriginServerTs: firstMs, earlier: seconds !== null && found.seconds !== null && seconds < found.seconds };
         }
-        const next: Meta = { n: (meta?.n ?? 0) + 1, u: this.now(), b: meta?.b.includes(b) ? meta.b : [...(meta?.b ?? []), b] };
-        await this.storage.write([
-            [bucketKey(s, b), { ...bucket, [String(index)]: eventId }],
-            [metaKey(s), next],
-        ]);
-        if (!meta) {
-            this.sessions = (this.sessions ?? (await this.storage.keys("replay:m:")).length - 1) + 1;
-            if (this.sessions > this.limits.sessions) await this.evict(s);
-        }
+        if (this.readOnly) return { verdict: "not-recorded" };
+        entries.set(index, { digest, seconds });
+        await this.storage.write([[key, format(entries)]]);
         return { verdict: "first" };
-    }
-
-    /** Retires the least recently used tenth of the sessions (never `keep`, the one just recorded). */
-    private async evict(keep: string): Promise<void> {
-        const keys = await this.storage.keys("replay:m:");
-        const metas = await Promise.all(keys.map(async (k) => ({ s: k.slice("replay:m:".length), meta: (await this.storage.get(k)) as Meta })));
-        const victims = metas
-            .filter((m) => m.s !== keep)
-            .sort((a, b) => a.meta.u - b.meta.u)
-            .slice(0, Math.max(1, Math.floor(metas.length / 10)))
-            .map((m) => m.s);
-        await this.retire(victims);
-    }
-
-    private async retire(sessions: readonly string[]): Promise<void> {
-        const entries: [string, unknown][] = [];
-        for (const s of sessions) {
-            const meta = (await this.storage.get(metaKey(s))) as Meta | undefined;
-            for (const b of meta?.b ?? []) entries.push([bucketKey(s, b), undefined]);
-            entries.push([metaKey(s), undefined], [retiredKey(s), 1]);
-        }
-        await this.storage.write(entries);
-        this.sessions = (await this.storage.keys("replay:m:")).length;
     }
 }

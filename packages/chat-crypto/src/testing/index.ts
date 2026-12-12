@@ -5,17 +5,33 @@
 // cryptography: its "ciphertext" carries the plaintext in a field named
 // `chat_crypto_test_double_NOT_ENCRYPTED`.
 //
-// It refuses to construct when `NODE_ENV` is "production" or after
-// `forbidTestDoubles()` (the main entry point) was called, and nothing in
-// the main or `wasm` entry points imports it.
+// It refuses to construct when `NODE_ENV` is "production" (read so that a
+// bundler inlines it) or after `forbidTestDoubles()` (the main entry point)
+// was called in its realm, and refuses any transport not marked with
+// `testTransport()`: a fake cannot be pointed at a real homeserver by
+// accident. Its algorithm names are its own (`FAKE_ROOM_ALGORITHM`), never
+// the hybrid build's. Nothing in the main or `wasm` entry points imports
+// it.
 
 import { CryptoDriver, type DriverLimits } from "../driver.ts";
 import { testDoublesForbidden } from "../guard.ts";
 import { memoryStorageFactory, type DriverStorageFactory } from "../storage.ts";
 import type { CryptoTransport } from "../transport.ts";
-import { FakeCore, newFakeStore, type FakeControls, type FakeStoreState } from "./fake-core.ts";
+import { FAKE_ROOM_ALGORITHM, FakeCore, newFakeStore, type FakeControls, type FakeStoreState } from "./fake-core.ts";
 
-export { FakeCore, NOT_ENCRYPTED_FIELD, FAKE_OLM_ALGORITHM, type FakeControls, type FakeStoreState } from "./fake-core.ts";
+export { FakeCore, NOT_ENCRYPTED_FIELD, FAKE_OLM_ALGORITHM, FAKE_ROOM_ALGORITHM, type FakeControls, type FakeStoreState } from "./fake-core.ts";
+
+const TEST_TRANSPORT = Symbol.for("chat-crypto.test-transport");
+
+/** Marks a transport as a test one (an in-memory homeserver or a test server): the only kind `FakeCrypto` accepts. */
+export function testTransport<T extends CryptoTransport>(transport: T): T {
+    Object.defineProperty(transport, TEST_TRANSPORT, { value: true });
+    return transport;
+}
+
+function isTestTransport(t: unknown): boolean {
+    return typeof t === "object" && t !== null && (t as Record<symbol, unknown>)[TEST_TRANSPORT] === true;
+}
 
 /** Fake "stores" by name, shared in this realm (so a reopen or `recreate()` finds what was there, like a store on disk). */
 const STORES = new Map<string, FakeStoreState>();
@@ -34,6 +50,9 @@ export class FakeCrypto extends CryptoDriver {
         if (testDoublesForbidden()) {
             throw new Error("FakeCrypto is a test double with no encryption: it refuses to run in a production build");
         }
+        if (!isTestTransport(options?.transport)) {
+            throw new Error("FakeCrypto is a test double with no encryption: give it a transport marked with testTransport()");
+        }
         const state = { failSyncs: 0, stopped: null as string | null, offset: 0 };
         let current: FakeStoreState | null = null;
         super({
@@ -49,6 +68,10 @@ export class FakeCrypto extends CryptoDriver {
                 current = store;
                 return new FakeCore(params, store, state);
             },
+            destroyCoreStore: async (name) => {
+                STORES.delete(name);
+            },
+            roomAlgorithm: FAKE_ROOM_ALGORITHM,
             transport: options.transport,
             storage: options.storage ?? memoryStorageFactory(),
             recreateAfterStop: true,
