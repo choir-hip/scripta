@@ -61,7 +61,7 @@ if [ "${1:-}" = "--inside" ]; then
 	exec 3>&1 1>&2
 	src=/build/src
 	[ "$here" = "$src/packages/matrix-crypto/wasm-binding" ] || die "--inside runs only in the container, from $src"
-	export MIKE_CARGO_TARGET_DIR=/cache/target CARGO_HOME=/cache/cargo-home npm_config_cache=/cache/npm
+	export HYBRID_BUILD_ROOT=/cache/target CARGO_HOME=/cache/cargo-home npm_config_cache=/cache/npm
 	export SOURCE_DATE_EPOCH=0 TZ=UTC LC_ALL=C.UTF-8 CARGO_INCREMENTAL=0
 	mode=${2:-}
 	case $mode in
@@ -73,7 +73,7 @@ if [ "${1:-}" = "--inside" ]; then
 	warm) echo "!! warm build: reusing the volume's cargo home and output; this release may not be committed" ;;
 	*) die "--inside needs clean or warm" ;;
 	esac
-	mkdir -p "$MIKE_CARGO_TARGET_DIR" "$CARGO_HOME"
+	mkdir -p "$HYBRID_BUILD_ROOT" "$CARGO_HOME"
 	# No cargo configuration this script did not write (it writes none):
 	# cargo reads CARGO_HOME's and a .cargo folder's in the folder it runs in
 	# and every folder above (it runs in wasm-binding/).
@@ -90,9 +90,9 @@ if [ "${1:-}" = "--inside" ]; then
 
 	# The wasm-bindgen CLI from the image, where build.sh looks for it.
 	for cli in /opt/wasm-bindgen-cli-*; do
-		rm -rf "$MIKE_CARGO_TARGET_DIR/tools/${cli#/opt/}"
-		mkdir -p "$MIKE_CARGO_TARGET_DIR/tools"
-		cp -R "$cli" "$MIKE_CARGO_TARGET_DIR/tools/"
+		rm -rf "$HYBRID_BUILD_ROOT/tools/${cli#/opt/}"
+		mkdir -p "$HYBRID_BUILD_ROOT/tools"
+		cp -R "$cli" "$HYBRID_BUILD_ROOT/tools/"
 	done
 
 	mc="$src/packages/matrix-crypto"
@@ -123,7 +123,7 @@ if [ "${1:-}" = "--inside" ]; then
 	# Tool versions (informational: the Dockerfile, an input, pins them).
 	rustc_v=$(cd "$mc" && rustc --version)
 	cargo_v=$(cd "$mc" && cargo --version)
-	bindgen_v=$("$MIKE_CARGO_TARGET_DIR"/tools/wasm-bindgen-cli-*/bin/wasm-bindgen --version)
+	bindgen_v=$("$HYBRID_BUILD_ROOT"/tools/wasm-bindgen-cli-*/bin/wasm-bindgen --version)
 	node -e 'const [rustc, cargo, bindgen, wasmPack, wasmOpt, node, npm, tsc, clang, ar] = process.argv.slice(1);
 		process.stdout.write(JSON.stringify({ rustc, cargo, "wasm-bindgen": bindgen, "wasm-pack": wasmPack, "wasm-opt": wasmOpt, node, npm, typescript: tsc, clang, "llvm-ar": ar }))' \
 		"$rustc_v" "$cargo_v" "$bindgen_v" "$(wasm-pack --version)" "$(wasm-opt --version)" "$(node --version)" "$(npm --version)" \

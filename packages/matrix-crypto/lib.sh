@@ -11,7 +11,9 @@ upstream_dir="$here/.upstream"
 # output"): each private target/ folder is 5 to 30 GB, and a handful of them
 # fill the disk. Builds wait on cargo's lock when two run at once. Never
 # point this inside a worktree or a scratch directory.
-build_root=${MIKE_CARGO_TARGET_DIR:-$HOME/.cache/mike-cargo-target}
+# HYBRID_BUILD_ROOT is the same override under a name the scripts in the
+# name-guarded folders (wasm-binding/ and the rest) can write.
+build_root=${HYBRID_BUILD_ROOT:-${MIKE_CARGO_TARGET_DIR:-$HOME/.cache/mike-cargo-target}}
 mkdir -p "$build_root"
 # shellcheck source=UPSTREAM
 . "$here/UPSTREAM"
