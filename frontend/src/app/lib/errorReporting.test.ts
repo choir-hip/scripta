@@ -324,6 +324,19 @@ describe("serverSentryOptions", () => {
         } as unknown as NodeJS.ProcessEnv);
         expect((official.initialScope as { tags: { install: string } }).tags.install).toBe("official");
     });
+
+    it("propagates traces to no URL and ignores a sampling decision a request claims", () => {
+        for (const rate of [undefined, "0", "0.25"]) {
+            const options = serverSentryOptions("server", {
+                SENTRY_TRACES_SAMPLE_RATE: rate,
+            } as unknown as NodeJS.ProcessEnv);
+            expect(options.tracePropagationTargets).toEqual([]);
+            const sampler = options.tracesSampler as (context: unknown) => number;
+            // An incoming `sentry-trace: …-1` arrives as parentSampled: true.
+            const claimed = { name: "POST /monitoring", parentSampled: true, parentSampleRate: 1, inheritOrSampleWith: () => 1 };
+            expect(sampler(claimed)).toBe(options.tracesSampleRate);
+        }
+    });
 });
 
 describe("reportNetworkFailure", () => {

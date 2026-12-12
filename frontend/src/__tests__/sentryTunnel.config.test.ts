@@ -38,6 +38,20 @@ describe("the Sentry tunnel is our route, never a rewrite", () => {
         expect(source).not.toMatch(/tunnelRoute/);
     });
 
+    it("fixes the browser's DSN at build time for the server bundle too, set or unset", async () => {
+        // Values under `env` are inlined into every bundle; without them the
+        // /monitoring route would read the server's run-time environment and
+        // could disagree with the DSN the browser bundle was built with.
+        for (const [dsn, disabled] of [[undefined, undefined], ["https://k@o1.ingest.us.sentry.io/2", "true"]]) {
+            vi.stubEnv("NEXT_PUBLIC_SENTRY_DSN", dsn);
+            vi.stubEnv("NEXT_PUBLIC_SENTRY_DISABLED", disabled);
+            vi.resetModules();
+            const config = (await import("../../next.config")).default as { env?: Record<string, string> };
+            expect(config.env?.NEXT_PUBLIC_SENTRY_DSN).toBe(dsn ?? "");
+            expect(config.env?.NEXT_PUBLIC_SENTRY_DISABLED).toBe(disabled ?? "");
+        }
+    });
+
     it("no rewrite leaves this origin or claims the tunnel path", async () => {
         const rewrites = await allRewrites();
         expect(rewrites.length).toBeGreaterThan(0);

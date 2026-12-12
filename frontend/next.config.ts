@@ -16,6 +16,12 @@ const nextConfig: NextConfig = {
     reactCompiler: true,
     env: {
         NEXT_PUBLIC_BRAND: JSON.stringify(JSON.parse(BRAND_JSON)),
+        // Fixed at build time in the server bundle too, unset or not: the
+        // /monitoring route must forward for the DSN the browser bundle was
+        // built with, not whatever the server is later started with
+        // (src/app/lib/sentryTunnel.ts, configuredBrowserDsn).
+        NEXT_PUBLIC_SENTRY_DSN: process.env.NEXT_PUBLIC_SENTRY_DSN ?? "",
+        NEXT_PUBLIC_SENTRY_DISABLED: process.env.NEXT_PUBLIC_SENTRY_DISABLED ?? "",
     },
     typescript: {
         // `next build` type-checks this program instead of tsconfig.json. It

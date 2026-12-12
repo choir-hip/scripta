@@ -36,6 +36,8 @@ const VM_UNSAFE_TESTS = [
     "src/app/lib/voice/web/player.test.ts",
     "src/app/lib/voice/web/prime.test.ts",
     "src/app/lib/voice/web/webBackend.test.ts",
+    // Initialises the real server-side Sentry SDK, which is process-global.
+    "src/app/monitoring/route.sentry.test.ts",
 ];
 
 const resolvePath = (relative: string) =>

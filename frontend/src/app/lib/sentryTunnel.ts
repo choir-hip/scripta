@@ -9,7 +9,8 @@
  * referring page all reached Sentry's ingest. It also took the Sentry org and
  * project from the query string, so it proxied to any project. This route
  * forwards only the envelope's bytes, with a fixed header set, to the one
- * project this build is configured for, and answers with the status alone.
+ * project this build is configured for, and answers with the status and
+ * Sentry's rate-limit headers alone.
  * frontend/src/__tests__/sentryTunnel.config.test.ts fails if the rewrite
  * comes back.
  */
@@ -25,7 +26,7 @@ export const SENTRY_TUNNEL_PATH = "/monitoring";
  */
 export const MAX_TUNNEL_ENVELOPE_BYTES = 1_000_000;
 
-/** How long the route waits for Sentry before giving up. */
+/** How long the route waits for Sentry before answering 504. */
 export const TUNNEL_UPSTREAM_TIMEOUT_MS = 10_000;
 
 /**
@@ -39,6 +40,18 @@ export const TUNNEL_UPSTREAM_TIMEOUT_MS = 10_000;
 export const TUNNEL_UPSTREAM_HEADERS: Readonly<Record<string, string>> = Object.freeze({
     "content-type": "application/x-sentry-envelope",
     "user-agent": "sentry-tunnel",
+});
+
+/**
+ * The response headers passed back to the browser, so its SDK honours
+ * Sentry's back-off instead of its own default after a 429. Values are
+ * checked against the characters Sentry uses (`60:error;default:organization`,
+ * a number of seconds or an HTTP date) and a length bound; anything else is
+ * dropped.
+ */
+export const TUNNEL_RESPONSE_HEADERS: Readonly<Record<string, RegExp>> = Object.freeze({
+    "x-sentry-rate-limits": /^[A-Za-z0-9_:;,. -]{1,512}$/,
+    "retry-after": /^[A-Za-z0-9:, -]{1,64}$/,
 });
 
 /** Content types the Sentry browser transport sends (none for byte bodies). */
@@ -88,10 +101,12 @@ export function tunnelTarget(dsn: string | undefined): TunnelTarget | null {
 }
 
 /**
- * The DSN the browser bundle was built with, for the route. NEXT_PUBLIC_*
- * values are inlined at build time on the server as in the browser (so they
- * stay literal here), making this the resolution instrumentation-client.ts
- * makes: "" when reporting is disabled.
+ * The DSN the browser bundle was built with, for the route: "" when reporting
+ * is disabled. next.config.ts lists both variables under `env`, so the build
+ * inlines them into the server bundle as into the browser's, even when they
+ * are unset (as ""); without that, a server started with different
+ * variables than the build would read its own at run time and refuse the
+ * browser's reports. This is the resolution instrumentation-client.ts makes.
  */
 export function configuredBrowserDsn(): string {
     return resolveDsn({
@@ -106,7 +121,17 @@ export function browserTunnel(dsn: string | undefined): string | undefined {
     return tunnelTarget(dsn) ? SENTRY_TUNNEL_PATH : undefined;
 }
 
-const empty = (status: number) => new Response(null, { status });
+const empty = (status: number, headers?: Headers) => new Response(null, { status, headers });
+
+/** Sentry's rate-limit headers from its response, when they look like Sentry's. */
+function rateLimitHeaders(upstream: Headers): Headers {
+    const out = new Headers();
+    for (const [name, pattern] of Object.entries(TUNNEL_RESPONSE_HEADERS)) {
+        const value = upstream.get(name);
+        if (value !== null && pattern.test(value)) out.set(name, value);
+    }
+    return out;
+}
 
 /** The request body, or null once it passes `limit` bytes. */
 async function readBounded(request: Request, limit: number): Promise<Uint8Array | null> {
@@ -182,7 +207,15 @@ export async function handleTunnelRequest(
         return empty(400);
     }
 
+    const timeout = new AbortController();
+    const timer = setTimeout(() => timeout.abort(), TUNNEL_UPSTREAM_TIMEOUT_MS);
     try {
+        // The server SDK's fetch instrumentation would add `sentry-trace` and
+        // `baggage` here, continued from whatever the incoming request
+        // claimed; serverSentryOptions sets `tracePropagationTargets: []` so
+        // it adds them to no URL. (Sentry.suppressTracing does not stop it on
+        // SDK 10.76 while tracing is on.) src/app/monitoring/route.sentry.test.ts
+        // checks the headers on the wire with the real SDK.
         const upstream = await send(target.envelopeUrl, {
             method: "POST",
             headers: { ...TUNNEL_UPSTREAM_HEADERS },
@@ -190,12 +223,15 @@ export async function handleTunnelRequest(
             cache: "no-store",
             credentials: "omit",
             redirect: "error",
-            signal: AbortSignal.timeout(TUNNEL_UPSTREAM_TIMEOUT_MS),
+            signal: timeout.signal,
         });
-        // The status alone: Sentry's response headers and body stay here.
+        // The status and Sentry's rate limits; its other headers and its
+        // body stay here.
         await upstream.body?.cancel();
-        return empty(upstream.status);
+        return empty(upstream.status, rateLimitHeaders(upstream.headers));
     } catch {
-        return empty(502);
+        return empty(timeout.signal.aborted ? 504 : 502);
+    } finally {
+        clearTimeout(timer);
     }
 }

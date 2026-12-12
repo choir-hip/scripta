@@ -42,20 +42,45 @@ has headers of its own, and Sentry sees the address it comes from.
 
 | Sender | How it reaches Sentry | Address Sentry sees | Headers Sentry receives |
 | --- | --- | --- | --- |
-| Web app in the browser, SaaS DSN (the default) | `POST /monitoring` on our origin; the route in [`sentryTunnel.ts`](../frontend/src/app/lib/sentryTunnel.ts) forwards it | Our server's | Only `content-type: application/x-sentry-envelope` and `user-agent: sentry-tunnel`, plus the HTTP client's own fixed defaults (`accept`, `accept-encoding`, `accept-language: *`, `sec-fetch-mode`, `cache-control`/`pragma`, `content-length`, `host`, `connection`) |
-| Web app in the browser, self-hosted or local DSN | Directly, from the browser | The visitor's | The browser's, for a cross-origin request: its user agent, `origin`, and `referer` cut to our origin (`strict-origin`); never our cookies, and the transport sets `credentials: "omit"` |
-| Word add-in | Directly, from the task pane | The user's device's | As the row above: its user agent and the add-in's origin; no cookie for our origin |
+| Web app in the browser, SaaS DSN (the default) | `POST /monitoring` on our origin; the route in [`sentryTunnel.ts`](../frontend/src/app/lib/sentryTunnel.ts) forwards it | Our server's | Exactly these, checked on the wire: `content-type: application/x-sentry-envelope` and `user-agent: sentry-tunnel` from the route, and Node's fetch's own `host` (the ingest host), `connection: keep-alive`, `accept: */*`, `accept-language: *`, `accept-encoding: gzip, deflate`, `sec-fetch-mode: cors`, `pragma: no-cache`, `cache-control: no-cache` and `content-length`. No `sentry-trace`, `baggage` or `traceparent`. |
+| Web app in the browser, self-hosted or local DSN | Directly, from the browser | The visitor's | The browser's, for a cross-origin request: its user agent, `accept`, `accept-language`, `sec-fetch-*`, the `sec-ch-ua`, `sec-ch-ua-mobile` and `sec-ch-ua-platform` client hints (Chromium browsers), `origin`, and `referer` cut to our origin (`strict-origin`); never our cookies, and the transport sets `credentials: "omit"` |
+| Word add-in | Directly, from the task pane | The user's device's | As the row above, from the add-in's origin; no cookie for our origin |
 | Next server and backend | Directly, from the server | Our server's | The SDK's own |
 
 The tunnel forwards only the envelope's bytes, and only for the DSN this build
 was configured with: an envelope naming another host, project or key is
 refused with 400, so it is not an open proxy. It accepts `POST` alone, the
 browser transport's content types, and up to 1 MB; it answers with Sentry's
-status and nothing else, and it answers 404 when reporting is disabled or the
-DSN is not Sentry's SaaS. No cookie, `authorization`, `x-forwarded-*`,
-`x-real-ip`, `forwarded`, `referer` or the visitor's user agent is copied
+status and, when they look like Sentry's (a bounded length and character
+set), its `X-Sentry-Rate-Limits` and `Retry-After` headers so the browser
+SDK backs off as Sentry asks; nothing else of Sentry's response comes back.
+It answers 404 when reporting is disabled or the DSN is not Sentry's SaaS,
+and 504 when Sentry has not answered within 10 seconds. No cookie,
+`authorization`, `x-forwarded-*`, `x-real-ip`, `forwarded`, `referer` or the
+visitor's user agent is copied
 ([tests](../frontend/src/app/lib/sentryTunnel.test.ts) assert the whole
-outgoing header set). Sentry's own `tunnelRoute` build option is not used:
+outgoing header set).
+
+Nothing derived from the incoming request is added on the way out either.
+The Next server's Sentry SDK continues the trace a request claims in
+`sentry-trace` and `baggage`, and its fetch instrumentation would add both to
+outgoing requests, values included. The server options set
+`tracePropagationTargets: []`, so it adds them to no URL (the Node and edge
+fetch instrumentation both check it; `Sentry.suppressTracing` does not stop
+the Node one while tracing is on, as of SDK 10.76), and a `tracesSampler`
+that returns the server's own rate, so a request claiming `sampled=true`
+cannot switch tracing on. Browsers here send neither header (no browser
+tracing integration), and the privacy boundary drops trace data from every
+event, so no diagnostic is lost.
+[`route.sentry.test.ts`](../frontend/src/app/monitoring/route.sentry.test.ts)
+runs the route with the real server SDK against a local listener, sends
+hostile trace headers, and checks the complete header set received.
+
+Limits of the route: it applies no per-client rate limit (the rewrite had
+none either; Sentry's own limits and the browser SDK's back-off apply); it
+buffers up to 1 MB per request in flight; and a client that sends its body
+slowly is bounded by Node's default request timeout (five minutes), not by
+the route. Sentry's own `tunnelRoute` build option is not used:
 it is a Next rewrite, which passes every browser header through, including
 the `__Host-mike-session` cookie chunks and the reverse proxy's
 `X-Forwarded-For`, and it took the org and project from the query string.
@@ -63,9 +88,11 @@ the `__Host-mike-session` cookie chunks and the reverse proxy's
 fails if it returns.
 
 From 2026-09-22 (4ad85e46) until this change, every install that left
-reporting on sent browser reports through that rewrite, so Sentry received
-signed-in users' session cookies, their address in `X-Forwarded-For`, their
-user agent and the page they were on. The event JSON was already minimized;
+reporting on with a hosted (sentry.io) address, the default included, sent
+browser reports through that rewrite (a self-hosted address never did: the
+SDK posted to it directly). Sentry received signed-in users' session cookies,
+their user agent and the page they were on, and, behind a reverse proxy that
+sets `X-Forwarded-For` (such as the Caddy configuration here), their address. The event JSON was already minimized;
 the request headers were not. Staging sets `SENTRY_DISABLED=true`
 ([`infra/node-a/staging.nix`](../infra/node-a/staging.nix)) and never
 reported.

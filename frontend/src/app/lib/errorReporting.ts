@@ -364,6 +364,7 @@ export function serverSentryOptions(
     runtime: "server" | "edge",
     env: NodeJS.ProcessEnv,
 ): Sentry.NodeOptions {
+    const tracesSampleRate = parseSampleRate(env.SENTRY_TRACES_SAMPLE_RATE, 0);
     const { dsn } = resolveDsn({
         disabled: env.SENTRY_DISABLED,
         dsn: env.SENTRY_DSN,
@@ -375,7 +376,22 @@ export function serverSentryOptions(
         environment: env.SENTRY_ENVIRONMENT?.trim() || "self-hosted",
         integrations: [privacyBoundaryIntegration()],
         release: releaseName(env.SENTRY_RELEASE, env.GIT_SHA),
-        tracesSampleRate: parseSampleRate(env.SENTRY_TRACES_SAMPLE_RATE, 0),
+        tracesSampleRate,
+        // The server's own rate, whatever a request claims: an incoming
+        // `sentry-trace` or `baggage` saying `sampled=true` would otherwise
+        // switch tracing on for that request. Browsers here never send them
+        // (no browser tracing integration), so they come only from a client
+        // choosing to.
+        tracesSampler: () => tracesSampleRate,
+        // Add `sentry-trace` and `baggage` to no outgoing request: not to the
+        // backend, and not to Sentry through the /monitoring tunnel, where
+        // they could carry values a client sent in (the incoming trace is
+        // continued). The privacy boundary drops trace data from every event,
+        // so nothing downstream uses them. Both the Node and the edge fetch
+        // instrumentation check this list; Sentry.suppressTracing does not
+        // stop the Node one while tracing is on (SDK 10.76), so this is the
+        // control. src/app/monitoring/route.sentry.test.ts checks the wire.
+        tracePropagationTargets: [],
         sendDefaultPii: false,
         attachStacktrace: true,
         initialScope: {

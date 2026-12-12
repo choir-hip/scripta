@@ -4,7 +4,9 @@ import { MIKE_SENTRY_DSN } from "@/shared/lib/sentryEvent";
 import {
     MAX_TUNNEL_ENVELOPE_BYTES,
     SENTRY_TUNNEL_PATH,
+    TUNNEL_RESPONSE_HEADERS,
     TUNNEL_UPSTREAM_HEADERS,
+    TUNNEL_UPSTREAM_TIMEOUT_MS,
     browserTunnel,
     configuredBrowserDsn,
     handleTunnelRequest,
@@ -42,10 +44,17 @@ function browserRequest(body: BodyInit | null, headers: Record<string, string> =
     });
 }
 
-function upstreamOk(status = 200) {
-    return vi.fn<typeof fetch>(async () =>
-        new Response('{"id":"a"}', { status, headers: { "x-sentry-rate-limits": "60::organization" } }),
-    );
+/** Sentry's answer, with headers of its own besides the two the route passes back. */
+const UPSTREAM_HEADERS = {
+    "x-sentry-rate-limits": "60:error;default:organization, 2700::key",
+    "retry-after": "60",
+    "set-cookie": "sentry-sc=upstream",
+    "x-request-id": "upstream-id",
+    "access-control-allow-origin": "*",
+};
+
+function upstreamOk(status = 200, headers: Record<string, string> = UPSTREAM_HEADERS) {
+    return vi.fn<typeof fetch>(async () => new Response('{"id":"a"}', { status, headers }));
 }
 
 afterEach(() => {
@@ -102,14 +111,18 @@ describe("browserTunnel and configuredBrowserDsn", () => {
 });
 
 describe("handleTunnelRequest", () => {
-    it("forwards only the envelope's bytes, with exactly the fixed headers, and answers with the status alone", async () => {
+    it("forwards only the envelope's bytes, with exactly the fixed headers, and answers with the status and rate limits alone", async () => {
         const send = upstreamOk(200);
         const body = envelope();
         const response = await handleTunnelRequest(browserRequest(body), DSN, send);
 
         expect(response.status).toBe(200);
         expect(await response.text()).toBe("");
-        expect([...response.headers.keys()]).toEqual([]);
+        expect(Object.fromEntries(response.headers)).toEqual({
+            "retry-after": "60",
+            "x-sentry-rate-limits": "60:error;default:organization, 2700::key",
+        });
+        expect(Object.keys(TUNNEL_RESPONSE_HEADERS).sort()).toEqual(["retry-after", "x-sentry-rate-limits"]);
 
         expect(send).toHaveBeenCalledTimes(1);
         const [url, init] = send.mock.calls[0];
@@ -130,10 +143,35 @@ describe("handleTunnelRequest", () => {
         }
     });
 
-    it("passes Sentry's status through (a rate limit stays a rate limit)", async () => {
+    it("passes a rate limit through with Sentry's back-off, so the browser SDK honours it", async () => {
         const response = await handleTunnelRequest(browserRequest(envelope()), DSN, upstreamOk(429));
         expect(response.status).toBe(429);
-        expect(response.headers.get("x-sentry-rate-limits")).toBeNull();
+        expect(response.headers.get("x-sentry-rate-limits")).toBe("60:error;default:organization, 2700::key");
+        expect(response.headers.get("retry-after")).toBe("60");
+        expect(response.headers.get("set-cookie")).toBeNull();
+        expect(response.headers.get("x-request-id")).toBeNull();
+    });
+
+    it("passes an HTTP-date Retry-After, and nothing when Sentry sends neither header", async () => {
+        const date = "Wed, 21 Oct 2026 07:28:00 GMT";
+        const dated = await handleTunnelRequest(browserRequest(envelope()), DSN, upstreamOk(429, { "retry-after": date }));
+        expect(Object.fromEntries(dated.headers)).toEqual({ "retry-after": date });
+        const bare = await handleTunnelRequest(browserRequest(envelope()), DSN, upstreamOk(429, {}));
+        expect([...bare.headers.keys()]).toEqual([]);
+    });
+
+    it.each([
+        ["markup", "<script>alert(1)</script>"],
+        ["a quote", '60:error"'],
+        ["too long", `60:${"e".repeat(600)}`],
+    ])("drops a rate-limit header that does not look like Sentry's: %s", async (_label, value) => {
+        const response = await handleTunnelRequest(
+            browserRequest(envelope()),
+            DSN,
+            upstreamOk(429, { "x-sentry-rate-limits": value, "retry-after": value }),
+        );
+        expect(response.status).toBe(429);
+        expect([...response.headers.keys()]).toEqual([]);
     });
 
     it("accepts the transport's other body shapes: bytes with no content type, and the envelope type", async () => {
@@ -168,6 +206,16 @@ describe("handleTunnelRequest", () => {
         ["another project", "https://publickey@o123.ingest.us.sentry.io/457"],
         ["another public key", "https://otherkey@o123.ingest.us.sentry.io/456"],
         ["a self-hosted host", "https://publickey@sentry.example.com/456"],
+        // Look-alikes of the configured organisation's host.
+        ["an org with a digit prefixed", "https://publickey@o1123.ingest.us.sentry.io/456"],
+        ["an org with a digit appended", "https://publickey@o1231.ingest.us.sentry.io/456"],
+        ["an org that is a prefix of ours", "https://publickey@o12.ingest.us.sentry.io/456"],
+        ["our host under another domain", "https://publickey@o123.ingest.us.sentry.io.example.com/456"],
+        ["our host under a subdomain", "https://publickey@x.o123.ingest.us.sentry.io/456"],
+        ["our host with no region", "https://publickey@o123.ingest.sentry.io/456"],
+        ["a project with a digit appended", "https://publickey@o123.ingest.us.sentry.io/4567"],
+        ["a project that is a prefix of ours", "https://publickey@o123.ingest.us.sentry.io/45"],
+        ["a key that extends ours", "https://publickeyx@o123.ingest.us.sentry.io/456"],
     ])("refuses an envelope for %s, so it is no open proxy", async (_label, dsn) => {
         const send = upstreamOk();
         const response = await handleTunnelRequest(browserRequest(envelope(dsn)), DSN, send);
@@ -268,6 +316,52 @@ describe("handleTunnelRequest", () => {
         const response = await handleTunnelRequest(browserRequest(envelope()), DSN, send);
         expect(response.status).toBe(502);
         expect(await response.text()).toBe("");
+    });
+
+    it.each([
+        ["an upper-case host", "https://publickey@O123.INGEST.US.SENTRY.IO/456"],
+        ["the explicit default port", "https://publickey@o123.ingest.us.sentry.io:443/456"],
+        ["a query", "https://publickey@o123.ingest.us.sentry.io/456?sentry_key=other&x=https://evil.example"],
+        ["a fragment", "https://publickey@o123.ingest.us.sentry.io/456#https://evil.example"],
+    ])("sends to the configured DSN's URL, never one built from the envelope: %s", async (_label, dsn) => {
+        const send = upstreamOk();
+        const response = await handleTunnelRequest(browserRequest(envelope(dsn)), DSN, send);
+        expect(response.status).toBe(200);
+        expect(send.mock.calls[0][0]).toBe(ENVELOPE_URL);
+    });
+
+    it("gives up on an upstream that never answers, with 504", async () => {
+        vi.useFakeTimers();
+        try {
+            let signal: AbortSignal | null | undefined;
+            const send = vi.fn<typeof fetch>((_url, init) => {
+                signal = init?.signal;
+                return new Promise((_resolve, reject) => {
+                    init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+                });
+            });
+            const pending = handleTunnelRequest(browserRequest(envelope()), DSN, send);
+            await vi.advanceTimersByTimeAsync(TUNNEL_UPSTREAM_TIMEOUT_MS - 1);
+            expect(send).toHaveBeenCalledTimes(1);
+            expect(signal?.aborted).toBe(false);
+            await vi.advanceTimersByTimeAsync(1);
+            expect(signal?.aborted).toBe(true);
+            const response = await pending;
+            expect(response.status).toBe(504);
+            expect(await response.text()).toBe("");
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("clears its timer once Sentry answers", async () => {
+        vi.useFakeTimers();
+        try {
+            await handleTunnelRequest(browserRequest(envelope()), DSN, upstreamOk());
+            expect(vi.getTimerCount()).toBe(0);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     it("handles an upstream answer with no body", async () => {

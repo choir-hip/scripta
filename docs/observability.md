@@ -90,7 +90,14 @@ the Next.js `/monitoring` tunnel is not an authenticated abuse barrier; the
 public upstream DSN remains usable directly. The tunnel is our own route, not
 Sentry's `tunnelRoute` rewrite: it forwards only the envelope, with no visitor
 cookie or address, and only for the configured DSN (see
-[the data audit](sentry-data-audit.md#the-connection-not-the-payload)).
+[the data audit](sentry-data-audit.md#the-connection-not-the-payload)). Which DSN that
+is, and whether reporting is off, is fixed when the frontend is built:
+`next.config.ts` inlines `NEXT_PUBLIC_SENTRY_DSN` and
+`NEXT_PUBLIC_SENTRY_DISABLED` into the server bundle as into the browser's,
+as `""` when unset, so the route always agrees with the browser bundle.
+Setting either variable when starting the server changes nothing; rebuild
+instead. (The server SDK's own `SENTRY_DSN` and `SENTRY_DISABLED` are still
+read at start.)
 
 For stronger protection, maintainers should:
 
