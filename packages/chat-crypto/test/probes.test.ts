@@ -69,7 +69,8 @@ describe("the replay records", () => {
         for (let i = 0; i < N; i++) {
             batch.push(await mallory.send(ROOM, members, `spam ${i}`, `$m${i}`));
             if (batch.length === 50 || i === N - 1) {
-                await bob.sync();
+                // Two syncs: a first message from a sender Bob has not fetched keys for is held one sync (README, "Held messages").
+                await bob.catchUp();
                 for (const e of batch) {
                     const out = await bob.read(ROOM, e);
                     assert.equal(decryptedAs(out), "recorded");
@@ -184,8 +185,11 @@ describe("sending", () => {
         assert.deepEqual([unread.kind, unread.kind === "undecryptable" && unread.reason], ["undecryptable", "missing-key"]);
         assert.equal(must(await bob2.port.crossSigningStatus()).thisDeviceTrusted, false);
         assert.equal(must(await bob2.port.health()).thisDeviceTrusted, false);
+        // Alice learns of B2 from a sync's device-list change; the device she then sees is not signed by Bob.
+        await alice.catchUp();
         const b2 = must(await alice.port.userDevices(BOB)).find((d) => d.deviceId === "B2");
-        assert.equal(b2?.signedByOwner, false);
+        assert.ok(b2, "Alice never learned of B2");
+        assert.equal(b2.signedByOwner, false);
     });
 
     test("odd arguments through every method: always a Result, never a throw; the port still works after", async () => {

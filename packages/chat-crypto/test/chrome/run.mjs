@@ -14,8 +14,8 @@
 //   npm run build && node test/chrome/run.mjs [binding package dir]
 //
 // Chrome: $CHROME, else Google Chrome or Chromium where they usually are.
-// The binding: the argument, else $HYBRID_BINDING_PKG, else the release
-// build. Exits non-zero on any failure.
+// The binding: the argument, else $HYBRID_BINDING_PKG (verify.sh passes
+// it; binding.sh prints the shared build's folder). Exits non-zero on any failure.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
@@ -24,7 +24,8 @@ import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
-const pkg = process.argv[2] ?? process.env.HYBRID_BINDING_PKG ?? fileURLToPath(new URL("../../../matrix-crypto/target/binding-pkg/release", import.meta.url));
+const pkg = process.argv[2] ?? process.env.HYBRID_BINDING_PKG;
+if (!pkg) throw new Error("pass the binding's built package as the argument, or set HYBRID_BINDING_PKG (bash binding.sh prints it)");
 const dist = fileURLToPath(new URL("../../dist/", import.meta.url));
 const TIMEOUT_MS = Number(process.env.HYBRID_BROWSER_TIMEOUT_MS ?? 600_000);
 

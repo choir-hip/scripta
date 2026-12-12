@@ -3,14 +3,16 @@
 // homeserver, with a sync loop and the events it collected.
 
 import assert from "node:assert/strict";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import type { CryptoEvent, CryptoPort, DecryptOutcome, Result, SyncOutput, VerificationState } from "../../src/port.ts";
 import type { HybridBinding } from "../../src/wasm/binding.ts";
 import { roomEvent, type Net } from "./net.ts";
 
-/** The built binding: $HYBRID_BINDING_PKG, else the release build of packages/matrix-crypto. */
+/** The built binding: $HYBRID_BINDING_PKG, which verify.sh sets (binding.sh prints the shared build's folder). */
 export function bindingDir(): string {
-    return process.env.HYBRID_BINDING_PKG ?? fileURLToPath(new URL("../../../matrix-crypto/target/binding-pkg/release", import.meta.url));
+    const dir = process.env.HYBRID_BINDING_PKG;
+    if (!dir) throw new Error("set HYBRID_BINDING_PKG to the binding's built package: HYBRID_BINDING_PKG=$(bash binding.sh) npm test (verify.sh does)");
+    return dir;
 }
 
 export async function loadBinding(): Promise<HybridBinding> {

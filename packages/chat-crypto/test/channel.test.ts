@@ -166,10 +166,13 @@ describe("a real trap in a worker thread", () => {
     test("the module stops: every call answers module-stopped; recreate() starts a new worker and opens the store there", async () => {
         const net = new Net();
         const sides: (SpawnedCryptoSide & { worker: Worker })[] = [];
+        // Each worker's exit, listened for from its start: recreate() terminates the first one mid-test.
+        const exits: Promise<unknown>[] = [];
         const client = new CryptoWorkerClient({
             spawn: () => {
                 const s = workerSide();
                 sides.push(s);
+                exits.push(once(s.worker, "exit"));
                 return s;
             },
             transport: net.transport(ALICE, "ALICE1"),
@@ -197,7 +200,6 @@ describe("a real trap in a worker thread", () => {
         // store (IndexedDB, with a passphrase) is run in Chrome (test/chrome/).
         must(await client.flushRequests());
         must(await client.close());
-        const exits = sides.map((s) => once(s.worker, "exit"));
         client.terminate();
         await Promise.all(exits);
     });

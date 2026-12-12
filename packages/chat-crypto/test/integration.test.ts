@@ -1,5 +1,5 @@
-// The port against the real built binding (packages/matrix-crypto's
-// release build, or $HYBRID_BINDING_PKG), with three users on the shared
+// The port against the real built binding ($HYBRID_BINDING_PKG: the
+// release build in the shared build folder), with three users on the shared
 // in-memory homeserver. Machines use the in-memory store here; IndexedDB,
 // a passphrase, a reload and a restarted worker are run in Chrome
 // (test/chrome/).
