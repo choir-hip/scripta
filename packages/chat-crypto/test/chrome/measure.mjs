@@ -19,6 +19,9 @@ const hs = new Homeserver(newHomeserverState());
 const passed = [];
 let stores = 0;
 
+/** Time spent inside the machine's sync call, in ms, summed (for the quiet-sync measurement). */
+const machine = { ms: 0 };
+
 async function driver(refusals) {
     const user = "@measure:m.test";
     const device = `M${stores}`;
@@ -34,7 +37,12 @@ async function driver(refusals) {
                                 left.n -= 1;
                                 throw new CoreError("failed", "refused (measure)");
                             }
-                            return t.receiveSyncChanges(input);
+                            const t0 = performance.now();
+                            try {
+                                return await t.receiveSyncChanges(input);
+                            } finally {
+                                machine.ms += performance.now() - t0;
+                            }
                         };
                     }
                     const v = Reflect.get(t, name, r);
@@ -62,7 +70,44 @@ async function timed(label, d, input) {
     passed.push(`${label}: ${s.toFixed(1)} s (${r.value.toDevice.length} handed out)`);
 }
 
+/**
+ * Quiet syncs (no to-device event, no changed device list, the same key
+ * counts each time), in sequence: the whole call and the machine's part of
+ * it (its account write), per sync.
+ */
+async function quiet(label, asServer) {
+    const user = "@measure:m.test";
+    const device = `M${stores}`;
+    const d = await driver(0);
+    const times = [];
+    const inMachine = [];
+    const n = 40;
+    for (let i = 0; i <= n; i++) {
+        const input = { since: i === 0 ? null : `q${i}`, nextBatch: `q${i + 1}`, toDevice: [], deviceLists: { changed: [], left: [] }, oneTimeKeyCounts: asServer ? hs.counts(user, device) : null, unusedFallbackKeyTypes: asServer ? hs.unusedFallbacks(user, device) : null };
+        const m0 = machine.ms;
+        const t0 = performance.now();
+        const r = await d.receiveSync(input);
+        const ms = performance.now() - t0;
+        if (!r.ok) throw new Error(`${label}: ${r.error.code}`);
+        // The first sync after open is not quiet for the machine (its first report): left out.
+        if (i > 0) {
+            times.push(ms);
+            inMachine.push(machine.ms - m0);
+        }
+    }
+    const at = (xs, q) => [...xs].sort((a, b) => a - b)[Math.min(xs.length - 1, Math.floor(q * xs.length))];
+    passed.push(
+        `${label}: ${n} quiet syncs, per sync median ${at(times, 0.5).toFixed(1)} ms (machine ${at(inMachine, 0.5).toFixed(1)} ms), p90 ${at(times, 0.9).toFixed(1)} ms (machine ${at(inMachine, 0.9).toFixed(1)} ms), max ${Math.max(...times).toFixed(1)} ms`,
+    );
+}
+
 try {
+    if (new URLSearchParams(location.search).has("quiet")) {
+        await quiet("quiet, no key counts", false);
+        await quiet("quiet, the key counts the server holds (the same each time once uploaded)", true);
+        window.done = { phase: "quiet syncs on IndexedDB in headless Chrome (not a test)", passed };
+        throw null;
+    }
     await timed("12,000 events in slices of 500", await driver(0), sync(events(12_000)));
     // The worst case of one call: its first slice refused three times, then fed one event at a time, the other 23 in slices.
     const worst = await driver(3);
@@ -95,5 +140,5 @@ try {
     passed.push(`12,000 events, every slice refused: ${calls} calls, the worst ${worstCall.toFixed(1)} s, ${total.toFixed(1)} s in all`);
     window.done = { phase: "timings on IndexedDB in headless Chrome (not a test)", passed };
 } catch (e) {
-    window.done = { error: String(e?.stack ?? e) };
+    if (e !== null) window.done = { error: String(e?.stack ?? e) };
 }

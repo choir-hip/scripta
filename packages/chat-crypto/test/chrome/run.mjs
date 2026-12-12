@@ -13,6 +13,7 @@
 //
 //   npm run build && node test/chrome/run.mjs [binding package dir]
 //   npm run build && node test/chrome/run.mjs --measure   (measure.html: timings, not a test)
+//   ... --measure --quiet [--throttle=6]   (quiet syncs only)
 //
 // Chrome: $CHROME, else Google Chrome or Chromium where they usually are.
 // The binding: the argument, else $HYBRID_BINDING_PKG, else the shared
@@ -27,6 +28,8 @@ import { fileURLToPath } from "node:url";
 const here = fileURLToPath(new URL(".", import.meta.url));
 const MEASURE = process.argv.includes("--measure");
 // --throttle=N: Chrome's CPU slowed N times (DevTools' CPU throttling), for the measurement.
+// --quiet (with --measure): only the quiet-sync timings.
+const QUIET = process.argv.includes("--quiet");
 const THROTTLE = Number(process.argv.find((a) => a.startsWith("--throttle="))?.slice("--throttle=".length) ?? 1);
 const pkgArg = process.argv.slice(2).find((a) => !a.startsWith("--"));
 // The same check as verify.sh and the Node tests (binding.sh --check): a missing build, or one from other sources, stops here.
@@ -241,7 +244,7 @@ async function main() {
             checks += r.passed.length;
         };
         const t0 = Date.now();
-        report(await load(() => page("Page.navigate", { url: `${origin}/chrome/${MEASURE ? "measure" : "page"}.html` })));
+        report(await load(() => page("Page.navigate", { url: `${origin}/chrome/${MEASURE ? "measure" : "page"}.html${QUIET ? "?quiet" : ""}` })));
         if (!failed && !MEASURE) report(await load(() => page("Page.reload", { ignoreCache: true })));
         cdp.close();
         if (failed) process.exitCode = 1;

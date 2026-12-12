@@ -474,6 +474,33 @@ later sync, once the keys arrived. So a first message from a new contact
 `catchUp()` (two syncs) after a first message. Keep syncing: nothing
 releases held messages but a later sync.
 
+### Every sync goes to the machine, quiet or not
+
+A sync with no to-device event, no changed device list and the same key
+counts as the last one still goes to the machine, which writes its
+account. The driver does not skip it, because it cannot tell from outside
+the machine that nothing is due at that sync:
+
+- held messages are released or expire (after 60 s) only at a sync, and
+  a sync with no to-device event can create a hold: the machine retries a
+  first message it kept (up to three times in one process, for up to 24 h
+  across restarts) at each sync, and a retry can be held. The binding
+  shows neither the holds nor the kept messages, so a skip could delay a
+  release past its 60 s;
+- the binding counts syncs while keys wait for upload
+  (`waitingReports`), and `upload-stuck` is read from that count;
+- prekey upkeep that falls due with time (a used reusable key replaced
+  within an hour, the 7-day expiry) runs at a sync.
+
+A rule built on the machine's current constants (no skip for some syncs
+and 60 s after any sync with events) would hold only as long as those
+constants and the one-retry-per-sync behaviour do, which nothing in the
+binding states or checks. What it would save is small: a quiet sync takes
+about 12 ms in headless Chrome on IndexedDB, 7 ms of it in the machine,
+and about 62 ms (35 ms in the machine) at 6x CPU throttling
+(`node test/chrome/run.mjs --measure --quiet [--throttle=6]`), once per
+long-poll (typically 30 s).
+
 ## Large syncs
 
 A sync can carry any number of to-device events (an initial sync after a
