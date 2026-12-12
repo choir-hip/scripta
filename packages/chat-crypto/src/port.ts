@@ -90,11 +90,25 @@ export type CryptoError =
     | { readonly code: "identity-exists"; readonly message: string }
     /**
      * A reset of our identity did not finish (its upload failed, or the
-     * process stopped): `bootstrapCrossSigning` will not start another.
-     * Finish it with `resetCrossSigning(RESET_CONFIRMATION)`, which sends
-     * the same keys again (README, "Identity reset").
+     * process stopped). While it is pending, the port is in quarantine:
+     * every method `PENDING_RESET_POLICY` does not allow answers this
+     * (anything that signs, trusts, sends room keys or uploads on behalf of
+     * an identity the server does not hold yet). Finish it with
+     * `resetCrossSigning(RESET_CONFIRMATION)`, which sends the same keys
+     * again, or abandon it (README, "Identity reset"). `abandonIdentityReset`
+     * answers it too when the machine did not let go of the reset's
+     * identity: the reset stays pending; try again.
      */
     | { readonly code: "identity-reset-pending"; readonly message: string }
+    /**
+     * `abandonIdentityReset` refused: the server has accepted the reset's
+     * identity (stage "signatures", or found on the server), so abandoning
+     * would leave this device on an identity it then cannot finish, and a
+     * new reset would cost one of the day's three. Finish it instead with
+     * `resetCrossSigning(RESET_CONFIRMATION)`: only this device's
+     * signatures are left, at no cost.
+     */
+    | { readonly code: "identity-reset-accepted"; readonly message: string }
     /**
      * A pending reset was dropped, nothing sent: the identity on the server
      * changed since it began (another device reset it), or this device no
@@ -130,6 +144,12 @@ export type CryptoError =
      * store (README, "Two tabs and `destroy()`").
      */
     | { readonly code: "store-incomplete"; readonly message: string }
+    /**
+     * The store's driver storage exists, sealed under another passphrase:
+     * this is not the store's passphrase. Nothing was opened or written.
+     * Open it with the right one; never destroy it for this.
+     */
+    | { readonly code: "wrong-passphrase"; readonly message: string }
     /** Opened in decrypt-only mode: this call would send or write, so it is refused. */
     | { readonly code: "read-only"; readonly message: string }
     /** The two sides of the worker protocol speak different versions. */
@@ -524,7 +544,9 @@ export const ABANDON_RESET_CONFIRMATION = "abandon-reset";
 export interface CrossSigningState {
     /**
      * - "needs-bootstrap": no identity on the server; call `bootstrapCrossSigning` (first login);
-     * - "verify-this-device": an identity exists that this device holds no keys of; verify it from another device;
+     * - "verify-this-device": an identity exists that this device holds no keys of; verify it from another device.
+     *   While a reset is pending it reads so too (the reset's identity is not the server's yet): a UI checks
+     *   `resetPending` first, and offers to finish or abandon the reset, never a verification;
      * - "waiting-for-secrets": verified from another device, waiting for the identity's keys to arrive;
      * - "ready": this device holds the keys, the identity is verified and this device is signed.
      */
@@ -778,6 +800,62 @@ export const PORT_METHODS = [
 ] as const satisfies readonly (keyof CryptoPort)[];
 
 export type PortMethod = (typeof PORT_METHODS)[number];
+
+/**
+ * The quarantine while a reset is pending (`resetPending` set): what each
+ * port method may do then. One row per method; the driver refuses every
+ * method whose row is not "allowed" (and any method with no row) with
+ * `identity-reset-pending`. While a reset is pending, the machine holds an
+ * identity the server has not accepted: nothing may sign, trust, send room
+ * keys or upload on its behalf, and nothing may make it a second time.
+ */
+export const PENDING_RESET_POLICY = {
+    // Lifecycle: the store must stay usable and removable.
+    open: "allowed",
+    close: "allowed",
+    destroy: "allowed",
+    health: "allowed",
+    recreate: "allowed",
+    // Receiving goes on (held messages, room keys, the device lists); the request loop withholds signature uploads.
+    receiveSync: "allowed",
+    flushRequests: "allowed",
+    // Local room settings: no signature, no upload.
+    setRoomEncryption: "allowed",
+    roomSupport: "allowed",
+    // Sending is refused: a room key shared now goes out from a device whose own identity the server does not
+    // hold (without a reset the same device answers own-identity-not-ready).
+    prepareRoom: "refused",
+    encryptRoomEvent: "refused",
+    decryptRoomEvent: "allowed",
+    userDevices: "allowed",
+    identityState: "allowed",
+    // Trust decisions about others are made by the identity: refused.
+    acknowledgeIdentityChange: "refused",
+    withdrawVerification: "refused",
+    crossSigningStatus: "allowed",
+    bootstrapCrossSigning: "refused",
+    // Finishing the reset (and a second reset is the same call: it resumes this one, never makes another).
+    resetCrossSigning: "allowed",
+    abandonIdentityReset: "allowed",
+    // A verification signs the other side with the unaccepted identity: refused, every step.
+    startVerification: "refused",
+    acceptVerification: "refused",
+    startSas: "refused",
+    acceptSas: "refused",
+    confirmSas: "refused",
+    showQrCode: "refused",
+    scanQrCode: "refused",
+    confirmQrScanned: "refused",
+    // Ending one signs nothing.
+    rejectSas: "allowed",
+    cancelVerification: "allowed",
+    verification: "allowed",
+    verifications: "allowed",
+    prekeyHealth: "allowed",
+    // Uploads keys of this device: it waits for the identity to be settled.
+    retireAfterRestore: "refused",
+    takeEvents: "allowed",
+} as const satisfies Record<PortMethod, "allowed" | "refused">;
 
 export const ok = <T>(value: T): Result<T> => ({ ok: true, value });
 export const err = <T = never>(error: CryptoError): Result<T> => ({ ok: false, error });

@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { CoreError, type CoreSyncInput, type CoreToDevice, type CryptoCore } from "../src/core.ts";
 import { CryptoDriver, DEFAULT_LIMITS, HYBRID_ROOM_ALGORITHM, type DriverOptions } from "../src/driver.ts";
-import { ABANDON_RESET_CONFIRMATION, err, ok, RESET_CONFIRMATION, type ClientToDeviceEvent, type CryptoError, type OpenParams, type PrekeyHealthReport, type Result, type RoomEncryptionSettings, type SyncInput, type SyncOutput } from "../src/port.ts";
+import { ABANDON_RESET_CONFIRMATION, err, ok, PENDING_RESET_POLICY, PORT_METHODS, RESET_CONFIRMATION, type ClientToDeviceEvent, type CryptoError, type OpenParams, type PrekeyHealthReport, type Result, type RoomEncryptionSettings, type SyncInput, type SyncOutput } from "../src/port.ts";
 import { BUCKET, MAX_INDEX, ReplayGuard } from "../src/replay.ts";
 import { driverKeys } from "../src/sealed-storage.ts";
 import { digest } from "../src/validate.ts";
@@ -1833,14 +1833,14 @@ test("an identity reset makes a new identity, and its upload asks the transport 
 const ownIdentity = (masterKey: string) => ({ own: true, masterKey, verified: false, needsApproval: false, verificationViolation: false });
 
 /** A reset scripted to make the identity NEW-1 over OLD, whose signing-keys upload the transport refuses until `h.respond` changes. */
-async function resetRefused(make: Make, params: OpenParams = { ...ALICE, storeName: `reset-${machines++}`, passphrase: "p" }, storage = memoryStorageFactory()) {
+async function resetRefused(make: Make, params: OpenParams = { ...ALICE, storeName: `reset-${machines++}`, passphrase: "p" }, storage = memoryStorageFactory(), firstIdentity = false) {
     const h = await setup(make, { storage, params });
     h.core.bootstrap = {
         keysUpload: null,
         signingKeys: { kind: "signing-keys-upload", id: null, body: signingKeysBody("NEW-1"), interactiveAuth: "identity-reset" },
         signatures: { kind: "signature-upload", id: "sig", body: "{}" },
     };
-    h.core.identities.set("@alice:test", ownIdentity("OLD"));
+    if (!firstIdentity) h.core.identities.set("@alice:test", ownIdentity("OLD"));
     h.respond = (r) => (r.kind === "signing-keys-upload" ? fail("the person did not finish the interactive auth") : serverAnswer(h.core, r));
     const e = failed(await h.d.resetCrossSigning(RESET_CONFIRMATION), "transport-failed");
     // Which request failed, typed: the identity upload (its interactive auth), so the UI asks the transport why.
@@ -1983,7 +1983,8 @@ rule(
     const state = must(await h.d.abandonIdentityReset(ABANDON_RESET_CONFIRMATION));
     assert.deepEqual([state.resetPending, state.hasMaster], [null, false], "the machine let go of the reset's identity");
     const after = h.sent.slice(before);
-    assert.deepEqual(after.map((r) => r.kind), ["keys-query"], "only our own keys were read: nothing of the reset went out");
+    // Two reads of our own keys: one checked (never given to the machine), one given to it. Nothing of the reset.
+    assert.deepEqual(after.map((r) => r.kind), ["keys-query", "keys-query"], "only our own keys were read: nothing of the reset went out");
     const r = await h.d.bootstrapCrossSigning();
     assert.equal(!r.ok && r.error.code, "identity-exists", "consistent with hasMaster: false");
     // With nothing pending, abandoning changes nothing and sends nothing.
@@ -1998,6 +1999,236 @@ rule(
             })(o),
     },
 );
+
+describe("abandoning a pending reset: refused when finishing is the answer, kept when the machine did not let go", () => {
+    test("at stage signatures, abandon is refused with identity-reset-accepted: the reset stays pending and finishing sends only the signatures", async () => {
+        const { h } = await resetRefused(real);
+        h.respond = (r) => {
+            if (r.kind === "signing-keys-upload") h.core.identities.set("@alice:test", ownIdentity("NEW-1"));
+            return r.kind === "signature-upload" ? fail("the network dropped") : serverAnswer(h.core, r);
+        };
+        failed(await h.d.resetCrossSigning(RESET_CONFIRMATION), "transport-failed");
+        h.respond = (r) => serverAnswer(h.core, r);
+        assert.equal(must(await h.d.crossSigningStatus()).resetPending, "signatures");
+        const before = h.sent.length;
+        const e = failed(await h.d.abandonIdentityReset(ABANDON_RESET_CONFIRMATION), "identity-reset-accepted");
+        assert.match(e.message, /resetCrossSigning/, "the answer tells the caller to finish instead");
+        assert.equal(h.sent.length, before, "nothing was read or sent: the stage alone decides");
+        assert.equal(must(await h.d.crossSigningStatus()).resetPending, "signatures", "the reset stays pending");
+        must(await h.d.resetCrossSigning(RESET_CONFIRMATION));
+        const finished = h.sent.slice(before).map((r) => r.kind);
+        assert.deepEqual([finished.filter((k) => k === "signing-keys-upload").length, finished.filter((k) => k === "signature-upload").length], [0, 1], "finishing sent only the signatures (no interactive auth)");
+    });
+
+    test("the server already holds the reset's identity (its answer was lost): refused with identity-reset-accepted, and the stage moves to signatures", async () => {
+        const { h } = await resetRefused(real);
+        h.core.ownAnswerDiscards = true;
+        h.core.identities.set("@alice:test", ownIdentity("NEW-1"));
+        failed(await h.d.abandonIdentityReset(ABANDON_RESET_CONFIRMATION), "identity-reset-accepted");
+        assert.equal(must(await h.d.crossSigningStatus()).resetPending, "signatures", "kept, as accepted");
+        assert.equal(h.core.heldMaster, "NEW-1", "the machine still holds the reset's keys: the server's answer was not given to it");
+        const uploads = signingUploads(h).length;
+        must(await h.d.resetCrossSigning(RESET_CONFIRMATION));
+        assert.equal(signingUploads(h).length, uploads, "the identity was not sent again");
+    });
+
+    test("a machine that did not let go of the reset's identity (a replayed or forged answer): identity-reset-pending, and the reset stays pending", async () => {
+        const { h } = await resetRefused(real);
+        // The machine ignores the answer (as with a replayed one it already processed): it keeps the reset's keys.
+        h.core.ownAnswerDiscards = false;
+        const e = failed(await h.d.abandonIdentityReset(ABANDON_RESET_CONFIRMATION), "identity-reset-pending");
+        assert.match(e.message, /still holds the reset's identity/);
+        const state = must(await h.d.crossSigningStatus());
+        assert.deepEqual([state.resetPending, h.core.heldMaster], ["signing-keys", "NEW-1"], "the record is kept: the reset can still be finished");
+        // Once the machine takes the answer, abandon goes through.
+        h.core.ownAnswerDiscards = true;
+        assert.equal(must(await h.d.abandonIdentityReset(ABANDON_RESET_CONFIRMATION)).resetPending, null);
+    });
+
+    test("the own-keys answer is untrusted: not a JSON object, or a master key of the wrong shape, decides nothing and keeps the reset pending", async () => {
+        const { h } = await resetRefused(real);
+        h.core.ownAnswerDiscards = true;
+        h.respond = (r) => (r.kind === "keys-query" ? { ok: true, body: "<html>proxy error</html>" } : { ok: true, body: "{}" });
+        const e = failed(await h.d.abandonIdentityReset(ABANDON_RESET_CONFIRMATION), "transport-failed");
+        assert.equal((e as { request: string | null }).request, "keys-query");
+        assert.equal(must(await h.d.crossSigningStatus()).resetPending, "signing-keys", "kept");
+        // A master key that is not an object: read as no identity on the server, so nothing is given to the machine
+        // and the reset's keys stay held. The record is cleared (a first identity), but the keys are not lost.
+        h.respond = (r) => (r.kind === "keys-query" ? { ok: true, body: JSON.stringify({ master_keys: { "@alice:test": "NEW-1" } }) } : { ok: true, body: "{}" });
+        const held = must(await h.d.abandonIdentityReset(ABANDON_RESET_CONFIRMATION));
+        assert.deepEqual([held.resetPending, held.hasMaster, h.core.heldMaster], [null, true, "NEW-1"]);
+    });
+
+    test("a first identity abandoned: needs-bootstrap with the keys held, and a bootstrap uploads them and reaches ready", async () => {
+        const { h } = await resetRefused(real, undefined, undefined, true);
+        h.core.ownAnswerDiscards = true;
+        const before = h.sent.length;
+        const state = must(await h.d.abandonIdentityReset(ABANDON_RESET_CONFIRMATION));
+        assert.deepEqual([state.status, state.resetPending, state.hasMaster], ["needs-bootstrap", null, true], "no identity on the server: the keys held are this device's to upload");
+        assert.deepEqual(h.sent.slice(before).map((r) => r.kind), ["keys-query"], "only the server's identity was read");
+        h.respond = (r) => {
+            if (r.kind === "signing-keys-upload") h.core.identities.set("@alice:test", { ...ownIdentity("NEW-1"), verified: true });
+            if (r.kind === "signature-upload") h.core.deviceSigned = true;
+            return serverAnswer(h.core, r);
+        };
+        const ready = must(await h.d.bootstrapCrossSigning());
+        assert.equal(ready.status, "ready");
+        assert.deepEqual(signingUploads(h), ["NEW-1", "NEW-1"], "the same keys (refused once, then uploaded without a reset)");
+    });
+});
+
+/**
+ * The quarantine, written out again here (not imported): a row changed in
+ * the source without changing this one fails, and so does a method added to
+ * the port without a row.
+ */
+const EXPECTED_PENDING_POLICY: Record<string, "allowed" | "refused"> = {
+    open: "allowed",
+    close: "allowed",
+    destroy: "allowed",
+    health: "allowed",
+    recreate: "allowed",
+    receiveSync: "allowed",
+    flushRequests: "allowed",
+    setRoomEncryption: "allowed",
+    roomSupport: "allowed",
+    prepareRoom: "refused",
+    encryptRoomEvent: "refused",
+    decryptRoomEvent: "allowed",
+    userDevices: "allowed",
+    identityState: "allowed",
+    acknowledgeIdentityChange: "refused",
+    withdrawVerification: "refused",
+    crossSigningStatus: "allowed",
+    bootstrapCrossSigning: "refused",
+    resetCrossSigning: "allowed",
+    abandonIdentityReset: "allowed",
+    startVerification: "refused",
+    acceptVerification: "refused",
+    startSas: "refused",
+    acceptSas: "refused",
+    confirmSas: "refused",
+    rejectSas: "allowed",
+    cancelVerification: "allowed",
+    showQrCode: "refused",
+    scanQrCode: "refused",
+    confirmQrScanned: "refused",
+    verification: "allowed",
+    verifications: "allowed",
+    prekeyHealth: "allowed",
+    retireAfterRestore: "refused",
+    takeEvents: "allowed",
+};
+
+/** A driver with a reset pending at the given stage. */
+async function pendingAt(stage: "signing-keys" | "signatures", make: Make = real): Promise<Harness> {
+    const { h } = await resetRefused(make);
+    if (stage === "signatures") {
+        h.respond = (r) => {
+            if (r.kind === "signing-keys-upload") h.core.identities.set("@alice:test", ownIdentity("NEW-1"));
+            return r.kind === "signature-upload" ? fail("the network dropped") : serverAnswer(h.core, r);
+        };
+        failed(await h.d.resetCrossSigning(RESET_CONFIRMATION), "transport-failed");
+        h.respond = (r) => serverAnswer(h.core, r);
+    }
+    assert.equal(must(await h.d.crossSigningStatus()).resetPending, stage);
+    return h;
+}
+
+const QUARANTINE_MESSAGE = /a reset of the identity is pending .*waits until it is finished/;
+
+describe("the quarantine while a reset is pending (one row per port method)", () => {
+    test("the source's table has exactly one row per port method, each as specified here", () => {
+        assert.deepEqual(Object.keys(PENDING_RESET_POLICY).sort(), [...PORT_METHODS].sort(), "a method without a row (or a row without a method)");
+        assert.deepEqual(Object.keys(EXPECTED_PENDING_POLICY).sort(), [...PORT_METHODS].sort(), "this test's table is missing a method: add its row, with a reason in the source");
+        for (const method of PORT_METHODS) assert.equal(PENDING_RESET_POLICY[method], EXPECTED_PENDING_POLICY[method], method);
+    });
+
+    for (const stage of ["signing-keys", "signatures"] as const) {
+        test(`at stage ${stage}, every method behaves as its row says: a refused one reaches nothing (no machine call, no request)`, async () => {
+            for (const method of PORT_METHODS) {
+                const h = await pendingAt(stage);
+                const calls = h.core.log.length;
+                const sent = h.sent.length;
+                const call = (h.d as unknown as Record<string, () => Promise<Result<unknown>>>)[method] as () => Promise<Result<unknown>>;
+                const r = await call.call(h.d);
+                const refused = !r.ok && r.error.code === "identity-reset-pending" && QUARANTINE_MESSAGE.test(r.error.message);
+                assert.equal(refused ? "refused" : "allowed", EXPECTED_PENDING_POLICY[method], `${method} at ${stage}: ${JSON.stringify(r)}`);
+                if (refused) {
+                    assert.match((r as { error: CryptoError }).error.message, new RegExp(`\\(${stage}\\): ${method} waits`), "the answer names the stage and the method");
+                    assert.deepEqual([h.core.log.length, h.sent.length], [calls, sent], `${method}: refused before reaching the machine or the transport`);
+                }
+            }
+        });
+    }
+
+    test("with no reset pending, nothing is quarantined; finishing the reset lifts it", async () => {
+        const h = await pendingAt("signing-keys");
+        failed(await h.d.startVerification("@alice:test", null), "identity-reset-pending");
+        h.core.ownAnswerDiscards = true;
+        must(await h.d.abandonIdentityReset(ABANDON_RESET_CONFIRMATION));
+        const started = await h.d.startVerification("@alice:test", null);
+        assert.ok(started.ok, `after abandon a verification starts: ${JSON.stringify(started)}`);
+        const g = await pendingAt("signatures");
+        must(await g.d.resetCrossSigning(RESET_CONFIRMATION));
+        assert.ok((await g.d.startVerification("@alice:test", null)).ok, "after finishing a verification starts");
+    });
+
+    test("the quarantine is read from the store on open: a restart with a reset pending is quarantined at once", async () => {
+        const { h, params, storage } = await resetRefused(real);
+        must(await h.d.close());
+        const g = await setup(real, { params, storage, core: h.core });
+        failed(await g.d.startVerification("@alice:test", null), "identity-reset-pending");
+        assert.equal(must(await g.d.crossSigningStatus()).resetPending, "signing-keys");
+    });
+});
+
+rule(
+    "while a reset is pending, the request loop never sends a signature upload: it is discarded (marked sent), and counted",
+    async (make) => {
+        const h = await pendingAt("signing-keys", make);
+        const sig: OutgoingRequest = { kind: "signature-upload", id: "made-while-pending", body: JSON.stringify({ "@bob:test": {} }) };
+        h.core.queue.push(sig);
+        must(await h.d.flushRequests());
+        assert.deepEqual(h.sent.filter((r) => r.kind === "signature-upload"), [], "nothing signed with the unaccepted identity went out");
+        assert.equal(h.d.discardedSignatures, 1);
+        assert.ok(!h.core.queue.some((r) => r.id === "made-while-pending"), "marked sent: the machine does not hand it out again");
+        // Nothing pending: signatures go out as before.
+        h.core.ownAnswerDiscards = true;
+        must(await h.d.abandonIdentityReset(ABANDON_RESET_CONFIRMATION));
+        h.core.queue.push({ ...sig, id: "made-after" });
+        must(await h.d.flushRequests());
+        assert.deepEqual(h.sent.filter((r) => r.kind === "signature-upload").map((r) => r.id), ["made-after"]);
+    },
+    {
+        "the pending stage not kept beside the record": (o) =>
+            new (class extends CryptoDriver {
+                protected override async keepPendingReset(pending: Parameters<CryptoDriver["keepPendingReset"]>[0]): Promise<void> {
+                    await super.keepPendingReset(pending);
+                    this.pendingStage = null;
+                }
+            })(o),
+    },
+);
+
+test("a reset cancels every verification not finished before making the new identity (none may sign with the identity it replaces)", async () => {
+    const h = await setup(real);
+    h.core.identities.set("@alice:test", ownIdentity("OLD"));
+    const flow = must(await h.d.startVerification("@alice:test", null)).flowId;
+    h.core.bootstrap = {
+        keysUpload: null,
+        signingKeys: { kind: "signing-keys-upload", id: null, body: signingKeysBody("NEW-1"), interactiveAuth: "identity-reset" },
+        signatures: { kind: "signature-upload", id: "sig", body: "{}" },
+    };
+    const before = h.sent.length;
+    h.respond = (r) => (r.kind === "signing-keys-upload" ? fail("the person did not finish the interactive auth") : serverAnswer(h.core, r));
+    failed(await h.d.resetCrossSigning(RESET_CONFIRMATION), "transport-failed");
+    assert.equal(h.core.calls("cancelVerification"), 1, "the open flow was cancelled");
+    const kinds = h.sent.slice(before).map((r) => (r.kind === "to-device" ? `to-device:${(r as { eventType: string }).eventType}` : r.kind));
+    assert.ok(kinds.indexOf("to-device:m.key.verification.cancel") >= 0 && kinds.indexOf("to-device:m.key.verification.cancel") < kinds.indexOf("signing-keys-upload"), `the cancel went before the identity: ${kinds.join(", ")}`);
+    assert.ok(h.core.log.indexOf(`cancelVerification:${flow}`) < h.core.log.indexOf("bootstrapCrossSigning:true"), "cancelled before the new identity was made");
+    assert.equal(must(await h.d.verification(flow)).phase, "cancelled");
+});
 
 test("the identity upload's answer must be a JSON object, like every other answer", async () => {
     const h = await setup(real);
@@ -2059,11 +2290,11 @@ test("the driver's storage is sealed under the passphrase: no name or value in t
     const again = await setup(real, { storage, params: { ...ALICE, storeName: "sealed", passphrase: "a random per-device secret" } });
     assert.equal(must(await again.d.roomSupport("!room-id-in-the-clear:test")).status, "unsupported");
     must(await again.d.close());
-    // Another passphrase finds nothing: the names are keyed too.
+    // Another passphrase finds nothing (the names are keyed too), and is told so: never read as a missing store.
+    const before = JSON.stringify([...(storage.stores.get("sealed") as MemoryDriverStorage).data]);
     const wrong = new CryptoDriver({ core: async () => new ScriptedCore(), transport: { send: async () => ({ ok: true, body: "{}" }) }, storage, recreateAfterStop: true });
-    must(await wrong.open({ ...ALICE, storeName: "sealed", passphrase: "another" }));
-    assert.equal(must(await wrong.roomSupport("!room-id-in-the-clear:test")).status, "not-encrypted");
-    must(await wrong.close());
+    failed(await wrong.open({ ...ALICE, storeName: "sealed", passphrase: "another" }), "wrong-passphrase");
+    assert.equal(JSON.stringify([...(storage.stores.get("sealed") as MemoryDriverStorage).data]), before, "nothing written under the wrong passphrase");
 });
 
 /** Storage that another tab can delete (as IndexedDB's versionchange does): then every read and write throws. */

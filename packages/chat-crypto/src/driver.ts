@@ -51,6 +51,8 @@ import {
     type ClientToDeviceEvent,
     type CrossSigningState,
     ABANDON_RESET_CONFIRMATION,
+    PENDING_RESET_POLICY,
+    PORT_METHODS,
     RESET_CONFIRMATION,
     type CryptoError,
     type CryptoEvent,
@@ -187,6 +189,13 @@ const openKey = (mode: OpenMode, name: string) => `${mode}|${name}`;
 const POSITION_KEY = "sync:position";
 const LAST_SYNC_KEY = "sync:last";
 const OPENED_KEY = "store:opened";
+/**
+ * Unsealed, beside the sealed entries: the driver's storage was written for
+ * this store (by any passphrase). With `OPENED_KEY` it tells a wrong
+ * passphrase (present, but nothing reads under this one) from storage that
+ * is missing (a destroy that did not finish).
+ */
+const PRESENT_KEY = "store:present";
 const PROGRESS_KEY = "sync:progress";
 const ISOLATION_KEY = "sync:isolation";
 const RESET_PENDING_KEY = "identity:reset-pending";
@@ -250,6 +259,13 @@ interface SyncPart {
 interface SyncChunk {
     readonly fed: readonly string[];
     readonly part: SyncPart;
+    /**
+     * Events in flight at a stop that a re-fetch left out: counted as
+     * possibly processed, and not fed. One that comes back later is fed
+     * again (`returned`), and its count taken back.
+     */
+    readonly omitted?: readonly string[];
+    readonly returned?: readonly string[];
 }
 
 /**
@@ -388,12 +404,22 @@ class GuardedStorage implements DriverStorage {
         }
     }
     async write(entries: ReadonlyArray<readonly [string, unknown]>): Promise<void> {
+        return this.guard("write", () => this.inner.write(entries));
+    }
+    /** Under no sealing: for the presence marker, which must read whatever the passphrase. */
+    getUnsealed(key: string): Promise<unknown> {
+        return this.guard("read", () => this.raw.get(key));
+    }
+    writeUnsealed(entries: ReadonlyArray<readonly [string, unknown]>): Promise<void> {
+        return this.guard("write", () => this.raw.write(entries));
+    }
+    private async guard<T>(what: "read" | "write", f: () => Promise<T>): Promise<T> {
         try {
-            await this.inner.write(entries);
+            return await f();
         } catch (e) {
-            if (e instanceof StoreDeleted || this.deleted) throw new StoreDeleted("write");
+            if (e instanceof StoreDeleted || this.deleted) throw new StoreDeleted(what);
             if (e instanceof StorageUnavailable) throw e;
-            throw new StorageFailure("write");
+            throw new StorageFailure(what);
         }
     }
     close(): Promise<void> {
@@ -473,6 +499,39 @@ export class CryptoDriver implements CryptoPort {
         this.limits = { ...DEFAULT_LIMITS, ...options.limits };
         this.now = options.now ?? (() => Date.now());
         this.roomAlgorithm = options.roomAlgorithm ?? HYBRID_ROOM_ALGORITHM;
+        // The quarantine of a pending reset, by allow-list: every port method passes through it, and one
+        // whose row in PENDING_RESET_POLICY is not "allowed" (or that has none) is refused while a reset is pending.
+        const self = this as unknown as Record<string, (...a: unknown[]) => Promise<Result<unknown>>>;
+        for (const method of PORT_METHODS) {
+            const original = self[method];
+            if (typeof original !== "function") continue;
+            self[method] = (...args: unknown[]) => {
+                const refused = this.quarantined(method);
+                return refused ? Promise.resolve(err(refused)) : original.apply(this, args);
+            };
+        }
+    }
+
+    /** Signature uploads the request loop discarded while a reset was pending (a count, for tests and logs). */
+    discardedSignatures = 0;
+
+    /** The stage of the reset pending on the open store, kept beside its stored record. */
+    protected pendingStage: PendingReset["stage"] | null = null;
+
+    /** While a reset is pending, a method its policy row does not allow is refused. */
+    protected quarantined(method: string): CryptoError | null {
+        if (this.pendingStage === null) return null;
+        if ((PENDING_RESET_POLICY as Record<string, string>)[method] === "allowed") return null;
+        return {
+            code: "identity-reset-pending",
+            message: `a reset of the identity is pending (${this.pendingStage}): ${method} waits until it is finished (resetCrossSigning) or abandoned`,
+        };
+    }
+
+    /** Writes the pending reset (or clears it), and keeps its stage in memory for the quarantine. */
+    protected async keepPendingReset(pending: PendingReset | null): Promise<void> {
+        await this.store.write([[RESET_PENDING_KEY, pending]]);
+        this.pendingStage = pending ? pending.stage : null;
     }
 
     // ------------------------------------------------------------ plumbing
@@ -527,6 +586,7 @@ export class CryptoDriver implements CryptoPort {
             return { code: "store-unavailable", message: "the store is not available now (an open that did not finish in time, or a connection closed by another tab's upgrade or by the browser): recreate() or open it again" };
         }
         if (e instanceof CoreError && e.code === "store-incomplete") return { code: "store-incomplete", message: e.message };
+        if (e instanceof CoreError && e.code === "wrong-passphrase") return { code: "wrong-passphrase", message: e.message };
         if (e instanceof CoreError && e.code === "module-stopped") {
             this.markDead(e.message);
             return this.stoppedError();
@@ -598,21 +658,31 @@ export class CryptoDriver implements CryptoPort {
             // The driver's own storage first: it is cheap, and a store a decrypt-only process may not create stops here.
             const raw = await this.options.storage.open(checked.storeName);
             const keys = await driverKeys(checked.passphrase);
-            this.storage = new GuardedStorage(checked.passphrase === null ? raw : new SealedDriverStorage(raw, keys), raw);
+            const guarded = new GuardedStorage(checked.passphrase === null ? raw : new SealedDriverStorage(raw, keys), raw);
+            this.storage = guarded;
             const opened = (await this.storage.get(OPENED_KEY)) === true;
+            const present = checked.storeName !== null && (await guarded.getUnsealed(PRESENT_KEY)) === true;
+            // Written under some passphrase, and nothing reads under this one: the passphrase is wrong, not the store.
+            if (present && !opened) throw new CoreError("wrong-passphrase", "this is not the store's passphrase: nothing was opened");
             if (mode === "decrypt-only" && !opened) {
                 throw new StorageUnavailable("the main process has not opened this store yet");
             }
-            // A crypto store without the driver's storage: a destroy() that deleted the driver's database first and stopped.
+            // A crypto store with no driver storage at all: a destroy() that deleted the driver's database first and stopped.
             if (mode === "full" && !opened && checked.storeName !== null && (await this.storeIncomplete(checked.storeName))) {
                 throw new CoreError("store-incomplete", "the crypto store exists without its driver storage (a destroy() that did not finish): destroy() it again");
             }
+            if (mode === "full") {
+                // Marked before the machine creates its store, so a first open stopped part way is retried, never
+                // read as a half-destroyed store: the sealed marker first, then the unsealed one.
+                await this.storage.write([[OPENED_KEY, true]]);
+                if (checked.storeName !== null) await guarded.writeUnsealed([[PRESENT_KEY, true]]);
+            }
+            this.pendingStage = (await this.pendingReset())?.stage ?? null;
             this.replay = new ReplayGuard(this.storage, keys.digests, { readOnly: mode === "decrypt-only" });
             const core = await this.options.core(checked);
             this.core = core;
             const identityKeys = await core.identityKeys();
             if (mode === "full") {
-                await this.storage.write([[OPENED_KEY, true]]);
                 // Our own identity, so that cross-signing status can be read; best effort.
                 await core.updateTrackedUsers([checked.userId]);
                 await this.flush().catch(() => undefined);
@@ -651,6 +721,7 @@ export class CryptoDriver implements CryptoPort {
         this.syncing = false;
         this.unsaved = null;
         this.partial = null;
+        this.pendingStage = null;
     }
 
     async close(): Promise<Result<null>> {
@@ -879,12 +950,23 @@ export class CryptoDriver implements CryptoPort {
         const present = new Set(keys);
         const pending = input.toDevice.map((event, i) => ({ key: keys[i] as string, event })).filter((x) => !fed.has(x.key));
         let carry: SyncChunk[] = [];
-        // In flight at a stop and left out of this response (a re-fetch): their outcome is unknown, and they are not fed again.
-        const omitted = [...unknown].filter((k) => k !== LISTS && !present.has(k) && !fed.has(k));
+        // Left out by an earlier re-fetch and carried again: fed again (first, as in flight), and the count it
+        // was given taken back; what comes back undecryptable from it is counted again as possibly processed.
+        const left = new Set(chunks.flatMap((c) => c.omitted ?? []));
+        for (const c of chunks) for (const k of c.returned ?? []) left.delete(k);
+        const back = pending.filter((x) => left.has(x.key)).map((x) => x.key);
+        if (back.length > 0) {
+            for (const k of back) unknown.add(k);
+            const part = emptyPart();
+            part.possiblyProcessed = -back.length;
+            carry.push({ fed: [], part, returned: back });
+        }
+        // In flight at a stop and left out of this response (a re-fetch): their outcome is unknown; counted.
+        const omitted = [...(inFlight ?? [])].filter((k) => k !== LISTS && !present.has(k) && !fed.has(k) && !left.has(k));
         if (omitted.length > 0) {
             const part = emptyPart();
             part.possiblyProcessed = omitted.length;
-            carry.push({ fed: omitted, part });
+            carry.push({ fed: [], part, omitted });
         }
         // An event alone in flight at its limit of stops stops the module: dropped, so that the sync goes on.
         const trapped = pending.filter((x) => isolate.has(x.key) && over(x.key));
@@ -1260,6 +1342,15 @@ export class CryptoDriver implements CryptoPort {
             for (const [key, r] of todo) {
                 if (attempted.has(key) || this.inFlight.has(key)) continue;
                 if (r.kind === "keys-upload" && !this.mayStartUpload()) continue;
+                if (r.kind === "signature-upload" && this.pendingStage !== null) {
+                    // A signature made while a reset is pending is made with an identity the server does not
+                    // hold: never sent. Discarded (the machine is told it went, so it does not hand it out again).
+                    attempted.add(key);
+                    this.retryQueue.delete(key);
+                    if (r.id) await core.markRequestAsSent(r.id, r.kind, JSON.stringify({ failures: {} }));
+                    this.discardedSignatures += 1;
+                    continue;
+                }
                 attempted.add(key);
                 const res = await this.sendAndMark(r);
                 if (res.ok) {
@@ -1362,7 +1453,7 @@ export class CryptoDriver implements CryptoPort {
     /** Sends a request an operation needs; its failure is the operation's. */
     protected async sendRequired(r: OutgoingRequest): Promise<void> {
         const res = await this.sendAndMark(r);
-        if (!res.ok) throw new TransportFailure(res.message, res.retryable, r.kind);
+        if (!res.ok) throw new TransportFailure("failed", res.retryable, r.kind);
     }
 
     /**
@@ -1796,20 +1887,53 @@ export class CryptoDriver implements CryptoPort {
         return this.run(true, async (core) => {
             if (confirmation !== ABANDON_RESET_CONFIRMATION) throw new v.InvalidArgument("confirmation", `must be "${ABANDON_RESET_CONFIRMATION}" (the person chose not to finish the reset)`);
             this.writable();
-            if (await this.pendingReset()) {
+            const pending = await this.pendingReset();
+            if (pending) {
+                const accepted: CryptoError = {
+                    code: "identity-reset-accepted",
+                    message: "the server holds the reset's identity: finish it with resetCrossSigning (only this device's signatures are left, at no cost)",
+                };
+                if (pending.stage === "signatures") return err(accepted);
                 try {
-                    await this.returnToServerIdentity(core);
+                    // The server's identity first, read without giving the answer to the machine (untrusted input:
+                    // a malformed answer is a transport failure, and nothing is decided on it).
+                    const server = await this.serverMaster(core);
+                    if (server === pending.master) {
+                        // Accepted, its answer lost: abandoning now would cost a reset to recover.
+                        await this.keepPendingReset({ ...pending, stage: "signatures" });
+                        return err(accepted);
+                    }
+                    if (server !== null) {
+                        await this.returnToServerIdentity(core);
+                        // Cleared only once the machine let go of the reset's identity; an answer it did not
+                        // take (a replayed or forged one) leaves the reset pending.
+                        if ((await this.heldMaster(core)) === pending.master) {
+                            return err({ code: "identity-reset-pending", message: "the machine still holds the reset's identity (the server's answer did not replace it): the reset stays pending; try again, or finish it" });
+                        }
+                    }
+                    // No identity on the server: nothing to return to. The machine keeps the reset's keys, and a
+                    // bootstrap uploads them as a first identity (no interactive auth, no cost).
                 } catch (e) {
                     if (e instanceof TransportFailure) return err({ code: "transport-failed", message: e.message, retryable: e.retryable, request: e.request });
                     throw e;
                 }
                 // Nothing of the reset is sent; the uploads kept are forgotten.
-                await this.store.write([[RESET_PENDING_KEY, null]]);
+                await this.keepPendingReset(null);
             }
             const state = await this.crossSigningNow(core);
             this.crossSigningSnapshot = JSON.stringify(state);
             return ok(state);
         });
+    }
+
+    /** Cancels every verification not finished (before a reset: none may sign with the identity it replaces). */
+    protected async cancelOpenFlows(core: CryptoCore): Promise<void> {
+        for (const flow of [...this.flows.keys()]) {
+            const state = await this.flowState(core, flow);
+            if (!state || state.phase === "done" || state.phase === "cancelled") continue;
+            const r = await core.cancelVerification(state.otherUserId, flow, null);
+            if (r) await this.sendAndMark(r);
+        }
     }
 
     /**
@@ -1839,7 +1963,7 @@ export class CryptoDriver implements CryptoPort {
                 if (!reset) return err({ code: "identity-reset-pending", message: "a reset of the identity did not finish: finish it with resetCrossSigning (the same keys), or abandon it" });
                 const gate = await this.resumable(core, pending);
                 if (gate.stale) {
-                    await this.store.write([[RESET_PENDING_KEY, null]]);
+                    await this.keepPendingReset(null);
                     const message =
                         gate.stale === "identity-changed"
                             ? "the identity on the server changed since this reset began (another device reset it): the reset was dropped, nothing was sent"
@@ -1856,25 +1980,27 @@ export class CryptoDriver implements CryptoPort {
                     return err({ code: "identity-exists", message: "the identity on the server is not one this device holds the keys of: verify this device from another one, or reset the identity" });
                 }
                 await this.flush();
+                // A verification in progress would go on signing with the identity being replaced: ended first.
+                if (reset) await this.cancelOpenFlows(core);
                 const b = await core.bootstrapCrossSigning(reset);
                 const master = masterOfUpload(b.signingKeys.body);
                 // A reset is checked against its master key before it is resumed: one without is not made.
                 if (reset && master === null) throw new CoreError("failed", "the identity upload names no master key");
                 pending = { signingKeys: b.signingKeys, signatures: b.signatures, master: master ?? "", replaces: current?.masterKey ?? null, stage: "signing-keys" };
                 // Kept before anything is sent: a failure, or a stop, resumes with these keys rather than making others.
-                if (reset) await this.store.write([[RESET_PENDING_KEY, pending]]);
+                if (reset) await this.keepPendingReset(pending);
                 if (b.keysUpload) await this.sendUploadWaiting(b.keysUpload);
             }
             if (pending.stage === "signing-keys") {
                 await this.sendSigningKeys(pending);
                 pending = { ...pending, stage: "signatures" };
                 // Accepted: a retry from here sends only the signatures (another interactive auth would cost another reset).
-                if (reset) await this.store.write([[RESET_PENDING_KEY, pending]]);
+                if (reset) await this.keepPendingReset(pending);
             }
             await this.sendRequired(pending.signatures);
             await this.sendRequired(await core.queryKeysForUsers([core.userId]));
             await this.flush();
-            if (reset) await this.store.write([[RESET_PENDING_KEY, null]]);
+            if (reset) await this.keepPendingReset(null);
         } catch (e) {
             if (e instanceof TransportFailure) return err({ code: "transport-failed", message: e.message, retryable: e.retryable, request: e.request });
             throw e;
@@ -1913,8 +2039,8 @@ export class CryptoDriver implements CryptoPort {
         } catch (e) {
             res = { ok: false, retryable: true, message: e instanceof Error ? e.message : String(e) };
         }
-        if (!res.ok) throw new TransportFailure(res.message, res.retryable, "keys-query");
-        if (!this.isAnswer(res.body)) throw new TransportFailure("the server's answer to the key query is not a JSON object", true, "keys-query");
+        if (!res.ok) throw new TransportFailure("failed", res.retryable, "keys-query");
+        if (!this.isAnswer(res.body)) throw new TransportFailure("not-an-answer", true, "keys-query");
         const master = (JSON.parse(res.body) as { master_keys?: Record<string, unknown> }).master_keys?.[core.userId];
         if (!v.isPlainObject(master)) return null;
         return masterOfUpload(JSON.stringify({ master_key: master }));
@@ -1946,9 +2072,9 @@ export class CryptoDriver implements CryptoPort {
         } catch (e) {
             res = { ok: false, retryable: true, message: e instanceof Error ? e.message : String(e) };
         }
-        if (!res.ok) throw new TransportFailure(res.message, res.retryable, "signing-keys-upload");
+        if (!res.ok) throw new TransportFailure("failed", res.retryable, "signing-keys-upload");
         // The same check as every other answer: only a JSON object is one.
-        if (!this.isAnswer(res.body)) throw new TransportFailure("the server's answer to the identity upload is not a JSON object", true, "signing-keys-upload");
+        if (!this.isAnswer(res.body)) throw new TransportFailure("not-an-answer", true, "signing-keys-upload");
     }
 
     /** A key upload an operation needs: waits for one in flight to get its answer instead of sending a second. */
@@ -2240,11 +2366,16 @@ export class CryptoDriver implements CryptoPort {
     }
 }
 
+/**
+ * A request the transport could not deliver. Its message is fixed by the
+ * request's kind: the transport's own text (an exception's message can
+ * carry a URL with a token) never reaches the client.
+ */
 class TransportFailure extends Error {
     readonly retryable: boolean;
     readonly request: RequestKind | null;
-    constructor(message: string, retryable: boolean, request: RequestKind | null) {
-        super(message);
+    constructor(why: "failed" | "not-an-answer", retryable: boolean, request: RequestKind | null) {
+        super(why === "failed" ? `the transport could not deliver the ${request ?? "operation's"} request` : `the server's answer to the ${request ?? "operation's"} request is not a JSON object`);
         this.retryable = retryable;
         this.request = request;
     }

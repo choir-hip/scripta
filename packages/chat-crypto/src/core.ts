@@ -33,6 +33,7 @@ export type CoreErrorCode =
     /** The store could not be opened in time (blocked by another connection, or hung); the module is fine. */
     | "store-unavailable"
     | "store-incomplete"
+    | "wrong-passphrase"
     | "failed";
 
 export class CoreError extends Error {

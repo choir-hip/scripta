@@ -2,7 +2,7 @@
 // recorded in order, and each behaviour is a field a test sets. It does no
 // cryptography and is never exported from the package.
 
-import { CoreError, type CoreBootstrap, type CoreDecrypted, type CoreIdentity, type CorePrekeyHealth, type CoreSyncInput, type CoreToDevice, type CryptoCore } from "../../src/core.ts";
+import { CoreError, type CoreBootstrap, type CoreDecrypted, type CoreDevice, type CoreVerification, type CoreIdentity, type CorePrekeyHealth, type CoreSyncInput, type CoreToDevice, type CryptoCore } from "../../src/core.ts";
 import { HYBRID_ROOM_ALGORITHM } from "../../src/driver.ts";
 import type { RoomEncryptionSettings } from "../../src/port.ts";
 import type { OutgoingRequest, RequestKind } from "../../src/transport.ts";
@@ -176,9 +176,12 @@ export class ScriptedCore implements CryptoCore {
         const id = this.identities.get(userId);
         if (id) this.identities.set(userId, { ...id, verificationViolation: false, verified: false });
     }
-    async devices(userId: string) {
+    /** Whether this device's keys carry its owner's signature (as the server reports them). */
+    deviceSigned = false;
+    async devices(userId: string): Promise<CoreDevice[]> {
         this.alive(`devices:${userId}`);
-        return [];
+        if (userId !== this.userId || !this.deviceSigned) return [];
+        return [{ deviceId: this.deviceId, displayName: null, signedByOwner: true, verified: true, blacklisted: false }];
     }
     /** The master key whose private keys this machine holds (all three), as the machine stores them; null: none. */
     heldMaster: string | null = null;
@@ -203,13 +206,17 @@ export class ScriptedCore implements CryptoCore {
         this.alive("requestMissingSecrets");
         return false;
     }
-    async requestVerification(): Promise<{ readonly flowId: string; readonly request: OutgoingRequest }> {
+    async requestVerification(userId: string, deviceId: string): Promise<{ readonly flowId: string; readonly request: OutgoingRequest }> {
         this.alive("requestVerification");
-        return { flowId: "flow", request: this.toDevice("m.key.verification.request") };
+        const flowId = `flow-${this.ids++}`;
+        this.flowStates.set(flowId, { flowId, otherUserId: userId, otherDeviceId: deviceId || null, weStarted: true, phase: "requested", emoji: null, qrCode: null, cancelReason: null });
+        return { flowId, request: this.toDevice("m.key.verification.request") };
     }
-    async verification() {
+    /** Flows the machine reports (by flow id); none unless a test scripts one. */
+    readonly flowStates = new Map<string, CoreVerification>();
+    async verification(_userId: string, flowId: string): Promise<CoreVerification | null> {
         this.alive("verification");
-        return null;
+        return this.flowStates.get(flowId) ?? null;
     }
     async acceptVerification() {
         this.alive("acceptVerification");
@@ -227,9 +234,12 @@ export class ScriptedCore implements CryptoCore {
         this.alive("confirmSas");
         return [];
     }
-    async cancelVerification() {
-        this.alive("cancelVerification");
-        return null;
+    async cancelVerification(_userId: string, flowId: string): Promise<OutgoingRequest | null> {
+        this.alive(`cancelVerification:${flowId}`);
+        const flow = this.flowStates.get(flowId);
+        if (!flow) return null;
+        this.flowStates.set(flowId, { ...flow, phase: "cancelled", cancelReason: "m.user" });
+        return this.toDevice("m.key.verification.cancel");
     }
     async showQrCode() {
         this.alive("showQrCode");
