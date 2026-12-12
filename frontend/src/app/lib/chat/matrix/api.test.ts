@@ -1,0 +1,442 @@
+// @vitest-environment node
+import { afterAll, describe, expect, it } from "vitest";
+import {
+    assertFileInvariants,
+    BASE,
+    FakeClock,
+    FakeHomeserver,
+    flush,
+    HANG,
+    LOGIN_TOKEN,
+    USER,
+    type Handler,
+} from "@/__tests__/support/matrixFakeHomeserver";
+import * as api from "./api";
+import { MatrixSession } from "./session";
+
+afterAll(assertFileInvariants);
+
+const C = "/_matrix/client";
+const ROOM = "!room:hs.example";
+const ROOM_PATH = "!room%3Ahs.example";
+const BOB = "@bob:hs.example";
+
+async function setup(route?: [string, string, Handler]) {
+    const hs = new FakeHomeserver();
+    const clock = new FakeClock();
+    const session = new MatrixSession({
+        bridge: { session: async () => ({ homeserver_base_url: BASE, user_id: USER, login_token: LOGIN_TOKEN }) },
+        fetch: hs.fetch,
+        clock,
+    });
+    expect((await session.start()).ok).toBe(true);
+    if (route) hs.on(...route);
+    const last = () => {
+        const s = hs.seen.at(-1)!;
+        return { method: s.method, path: s.path, query: Object.fromEntries(s.query), body: s.body === null ? null : JSON.parse(s.body), auth: s.headers.authorization };
+    };
+    return { hs, clock, session, last };
+}
+
+const notSignedIn = () =>
+    new MatrixSession({ bridge: { session: async () => ({ homeserver_base_url: BASE, user_id: USER, login_token: LOGIN_TOKEN }) }, fetch: new FakeHomeserver().fetch });
+
+describe("start-up calls", () => {
+    it("versions: GET /versions without a token, keeping only short strings", async () => {
+        const { session, last } = await setup(["GET", `${C}/versions`, () => ({ json: { versions: ["v1.11", 5, "x".repeat(65)], unstable_features: {} } })]);
+        expect(await api.getVersions(session)).toEqual({ ok: true, value: { versions: ["v1.11"] } });
+        expect(last()).toEqual({ method: "GET", path: `${C}/versions`, query: {}, body: null, auth: undefined });
+    });
+
+    it("versions: a missing list is a bad response", async () => {
+        const { session } = await setup(["GET", `${C}/versions`, () => ({ json: { versions: "v1" } })]);
+        expect(await api.getVersions(session)).toMatchObject({ ok: false, code: "bad-response" });
+    });
+
+    it("capabilities: the default room version, or null", async () => {
+        const { session, hs, last } = await setup();
+        hs.once("GET", `${C}/v3/capabilities`, () => ({ json: { capabilities: { "m.room_versions": { default: "11", available: {} } } } }));
+        expect(await api.getCapabilities(session)).toEqual({ ok: true, value: { defaultRoomVersion: "11" } });
+        expect(last()).toMatchObject({ method: "GET", path: `${C}/v3/capabilities`, auth: "Bearer access-1-SECRET" });
+        hs.once("GET", `${C}/v3/capabilities`, () => ({ json: { capabilities: {} } }));
+        expect(await api.getCapabilities(session)).toEqual({ ok: true, value: { defaultRoomVersion: null } });
+        hs.once("GET", `${C}/v3/capabilities`, () => ({ json: { capabilities: { "m.room_versions": null } } }));
+        expect(await api.getCapabilities(session)).toEqual({ ok: true, value: { defaultRoomVersion: null } });
+        hs.once("GET", `${C}/v3/capabilities`, () => ({ json: { capabilities: [] } }));
+        expect(await api.getCapabilities(session)).toMatchObject({ ok: false, code: "bad-response" });
+        hs.once("GET", `${C}/v3/capabilities`, () => ({ json: {} }));
+        expect(await api.getCapabilities(session)).toMatchObject({ ok: false, code: "bad-response" });
+    });
+});
+
+describe("sync", () => {
+    it("sends since, filter, timeout and presence offline as query parameters, with no body", async () => {
+        const { session, last } = await setup(["GET", `${C}/v3/sync`, () => ({ json: { next_batch: "s2", rooms: {} } })]);
+        const r = await api.sync(session, { since: "s1", filterId: "f1", timeoutMs: 30_000, fullState: true });
+        expect(r).toEqual({ ok: true, value: { nextBatch: "s2", response: { next_batch: "s2", rooms: {} } } });
+        expect(last()).toEqual({
+            method: "GET",
+            path: `${C}/v3/sync`,
+            query: { timeout: "30000", set_presence: "offline", since: "s1", filter: "f1", full_state: "true" },
+            body: null,
+            auth: "Bearer access-1-SECRET",
+        });
+    });
+
+    it("an initial sync has no since and no filter", async () => {
+        const { session, last } = await setup(["GET", `${C}/v3/sync`, () => ({ json: { next_batch: "s1" } })]);
+        expect((await api.sync(session, { since: null, filterId: null, timeoutMs: 0 })).ok).toBe(true);
+        expect(last().query).toEqual({ timeout: "0", set_presence: "offline" });
+    });
+
+    it.each([
+        ["since", { since: "a\u0000b", filterId: null, timeoutMs: 0 }],
+        ["since", { since: "", filterId: null, timeoutMs: 0 }],
+        ["filterId", { since: null, filterId: "\uD800", timeoutMs: 0 }],
+        ["timeoutMs", { since: null, filterId: null, timeoutMs: 60_001 }],
+        ["timeoutMs", { since: null, filterId: null, timeoutMs: -1 }],
+        ["timeoutMs", { since: null, filterId: null, timeoutMs: 1.5 }],
+    ])("refuses a bad %s before any request", async (argument, args) => {
+        const { session, hs } = await setup();
+        const before = hs.seen.length;
+        expect(await api.sync(session, args)).toMatchObject({ ok: false, code: "invalid-argument", argument });
+        expect(hs.seen).toHaveLength(before);
+    });
+
+    it("a response without a usable next_batch is a bad response", async () => {
+        const { session, hs } = await setup();
+        for (const json of [{}, { next_batch: 5 }, { next_batch: "" }]) {
+            hs.once("GET", `${C}/v3/sync`, () => ({ json }));
+            expect(await api.sync(session, { since: null, filterId: null, timeoutMs: 0 })).toMatchObject({ ok: false, code: "bad-response" });
+        }
+    });
+
+    it("M_UNKNOWN_POS comes back as a typed failure for the loop to start over", async () => {
+        const { session } = await setup(["GET", `${C}/v3/sync`, () => ({ status: 400, json: { errcode: "M_UNKNOWN_POS" } })]);
+        expect(await api.sync(session, { since: "old", filterId: null, timeoutMs: 0 })).toMatchObject({ ok: false, code: "refused", errcode: "M_UNKNOWN_POS" });
+    });
+
+    it("the long poll stops when the caller aborts", async () => {
+        const { session, hs } = await setup(["GET", `${C}/v3/sync`, HANG]);
+        const controller = new AbortController();
+        const pending = api.sync(session, { since: null, filterId: null, timeoutMs: 30_000 }, { signal: controller.signal });
+        await flush();
+        controller.abort();
+        expect(await pending).toMatchObject({ ok: false, code: "aborted" });
+        expect(hs.to(`${C}/v3/sync`)[0].aborted).toBe(true);
+    });
+
+    it("hostile JSON: __proto__ is dropped, huge numbers and deep nesting do not throw", async () => {
+        const { session, hs } = await setup();
+        hs.once("GET", `${C}/v3/sync`, () => ({ text: '{"next_batch":"s","__proto__":{"polluted":true},"n":1e999,"rooms":{"__proto__":{"x":1}}}' }));
+        const r = await api.sync(session, { since: null, filterId: null, timeoutMs: 0 });
+        expect(r.ok).toBe(true);
+        expect(({} as { polluted?: boolean }).polluted).toBeUndefined();
+        if (r.ok) {
+            expect(Object.keys(r.value.response)).toEqual(["next_batch", "n", "rooms"]);
+            expect(Object.assign({}, r.value.response.rooms)).toEqual({});
+        }
+        hs.once("GET", `${C}/v3/sync`, () => ({ text: `${'{"a":'.repeat(100_000)}1${"}".repeat(100_000)}` }));
+        await expect(api.sync(session, { since: null, filterId: null, timeoutMs: 0 })).resolves.toBeDefined();
+    });
+
+    it("filter upload goes to the session's own user id", async () => {
+        const { session, last } = await setup(["POST", `${C}/v3/user/%40alice%3Ahs.example/filter`, () => ({ json: { filter_id: "7" } })]);
+        const filter = { presence: { not_types: ["*"] }, room: { timeline: { limit: 20, lazy_load_members: true } } };
+        expect(await api.uploadFilter(session, filter)).toEqual({ ok: true, value: { filterId: "7" } });
+        expect(last()).toMatchObject({ method: "POST", path: `${C}/v3/user/%40alice%3Ahs.example/filter`, body: filter });
+    });
+
+    it("filter upload refuses a filter that is not an object or too large, a bad answer, and a session not signed in", async () => {
+        const { session, hs } = await setup();
+        expect(await api.uploadFilter(session, [] as never)).toMatchObject({ code: "invalid-argument", argument: "filter" });
+        expect(await api.uploadFilter(session, { pad: "x".repeat(20_000) })).toMatchObject({ code: "invalid-argument" });
+        const cyclic: Record<string, unknown> = {};
+        cyclic.self = cyclic;
+        expect(await api.uploadFilter(session, cyclic)).toMatchObject({ code: "invalid-argument" });
+        hs.once("POST", `${C}/v3/user/%40alice%3Ahs.example/filter`, () => ({ json: { filter_id: "x".repeat(300) } }));
+        expect(await api.uploadFilter(session, {})).toMatchObject({ code: "bad-response" });
+        expect(await api.uploadFilter(notSignedIn(), {})).toMatchObject({ code: "not-signed-in" });
+    });
+});
+
+describe("rooms", () => {
+    const ALG = "org.example.hybrid.v1";
+    const STATE = [
+        { type: "m.room.encryption", state_key: "", content: { algorithm: ALG } },
+        { type: "m.room.history_visibility", state_key: "", content: { history_visibility: "joined" } },
+        { type: "m.room.guest_access", state_key: "", content: { guest_access: "forbidden" } },
+        { type: "m.room.join_rules", state_key: "", content: { join_rule: "invite" } },
+    ];
+
+    it("creates a DM: private, invite-only, encrypted from the start, unnamed", async () => {
+        const { session, last } = await setup(["POST", `${C}/v3/createRoom`, () => ({ json: { room_id: ROOM } })]);
+        expect(await api.createRoom(session, { kind: "direct", invite: BOB, algorithm: ALG })).toEqual({ ok: true, value: { roomId: ROOM } });
+        expect(last()).toMatchObject({
+            method: "POST",
+            path: `${C}/v3/createRoom`,
+            body: { preset: "private_chat", visibility: "private", is_direct: true, invite: [BOB], initial_state: STATE },
+        });
+        expect(last().body).not.toHaveProperty("name");
+    });
+
+    it("creates a named group", async () => {
+        const { session, last } = await setup(["POST", `${C}/v3/createRoom`, () => ({ json: { room_id: ROOM } })]);
+        expect((await api.createRoom(session, { kind: "group", invite: [BOB, "@carol:other.example"], name: "Plans", algorithm: ALG })).ok).toBe(true);
+        expect(last().body).toMatchObject({ is_direct: false, invite: [BOB, "@carol:other.example"], name: "Plans" });
+        expect((await api.createRoom(session, { kind: "group", invite: [], name: null, algorithm: ALG })).ok).toBe(true);
+        expect(last().body).not.toHaveProperty("name");
+    });
+
+    it.each([
+        ["algorithm", { kind: "direct", invite: BOB, algorithm: "" }],
+        ["invite", { kind: "direct", invite: "bob", algorithm: ALG }],
+        ["invite", { kind: "group", invite: [BOB, BOB], name: null, algorithm: ALG }],
+        ["invite", { kind: "group", invite: Array.from({ length: 101 }, (_, i) => `@u${i}:hs.example`), name: null, algorithm: ALG }],
+        ["name", { kind: "group", invite: [], name: "a\nb", algorithm: ALG }],
+        ["name", { kind: "group", invite: [], name: "x".repeat(256), algorithm: ALG }],
+    ])("refuses a bad %s before any request", async (argument, args) => {
+        const { session, hs } = await setup();
+        const before = hs.seen.length;
+        expect(await api.createRoom(session, args as api.CreateRoomArgs)).toMatchObject({ code: "invalid-argument", argument });
+        expect(hs.seen).toHaveLength(before);
+    });
+
+    it("an answer without a room id is a bad response", async () => {
+        const { session } = await setup(["POST", `${C}/v3/createRoom`, () => ({ json: { room_id: "nope" } })]);
+        expect(await api.createRoom(session, { kind: "direct", invite: BOB, algorithm: ALG })).toMatchObject({ code: "bad-response" });
+    });
+
+    it("invites, leaves and forgets", async () => {
+        const { session, hs, last } = await setup();
+        hs.on("POST", `${C}/v3/rooms/${ROOM_PATH}/invite`, () => ({ json: {} }));
+        hs.on("POST", `${C}/v3/rooms/${ROOM_PATH}/leave`, () => ({ json: {} }));
+        hs.on("POST", `${C}/v3/rooms/${ROOM_PATH}/forget`, () => ({ json: {} }));
+        expect(await api.invite(session, { roomId: ROOM, userId: BOB })).toEqual({ ok: true, value: null });
+        expect(last()).toMatchObject({ method: "POST", path: `${C}/v3/rooms/${ROOM_PATH}/invite`, body: { user_id: BOB } });
+        expect(await api.leave(session, { roomId: ROOM })).toEqual({ ok: true, value: null });
+        expect(last()).toMatchObject({ method: "POST", path: `${C}/v3/rooms/${ROOM_PATH}/leave`, body: {} });
+        expect(await api.forget(session, { roomId: ROOM })).toEqual({ ok: true, value: null });
+        expect(last()).toMatchObject({ method: "POST", path: `${C}/v3/rooms/${ROOM_PATH}/forget`, body: {} });
+    });
+
+    it("refuses bad room and user ids, and passes refusals on", async () => {
+        const { session, hs } = await setup();
+        const before = hs.seen.length;
+        expect(await api.invite(session, { roomId: ROOM, userId: "@bob" })).toMatchObject({ argument: "userId" });
+        expect(await api.invite(session, { roomId: "#alias:hs", userId: BOB })).toMatchObject({ argument: "roomId" });
+        expect(await api.leave(session, { roomId: "" })).toMatchObject({ argument: "roomId" });
+        expect(await api.join(session, { roomId: "#alias:hs.example" })).toMatchObject({ argument: "roomId" });
+        expect(hs.seen).toHaveLength(before);
+        hs.on("POST", `${C}/v3/rooms/${ROOM_PATH}/leave`, () => ({ status: 403, json: { errcode: "M_FORBIDDEN" } }));
+        expect(await api.leave(session, { roomId: ROOM })).toMatchObject({ ok: false, code: "forbidden" });
+    });
+
+    it("joins by room id only, and checks the answer names that room", async () => {
+        const { session, hs, last } = await setup();
+        hs.once("POST", `${C}/v3/join/${ROOM_PATH}`, () => ({ json: { room_id: ROOM } }));
+        expect(await api.join(session, { roomId: ROOM })).toEqual({ ok: true, value: { roomId: ROOM } });
+        expect(last()).toMatchObject({ method: "POST", path: `${C}/v3/join/${ROOM_PATH}`, body: {} });
+        hs.once("POST", `${C}/v3/join/${ROOM_PATH}`, () => ({ json: { room_id: "!other:hs.example" } }));
+        expect(await api.join(session, { roomId: ROOM })).toMatchObject({ code: "bad-response" });
+    });
+
+    it("sends only encrypted events, with the caller's transaction id, idempotently", async () => {
+        const path = `${C}/v3/rooms/${ROOM_PATH}/send/m.room.encrypted/m0001`;
+        const { session, hs, last } = await setup();
+        hs.once("PUT", path, () => ({ status: 503, json: {} }));
+        hs.on("PUT", path, () => ({ json: { event_id: "$ev" } }));
+        const content = { algorithm: "org.example.hybrid.v1", ciphertext: "abc", session_id: "s" };
+        expect(await api.sendEncrypted(session, { roomId: ROOM, txnId: "m0001", content })).toMatchObject({ ok: false, code: "server-error", retryable: true });
+        expect(await api.sendEncrypted(session, { roomId: ROOM, txnId: "m0001", content })).toEqual({ ok: true, value: { eventId: "$ev" } });
+        expect(hs.to(path).map((s) => s.body)).toEqual([JSON.stringify(content), JSON.stringify(content)]);
+        expect(last()).toMatchObject({ method: "PUT", body: content });
+    });
+
+    it("refuses bad send arguments and a bad answer", async () => {
+        const { session, hs } = await setup();
+        expect(await api.sendEncrypted(session, { roomId: "r", txnId: "t", content: {} })).toMatchObject({ argument: "roomId" });
+        expect(await api.sendEncrypted(session, { roomId: ROOM, txnId: "a b", content: {} })).toMatchObject({ argument: "txnId" });
+        expect(await api.sendEncrypted(session, { roomId: ROOM, txnId: "t", content: { pad: "x".repeat(60_001) } })).toMatchObject({ argument: "content" });
+        hs.on("PUT", `${C}/v3/rooms/${ROOM_PATH}/send/m.room.encrypted/t`, () => ({ json: { event_id: "nope" } }));
+        expect(await api.sendEncrypted(session, { roomId: ROOM, txnId: "t", content: {} })).toMatchObject({ code: "bad-response" });
+    });
+
+    it("makes distinct, well-formed transaction ids", () => {
+        const a = api.newTxnId();
+        expect(a).toMatch(/^m[0-9a-f]{32}$/);
+        expect(api.newTxnId()).not.toBe(a);
+    });
+
+    it("pages messages backwards", async () => {
+        const path = `${C}/v3/rooms/${ROOM_PATH}/messages`;
+        const { session, hs, last } = await setup();
+        hs.once("GET", path, () => ({ json: { chunk: [{ type: "m.room.encrypted" }, 5, null, []], start: "t1", end: "t0", state: [{ type: "m.room.member" }] } }));
+        expect(await api.messages(session, { roomId: ROOM, from: "t1", dir: "b", limit: 20 })).toEqual({
+            ok: true,
+            value: { chunk: [{ type: "m.room.encrypted" }], start: "t1", end: "t0", state: [{ type: "m.room.member" }] },
+        });
+        expect(last()).toMatchObject({ method: "GET", path, query: { dir: "b", limit: "20", from: "t1" }, body: null });
+        hs.once("GET", path, () => ({ json: { chunk: [], start: "t1" } }));
+        expect(await api.messages(session, { roomId: ROOM, from: null, dir: "f", limit: 1 })).toEqual({ ok: true, value: { chunk: [], start: "t1", end: null, state: [] } });
+        expect(last().query).toEqual({ dir: "f", limit: "1" });
+        hs.once("GET", path, () => ({ json: { chunk: {}, start: "t1" } }));
+        expect(await api.messages(session, { roomId: ROOM, from: null, dir: "b", limit: 1 })).toMatchObject({ code: "bad-response" });
+        hs.once("GET", path, () => ({ json: { chunk: [], start: "t1", end: 3 } }));
+        expect(await api.messages(session, { roomId: ROOM, from: null, dir: "b", limit: 1 })).toMatchObject({ code: "bad-response" });
+    });
+
+    it.each([
+        ["roomId", { roomId: "x", from: null, dir: "b", limit: 1 }],
+        ["from", { roomId: ROOM, from: "\u0001", dir: "b", limit: 1 }],
+        ["dir", { roomId: ROOM, from: null, dir: "up", limit: 1 }],
+        ["limit", { roomId: ROOM, from: null, dir: "b", limit: 0 }],
+        ["limit", { roomId: ROOM, from: null, dir: "b", limit: 101 }],
+    ])("messages refuses a bad %s", async (argument, args) => {
+        const { session } = await setup();
+        expect(await api.messages(session, args as api.MessagesArgs)).toMatchObject({ code: "invalid-argument", argument });
+    });
+
+    it("lists joined members from member events, skipping malformed ones", async () => {
+        const path = `${C}/v3/rooms/${ROOM_PATH}/members`;
+        const member = (userId: unknown, membership: unknown, extra: object = {}) => ({ type: "m.room.member", state_key: userId, content: { membership, ...extra } });
+        const { session, hs, last } = await setup();
+        hs.once("GET", path, () => ({
+            json: {
+                chunk: [
+                    member(USER, "join", { displayname: "Alice" }),
+                    member(BOB, "join", { displayname: 7 }),
+                    member(BOB, "join"),
+                    member("@\uD800:hs.example", "join"),
+                    member("@carol:hs.example", "invite"),
+                    member("@dave:hs.example", "admin"),
+                    { type: "m.room.name", state_key: "@erin:hs.example", content: { membership: "join" } },
+                    { type: "m.room.member", state_key: "@frank:hs.example", content: [] },
+                    { type: "m.room.member", state_key: "@gina:hs.example" },
+                ],
+            },
+        }));
+        expect(await api.members(session, { roomId: ROOM, membership: "join" })).toEqual({
+            ok: true,
+            value: {
+                members: [
+                    { userId: USER, membership: "join", displayName: "Alice" },
+                    { userId: BOB, membership: "join", displayName: null },
+                ],
+            },
+        });
+        expect(last()).toMatchObject({ method: "GET", path, query: { membership: "join" }, body: null });
+        hs.once("GET", path, () => ({ json: { chunk: [member("@carol:hs.example", "invite")] } }));
+        expect(await api.members(session, { roomId: ROOM, notMembership: "leave" })).toMatchObject({ ok: true, value: { members: [{ membership: "invite" }] } });
+        expect(last().query).toEqual({ not_membership: "leave" });
+        hs.once("GET", path, () => ({ json: {} }));
+        expect(await api.members(session, { roomId: ROOM })).toMatchObject({ code: "bad-response" });
+    });
+
+    it("members refuses bad arguments", async () => {
+        const { session } = await setup();
+        expect(await api.members(session, { roomId: "x" })).toMatchObject({ argument: "roomId" });
+        expect(await api.members(session, { roomId: ROOM, membership: "all" as never })).toMatchObject({ argument: "membership" });
+        expect(await api.members(session, { roomId: ROOM, notMembership: "x" as never })).toMatchObject({ argument: "notMembership" });
+    });
+
+    it("reads the room's encryption state", async () => {
+        const path = `${C}/v3/rooms/${ROOM_PATH}/state/m.room.encryption`;
+        const { session, hs, last } = await setup();
+        hs.once("GET", path, () => ({ json: { algorithm: "org.example.hybrid.v1", rotation_period_ms: 604800000, rotation_period_msgs: 100, extra: 1 } }));
+        expect(await api.roomEncryption(session, { roomId: ROOM })).toEqual({
+            ok: true,
+            value: { algorithm: "org.example.hybrid.v1", rotation_period_ms: 604800000, rotation_period_msgs: 100 },
+        });
+        expect(last()).toMatchObject({ method: "GET", path, body: null });
+        hs.once("GET", path, () => ({ json: { algorithm: "a", rotation_period_ms: 1e999, rotation_period_msgs: -1 } }));
+        expect(await api.roomEncryption(session, { roomId: ROOM })).toEqual({ ok: true, value: { algorithm: "a" } });
+        hs.once("GET", path, () => ({ json: {} }));
+        expect(await api.roomEncryption(session, { roomId: ROOM })).toMatchObject({ code: "bad-response" });
+        hs.once("GET", path, () => ({ status: 404, json: { errcode: "M_NOT_FOUND" } }));
+        expect(await api.roomEncryption(session, { roomId: ROOM })).toMatchObject({ code: "not-found" });
+        expect(await api.roomEncryption(session, { roomId: "x" })).toMatchObject({ argument: "roomId" });
+    });
+});
+
+describe("read state and account data", () => {
+    it("sets the fully-read marker and a private receipt only", async () => {
+        const path = `${C}/v3/rooms/${ROOM_PATH}/read_markers`;
+        const { session, last } = await setup(["POST", path, () => ({ json: {} })]);
+        expect(await api.setReadMarkers(session, { roomId: ROOM, fullyRead: "$a", readPrivate: "$b" })).toEqual({ ok: true, value: null });
+        expect(last()).toMatchObject({ method: "POST", path, body: { "m.fully_read": "$a", "m.read.private": "$b" } });
+        expect(JSON.stringify(last().body)).not.toMatch(/"m\.read"/);
+        expect((await api.setReadMarkers(session, { roomId: ROOM, fullyRead: null, readPrivate: "$b" })).ok).toBe(true);
+        expect(last().body).toEqual({ "m.read.private": "$b" });
+    });
+
+    it("refuses bad markers", async () => {
+        const { session } = await setup();
+        expect(await api.setReadMarkers(session, { roomId: ROOM, fullyRead: "a", readPrivate: null })).toMatchObject({ argument: "fullyRead" });
+        expect(await api.setReadMarkers(session, { roomId: ROOM, fullyRead: null, readPrivate: "b" })).toMatchObject({ argument: "readPrivate" });
+        expect(await api.setReadMarkers(session, { roomId: ROOM, fullyRead: null, readPrivate: null })).toMatchObject({ argument: "markers" });
+        expect(await api.setReadMarkers(session, { roomId: "x", fullyRead: "$a", readPrivate: null })).toMatchObject({ argument: "roomId" });
+    });
+
+    it("writes m.direct to the session's own account data", async () => {
+        const path = `${C}/v3/user/%40alice%3Ahs.example/account_data/m.direct`;
+        const { session, hs, last } = await setup(["PUT", path, () => ({ json: {} })]);
+        expect(await api.setDirectRooms(session, { [BOB]: [ROOM] })).toEqual({ ok: true, value: null });
+        expect(last()).toMatchObject({ method: "PUT", path, body: { [BOB]: [ROOM] } });
+        hs.on("PUT", path, () => ({ status: 500, json: {} }));
+        expect(await api.setDirectRooms(session, {})).toMatchObject({ code: "server-error" });
+    });
+
+    it("refuses malformed m.direct content and a session not signed in", async () => {
+        const { session } = await setup();
+        expect(await api.setDirectRooms(session, { bob: [ROOM] })).toMatchObject({ argument: "content" });
+        expect(await api.setDirectRooms(session, { [BOB]: ["room"] })).toMatchObject({ argument: "content" });
+        expect(await api.setDirectRooms(session, { [BOB]: "x" as never })).toMatchObject({ argument: "content" });
+        expect(await api.setDirectRooms(session, { [BOB]: Array(101).fill(ROOM) })).toMatchObject({ argument: "content" });
+        expect(await api.setDirectRooms(notSignedIn(), {})).toMatchObject({ code: "not-signed-in" });
+    });
+});
+
+describe("people and devices", () => {
+    it("looks up a profile by exact user id", async () => {
+        const path = `${C}/v3/profile/%40bob%3Aother.example`;
+        const { session, hs, last } = await setup();
+        hs.once("GET", path, () => ({ json: { displayname: "Bob", avatar_url: "mxc://x/y" } }));
+        expect(await api.profile(session, { userId: "@bob:other.example" })).toEqual({ ok: true, value: { displayName: "Bob" } });
+        expect(last()).toMatchObject({ method: "GET", path, body: null });
+        hs.once("GET", path, () => ({ json: { displayname: "\u0007bell" } }));
+        expect(await api.profile(session, { userId: "@bob:other.example" })).toEqual({ ok: true, value: { displayName: null } });
+        hs.once("GET", path, () => ({ status: 404, json: { errcode: "M_NOT_FOUND" } }));
+        expect(await api.profile(session, { userId: "@bob:other.example" })).toMatchObject({ code: "not-found" });
+        expect(await api.profile(session, { userId: "@bob:bad host" })).toMatchObject({ argument: "userId" });
+        expect(await api.profile(session, { userId: "@bob:host:99999" })).toMatchObject({ argument: "userId" });
+    });
+
+    it("lists the account's devices, skipping malformed entries", async () => {
+        const path = `${C}/v3/devices`;
+        const { session, hs, last } = await setup();
+        hs.once("GET", path, () => ({
+            json: {
+                devices: [
+                    { device_id: "A", display_name: "Web browser", last_seen_ts: 1700000000000, last_seen_ip: "1.2.3.4" },
+                    { device_id: "B", display_name: null, last_seen_ts: 1e999 },
+                    { device_id: "C\u0000" },
+                    { display_name: "no id" },
+                    "junk",
+                ],
+            },
+        }));
+        expect(await api.devices(session)).toEqual({
+            ok: true,
+            value: {
+                devices: [
+                    { deviceId: "A", displayName: "Web browser", lastSeenTs: 1700000000000 },
+                    { deviceId: "B", displayName: null, lastSeenTs: null },
+                ],
+            },
+        });
+        expect(last()).toMatchObject({ method: "GET", path, body: null });
+        hs.once("GET", path, () => ({ json: { devices: null } }));
+        expect(await api.devices(session)).toMatchObject({ code: "bad-response" });
+    });
+});
