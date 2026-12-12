@@ -96,6 +96,28 @@ async function read(port, ev) {
     return must(await port.decryptRoomEvent({ roomId: ROOM, event: ev }), "decrypt");
 }
 
+/** Every key and value of a driver database's store, read directly (its version unchanged). */
+async function dumpKv(name) {
+    const db = await new Promise((resolve, reject) => {
+        const r = indexedDB.open(name);
+        r.onsuccess = () => resolve(r.result);
+        r.onerror = () => reject(r.error);
+    });
+    try {
+        const tx = db.transaction("kv", "readonly");
+        const store = tx.objectStore("kv");
+        const [keys, values] = await Promise.all(
+            [store.getAllKeys(), store.getAll()].map((q) => new Promise((resolve, reject) => {
+                q.onsuccess = () => resolve(q.result);
+                q.onerror = () => reject(q.error);
+            })),
+        );
+        return keys.map((k, i) => [String(k), JSON.stringify(values[i])]);
+    } finally {
+        db.close();
+    }
+}
+
 const open = (port, who) => port.open({ userId: who.user, deviceId: who.device, storeName: who.store, passphrase: who.passphrase });
 
 async function firstLoad() {
@@ -292,8 +314,11 @@ async function afterReload() {
     const dv = client(DAVE);
     must(await open(dv, DAVE), "open Dave's store");
     must(await dv.close(), "close Dave's store");
+    const daveBefore = await dumpKv(`${DAVE.store}::chat-crypto-driver`);
     const wrong = await open(dv, { ...DAVE, passphrase: "not Dave's passphrase" });
     check(!wrong.ok && wrong.error.code === "wrong-passphrase", `a wrong passphrase answers wrong-passphrase, not store-incomplete (${wrong.ok ? "ok" : wrong.error.code})`);
+    const daveAfter = await dumpKv(`${DAVE.store}::chat-crypto-driver`);
+    check(daveBefore.length > 0 && JSON.stringify(daveAfter) === JSON.stringify(daveBefore), `and wrote nothing to the driver's database (${daveBefore.length} entries, the same before and after)`);
     must(await open(dv, DAVE), "the right passphrase still opens Dave's store");
     must(await dv.close(), "close Dave's store");
     must(await dv.destroy(DAVE.store), "destroy Dave's store");

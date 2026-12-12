@@ -2136,6 +2136,17 @@ test("a transport failure's own text never reaches an answer: a URL with an acce
             return { ok: false, retryable: true, message: LEAK };
         };
         const answers: unknown[] = [];
+        // The identity upload's own path: only it fails, with the same text.
+        const upload = await setup(real, { params: { ...ALICE, storeName: `leak-${machines++}`, passphrase: "p" } });
+        upload.core.bootstrap = { keysUpload: null, signingKeys: { kind: "signing-keys-upload", id: null, body: signingKeysBody("NEW-1") }, signatures: { kind: "signature-upload", id: "sig", body: "{}" } };
+        upload.respond = (r) => {
+            if (r.kind !== "signing-keys-upload") return serverAnswer(upload.core, r);
+            if (how === "throws") throw new Error(LEAK);
+            return { ok: false, retryable: true, message: LEAK };
+        };
+        const up = failed(await upload.d.bootstrapCrossSigning(), "transport-failed");
+        assert.deepEqual([up.message, (up as { request: string | null }).request], ["the transport could not deliver the signing-keys-upload request", "signing-keys-upload"], how);
+        answers.push(up, await upload.d.crossSigningStatus(), await upload.d.takeEvents());
         const boot = failed(await h.d.bootstrapCrossSigning(), "transport-failed");
         assert.deepEqual([boot.message, (boot as { request: string | null }).request], ["the transport could not deliver the keys-query request", "keys-query"], how);
         answers.push(boot);
@@ -2498,6 +2509,27 @@ rule(
             })(o),
     },
 );
+
+test("the markers are written sealed first, then unsealed: a stop between the two leaves a store the right passphrase opens (never wrong-passphrase)", async () => {
+    const storage = memoryStorageFactory();
+    const params = { ...ALICE, storeName: `markers-${machines++}`, passphrase: "p" };
+    // The open's second write fails (the page closed between the two markers).
+    let writes = 0;
+    class StopsAtSecondWrite extends MemoryDriverStorage {
+        override async write(entries: ReadonlyArray<readonly [string, unknown]>): Promise<void> {
+            writes += 1;
+            if (writes === 2) throw new Error("the page closed (test)");
+            return super.write(entries);
+        }
+    }
+    storage.stores.set(params.storeName, new StopsAtSecondWrite());
+    const d = new CryptoDriver({ core: async () => new ScriptedCore(), transport: { send: async () => ({ ok: true, body: "{}" }) }, storage, recreateAfterStop: true });
+    assert.equal((await d.open(params)).ok, false, "the first open stopped between the markers");
+    const again = await d.open(params);
+    assert.ok(again.ok, `the right passphrase opens it: ${JSON.stringify(again)}`);
+    must(await d.close());
+    failed(await d.open({ ...params, passphrase: "not it" }), "wrong-passphrase");
+});
 
 test("a first open stopped after the machine made its store is retried (the markers are written first), and a wrong passphrase is never store-incomplete", async () => {
     const storage = memoryStorageFactory();
