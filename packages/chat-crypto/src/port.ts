@@ -105,7 +105,13 @@ export type CryptoError =
      * as a new device (README, "Two tabs and `destroy()`").
      */
     | { readonly code: "store-deleted"; readonly message: string }
-    /** A store could not be opened in time (another tab holds it, or the open hung). */
+    /**
+     * The store is not available now, its data intact: an open that did not
+     * finish in time, or a connection closed under the instance (another
+     * tab upgraded the database, or the browser closed it, as WebKit does
+     * when an app is backgrounded). `recreate()`, or `close()` and `open()`,
+     * reopens it.
+     */
     | { readonly code: "store-unavailable"; readonly message: string }
     /** Opened in decrypt-only mode: this call would send or write, so it is refused. */
     | { readonly code: "read-only"; readonly message: string }

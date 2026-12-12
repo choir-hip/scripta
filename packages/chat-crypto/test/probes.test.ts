@@ -59,14 +59,19 @@ describe("the replay records", () => {
         assert.equal(decryptedAs(await bob.read(ROOM, m2)), "recorded");
     });
 
-    test("P6: a member rotating its session every message (2,010 messages) hides nobody else's", async () => {
+    // Each message is a new session shared over Olm to two users: about 4 ms each on an idle M1, 20-43 s for 2,010
+    // on a loaded machine. The bound itself (2,000 other sessions evict nothing) is pinned where the records are
+    // kept, rules.test.ts "the replay records: a flood of other sessions…"; here 300 end to end, or
+    // CHAT_CRYPTO_P6_MESSAGES=2010 for the original probe.
+    const P6_MESSAGES = Number(process.env.CHAT_CRYPTO_P6_MESSAGES ?? 300);
+    test(`P6: a member rotating its session every message (${P6_MESSAGES} messages) hides nobody else's`, async () => {
         const net = new Net();
         const [alice, bob, mallory] = (await users(net, [[ALICE, "A1"], [BOB, "B1"], [MALLORY, "M1"]], (u) => (u === MALLORY ? { ...HYBRID, rotation_period_msgs: 1 } : HYBRID))) as [Party, Party, Party];
         const members = [ALICE, BOB, MALLORY];
         const a1 = await alice.send(ROOM, members, "genuine 1", "$a1");
         await bob.catchUp();
         assert.equal(decryptedAs(await bob.read(ROOM, a1)), "recorded");
-        const N = 2_010;
+        const N = P6_MESSAGES;
         let batch: Record<string, unknown>[] = [];
         const sessions = new Set<string>();
         for (let i = 0; i < N; i++) {

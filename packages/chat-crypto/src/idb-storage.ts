@@ -45,19 +45,21 @@ function bounded<T>(p: Promise<T>, ms: number, what: string, onLate: (value: T) 
 export class IndexedDbDriverStorage implements DriverStorage {
     private readonly db: IDBDatabase;
     private gone = false;
+    private dropped = false;
 
     private constructor(db: IDBDatabase) {
         this.db = db;
-        // Another connection deleting (or upgrading) the database: give way
-        // rather than block it, and stop for good. The only other version
-        // this code asks for is none (a delete: `destroy()` in another tab).
-        db.onversionchange = () => {
-            this.gone = true;
+        // Another connection asks for a version change: give way rather than block it.
+        // A delete (another tab's `destroy()`) asks for none: the store is gone for good.
+        // An upgrade asks for a higher one: the data is intact, and a reopen works.
+        db.onversionchange = (e) => {
+            if (e.newVersion === null) this.gone = true;
+            else this.dropped = true;
             db.close();
         };
-        // The browser closed it (the site's data cleared, the disk gone).
+        // The browser closed the connection (WebKit does when an app is backgrounded): the data is intact.
         db.onclose = () => {
-            this.gone = true;
+            this.dropped = true;
         };
     }
 
@@ -67,10 +69,12 @@ export class IndexedDbDriverStorage implements DriverStorage {
 
     private alive(): void {
         if (this.gone) throw new StoreDeleted("the driver's database was deleted under this process");
+        if (this.dropped) throw new StorageUnavailable("the driver's database connection was closed (another tab upgraded it, or the browser closed it): recreate() or reopen");
     }
 
     static async open(name: string, openTimeoutMs = 10_000, factory: IDBFactory = indexedDB): Promise<IndexedDbDriverStorage> {
-        const open = factory.open(name, 1);
+        // No version asked: the current one (1 when new), so a database another tab upgraded still opens.
+        const open = factory.open(name);
         open.onupgradeneeded = () => {
             if (!open.result.objectStoreNames.contains(STORE)) open.result.createObjectStore(STORE);
         };
@@ -130,10 +134,10 @@ export async function deleteDatabase(name: string, timeoutMs = 10_000, factory: 
 /** The driver's database name for a crypto store. */
 export const driverDatabaseName = (storeName: string) => `${storeName}::chat-crypto-driver`;
 
-/** The driver's storage for a crypto store on IndexedDB; a store in memory gets storage in memory. */
+/** The driver's storage for a crypto store on IndexedDB; a store in memory gets storage in memory. Opening and deleting are bounded by `openTimeoutMs` (`WasmCrypto` gives its own, 20 s). */
 export function indexedDbStorageFactory(memory: DriverStorageFactory, openTimeoutMs = 10_000): DriverStorageFactory {
     return {
         open: async (storeName) => (storeName === null ? memory.open(null) : IndexedDbDriverStorage.open(driverDatabaseName(storeName), openTimeoutMs)),
-        destroy: async (storeName) => (storeName === null ? memory.destroy(null) : deleteDatabase(driverDatabaseName(storeName))),
+        destroy: async (storeName) => (storeName === null ? memory.destroy(null) : deleteDatabase(driverDatabaseName(storeName), openTimeoutMs)),
     };
 }

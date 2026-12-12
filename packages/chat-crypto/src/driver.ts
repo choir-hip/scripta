@@ -345,6 +345,7 @@ class GuardedStorage implements DriverStorage {
             return await this.inner.get(key);
         } catch (e) {
             if (e instanceof StoreDeleted || this.deleted) throw new StoreDeleted("read");
+            if (e instanceof StorageUnavailable) throw e;
             throw new StorageFailure("read");
         }
     }
@@ -353,6 +354,7 @@ class GuardedStorage implements DriverStorage {
             await this.inner.write(entries);
         } catch (e) {
             if (e instanceof StoreDeleted || this.deleted) throw new StoreDeleted("write");
+            if (e instanceof StorageUnavailable) throw e;
             throw new StorageFailure("write");
         }
     }
@@ -484,7 +486,7 @@ export class CryptoDriver implements CryptoPort {
         if (e instanceof ReadOnly) return { code: "read-only", message: "opened decrypt-only: this call would send or write" };
         if (e instanceof StorageFailure) return { code: "storage-failed", message: `the driver's storage refused a ${e.message}: nothing was handed out; try again` };
         if (e instanceof StorageUnavailable || (e instanceof CoreError && e.code === "store-unavailable")) {
-            return { code: "store-unavailable", message: "the store could not be opened in time (another tab may hold it)" };
+            return { code: "store-unavailable", message: "the store is not available now (an open that did not finish in time, or a connection closed by another tab's upgrade or by the browser): recreate() or open it again" };
         }
         if (e instanceof CoreError && e.code === "module-stopped") {
             this.markDead(e.message);
@@ -634,12 +636,25 @@ export class CryptoDriver implements CryptoPort {
             return err({ code: "store-in-use", message: "another machine in this realm has this store open: close it first" });
         }
         try {
-            await this.options.destroyCoreStore?.(name);
-            await this.options.storage.destroy(name);
+            await this.destroyStores(name);
         } catch (e) {
             return err(e instanceof StorageUnavailable || e instanceof CoreError ? this.failure(e) : { code: "store-unavailable", message: "the store could not be deleted (another tab may hold it)" });
         }
         return ok(null);
+    }
+
+    /**
+     * The driver's database first: it holds the marker that the main
+     * process opened the store, so a destroy that fails before the crypto
+     * store is deleted leaves a store a decrypt-only open refuses, never
+     * one on which it would build a new account. (The marker is sealed
+     * under the passphrase, which `destroy` is not given, so the whole
+     * database goes first.) A failed destroy must be repeated before the
+     * store is used again.
+     */
+    protected async destroyStores(name: string): Promise<void> {
+        await this.options.storage.destroy(name);
+        await this.options.destroyCoreStore?.(name);
     }
 
     async health(): Promise<Result<HealthReport>> {
@@ -708,7 +723,7 @@ export class CryptoDriver implements CryptoPort {
     /** A sync whose crypto processing failed: no position is released, and the same sync must come again (or an initial one). */
     protected syncFailed(sync: SyncInput, error: CryptoError, unprocessable = false): Result<SyncOutput> {
         this.failedSince = { since: sync.since };
-        if (error.code === "module-stopped" || error.code === "storage-failed" || error.code === "store-deleted") return err(error);
+        if (error.code === "module-stopped" || error.code === "storage-failed" || error.code === "store-deleted" || error.code === "store-unavailable") return err(error);
         if (unprocessable) {
             return err({ code: "sync-unprocessable", message: `the sync failed even event by event (${error.code}): start over with an initial sync (since: null)` });
         }

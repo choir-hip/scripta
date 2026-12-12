@@ -21,7 +21,7 @@ export {
     type CorePrekeyHealth,
 } from "./core.ts";
 export { CryptoDriver, DEFAULT_LIMITS, HOLD_MS, HYBRID_ROOM_ALGORITHM, type DriverLimits, type DriverOptions } from "./driver.ts";
-export { MemoryDriverStorage, memoryStorageFactory, StorageFailure, StorageUnavailable, type DriverStorage, type DriverStorageFactory } from "./storage.ts";
+export { MemoryDriverStorage, memoryStorageFactory, StorageFailure, StorageUnavailable, StoreDeleted, type DriverStorage, type DriverStorageFactory } from "./storage.ts";
 export { IndexedDbDriverStorage, indexedDbStorageFactory, deleteDatabase, driverDatabaseName } from "./idb-storage.ts";
 export { SealedDriverStorage, driverKeys, type DriverKeys } from "./sealed-storage.ts";
 export { BUCKET, MAX_INDEX, ReplayGuard, type ReplayVerdict } from "./replay.ts";

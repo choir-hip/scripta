@@ -207,19 +207,56 @@ async function afterReload() {
     failIdentityUploads = true;
     const reset = await a.resetCrossSigning("reset-identity");
     check(!reset.ok && reset.error.code === "transport-failed", "a reset whose upload fails answers transport-failed");
-    check(must(await a.crossSigningStatus(), "cs").status === "reset-pending", "and leaves the reset pending");
+    check(must(await a.crossSigningStatus(), "cs").resetPending === "signing-keys", "and leaves the reset pending");
     const attempted = JSON.stringify(identityUploads.at(-1).master_key);
     must(await a.close(), "close");
     a.terminate();
     const a2 = client(ALICE);
     must(await open(a2, ALICE), "reopen after the failed reset");
-    check(must(await a2.crossSigningStatus(), "cs").status === "reset-pending", "after a reload (a new worker on the store) the reset is still pending");
+    check(must(await a2.crossSigningStatus(), "cs").resetPending === "signing-keys", "after a reload (a new worker on the store) the reset is still pending");
     const loop = await a2.bootstrapCrossSigning();
     check(!loop.ok && loop.error.code === "identity-reset-pending", "a bootstrap does not start another reset");
     failIdentityUploads = false;
     check(must(await a2.resetCrossSigning("reset-identity"), "finish the reset").status === "ready", "finishing it: cross-signing ready");
     check(JSON.stringify(identityUploads.at(-1).master_key) === attempted && JSON.stringify(hs.state.master[ALICE.user]) === attempted, "with the same identity the failed upload carried, from the store");
     must(await a2.close(), "close");
+
+    // Alice's store, open in an instrumented worker: a connection closed under it is not a deletion.
+    let xWorker = null;
+    const x = new CryptoWorkerClient({
+        spawn: () => {
+            const worker = new Worker("/chrome/worker.mjs?instrument=1", { type: "module" });
+            xWorker = worker;
+            return { endpoint: worker, terminate: () => worker.terminate() };
+        },
+        transport: transport(ALICE),
+    });
+    must(await open(x, ALICE), "open Alice's store in an instrumented worker");
+    must(await x.crossSigningStatus(), "a read before");
+    const driverDb = `${ALICE.store}::chat-crypto-driver`;
+    // Another tab upgrades the driver's database: the open connection gives way; the data is intact.
+    const version = (await indexedDB.databases()).find((d) => d.name === driverDb)?.version ?? 1;
+    await new Promise((resolve, reject) => {
+        const r = indexedDB.open(driverDb, version + 1);
+        r.onupgradeneeded = () => undefined;
+        r.onsuccess = () => (r.result.close(), resolve());
+        r.onerror = () => reject(r.error);
+    });
+    const upgraded = await x.crossSigningStatus();
+    check(!upgraded.ok && upgraded.error.code === "store-unavailable", `another tab's upgrade answers store-unavailable, not store-deleted (${upgraded.ok ? "ok" : upgraded.error.code})`);
+    must(await x.recreate(), "recreate after the upgrade");
+    check(must(await x.crossSigningStatus(), "cs").status === "ready", "recreate() reopens it: the data intact");
+    // The browser closes the connection (as WebKit does when an app is backgrounded).
+    const droppedNow = new Promise((resolve) => xWorker.addEventListener("message", (e) => e.data?.t === "test-dropped" && resolve()));
+    xWorker.postMessage({ t: "test-drop" });
+    await droppedNow;
+    const dropped = await x.crossSigningStatus();
+    check(!dropped.ok && dropped.error.code === "store-unavailable", `a connection the browser closed answers store-unavailable, not store-deleted (${dropped.ok ? "ok" : dropped.error.code})`);
+    must(await x.recreate(), "recreate after the dropped connection");
+    check(must(await x.crossSigningStatus(), "cs").status === "ready", "recreate() reopens it");
+    check(x.spawned === 1, "both in the same worker: nothing told the caller to start over");
+    must(await x.close(), "close");
+    x.terminate();
 
     // Bob's store deleted from another tab (here another worker, never opened) while Bob's port holds it open.
     const other = client(BOB);
@@ -233,7 +270,9 @@ async function afterReload() {
             check(!r.ok && r.error.code === "store-deleted", `the open port answers store-deleted, every call, every time (round ${round + 1})`);
         }
     }
-    check(b.spawned === 1, "and no new worker was started for it (no retry loop)");
+    const recreated = await b.recreate();
+    check(!recreated.ok && recreated.error.code === "store-deleted", "recreate() answers store-deleted too");
+    check(b.spawned === 1, "and no new worker was started for it (no retry loop, recreate() included)");
     must(await b.close(), "close after store-deleted");
 
     // Sign-out: every database of both stores deleted.

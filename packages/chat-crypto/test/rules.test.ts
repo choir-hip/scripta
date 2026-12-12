@@ -12,7 +12,7 @@ import { ABANDON_RESET_CONFIRMATION, err, ok, RESET_CONFIRMATION, type ClientToD
 import { BUCKET, MAX_INDEX, ReplayGuard } from "../src/replay.ts";
 import { driverKeys } from "../src/sealed-storage.ts";
 import { digest } from "../src/validate.ts";
-import { memoryStorageFactory, MemoryDriverStorage, StoreDeleted } from "../src/storage.ts";
+import { memoryStorageFactory, MemoryDriverStorage, StorageUnavailable, StoreDeleted } from "../src/storage.ts";
 import type { OutgoingRequest, TransportResponse } from "../src/transport.ts";
 import { settled } from "./support/clock.ts";
 import { decrypted, deferred, ScriptedCore, signingKeysBody } from "./support/scripted-core.ts";
@@ -1747,6 +1747,64 @@ rule(
             new (class extends CryptoDriver {
                 protected override storeDeleted(): boolean {
                     return false;
+                }
+            })(o),
+    },
+);
+
+/** Storage whose connection can be closed under it (another tab's upgrade, the browser): reads and writes are unavailable until a reopen. */
+class DroppableStorage extends MemoryDriverStorage {
+    dropped = false;
+    override async get(key: string): Promise<unknown> {
+        if (this.dropped) throw new StorageUnavailable("test");
+        return super.get(key);
+    }
+    override async write(entries: ReadonlyArray<readonly [string, unknown]>): Promise<void> {
+        if (this.dropped) throw new StorageUnavailable("test");
+        return super.write(entries);
+    }
+}
+
+test("a connection closed under the instance (an upgrade elsewhere, the browser): store-unavailable, never store-deleted; recreate() reopens", async () => {
+    const storage = memoryStorageFactory();
+    const raw = new DroppableStorage();
+    storage.stores.set("dropped", raw);
+    const h = await setup(real, { storage, params: { ...ALICE, storeName: "dropped", passphrase: "p" } });
+    must(await h.d.receiveSync(sync(null, "s1")));
+    raw.dropped = true;
+    failed(await h.d.receiveSync(sync("s1", "s2")), "store-unavailable");
+    failed(await h.d.crossSigningStatus(), "store-unavailable");
+    // The reopen gets a new connection; the data was never touched.
+    raw.dropped = false;
+    must(await h.d.recreate());
+    assert.equal(must(await h.d.receiveSync(sync("s1", "s2"))).nextBatch, "s2");
+});
+
+rule(
+    "a destroy that fails before the crypto store is deleted leaves a store a decrypt-only open refuses",
+    async (make) => {
+        const storage = memoryStorageFactory();
+        const params = { ...ALICE, storeName: `half-${machines++}`, passphrase: "p" };
+        const h = await setup(make, { storage, params });
+        must(await h.d.close());
+        const d = make({
+            core: async () => new ScriptedCore(),
+            destroyCoreStore: async () => {
+                throw new StorageUnavailable("the crypto store could not be deleted in time (test)");
+            },
+            transport: { send: async () => ({ ok: true, body: "{}" }) },
+            storage,
+            recreateAfterStop: true,
+        });
+        failed(await d.destroy(params.storeName), "store-unavailable");
+        failed(await d.open({ ...params, mode: "decrypt-only" }), "store-unavailable");
+    },
+    {
+        "the crypto store deleted first": (o) =>
+            new (class extends CryptoDriver {
+                protected override async destroyStores(name: string): Promise<void> {
+                    await this.options.destroyCoreStore?.(name);
+                    await this.options.storage.destroy(name);
                 }
             })(o),
     },

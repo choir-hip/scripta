@@ -158,3 +158,22 @@ describe("only src/wasm/ touches the binding, and only its permitted calls", () 
         assert.deepEqual(violations(`// m.encryptRoomEvent( is named here\n/* setRoomSettings */`), []);
     });
 });
+
+describe("the Node binding tests check the build first", () => {
+    test("loadBinding() refuses a build folder that binding.sh --check refuses, naming the script that rebuilds it", async () => {
+        const { mkdtempSync, rmSync } = await import("node:fs");
+        const { tmpdir } = await import("node:os");
+        const { spawnSync } = await import("node:child_process");
+        const empty = mkdtempSync(join(tmpdir(), "chat-crypto-no-build-"));
+        try {
+            const parties = new URL("./support/parties.ts", import.meta.url).href;
+            const r = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", `import { loadBinding } from ${JSON.stringify(parties)}; try { await loadBinding(); console.log("loaded"); } catch (e) { console.log("refused:", e.message); }`], {
+                encoding: "utf8",
+                env: { ...process.env, HYBRID_BINDING_PKG: empty, HYBRID_BINDING_PKG_ANY: "" },
+            });
+            assert.match(r.stdout, /^refused: .*wasm-binding\/build\.sh/m, r.stdout + r.stderr);
+        } finally {
+            rmSync(empty, { recursive: true, force: true });
+        }
+    });
+});

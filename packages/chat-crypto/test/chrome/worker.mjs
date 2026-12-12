@@ -8,9 +8,18 @@
 // in it (each readwrite transaction, and each put, add, delete and clear,
 // with its database, object store and key) from before the binding loads,
 // and answers { t: "test-writes" } with them: how the decrypt-only test
-// pins what that process writes.
+// pins what that process writes. It also keeps the driver's database
+// connections, and { t: "test-drop" } closes them the way a browser does
+// (WebKit, when an app is backgrounded): closed, then a close event.
 const writes = [];
+const driverConnections = [];
 if (new URL(self.location.href).searchParams.get("instrument") === "1") {
+    const open = IDBFactory.prototype.open;
+    IDBFactory.prototype.open = function (name, ...rest) {
+        const r = open.call(this, name, ...rest);
+        if (String(name).endsWith("::chat-crypto-driver")) r.addEventListener("success", () => driverConnections.push(r.result));
+        return r;
+    };
     const tx = IDBDatabase.prototype.transaction;
     IDBDatabase.prototype.transaction = function (stores, mode, ...rest) {
         if (mode === "readwrite") writes.push({ op: "readwrite", db: this.name, stores: [].concat(stores).map(String) });
@@ -41,6 +50,14 @@ await binding.initAsync();
 self.addEventListener("message", async (e) => {
     if (e.data?.t === "test-writes") {
         self.postMessage({ t: "test-writes", writes });
+        return;
+    }
+    if (e.data?.t === "test-drop") {
+        for (const db of driverConnections.splice(0)) {
+            db.close();
+            db.onclose?.(new Event("close"));
+        }
+        self.postMessage({ t: "test-dropped" });
         return;
     }
     if (e.data?.t !== "test-trap") return;

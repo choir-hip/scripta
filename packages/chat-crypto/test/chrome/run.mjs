@@ -12,6 +12,7 @@
 // runs only our own files from 127.0.0.1.
 //
 //   npm run build && node test/chrome/run.mjs [binding package dir]
+//   npm run build && node test/chrome/run.mjs --measure   (measure.html: timings, not a test)
 //
 // Chrome: $CHROME, else Google Chrome or Chromium where they usually are.
 // The binding: the argument, else $HYBRID_BINDING_PKG, else the shared
@@ -24,10 +25,12 @@ import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
+const MEASURE = process.argv.includes("--measure");
+const pkgArg = process.argv.slice(2).find((a) => a !== "--measure");
 // The same check as verify.sh and the Node tests (binding.sh --check): a missing build, or one from other sources, stops here.
 const checked = spawnSync("bash", [fileURLToPath(new URL("../../binding.sh", import.meta.url)), "--check"], {
     encoding: "utf8",
-    env: process.argv[2] ? { ...process.env, HYBRID_BINDING_PKG: process.argv[2] } : process.env,
+    env: pkgArg ? { ...process.env, HYBRID_BINDING_PKG: pkgArg } : process.env,
 });
 if (checked.status !== 0) {
     console.error(checked.stderr.trim());
@@ -152,6 +155,8 @@ async function main() {
         const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
         const page = (method, params) => cdp.send(method, params, sessionId);
         let loaded = () => {};
+        /** Settles a page whose module could not even load (a syntax error): it will never set window.done. */
+        let broken = () => {};
         // What each page logs (some cases panic on purpose, and the panic
         // hook logs at length): printed only for a page that fails.
         let pageLog = [];
@@ -163,7 +168,11 @@ async function main() {
                 pageLog.push(`  [page ${msg.params.type}] ${msg.params.args.map((a) => a.value ?? a.description).join(" ")}`);
             }
             if (msg.method === "Log.entryAdded") pageLog.push(`  [page log ${msg.params.entry.level}] ${msg.params.entry.text} ${msg.params.entry.url ?? ""}`);
-            if (msg.method === "Runtime.exceptionThrown") pageLog.push(`  [page exception] ${msg.params.exceptionDetails.exception?.description ?? msg.params.exceptionDetails.text}`);
+            if (msg.method === "Runtime.exceptionThrown") {
+                const text = msg.params.exceptionDetails.exception?.description ?? msg.params.exceptionDetails.text;
+                pageLog.push(`  [page exception] ${text}`);
+                if (/^SyntaxError/.test(String(text))) broken({ error: `the page's script did not load: ${text}` });
+            }
         });
         await page("Page.enable");
         await page("Runtime.enable");
@@ -173,15 +182,16 @@ async function main() {
             pageLog = [];
             currentLog = pageLog;
             const done = new Promise((resolve) => (loaded = resolve));
+            const unloadable = new Promise((resolve) => (broken = resolve));
             await action();
             await done;
-            // The page's module sets window.done; wait for it, then its result.
-            const { result } = await page("Runtime.evaluate", {
+            // The page's module sets window.done; wait for it, then its result (or fail at once on a page that cannot load).
+            const finished = page("Runtime.evaluate", {
                 expression: "new Promise((r) => { const t = setInterval(() => { if (window.done) { clearInterval(t); r(window.done); } }, 20); })",
                 awaitPromise: true,
                 returnByValue: true,
-            });
-            return result.value;
+            }).then(({ result }) => result.value);
+            return Promise.race([finished, unloadable]);
         };
         let failed = false;
         let checks = 0;
@@ -197,11 +207,11 @@ async function main() {
             checks += r.passed.length;
         };
         const t0 = Date.now();
-        report(await load(() => page("Page.navigate", { url: `${origin}/chrome/page.html` })));
-        if (!failed) report(await load(() => page("Page.reload", { ignoreCache: true })));
+        report(await load(() => page("Page.navigate", { url: `${origin}/chrome/${MEASURE ? "measure" : "page"}.html` })));
+        if (!failed && !MEASURE) report(await load(() => page("Page.reload", { ignoreCache: true })));
         cdp.close();
         if (failed) process.exitCode = 1;
-        else {
+        else if (!MEASURE) {
             console.log(`✓ the port in headless Chrome: workers on IndexedDB, a reload, a trap and a new worker (${checks} checks, ${((Date.now() - t0) / 1000).toFixed(1)} s)`);
         }
     } finally {
