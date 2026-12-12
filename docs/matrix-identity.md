@@ -620,6 +620,16 @@ client can call `remove-all` when the person asks for that.
 
 ## Identity reset
 
+> **No client crypto package offers a reset yet.** `packages/chat-crypto`
+> never asks for an identity to be replaced, and a chat client's transport
+> must not drive this flow: a 401 with interactive-auth flows on
+> `POST /_matrix/client/v3/keys/device_signing/upload` is a failure to
+> report, never a challenge to complete. A transport that completed it
+> would turn any upload the crypto package did not mean as a reset into
+> one. Why a reset is not offered, and what it needs:
+> `packages/chat-crypto/docs/staged-identity-reset.md`. The backend routes
+> below stay for that design.
+
 When a person has lost every device, a new device replaces their
 cross-signing identity. The keys are made on that device; the backend never
 sees them. Synapse accepts a replacement only after the `m.login.password`

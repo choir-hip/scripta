@@ -2234,6 +2234,88 @@ describe("another of our devices set up an identity first (the server holds anot
         assert.deepEqual([s.status, s.heldIdentity, h.core.heldMaster], ["verify-this-device", "none", null]);
         assert.deepEqual(signingUploadsOf(h), ["NEW-1"], "nothing uploaded over the other identity");
     });
+
+    test("the bootstrap with the machine still holding its keys: the server read first, nothing uploaded over OTHER, never accepted", async () => {
+        const { h } = await unaccepted();
+        // A machine that keeps NEW-1 whatever the own-keys answer says (seat B's reproduction).
+        h.core.ownAnswerDiscards = false;
+        h.core.identities.set("@alice:test", ownIdentity("OTHER"));
+        failed(await h.d.bootstrapCrossSigning(), "identity-exists");
+        assert.deepEqual(signingUploadsOf(h), ["NEW-1"], "nothing uploaded over the other identity");
+        assert.deepEqual([must(await h.d.crossSigningStatus()).heldIdentity, h.core.heldMaster], ["unaccepted", "NEW-1"], "not let go: the gate stays shut");
+        // The control: a machine that takes the answer lets go, and the device is one to verify.
+        const c = (await unaccepted()).h;
+        c.core.ownAnswerDiscards = true;
+        c.core.identities.set("@alice:test", ownIdentity("OTHER"));
+        failed(await c.d.bootstrapCrossSigning(), "identity-exists");
+        assert.deepEqual([must(await c.d.crossSigningStatus()).heldIdentity, c.core.heldMaster, signingUploadsOf(c)], ["none", null, ["NEW-1"]]);
+    });
+
+    test("the bootstrap whose read of the server fails uploads nothing: transport-failed, keys-query", async () => {
+        const { h } = await unaccepted();
+        let queries = 0;
+        // The bootstrap's first query (given to the machine) goes through; its read of the server fails.
+        h.respond = (r) => (r.kind === "keys-query" && ++queries === 2 ? fail("the server is not reachable") : serverAnswer(h.core, r));
+        const e = failed(await h.d.bootstrapCrossSigning(), "transport-failed");
+        assert.equal((e as { request: string | null }).request, "keys-query");
+        assert.deepEqual(signingUploadsOf(h), ["NEW-1"], "no upload blind");
+        assert.equal(must(await h.d.crossSigningStatus()).heldIdentity, "unaccepted");
+    });
+});
+
+test("an identity upload carries no hint of interactive auth, and a 401 asking for it is a failure, never answered", async () => {
+    const h = await setup(real, { params: ALICE_STORE() });
+    h.core.bootstrap = { keysUpload: null, signingKeys: { kind: "signing-keys-upload", id: null, body: signingKeysBody("NEW-1") }, signatures: { kind: "signature-upload", id: "sig", body: "{}" } };
+    // A transport double that would complete interactive auth if the request asked for it: it answers the
+    // homeserver's challenge as a failure, and records whether anything came back expecting auth.
+    h.respond = (r) => (r.kind === "signing-keys-upload" ? { ok: false, retryable: false, message: "401: interactive auth flows m.login.password" } : serverAnswer(h.core, r));
+    const e = failed(await h.d.bootstrapCrossSigning(), "transport-failed");
+    assert.equal((e as { request: string | null }).request, "signing-keys-upload");
+    const uploads = h.sent.filter((r) => r.kind === "signing-keys-upload");
+    assert.equal(uploads.length, 1, "not sent again after the challenge");
+    for (const r of uploads) {
+        assert.deepEqual(Object.keys(r).sort(), ["body", "id", "kind"], "no field asks the transport for auth");
+        assert.equal(r.body, signingKeysBody("NEW-1"), "the body as the machine wrote it: nothing added");
+        assert.equal("auth" in (JSON.parse(r.body) as Record<string, unknown>), false, "no auth in the body");
+    }
+    assert.equal(must(await h.d.crossSigningStatus()).heldIdentity, "unaccepted");
+});
+
+/** Unaccepted, closed, a signature queued in the machine, reopened with a gated call issued during the open. */
+async function reopenWithQueuedSignature(driver: typeof CryptoDriver) {
+    const { h, params, storage } = await unaccepted();
+    must(await h.d.close());
+    h.core.queue.push({ kind: "signature-upload", id: "late-sig", body: "{}" });
+    const during: Promise<Result<unknown>>[] = [];
+    const make: Make = (o) => {
+        const d = new driver(o);
+        // Once the machine is handed in and our user tracked, still inside open.
+        h.core.onTrack = () => {
+            during.push(d.encryptRoomEvent({ roomId: ROOM, members: ["@alice:test"], type: "m.room.message", content: { body: "x" } }));
+        };
+        return d;
+    };
+    const g = await setup(make, { params, storage, core: h.core });
+    h.core.onTrack = () => undefined;
+    assert.equal(during.length, 1, "a call was issued during open");
+    return { g, call: await (during[0] as Promise<Result<unknown>>) };
+}
+
+test("open restores the gate from the record before anything is flushed or any call admitted", async () => {
+    const { g, call } = await reopenWithQueuedSignature(CryptoDriver);
+    assert.equal(!call.ok && call.error.code, "own-identity-not-ready", "the call during open was gated");
+    assert.deepEqual(g.sent.filter((r) => r.kind === "signature-upload"), [], "the queued signature was not sent");
+    assert.equal(g.d.discardedSignatures, 1);
+    assert.equal(must(await g.d.crossSigningStatus()).heldIdentity, "unaccepted");
+    // The control: without the restore, the signature goes out and the call passes the gate (seat B's reproduction).
+    const c = await reopenWithQueuedSignature(
+        class extends CryptoDriver {
+            protected override async restoreOwnIdentity(): Promise<void> {}
+        },
+    );
+    assert.equal(c.g.sent.filter((r) => r.kind === "signature-upload").length, 1, "control: sent");
+    assert.equal(c.g.d.discardedSignatures, 0);
+    assert.notEqual(!c.call.ok && c.call.error.code, "own-identity-not-ready", "control: not gated");
 });
 
 test("a genuine change of our own identity (another device replaced it) is an event", async () => {

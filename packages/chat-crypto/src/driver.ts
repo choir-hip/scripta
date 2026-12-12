@@ -686,6 +686,7 @@ export class CryptoDriver implements CryptoPort {
             }
             this.replay = new ReplayGuard(this.storage, keys.digests, { readOnly: mode === "decrypt-only" });
             const core = await this.options.core(checked);
+            if (mode === "full") await this.restoreOwnIdentity(core);
             this.core = core;
             const identityKeys = await core.identityKeys();
             if (mode === "full") {
@@ -1916,8 +1917,19 @@ export class CryptoDriver implements CryptoPort {
             const master = masterOfUpload(b.signingKeys.body);
             const record = (await this.store.get(OWN_IDENTITY_KEY)) as OwnIdentityRecord | null | undefined;
             let accepted = master !== null && record?.master === master && record.accepted;
-            // An upload that went through with its answer lost: the server holds these keys, so none is sent again.
-            if (master !== null && !accepted && (await this.serverMaster(core)) === master) accepted = true;
+            if (master !== null && !accepted) {
+                // The server read first, never an upload blind (a failed read answers transport-failed, keys-query).
+                // Exactly these keys: an upload that went through with its answer lost; nothing is sent again.
+                // Another identity: never uploaded over; the machine is moved to it.
+                const server = await this.serverMaster(core);
+                if (server !== null) {
+                    await this.settleWithServer(core, master, server);
+                    if (server !== master) {
+                        return err({ code: "identity-exists", message: "the identity on the server is not one this device holds the keys of: verify this device from another one" });
+                    }
+                    accepted = true;
+                }
+            }
             // Recorded as not accepted before anything is sent: a failure, or a stop, leaves the gate shut.
             if (master !== null && !accepted) await this.keepOwnIdentity({ master, accepted: false });
             if (b.keysUpload) await this.sendUploadWaiting(b.keysUpload);
@@ -1985,20 +1997,37 @@ export class CryptoDriver implements CryptoPort {
             if (record?.master !== held) await this.keepOwnIdentity({ master: held, accepted: false });
             return;
         }
+        if (server !== null) await this.settleWithServer(core, held, server);
+        else await this.keepOwnIdentity({ master: held, accepted: false });
+    }
+
+    /**
+     * The one place that decides, from the server's master key (not null),
+     * what the keys held are: the same key is accepted; another identity
+     * (another of our devices set one up first) is never uploaded over: the
+     * machine is given our own keys so it lets go of the one it made, and
+     * that is checked (still held: not accepted, the gate stays shut).
+     */
+    private async settleWithServer(core: CryptoCore, held: string, server: string): Promise<void> {
         if (server === held) {
             await this.keepOwnIdentity({ master: held, accepted: true });
             return;
         }
-        if (server !== null) {
-            // Another identity on the server: the machine is moved to it, and must let go of ours.
-            await this.sendRequired(await core.queryKeysForUsers([core.userId]));
-            await this.flush();
-            if ((await this.heldMaster(core)) === null) {
-                await this.keepOwnIdentity(null);
-                return;
-            }
-        }
-        await this.keepOwnIdentity({ master: held, accepted: false });
+        await this.sendRequired(await core.queryKeysForUsers([core.userId]));
+        await this.flush();
+        if ((await this.heldMaster(core)) === null) await this.keepOwnIdentity(null);
+        else await this.keepOwnIdentity({ master: held, accepted: false });
+    }
+
+    /**
+     * At open, before any request is flushed or any call admitted: the
+     * gate's state from the stored record, shut by default (keys held that
+     * no record says were accepted are not accepted). The check follows.
+     */
+    protected async restoreOwnIdentity(core: CryptoCore): Promise<void> {
+        const record = (await this.store.get(OWN_IDENTITY_KEY)) as OwnIdentityRecord | null | undefined;
+        const held = await this.heldMaster(core);
+        this.heldIdentity = held === null ? "none" : record?.accepted && record.master === held ? "accepted" : "unaccepted";
     }
 
     /**

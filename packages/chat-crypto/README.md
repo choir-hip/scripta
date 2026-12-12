@@ -148,6 +148,16 @@ sending answers `device-not-verified`, new messages from contacts stay
 undecryptable until this device is verified from the device that made the
 new identity, and nothing is signed or uploaded meanwhile (no retry loop).
 
+**Never over another identity.** Before uploading keys the record does
+not call accepted, the bootstrap reads the server's master key itself: a
+failed read answers `transport-failed` (`request: "keys-query"`) and
+nothing is uploaded; another identity is never uploaded over (the machine
+is moved to it and checked, as after a sync, and the bootstrap answers
+`identity-exists`). An identity that appears on the server between that
+read and the upload is the server's to refuse: a real homeserver demands
+interactive auth to replace an identity, and the transport must never
+complete it (the caller's duties).
+
 **One at a time, and read before sending.** The check and the bootstrap
 take turns (each read-then-write of the record runs alone), so a check
 reading the server while a bootstrap is accepted cannot write its stale
@@ -814,6 +824,13 @@ declarations (`any`, casts through `unknown`, computed members, eval).
   say that syncing is held up rather than fail silently.
 - **The transport's failures** reach the UI only as the fixed message of
   the request kind: the transport logs its own text itself, redacted.
+- **Never complete interactive auth on `signing-keys-upload`.** A 401 with
+  interactive-auth flows on that request is a failure to report
+  (`{ ok: false, retryable: false }`), never a challenge to run: a
+  homeserver asks for it only when the upload would replace the account's
+  identity, and this package never asks for that. A transport that
+  completed it (for example by following the backend's "Identity reset"
+  flow in `docs/matrix-identity.md`) would turn an upload into a reset.
 - **The passphrase** is a per-device random secret (32 random bytes,
   encoded), made when the device first opens its store, kept on this
   device only (the browser's storage for it, the platform keychain) and

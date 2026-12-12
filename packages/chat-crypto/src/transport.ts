@@ -17,8 +17,11 @@
  * - `signing-keys-upload`: POST /_matrix/client/v3/keys/device_signing/upload.
  *   Always a first identity (or the same keys again): send it as is, a
  *   homeserver lets a first upload through without interactive auth. This
- *   package never replaces an identity (README, "What the port does not
- *   offer").
+ *   package never asks for an identity to be replaced (README, "What the
+ *   port does not offer"). A 401 with interactive-auth flows is a FAILURE
+ *   to report as `{ ok: false, retryable: false }`, never a challenge to
+ *   complete: a homeserver asks for it only when the upload would replace
+ *   the identity, and completing it would make that replacement real.
  * - `room-message`: PUT /_matrix/client/v3/rooms/{roomId}/send/{eventType}/{txnId}
  */
 export type OutgoingRequest =

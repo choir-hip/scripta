@@ -347,6 +347,38 @@ describe("a first identity the server has not accepted (its upload failed), on t
         assert.equal(await alice.body(ROOM, msg), "from Carol");
     });
 
+    test("(h) C2's identity appears while C1's bootstrap reads its own keys (a stale answer: C1 still holds its keys at the upload step): C1 reads the server again and uploads nothing over C2's", async (t) => {
+        const { net, c1 } = await carolUnaccepted();
+        let release: (() => void) | null = null;
+        let reached!: () => void;
+        const atRead = new Promise<void>((resolve) => (reached = resolve));
+        // C1's first own-keys answer is computed now (no identity on the server) and returned after C2's bootstrap.
+        net.answerGate = async (r, user, device) => {
+            if (release !== null || user !== CAROL || device !== "C1" || r.kind !== "keys-query") return;
+            await new Promise<void>((resolve) => {
+                release = resolve;
+                reached();
+            });
+        };
+        const booting = c1.port.bootstrapCrossSigning();
+        await atRead;
+        net.answerGate = null;
+        const c2 = party(net, CAROL, "C2");
+        await c2.open();
+        assert.equal(must(await c2.port.bootstrapCrossSigning()).status, "ready");
+        const c2s = JSON.stringify(net.hs.state.master[CAROL]);
+        const uploads = net.identityUploads.length;
+        (release as unknown as () => void)();
+        const boot = await booting;
+        const state = must(await c1.port.crossSigningStatus());
+        t.diagnostic(JSON.stringify({ bootstrap: boot.ok ? boot.value.status : boot.error.code, state: `${state.status}/${state.heldIdentity}/hasMaster:${state.hasMaster}`, uploadsAfterC2: net.identityUploads.length - uploads }));
+        assert.equal(!boot.ok && boot.error.code, "identity-exists");
+        assert.equal(net.identityUploads.length, uploads, "C1 uploaded nothing over C2's identity");
+        assert.equal(JSON.stringify(net.hs.state.master[CAROL]), c2s, "the server still holds C2's identity");
+        assert.notEqual(state.heldIdentity, "accepted");
+        assert.deepEqual([state.status, state.heldIdentity, state.hasMaster], ["verify-this-device", "none", false], "C1 moved to C2's identity, holding none of its keys");
+    });
+
     test("(f) the upload delivered, its answer lost, and the server then demanding interactive auth: the next bootstrap reads the server and uploads nothing", async (t) => {
         const { net, alice, c1 } = await carolUnaccepted(true);
         const tried = carolsMasters(net);
