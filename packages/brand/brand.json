@@ -6,13 +6,13 @@
   ],
   "title": "private ai stack",
   "description": "An open-source AI agent for knowledge work: research, analysis, writing and documents.",
-  "website": "https://mikeoss.com",
-  "sourceUrl": "https://github.com/yusefmosiah/mike",
+  "website": "https://choir-ip.com",
+  "sourceUrl": "https://github.com/choir-hip/scripta",
   "emailSenderName": "Scripta",
   "identifierStatus": "placeholder",
   "urlScheme": "scripta",
   "mobile": {
-    "appId": "com.firm.mike"
+    "appId": "news.choir.scripta"
   },
   "desktop": {
     "appId": "com.yusefmosiah.mike",

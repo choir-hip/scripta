@@ -21,7 +21,7 @@ import type { CapacitorConfig } from "@capacitor/cli";
 const serverUrl = (process.env.APP_SERVER_URL || process.env.MIKE_SERVER_URL || "https://choir-ip.com").replace(/\/+$/, "");
 
 const config: CapacitorConfig = {
-    appId: "com.firm.mike",
+    appId: "news.choir.scripta",
     appName: "Scripta",
     webDir: "www",
     server: {

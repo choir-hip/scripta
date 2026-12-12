@@ -10,13 +10,14 @@ import {
   authGlassCardUIClassName,
   authInputUIClassName,
 } from "@mike/auth-styles-ui";
+import brand from "@brand";
 
 // Google sign-in is hidden for now; the OAuth dialog and useAuth support stay
 // in place. Flip this to bring the button back.
 const GOOGLE_AUTH_ENABLED = false;
 
 const WEB_APP_URL = (
-  process.env.REACT_APP_WEB_APP_URL || "https://app.mikeoss.com"
+  process.env.REACT_APP_WEB_APP_URL || brand.website
 ).replace(/\/+$/, "");
 
 function openWebAuthPage(

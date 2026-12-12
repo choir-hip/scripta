@@ -6,8 +6,9 @@
 // gets demoted to report-only, which hides *new* advisories too. This gate
 // keeps the audit blocking: high/critical advisories fail the build unless
 // their GHSA id is listed in scripts/audit-allowlist.json, where each entry
-// must carry a reason. Allowlisted advisories are printed on every run so
-// they stay visible until they can be removed.
+// must carry a reason and the workspaces it applies to. Allowlisted
+// advisories are printed on every run so they stay visible until they can be
+// removed.
 //
 // npm's legacy quick-audit endpoint is being retired and now rejects valid
 // lockfiles after npm CLI's preferred bulk request fails. Read the lockfile and
@@ -15,16 +16,47 @@
 // unavailable, use OSV's exact-version batch API as an independent fail-closed
 // source instead of silently falling back to the obsolete endpoint.
 //
-// Usage: node ../scripts/audit-gate.mjs   (cwd = the workspace to audit)
+// Usage: node ../scripts/audit-gate.mjs   (cwd = the workspace to audit; its
+// path from the repository root is the name allowlist entries scope to)
 
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const allowlistPath = join(dirname(fileURLToPath(import.meta.url)), "audit-allowlist.json");
+const scriptsDir = dirname(realpathSync(fileURLToPath(import.meta.url)));
+const allowlistPath = join(scriptsDir, "audit-allowlist.json");
 const allowlist = JSON.parse(readFileSync(allowlistPath, "utf8"));
-const allowed = new Map(allowlist.map((e) => [e.ghsa, e.reason]));
+
+// The workspace being audited: the cwd's path from the repository root
+// (the directory above scripts/), "." for the root itself. This is the
+// `dir` of the workflow's matrix row.
+const workspace =
+  relative(dirname(scriptsDir), realpathSync(process.cwd())).split(sep).join("/") || ".";
+
+// SCOPED ALLOWLIST. An entry excuses an advisory only in the workspaces it
+// names: the reason that makes it harmless (a development-only path, an
+// install script nobody runs) is a statement about one dependency tree, and
+// the same advisory arriving in another tree — at runtime, say — is a new
+// finding. An entry without a non-empty `workspaces` list, or without a
+// reason, is a broken allowlist, and a broken allowlist fails the gate.
+const malformed = allowlist.filter(
+  (e) =>
+    typeof e?.ghsa !== "string" ||
+    typeof e?.reason !== "string" ||
+    !e.reason.trim() ||
+    !Array.isArray(e?.workspaces) ||
+    e.workspaces.length === 0 ||
+    !e.workspaces.every((w) => typeof w === "string" && w.length > 0),
+);
+if (malformed.length > 0) {
+  console.error(
+    "scripts/audit-allowlist.json has entries without a ghsa, a reason and a non-empty `workspaces` list — refusing to pass the gate:",
+  );
+  for (const e of malformed) console.error(`  ${JSON.stringify(e?.ghsa ?? e)}`);
+  process.exit(1);
+}
+const allowed = new Map(allowlist.map((e) => [e.ghsa, e]));
 
 const lock = JSON.parse(readFileSync("package-lock.json", "utf8"));
 const packages = {};
@@ -328,19 +360,26 @@ for (const packageAdvisories of Object.values(report)) {
 
 const blocking = [];
 for (const [ghsa, adv] of advisories) {
-  if (allowed.has(ghsa)) {
+  const entry = allowed.get(ghsa);
+  if (entry?.workspaces.includes(workspace)) {
     console.log(`ALLOWLISTED ${adv.severity}: ${ghsa} — ${adv.title}`);
-    console.log(`  reason: ${allowed.get(ghsa)}`);
+    console.log(`  reason: ${entry.reason}`);
+  } else if (entry) {
+    blocking.push(
+      `${adv.severity}: ${ghsa} — ${adv.title} (${adv.url}) — allowlisted only for ${entry.workspaces.join(", ")}, not ${workspace}`,
+    );
   } else {
     blocking.push(`${adv.severity}: ${ghsa} — ${adv.title} (${adv.url})`);
   }
 }
 
-// The allowlist is shared across workspaces, so an entry unused here may
-// still be load-bearing in the other workspace — flag it, don't fail on it.
-const unused = allowlist.filter((e) => !advisories.has(e.ghsa));
+// An entry scoped to this workspace that this workspace no longer reports
+// has outlived its reason here — flag it, don't fail on it.
+const unused = allowlist.filter(
+  (e) => e.workspaces.includes(workspace) && !advisories.has(e.ghsa),
+);
 for (const e of unused) {
-  console.log(`note: allowlist entry ${e.ghsa} not reported in this workspace — remove it once no workspace reports it`);
+  console.log(`note: allowlist entry ${e.ghsa} lists ${workspace} but is not reported here — drop ${workspace} from its workspaces (and the entry once it lists none)`);
 }
 
 if (blocking.length > 0) {

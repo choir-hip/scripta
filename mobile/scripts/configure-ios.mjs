@@ -45,7 +45,7 @@
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
-import { configureAppTarget, hasUiTestTarget, infoPlistBrand, UI_TEST_TARGET_ID } from "./ios-project.mjs";
+import { appBundleId, configureAppTarget, hasUiTestTarget, infoPlistBrand, UI_TEST_TARGET_ID } from "./ios-project.mjs";
 
 const app = new URL("../ios/App/App/", import.meta.url).pathname;
 const plist = `${app}Info.plist`;
@@ -610,7 +610,7 @@ if (!hasUiTestTarget(pbx)) {
 \t\t\t\tGENERATE_INFOPLIST_FILE = YES;
 \t\t\t\tIPHONEOS_DEPLOYMENT_TARGET = ${MIN_IOS};
 \t\t\t\tMARKETING_VERSION = 1.0;
-\t\t\t\tPRODUCT_BUNDLE_IDENTIFIER = com.firm.mike.AppUITests;
+\t\t\t\tPRODUCT_BUNDLE_IDENTIFIER = ${appBundleId(pbx)}.AppUITests;
 \t\t\t\tPRODUCT_NAME = "$(TARGET_NAME)";
 \t\t\t\tSWIFT_VERSION = 5.0;
 \t\t\t\tTARGETED_DEVICE_FAMILY = "1,2";

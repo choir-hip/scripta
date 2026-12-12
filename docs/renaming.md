@@ -29,7 +29,7 @@ the irreversible set is: each item there waits for an owner decision.
 | `emailSenderName` | Sign-in email sender | Follows the name if it was the name; `--email-sender-name` sets it |
 | `urlScheme` | The phone apps' `scheme://` | Only with `--url-scheme`; refused once `identifierStatus` is `"published"` |
 | `identifierStatus` | `"placeholder"` until an app is published | Never |
-| `mobile.appId`, `desktop.appId` | Bundle id / `applicationId` (placeholders) | Never |
+| `mobile.appId`, `desktop.appId` | Bundle id / `applicationId` (placeholders until published) | Only with `--app-id` / `--desktop-app-id`; refused once `identifierStatus` is `"published"` (a new id is a new app) |
 | `desktop.dataDirName` | The Mac app's data folder (holds its session) | Never |
 | `title`, `description`, `website`, `sourceUrl`, `appUrl` | Facts said alongside the name | Never; edit by hand when the owner decides |
 
@@ -113,7 +113,12 @@ npm run brand:rename -- --name "New Name" --slug new-name
 
 Options: `--url-scheme <scheme>` to change the phone apps' scheme (only
 while `identifierStatus` is `"placeholder"`), `--email-sender-name <name>`
-when the sender should differ from the name. The command refuses, changing
+when the sender should differ from the name, and `--app-id <id>` /
+`--desktop-app-id <id>` to set `mobile.appId` / `desktop.appId` (refused
+once `identifierStatus` is `"published"`). `--name` and `--slug` default to
+the current ones, so the id options also work alone:
+`npm run brand:rename -- --app-id org.example.app`. Read section 8 before
+changing an id: it says what happens to installed apps. The command refuses, changing
 nothing, when a value is invalid (each problem is named), or when the
 protocol code (`PROTOCOL_PATHS` in `packages/brand/rename.mjs`, a missing
 path skipped) already contains the new name, slug or scheme anywhere, even
@@ -195,6 +200,7 @@ some casing. Every group falls into one class.
 | Mac connect page | `desktop/src/pages/connect.html` | Title generated; text reworded |
 | Word add-in display name, provider, ribbon labels, page titles | `word-addin/manifest.xml`, `commands.html`, `taskpane/index.html` | Generated; tooltip reworded |
 | Sign-in email sender name | `docker-compose.yml` `GOTRUE_SMTP_SENDER_NAME` | Generated from `emailSenderName` |
+| Link-preview base URL (`metadataBase`, `openGraph.url`), the add-in's link to the web app (default and dev default), the support form's example link | `frontend/src/app/layout.tsx`, `support/page.tsx`; `word-addin/src/taskpane/auth/LoginPage.tsx`, `ApiKeyBanner.tsx`, `webpack.config.js`, `scripts/dev.sh` | Read `website` (2026-12-12) |
 | Package descriptions (npm metadata) | `desktop/`, `mobile/`, `mobile/plugins/*` `package.json` | Reworded without the name |
 
 Not centralised yet, and why:
@@ -203,7 +209,6 @@ Not centralised yet, and why:
 | --- | --- |
 | The logo mark (the glass asterisk) and the Mac/phone icons | Images, not text; the mark carries no name. A new mark is a design task |
 | The link-preview image `frontend/public/link-image.jpg` (and its copy `docs/assets/link-image.jpg`, the README banner) | The picture shows the old wordmark. An owner asset to replace; not generated here |
-| The link preview's `url` `https://app.mikeoss.com` (`frontend/src/app/layout.tsx`) | A domain (class E); changes with the website |
 | The workstation path `~/mike` in the agent's tool descriptions (`toolSchemas.ts`) | A real path inside the workstation VMs (class D, below); the agent reads it, people rarely do |
 | GoTrue email templates and subjects | GoTrue's built-in templates are used; they do not name the product. Custom templates would read `brand.json` the same way |
 | Operator text not yet centralised: log lines naming the product in `backend/src/index.ts`, `worker.ts`, `processLifecycle.ts`, `privateMode.ts` and `jobs/syncWorkflows.ts` | Read by operators, not users; the leak guard allows these files. They can read `BRAND.name` when touched. (The Sentry boot line now reads it, the workflow-archive errors no longer name the product, and the export downloads are named from `slug`.) |
@@ -257,15 +262,15 @@ unless stated.
 
 | Item | What binds it | What breaks if it changes after launch | Owner act |
 | --- | --- | --- | --- |
-| App Store bundle identifier (`mobile.appId`, today `com.firm.mike`; UI tests `…AppUITests`) | The App Store Connect record, provisioning profiles, Keychain and app-group data | Cannot change: a new bundle id is a new app; users reinstall and lose local data | Choose the final id, register it, set it in `brand.json`, set `identifierStatus` to `"published"` |
+| App Store bundle identifier (`mobile.appId`, today `news.choir.scripta`, chosen but unregistered; UI tests `<id>.AppUITests`) | The App Store Connect record, provisioning profiles, Keychain and app-group data | Cannot change: a new bundle id is a new app; users reinstall and lose local data | Choose the final id, register it, set it in `brand.json`, set `identifierStatus` to `"published"` |
 | Google Play `applicationId` (same field) | The Play listing, signing key, Android package directory | Cannot change: a new id is a new listing | Same, in Play Console |
-| Mac bundle id (`desktop.appId`, today `com.yusefmosiah.mike`; the Catalyst app uses `mobile.appId`) | Notarization, sandbox container, Keychain | Sandbox data and sign-in lost | Choose with the iOS id |
+| Mac bundle id (`desktop.appId`, today `com.yusefmosiah.mike`, the Electron app; the Catalyst app uses `mobile.appId`) | Notarization, sandbox container, Keychain | Sandbox data and sign-in lost | Must differ from `mobile.appId` while both Mac apps exist (section 8). The Electron app is to be retired; if it ships first, the owner chooses its own id |
 | APNs topic | The bundle id | Push stops | Follows the bundle id |
 | Associated domains, universal links | `apple-app-site-association` on the domain, entitlements | Links open the browser instead of the app | Choose the domain; publish the file |
 | Custom URL scheme (`urlScheme`, today the placeholder `scripta`) | Links people hold | Old links stop opening the app | A scheme that contains the product's name has to change again at the next rename. Choose the permanent scheme with the final bundle id (station S10) and make it name-free; until then `scripta` is a placeholder. Once published, keep any old scheme registered beside a new one (both configure scripts would list two) |
 | OAuth consent screens and redirect URIs (Google, Slack, Microsoft) | Provider consoles: app name, logo, verified domain | Consent shows the old name; a changed redirect URI fails sign-in until re-registered | Rename the consent screen; re-verify if Google requires |
 | Domain names, TLS, pinned hostnames | DNS, certificates, Caddy, `allowNavigation` in the apps, GoTrue `SITE_URL` and allow lists | Sessions, links and email links break | Buy or choose; migrate with redirects |
-| `website` (`https://mikeoss.com`) and `sourceUrl` (`github.com/yusefmosiah/mike`) | Public links; the AGPL offer of source | A dead link breaks the source offer | Change in `brand.json` only when the new site or repository exists |
+| `website` (`https://choir-ip.com`) and `sourceUrl` (`github.com/choir-hip/scripta`, not created yet) | Public links; the AGPL offer of source | A dead link breaks the source offer | Create the repository at `sourceUrl` before any build that shows the link is distributed (section 8) |
 | Repository name | Clone URLs, CI, the ruleset, deploy keys, `gh api` paths in docs | GitHub redirects, but scripts with the old path need updating | Rename on GitHub; then update docs |
 | Live systemd units, data directories, buckets holding production data | See class D | Data stranded or a failed boot | Planned migration with backups |
 | Word add-in ids (`<Id>`, `MikeOSS.Group`, `MikeOSS.OpenMike`, `MikeTaskpane`) | A tenant's centralized deployment or AppSource | A new `<Id>` is a new add-in; ribbon customizations break | Keep the ids; only the display strings change |
@@ -303,8 +308,13 @@ changing them risks data and sessions for nothing. If one must change:
       unless `app.setName()` keeps the old name; check before renaming.
 - [ ] Decide each class-E item that the new name affects (usually none
       until apps are published); never change a published identifier.
-- [ ] `website`, `sourceUrl`, `title`: change by hand only when the owner
-      says the new ones exist.
+- [ ] App ids, only if the owner rules new ones and nothing is published:
+      `--app-id` (and `--desktop-app-id`, keeping it different from
+      `mobile.appId` while the Electron app exists); then the steps for
+      existing installs in section 8.
+- [ ] `website`, `sourceUrl`, `title`: change by hand in `brand.json` when
+      the owner rules them, then `npm run brand:sync`. List every link that
+      is dead until the new site or repository exists.
 - [ ] Update the store listings, consent screens and email sender at the
       providers, if any exist.
 
@@ -345,7 +355,104 @@ Deliberately not changed:
 - Every class D, E and F item above; `goals/`, dated reports, the owner's
   untracked research, `infra/`.
 
-Open for the owner: display casing (`Scripta` or `scripta`); the website
-and domain; the repository name and `sourceUrl`; the final bundle and
-application ids, URL scheme and associated domain before any store record
-(station S10).
+Open at the time: display casing, the website and domain, the repository
+and `sourceUrl`, the bundle and application ids. Ruled on 2026-12-12
+(section 8).
+
+## 8. Applied on 2026-12-12
+
+The owner's rulings: "Scripta capitalized as name in ui" and "domain
+(currently): choir-ip.com github should be choir-hip/scripta. and bundle id
+news.choir.scripta".
+
+Applied:
+
+- Casing: `name` was already `Scripta`; nothing to change.
+- `website` `https://choir-ip.com` and `sourceUrl`
+  `https://github.com/choir-hip/scripta`: edited in `brand.json` by hand,
+  then `npm run brand:sync` (wrote `desktop/src/brand.json`). The places
+  that hard-coded the old domain now read `website` (section 3, B).
+- `mobile.appId` `news.choir.scripta`: `npm run brand:rename -- --app-id
+  news.choir.scripta` (wrote `brand.json` and `mobile/capacitor.config.ts`).
+  `identifierStatus` stays `"placeholder"`: nothing is registered. The iOS
+  UI-test target follows as `news.choir.scripta.AppUITests` when
+  `configure-ios.mjs` adds it.
+- `urlScheme` stays `scripta`; `desktop.dataDirName` stays `Mike`.
+
+**Not applied: `desktop.appId`.** The Mac Catalyst app's bundle id is
+`mobile.appId` (`configure-ios.mjs` sets
+`DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO`), so it is now
+`news.choir.scripta`. Giving the Electron app the same id would put two
+different apps on one Mac under one identity: Launch Services would pick
+one of them for `open -b`, the Dock and Spotlight; privacy grants (TCC:
+microphone, speech, files) are keyed by bundle id and signature, so each
+app's signature would invalidate the other's grants; both would write the
+`~/Library/Preferences/news.choir.scripta.plist` domain and share
+notification settings. The Catalyst app is sandboxed and the Electron app is
+not, so their data folders would not collide, but the rest does. So
+`desktop.appId` stays the placeholder `com.yusefmosiah.mike`.
+Recommendation: the Electron app is to be retired (owner ruling,
+2026-10-25: "Use Mac Catalyst and retire the Electron"); never publish it
+under `news.choir.scripta`. If it ships before it is retired, the owner
+chooses a second id and it is set with `--desktop-app-id`.
+
+**What changes for builds already installed** (none has been distributed;
+these are development builds):
+
+- iPhone, iPad and the iOS simulator: a new bundle id is a new app. The
+  next build installs beside the `com.firm.mike` one, with its own
+  container and Keychain entries: it starts signed out, with no saved
+  drafts, downloaded speech models or settings. The old app keeps its data
+  until deleted. An existing `mobile/ios/` project keeps the old id
+  (`cap sync` does not change it): regenerate it (`rm -rf ios && npx cap
+  add ios`, then `npm run ios:configure`), or set the id in Xcode.
+- The Mac Catalyst app: the same; a new sandbox container
+  (`~/Library/Containers/news.choir.scripta`), so the first launch is signed
+  out and asks again for microphone and speech permission. The old
+  container stays until the old app is deleted.
+- Android: a new `applicationId` is a new app, installed beside the old
+  one, with empty app data. `configure-android.mjs` finds `MainActivity`
+  under the path made from `appId`, so an existing `mobile/android/`
+  project must be regenerated (`rm -rf android && npx cap add android`,
+  then `npm run android:configure`).
+- The Electron Mac app: unchanged. Its id did not change, and its server
+  setting and session live in `~/Library/Application Support/Mike`
+  (`desktop.dataDirName`), which a rename or an id change never touches.
+
+**Dead links until `github.com/choir-hip/scripta` exists** (the repository
+was not created, renamed or transferred; the git remote, CI, the staging
+deploy's `repoUrl` in `infra/node-a/staging.nix` and the `gh api` path in
+`docs/ci.md` still name the current repository, which is right until it
+moves):
+
+- The AGPL source offer the agent states (`OPEN_SOURCE_NOTE`,
+  `backend/src/lib/agentIdentity.ts`): the agent tells people the source
+  is at that URL.
+- The Mac app's Help menu, "Source Code" (`desktop/src/main.js`, via the
+  generated `desktop/src/brand.json`).
+- No README or document links to `sourceUrl`; the README's links are to
+  the upstream project. No check fetches the URL: `brand:check` validates
+  only that it is an `https://` URL, and the Mac app's end-to-end test
+  checks that the menu opens the value from `brand.json`.
+
+**Still carrying the old domain, on purpose:** the sign-up page's Terms and
+Privacy links (`mikeoss.com/terms`, `/privacy`: upstream's pages; ours are
+not written yet, station S8), the workflow catalogue's credit to the
+upstream site (`OpenSourceWorkflowModal.tsx`), and `SECURITY.md`'s note on
+upstream's hosted service. **Still carrying the old ids:** the Android
+plugin libraries' namespaces and Java packages (`com.firm.mike.files`,
+`com.firm.mike.speech`: library namespaces, class D, not the app's id), the
+configure scripts' test fixtures (any id serves), and the history in
+section 7 and dated reports.
+
+Ruled: display casing, website, `sourceUrl`, `mobile.appId`.
+
+Open for the owner:
+
+- The link-preview image (`frontend/public/link-image.jpg`) still shows the
+  old wordmark.
+- The URL scheme: `scripta` is a placeholder; a scheme without the product's
+  name is recommended before anything is published (section 4).
+- Creating `github.com/choir-hip/scripta` and moving the source there.
+- The Terms and Privacy pages the sign-up page should link to.
+- An id for the Electron Mac app, only if it ships before it is retired.

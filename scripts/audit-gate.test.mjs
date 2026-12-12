@@ -10,7 +10,7 @@
 import { deepStrictEqual, notStrictEqual, strictEqual } from "node:assert";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -61,10 +61,25 @@ after(() => stub.close());
 // spawn, never spawnSync: the stub registry runs on THIS process's event
 // loop, and a synchronous child would block it — the child's requests would
 // go unanswered until they timed out, turning a 0.2s test into a 100s one.
-function runGate(lockfile) {
-    const dir = mkdtempSync(join(tmpdir(), "audit-gate-"));
+//
+// With `allowlist`, the gate runs from a copy laid out like the repository —
+// <tmp>/scripts/audit-gate.mjs beside that allowlist, the lockfile in
+// <tmp>/<workspace> — so a test controls both the entries and the workspace
+// name the gate derives from its cwd.
+function runGate(lockfile, { allowlist, workspace = "." } = {}) {
+    let gate = gatePath;
+    let dir = mkdtempSync(join(tmpdir(), "audit-gate-"));
+    if (allowlist) {
+        const root = dir;
+        mkdirSync(join(root, "scripts"));
+        gate = join(root, "scripts", "audit-gate.mjs");
+        copyFileSync(gatePath, gate);
+        writeFileSync(join(root, "scripts", "audit-allowlist.json"), JSON.stringify(allowlist));
+        dir = join(root, workspace);
+        mkdirSync(dir, { recursive: true });
+    }
     writeFileSync(join(dir, "package-lock.json"), JSON.stringify(lockfile));
-    const child = spawn(process.execPath, [gatePath], {
+    const child = spawn(process.execPath, [gate], {
         cwd: dir,
         env: {
             ...process.env,
@@ -312,4 +327,98 @@ test("treats a real package named 'error' as a package, not an error envelope", 
         requests.some((request) => request.url === "/querybatch"),
         false,
     );
+});
+
+// SCOPED ALLOWLIST. An entry's reason is about one dependency tree; the same
+// advisory turning up in a tree the entry does not name is a new finding.
+const SCOPED_ADVISORY_ID = "GHSA-aaaa-bbbb-cccc";
+function answerWithScopedAdvisory(url) {
+    if (url === NPM_BULK_PATH)
+        return {
+            status: 200,
+            body: {
+                "adm-zip": [CANARY_ADVISORY],
+                "left-pad": [
+                    {
+                        id: 3,
+                        url: `https://github.com/advisories/${SCOPED_ADVISORY_ID}`,
+                        title: "left-pad: pads into the wrong tree",
+                        severity: "high",
+                    },
+                ],
+            },
+        };
+    return { status: 200, body: {} };
+}
+const SCOPED_ENTRY = {
+    ghsa: SCOPED_ADVISORY_ID,
+    reason: "development-only path in tooling-tree",
+    workspaces: ["tooling-tree"],
+};
+
+test("passes an allowlisted advisory in a workspace its entry names", async () => {
+    requests.length = 0;
+    respond = answerWithScopedAdvisory;
+    const result = await runGate(LOCKFILE_WITH_PACKAGES, {
+        allowlist: [SCOPED_ENTRY],
+        workspace: "tooling-tree",
+    });
+    strictEqual(result.status, 0, `expected a pass\n${result.stderr}`);
+    strictEqual(result.stdout.includes(`ALLOWLISTED high: ${SCOPED_ADVISORY_ID}`), true);
+});
+
+test("fails an allowlisted advisory reported in a workspace its entry does not name", async () => {
+    requests.length = 0;
+    respond = answerWithScopedAdvisory;
+    const result = await runGate(LOCKFILE_WITH_PACKAGES, {
+        allowlist: [SCOPED_ENTRY],
+        workspace: "runtime-tree",
+    });
+    notStrictEqual(result.status, 0, `expected non-zero exit\n${result.stdout}`);
+    strictEqual(result.stdout.includes("audit gate passed"), false);
+    strictEqual(result.stderr.includes(SCOPED_ADVISORY_ID), true);
+    strictEqual(result.stderr.includes("allowlisted only for tooling-tree, not runtime-tree"), true);
+});
+
+test("names the repository root '.' and scopes entries to it like any other workspace", async () => {
+    requests.length = 0;
+    respond = answerWithScopedAdvisory;
+    const notRoot = await runGate(LOCKFILE_WITH_PACKAGES, { allowlist: [SCOPED_ENTRY] });
+    notStrictEqual(notRoot.status, 0, `expected non-zero exit\n${notRoot.stdout}`);
+    strictEqual(notRoot.stderr.includes("not ."), true);
+    const root = await runGate(LOCKFILE_WITH_PACKAGES, {
+        allowlist: [{ ...SCOPED_ENTRY, workspaces: ["."] }],
+    });
+    strictEqual(root.status, 0, `expected a pass\n${root.stderr}`);
+});
+
+test("fails closed on an allowlist entry without workspaces, before calling out", async () => {
+    // An unscoped entry would excuse its advisory everywhere, which is the
+    // hole the scoping closes; a missing field must not quietly mean "all".
+    for (const workspaces of [undefined, [], [""]]) {
+        requests.length = 0;
+        respond = answerWithScopedAdvisory;
+        const result = await runGate(LOCKFILE_WITH_PACKAGES, {
+            allowlist: [{ ghsa: SCOPED_ADVISORY_ID, reason: "no scope", workspaces }],
+            workspace: "tooling-tree",
+        });
+        notStrictEqual(result.status, 0, `expected non-zero exit for ${JSON.stringify(workspaces)}`);
+        strictEqual(result.stderr.includes("`workspaces` list"), true);
+        deepStrictEqual(requests, []);
+    }
+});
+
+test("fails closed on an allowlist entry without a reason, before calling out", async () => {
+    // An excuse nobody wrote down cannot be judged when the advisory changes.
+    for (const reason of [undefined, "", "  "]) {
+        requests.length = 0;
+        respond = answerWithScopedAdvisory;
+        const result = await runGate(LOCKFILE_WITH_PACKAGES, {
+            allowlist: [{ ghsa: SCOPED_ADVISORY_ID, reason, workspaces: ["tooling-tree"] }],
+            workspace: "tooling-tree",
+        });
+        notStrictEqual(result.status, 0, `expected non-zero exit for ${JSON.stringify(reason)}`);
+        strictEqual(result.stderr.includes("a reason"), true);
+        deepStrictEqual(requests, []);
+    }
 });

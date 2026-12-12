@@ -189,9 +189,9 @@ controls. Change viewing/editing/suggesting mode with the native toolbar. The lo
 file picker uses a browser blob URL and does not upload the selected document.
 The normal primitive catalog is unchanged.
 
-After switching to this branch, install dependencies before starting the app.
-Bun users can run `bun install --frozen-lockfile`, then `bun dev`, from
-`frontend/`. Both npm and Bun lockfiles are maintained. No DOCX preparation script
+After switching to this branch, install dependencies before starting the app:
+run `npm ci`, then `npm run dev`, from `frontend/` (`package-lock.json` is the
+only lockfile). No DOCX preparation script
 or copied worker bundle is needed. The standalone catalog excludes EigenPal's
 packages from dependency prebundling to preserve relative font and WASM assets.
 

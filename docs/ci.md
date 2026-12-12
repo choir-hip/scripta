@@ -74,6 +74,51 @@ failures, and closes it when a run is green again
 (`scripts/ci/report-scheduled-run.sh`). Check those issues when you start a
 session; they are the only place a nightly failure appears.
 
+## Dependency advisories
+
+`security.yml` runs `scripts/audit-gate.mjs` on every lockfile: the root,
+`backend/`, `frontend/`, `word-addin/`, `desktop/`, `mobile/` and
+`packages/matrix-crypto/wasm-binding/`. A new lockfile needs a row in its
+matrix. Locally, run the gate from the workspace:
+`cd desktop && node ../scripts/audit-gate.mjs`.
+
+A high or critical advisory is fixed by updating, in this order: within the
+declared ranges (`npm update <package>`), then the direct dependency that
+pulls it in, then an `overrides` entry pinned to the fixed release. Only an
+advisory with no fix that the tree can take goes in
+`scripts/audit-allowlist.json`, with the dependency path, why it is not
+reachable here (or what is exposed if it is), a `REMOVE WHEN` condition, and
+`workspaces`: the directories (from the repository root, `.` for the root)
+where that reasoning holds. The gate fails an allowlisted advisory reported
+in a workspace the entry does not list, and fails on an entry without a
+reason or workspaces. Drop a workspace from an entry once it no longer
+reports the advisory (the gate prints a note), and the entry once it lists
+none.
+
+Overrides added for advisories, and when to remove them:
+
+| Workspace | Override | Advisory | Remove when |
+|---|---|---|---|
+| `frontend` | `unzipper` 0.12.5, for exceljs only (`"exceljs": {"unzipper": ...}`) | GHSA-2756-j7rr-9464 (zip slip in `Extract`, fixed in 0.12.5) | exceljs releases a version that accepts unzipper >=0.12.5. exceljs 4.4.0 asks for ^0.10.11. Only its Node streaming reader (`ExcelJS.stream.xlsx.WorkbookReader`) uses unzipper, and with 0.12.5 that reader fails intermittently ("Cannot read properties of undefined (reading 'sheets')"; it already did, less often, with 0.10.14). The app only writes workbooks, in the browser, through exceljs's prebuilt browser bundle, which the override does not touch; do not start using the streaming reader while the override stands |
+
+The node-tar advisories in `frontend` are allowlisted, not overridden: tar 8
+is the only fix and has a new API, and tar's one caller there,
+onnxruntime-node 1.21.0 (pinned by @huggingface/transformers 3.8.1, which
+kokoro-js 1.2.1 needs), uses the old one in its linux-x64 postinstall.
+onnxruntime-node 1.22 and later have no tar dependency, but overriding it
+also moves the `onnxruntime-common` that transformers' browser build
+imports, so it needs a browser check of the voice models first. The frontend
+image sets `ONNXRUNTIME_NODE_INSTALL_CUDA=skip` so its `npm ci` neither
+downloads that tarball nor runs tar; CI runners' `npm ci` still does.
+
+Node version: wrangler 4.173, miniflare, `@cloudflare/workers-utils` and
+undici 8 in `frontend/` declare `engines.node >=22.19.0`, and jsdom 30
+declares `^22.22.2` on the 22 line. The workflows' `node-version: 22` and the
+Dockerfiles' `node:22-slim` take the latest 22 release (22.24.0 on
+2026-12-07), which satisfies both; the `engines` fields in the root and
+`word-addin/` manifests (`>=22`) do not say so, and npm only warns on a
+mismatch. Use a current Node 22 locally.
+
 ## Dormant features
 
 Inherited features not in active use: **tabular reviews**, **Google

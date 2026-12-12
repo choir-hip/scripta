@@ -14,6 +14,12 @@ FROM node:22-slim
 
 WORKDIR /app
 COPY frontend/package*.json ./
+# onnxruntime-node (under @huggingface/transformers) would otherwise download
+# its CUDA provider tarball from GitHub on linux-x64, with no checksum, and
+# unpack it with node-tar 7 (allowlisted in scripts/audit-allowlist.json).
+# The app never loads onnxruntime-node: voice runs on onnxruntime-web in the
+# browser. `skip` is the value its script/install.js reads.
+ENV ONNXRUNTIME_NODE_INSTALL_CUDA=skip
 RUN npm ci
 COPY frontend/ ./
 COPY packages/contracts /packages/contracts

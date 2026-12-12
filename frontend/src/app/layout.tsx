@@ -6,7 +6,8 @@ import "./globals.css";
 import { Providers } from "@/app/components/providers";
 
 export const metadata: Metadata = {
-    metadataBase: new URL("https://app.mikeoss.com"),
+    // The deployment's address, from packages/brand/brand.json (`website`).
+    metadataBase: new URL(brand.website),
     title: brand.title,
     description: brand.description,
     icons: {
@@ -18,7 +19,7 @@ export const metadata: Metadata = {
     },
     openGraph: {
         type: "website",
-        url: "https://app.mikeoss.com",
+        url: brand.website,
         siteName: brand.name,
         title: brand.title,
         description: brand.description,

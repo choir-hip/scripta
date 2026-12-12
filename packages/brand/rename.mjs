@@ -59,9 +59,11 @@ export function protocolHits(root, values) {
 }
 
 /** The brand after a rename (pure). */
-export function renamedBrand(brand, { name, slug, urlScheme, emailSenderName }) {
+export function renamedBrand(brand, { name = brand.name, slug = brand.slug, urlScheme, emailSenderName, appId, desktopAppId }) {
     const next = { ...brand, name, slug };
     if (urlScheme !== undefined) next.urlScheme = urlScheme;
+    if (appId !== undefined) next.mobile = { ...brand.mobile, appId };
+    if (desktopAppId !== undefined) next.desktop = { ...brand.desktop, appId: desktopAppId };
     if (emailSenderName !== undefined) next.emailSenderName = emailSenderName;
     else if (brand.emailSenderName === brand.name) next.emailSenderName = name;
     const former = new Set(brand.formerNames);
@@ -122,6 +124,18 @@ export function rename(root, options, { dryRun = false } = {}) {
     const brand = loadBrand(brandFile);
     if (brand.identifierStatus === "published" && options.urlScheme !== undefined && options.urlScheme !== brand.urlScheme) {
         throw new RenameError("refusing the rename: the URL scheme is published (identifierStatus); keep it, or register the new one beside it (docs/renaming.md)");
+    }
+    // Bundle and application ids are permanent once a store record exists:
+    // a new one is a new app. Changing them is a separate, explicit option,
+    // and refused once published.
+    const idChanges = [
+        ["mobile.appId", options.appId, brand.mobile.appId],
+        ["desktop.appId", options.desktopAppId, brand.desktop.appId],
+    ].filter(([, wanted, current]) => wanted !== undefined && wanted !== current);
+    if (brand.identifierStatus === "published" && idChanges.length) {
+        throw new RenameError(
+            `refusing the rename: ${idChanges.map(([field]) => field).join(" and ")} cannot change once published (identifierStatus); a new id is a new app (docs/renaming.md)`,
+        );
     }
     const next = renamedBrand(brand, options);
     const problems = brandProblems(next);

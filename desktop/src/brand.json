@@ -1,6 +1,6 @@
 {
   "generated": "Written by packages/brand/scripts/sync.mjs from packages/brand/brand.json. Do not edit; run npm run brand:sync.",
   "name": "Scripta",
-  "sourceUrl": "https://github.com/yusefmosiah/mike",
+  "sourceUrl": "https://github.com/choir-hip/scripta",
   "dataDirName": "Mike"
 }

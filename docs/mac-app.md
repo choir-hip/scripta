@@ -44,7 +44,7 @@ below is applied by scripts, so it survives `npm run sync` and a fresh
   in the Mac build), so the iPhone's text is unchanged.
 - **`scripts/build-mac-catalyst.mjs`** (`npm run mac:deps`): two binary
   dependencies ship without a Catalyst slice. Capacitor's
-  `Capacitor.xcframework` and `Cordova.xcframework` (capacitor-swift-pm 8.5.3)
+  `Capacitor.xcframework` and `Cordova.xcframework` (capacitor-swift-pm 8.7.1)
   have iPhone and simulator slices only; the script builds the Catalyst slice
   from Capacitor's source at the same tag (it compiles unchanged). xn-ptts's
   `PhononCore.xcframework` (0.4.0) has a macOS slice, which cannot be linked
@@ -115,7 +115,7 @@ env -i HOME="$HOME" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
   CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= build
 ```
 
-**First launch on a Mac that ran another build of `com.firm.mike`:** the
+**First launch on a Mac that ran another build with the same bundle identifier (`mobile.appId` in `packages/brand/brand.json`):** the
 sandbox container belongs to the app that created it. A build with a
 different signature (an ad-hoc build after a team-signed one, or the reverse)
 waits at launch for macOS to ask whether it may use that data, before any

@@ -35,6 +35,23 @@ push topic, associated domains, OAuth registrations and the domain itself.
 Because the name may change again, none of those permanent bindings is
 created by this ruling; each still needs the owner's explicit sign-off.
 
+Further rulings on 2026-12-12:
+
+> Scripta capitalized as name in ui
+
+> domain (currently): choir-ip.com github should be choir-hip/scripta. and
+> bundle id news.choir.scripta
+
+Applied in the repository's brand setting only: the display name is
+`Scripta`; `website` is `https://choir-ip.com` ("currently": it may change
+with a later name); `sourceUrl` is `https://github.com/choir-hip/scripta`,
+a repository that does not exist yet, so the source links are dead until it
+does ([renaming.md](renaming.md), section 8); the phone and Mac Catalyst
+bundle identifier and Android application id is `news.choir.scripta`, still
+marked a placeholder (`identifierStatus`) because no store record exists.
+Nothing external was created: no repository, domain record, store record,
+App ID or push key.
+
 ## Posture: self-hosted, for an organisation and its clients
 
 This is how the product is positioned, and every item below is read against
@@ -82,7 +99,7 @@ Google require public pages that load without signing in.
 | Terms of Use URL | A public page, with the acceptable-use terms the stores require for user-generated content (no tolerance for objectionable content or abusive users). | Agent build (draft); owner act (legal review and approval) | Not started. Station S8. |
 | Support / contact URL | A public page with a working contact. A `/support` route exists in the web app; whether it is reachable without signing in is not checked. | Agent build; owner act (the contact address) | Not checked. Station S8. |
 | Account deletion URL | A public page where a person can request deletion without the app (Google Play requires a web link; Apple requires in-app deletion). Wording must be true: what is erased on this server, what cannot be recalled from other people's devices and other servers, that an operator could reactivate an erased chat account. | Agent build; owner act (approval) | Backend deletion closes the chat account first and the policy page states the limits (landed, off by default). Public page not started. Station S8. |
-| Domain | The pages must live on the final domain. | Owner act (`D-NAME`) | Blocked on the name. No domain is bound before then. |
+| Domain | The pages must live on the final domain. | Owner act (`D-NAME`) | Currently `choir-ip.com` (owner ruling, 2026-12-12; the brand's `website`). The public pages are not built; no new DNS or certificate was created. |
 
 ## 2. In-app requirements
 
@@ -104,8 +121,8 @@ Google require public pages that load without signing in.
 | --- | --- | --- | --- |
 | Encryption code inside the signed app | The chat client and its cryptography ship inside the signed binary, not loaded from the server at launch. Today the mobile app is a shell that loads the hosted site, so the server could change what holds the keys; this is also the main review risk (guideline 4.2 / 2.5.2 on apps that are a web view or download code). | Agent build | Not started. Native binding built once in a scratch experiment (iOS simulator and Android library); not in the repository. Stations S3.8, S7. |
 | Push notifications without content | Notifications carry no message text or names; the phone decrypts locally or shows "New message". | Agent build; owner act (Apple and Google push credentials) | Not started. Station S7. Credentials blocked on accounts and the name. |
-| Bundle identifier, application id | Permanent once a store record exists. Placeholders stay until the name is set. | Owner act (`D-NAME`) | Blocked on the name. Nothing created. |
-| App name, icon, screenshots, description | Store listing content, consistent with the posture above; no "post-quantum" claim before an independent audit. | Owner act (name, approval); agent build (drafts after the name) | Blocked on the name. |
+| Bundle identifier, application id | Permanent once a store record exists. | Owner act (`D-NAME`) | Chosen: `news.choir.scripta` (owner ruling, 2026-12-12), set as `mobile.appId` in the brand setting and still marked a placeholder until a store record exists. No App ID, record or profile is registered. The Electron Mac app keeps its separate placeholder id, because the Mac Catalyst app now carries `news.choir.scripta` ([renaming.md](renaming.md), section 8). |
+| App name, icon, screenshots, description | Store listing content, consistent with the posture above; no "post-quantum" claim before an independent audit. | Owner act (name, approval); agent build (drafts after the name) | Name set (Scripta). Icon, screenshots and description not started. |
 | Signing | Developer accounts, certificates and provisioning. | Owner act | Not started. No account is created by an agent. |
 
 ## 4. Compliance paperwork
@@ -121,15 +138,17 @@ Google require public pages that load without signing in.
 
 ## 5. Rename cutover
 
-All of these wait for the owner to set the final name. None is started.
+What the owner has set, and what is still open.
 
 | Item | Who | Status |
 | --- | --- | --- |
-| Final product name (the per-install brand setting already centralises it for web, API and Word add-in) | Owner act | Set to Scripta on 2026-12-11, with the note that it may change again. Applied in the repository by station S11 with the rename scripts (web, API, Word add-in, phone and Mac app names, sign-in email sender, documentation). |
-| Rename scripts and runbook ([renaming.md](renaming.md)) | Agent build | Built by station S11 (`npm run brand:rename`, `brand:sync`, `brand:check`), awaiting review. |
-| Bundle identifier, Android application id, URL scheme | Owner act, then agent build | The URL scheme placeholder is `scripta`; the bundle and application ids keep their placeholders (`com.firm.mike`, `com.yusefmosiah.mike`) until the owner chooses final ones ([renaming.md](renaming.md), section 4). |
-| Domain, associated domains, push topic | Owner act, then agent build | Blocked on the name. |
-| Store records (App Store Connect, Play Console) | Owner act | Blocked on the name and accounts. |
+| Final product name (the per-install brand setting already centralises it for web, API and Word add-in) | Owner act | Set to Scripta on 2026-12-11, with the note that it may change again; capitalised `Scripta` in the interface (2026-12-12). Applied in the repository by station S11 with the rename scripts (web, API, Word add-in, phone and Mac app names, sign-in email sender, documentation). |
+| Rename scripts and runbook ([renaming.md](renaming.md)) | Agent build | Done: landed by station S11 (`npm run brand:rename`, `brand:sync`, `brand:check`); `brand:rename --app-id` sets the ids and is refused once they are published. |
+| Bundle identifier, Android application id | Owner act, then agent build | Chosen `news.choir.scripta` (2026-12-12) and set in the brand setting with `brand:rename --app-id`; still a placeholder until a store record exists. The Electron Mac app keeps `com.yusefmosiah.mike` so it does not collide with the Catalyst app ([renaming.md](renaming.md), section 8). |
+| URL scheme | Owner act | Open. The placeholder is `scripta`; the runbook recommends a scheme without the product's name before anything is published. |
+| Website, source repository | Owner act | `website` is `https://choir-ip.com` (currently). `sourceUrl` is `https://github.com/choir-hip/scripta`, which does not exist yet: the source offer and source links are dead until the repository is created ([renaming.md](renaming.md), section 8). |
+| Associated domains, push topic | Owner act, then agent build | Not started. They follow the domain and the bundle id; nothing registered. |
+| Store records (App Store Connect, Play Console) | Owner act | Not started; needs accounts. |
 | Mobile, desktop and infrastructure identifiers that still carry the old name | Agent build after the name; infrastructure needs the owner's sign-off | Listed by class in [renaming.md](renaming.md), section 3; most are internal names recommended to stay. |
 | Protocol labels and key contexts | Already free of any product name; nothing to rename. | Done (checked by tests in the cryptography packages). |
 
@@ -142,7 +161,8 @@ All of these wait for the owner to set the final name. None is started.
 3. The public pages (landing, privacy, terms, support, deletion) do not
    exist; the site root is a password gate.
 4. Report, block and terms acceptance are not built.
-5. No store account, record, identifier or domain exists, by design, until
-   the name is set.
+5. No store account, record or registered identifier exists. The name,
+   website and bundle id are chosen; the source repository named in the
+   brand setting does not exist yet.
 6. Export, privacy-label, age-rating and licence paperwork is not started.
 7. No independent cryptography audit has been done.

@@ -263,3 +263,41 @@ test("comment rewriting never touches a string, template literal or regular expr
     const comments = commentRanges(source).map(([start, end]) => source.slice(start, end));
     assert.deepEqual(comments, ["// Acme after code", "// Acme real"]);
 });
+
+test("the app ids change only through their own options, and change only their surfaces", () => {
+    const root = tree();
+    const before = snapshot(root);
+    const nameOnly = rename(root, { name: "Bolt", slug: "bolt" }, { dryRun: true });
+    assert.equal(nameOnly.to.mobile.appId, "com.example.app", "a rename alone never changes an id");
+    const result = rename(root, { appId: "news.example.app" });
+    assert.equal(result.to.name, "Acme", "the name defaults to the current one");
+    const now = snapshot(root);
+    const changed = Object.keys(now).filter((rel) => now[rel] !== before[rel]).sort();
+    assert.deepEqual(changed, ["mobile/capacitor.config.ts", "packages/brand/brand.json"]);
+    assert.match(now["mobile/capacitor.config.ts"], /appId: "news\.example\.app",/);
+    const brand = JSON.parse(now["packages/brand/brand.json"]);
+    assert.equal(brand.mobile.appId, "news.example.app");
+    assert.equal(brand.desktop.appId, "com.example.desktop");
+    assert.deepEqual(brand.formerNames, ["Zed"]);
+    rename(root, { desktopAppId: "news.example.desktop" });
+    assert.match(read(root, "desktop/electron-builder.json"), /"appId": "news\.example\.desktop"/);
+    assert.match(read(root, "desktop/electron-builder.release.json"), /"appId": "news\.example\.desktop"/);
+    // Idempotent.
+    const again = rename(root, { appId: "news.example.app", desktopAppId: "news.example.desktop" });
+    assert.equal(again.brandChanged, false);
+    assert.deepEqual(again.surfaces, []);
+});
+
+test("an invalid app id is refused, and a published one cannot change", () => {
+    const root = tree();
+    const before = snapshot(root);
+    assert.throws(() => rename(root, { appId: "News.Example-App" }), /"mobile\.appId" must match/);
+    assert.throws(() => rename(root, { desktopAppId: "single" }), /"desktop\.appId" must match/);
+    assert.deepEqual(snapshot(root), before);
+    const published = makeTree({ ...FILES, "packages/brand/brand.json": `${JSON.stringify({ ...BRAND, identifierStatus: "published" }, null, 2)}\n` });
+    trees.push(published);
+    syncSurfaces(published);
+    assert.throws(() => rename(published, { appId: "news.example.app" }), /mobile\.appId cannot change once published/);
+    assert.throws(() => rename(published, { name: "Bolt", slug: "bolt", desktopAppId: "news.example.desktop" }), /desktop\.appId cannot change once published/);
+    rename(published, { appId: "com.example.app" }); // the same id is not a change
+});

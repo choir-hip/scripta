@@ -23,18 +23,18 @@
         "build:android": "cap build android"
     },
     "dependencies": {
-        "@capacitor/android": "^8.5.3",
+        "@capacitor/android": "^8.7.1",
         "@capacitor/app": "^8.1.2",
         "@capacitor/browser": "^8.0.5",
         "@capacitor/camera": "^8.2.5",
-        "@capacitor/core": "^8.5.2",
-        "@capacitor/ios": "^8.5.3",
+        "@capacitor/core": "^8.7.1",
+        "@capacitor/ios": "^8.7.1",
         "@capacitor/preferences": "^8.0.1",
         "@mike/files": "file:plugins/files",
         "@mike/speech": "file:plugins/speech"
     },
     "devDependencies": {
-        "@capacitor/cli": "^8.5.2"
+        "@capacitor/cli": "^8.7.1"
     },
     "type": "module"
 }

@@ -29,10 +29,10 @@ import { fileURLToPath } from "node:url";
 export const PINS = {
   capacitor: {
     // Must equal @capacitor/ios's version, which `cap sync` pins in CapApp-SPM.
-    version: "8.5.3",
-    capacitorZip: "9316f568444411d362dcb4d1946e7572d4aef5d690c122ff6f1cb8a44a920c9f",
-    cordovaZip: "bdcd8eab2d62a077efd76c3c8b9629e65ae7043c1462289a1e55de9be19bbf1f",
-    source: "bb627e67f8948d5f6b74dd8e2cc20c7814544933a77e055dd18df066b7228ae4",
+    version: "8.7.1",
+    capacitorZip: "4c4729f09fff8d1de18d523d65b1132c3b15f7109d10f388a95dafd290300e05",
+    cordovaZip: "2ad73a117cc5e8b9cd44af8b2e76cd3997f41aafe7efb53bb2ca8ac6f603416b",
+    source: "e219b5a3214a7e554192e44c46854f2ef995a94fc3dd46308225776273415292",
   },
   xnPtts: {
     // Must equal the plugin's pin (plugins/speech/Package.swift) and

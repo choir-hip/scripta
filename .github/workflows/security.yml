@@ -13,12 +13,14 @@ on:
       - "**/package.json"
       - "**/package-lock.json"
       - "scripts/audit-gate*"
+      - "scripts/audit-allowlist.json"
       - ".github/workflows/security.yml"
   pull_request:
     paths:
       - "**/package.json"
       - "**/package-lock.json"
       - "scripts/audit-gate*"
+      - "scripts/audit-allowlist.json"
       - ".github/workflows/security.yml"
 
 # Don't pile up runs on rapid pushes to the same PR: a new push cancels the
@@ -42,7 +44,7 @@ jobs:
   # printed the same "passed" as "we checked and it is clean" — and it runs
   # against stub servers, so it needs no network and no install. Kept as its
   # own job rather than a step in the matrix below so it runs once, and so a
-  # broken gate is legible as a broken gate rather than as four failing
+  # broken gate is legible as a broken gate rather than as seven failing
   # workspace audits.
   audit-gate-tests:
     runs-on: ubuntu-latest
@@ -69,17 +71,18 @@ jobs:
       # the remaining audits and hide other updates that need attention.
       fail-fast: false
       # npm throttles concurrent advisory requests from one runner egress IP.
-      # Serialize the four lockfile scans so one workspace cannot force the
+      # Serialize the lockfile scans so one workspace cannot force the
       # others onto the retired quick-audit endpoint or into a timeout.
       max-parallel: 1
       matrix:
         # Every directory with its own package-lock.json gets a gate —
-        # including the repo root (Playwright e2e tooling) and word-addin,
-        # which are just as much shipped-to-developers code as the two
-        # server/web workspaces. `find . -name package-lock.json -not -path
-        # '*/node_modules/*'` must return exactly these four; a fifth tree
-        # arriving without a row here is the failure mode this comment
-        # exists to prevent.
+        # including the repo root (Playwright e2e tooling), word-addin and
+        # the app shells, which are just as much shipped-to-developers code
+        # as the two server/web workspaces. `find . -name package-lock.json
+        # -not -path '*/node_modules/*'` must return exactly the `dir`s
+        # below; a tree arriving without a row here is the failure mode this
+        # comment exists to prevent. Allowlist entries are scoped by `dir`
+        # (scripts/audit-allowlist.json, "workspaces").
         include:
           - workspace: root
             dir: "."
@@ -89,6 +92,12 @@ jobs:
             dir: frontend
           - workspace: word-addin
             dir: word-addin
+          - workspace: desktop
+            dir: desktop
+          - workspace: mobile
+            dir: mobile
+          - workspace: matrix-crypto-wasm-binding
+            dir: packages/matrix-crypto/wasm-binding
     name: dependency-audit (${{ matrix.workspace }})
     defaults:
       run:
