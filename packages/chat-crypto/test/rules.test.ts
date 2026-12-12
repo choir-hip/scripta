@@ -2027,6 +2027,9 @@ test("the bootstrap again sends the same keys, never a second identity; then the
     assert.deepEqual(signingUploadsOf(h), ["NEW-1", "NEW-1"], "refused once, then the same keys");
     assert.equal(must(await h.d.crossSigningStatus()).heldIdentity, "accepted");
     assert.ok((await h.d.startVerification("@alice:test", null)).ok, "the gate is lifted");
+    // Accepted: a bootstrap again (for this device's signature) does not upload the identity a second time.
+    must(await h.d.bootstrapCrossSigning());
+    assert.deepEqual(signingUploadsOf(h), ["NEW-1", "NEW-1"], "an accepted identity is not uploaded again");
 });
 
 test("the record survives a restart: reopened, the identity is still not accepted, and the gate shut at once", async () => {
@@ -2035,6 +2038,24 @@ test("the record survives a restart: reopened, the identity is still not accepte
     const g = await setup(real, { params, storage, core: h.core });
     assert.equal(must(await g.d.crossSigningStatus()).heldIdentity, "unaccepted");
     failed(await g.d.startVerification("@alice:test", null), "own-identity-not-ready");
+});
+
+test("reopened while the server cannot be read: keys the record does not say were accepted stay not accepted", async () => {
+    const { h, params, storage } = await unaccepted();
+    must(await h.d.close());
+    const g = await setup(real, { params, storage, core: h.core });
+    g.respond = (r) => (r.kind === "keys-query" ? fail("the server is not reachable") : serverAnswer(g.core, r));
+    must(await g.d.receiveSync(sync(null, "s1")));
+    assert.ok(g.sent.some((r) => r.kind === "keys-query"), "the check tried to read the server");
+    assert.equal(must(await g.d.crossSigningStatus()).heldIdentity, "unaccepted");
+    failed(await g.d.startVerification("@alice:test", null), "own-identity-not-ready");
+});
+
+test("closed, the port answers not-open, never the gate of the identity it held", async () => {
+    const { h } = await unaccepted();
+    must(await h.d.close());
+    failed(await h.d.encryptRoomEvent(encryptInput()), "not-open");
+    failed(await h.d.startVerification("@alice:test", null), "not-open");
 });
 
 test("an upload accepted whose answer was lost: the next check reads the server, finds our master key, and accepts it without a second upload", async () => {
