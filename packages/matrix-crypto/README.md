@@ -602,8 +602,9 @@ re-seeded, from `locks/wasm.Cargo.lock`). Its licence is `AGPL-3.0-only`,
 as `packages/pqolm`'s, which it links (the glue crate now says so too).
 The built package carries upstream's `LICENSE` (Apache-2.0, from the pinned
 clone) and our `NOTICE`, which names the main components and their
-licences; it is not yet a complete third-party notice (S3.7f's entry
-criteria below). No existing licence changed.
+licences; the complete third-party notice and the AGPL text are in the
+checked-in release beside it ("The release build" below). No existing
+licence changed.
 
 ### What it adds
 
@@ -1108,6 +1109,110 @@ The figures move by about ±1.6 KB with the checkout's absolute path (see
 S3.7f's entry criteria) and with the host C compiler; these are from a
 macOS checkout with Apple clang 21.
 
+### The release build (S3.7f)
+
+The one build of the binding that is checked in,
+`packages/chat-crypto/release/` (its README, "The release"), is made only
+in a pinned container, never on a laptop's own toolchain:
+
+```bash
+packages/matrix-crypto/wasm-binding/build-release.sh          # regenerate packages/chat-crypto/release/
+packages/matrix-crypto/wasm-binding/build-release.sh --clean  # the same, cargo from cold
+packages/matrix-crypto/wasm-binding/build-release.sh --out DIR  # write elsewhere (CI's rebuild)
+```
+
+**The container** (`wasm-binding/Dockerfile`, `linux/amd64`, the CI
+runners' platform; under emulation on an Apple-silicon Mac). Every input
+is pinned:
+
+| Input | Pin |
+| --- | --- |
+| Base image | `rust:1.99.1-slim-trixie` by its linux/amd64 manifest digest `sha256:e97df055…f698`: Debian trixie, rustup 1.29.3, Rust 1.99.1 (`rust-toolchain.toml`'s) |
+| Rust components | `rustfmt`, `clippy`, `llvm-tools` and the `wasm32-unknown-unknown` target for 1.99.1 (rustup checks each download against the channel manifest's sha256) |
+| Debian packages | `snapshot.debian.org` at `20261201T000000Z` (signatures checked with the image's keyring), exact versions: `clang` 1:19.0-63 and `clang-19` 1:19.1.7-3+b1 (ring's wasm32 C), `git`, `perl` (shasum), `curl`, `xz-utils`, `ca-certificates` |
+| Node | 22.24.0, the nodejs.org archive by sha256 |
+| binaryen | `version_133`, the release archive by sha256 (the same as `matrix-crypto.yml`'s) |
+| wasm-pack | 0.14.0, the release archive by sha256 (the project publishes none; this one is the archive as first fetched) |
+| wasm-bindgen CLI | 0.2.130 (the version `wasm-binding/Cargo.lock` resolves), `cargo install --locked` in the image, as `build.sh` would install it |
+
+**The script** streams the files git sees under `packages/matrix-crypto`,
+`packages/pqolm` and `packages/chat-crypto` (and the repository's
+`LICENSE`) into a new container at `/build/src`, and reads the release
+back as a tar: nothing is bind-mounted, and nothing is built on the host.
+Inside, it runs `apply.sh` (clones the two pinned commits from GitHub and
+applies the series), `wasm-binding/build.sh --release` unchanged, `npm ci`
+and `npm run build` in `packages/chat-crypto`, then copies the binding
+package's `files` (as `npm pack --dry-run` lists them: no `*.debug.wasm`,
+no `*.symbols`), the emit without `testing/`, writes
+`THIRD-PARTY-NOTICES.txt` (`wasm-binding/third-party-notices.mjs`) and
+`release-manifest.json` (`wasm-binding/release-manifest.mjs`). The network
+is used for the two upstream clones (pinned commits), crates.io (every
+build `--locked` against the committed `Cargo.lock` files, whose checksums
+cargo verifies) and npm (`npm ci` against the committed
+`package-lock.json` files, whose integrity hashes npm verifies); nothing
+else. Cargo's output and download cache live in one named Docker volume
+(named in `build-release.sh`; `RELEASE_CARGO_VOLUME` overrides it), reused
+between builds (`--clean` empties the release build's part of it first),
+never in a checkout. The script refuses under 60 GB free (AGENTS.md, "Build Output
+and Disk"); CI sets `RELEASE_MIN_FREE_GB=0`.
+
+**Determinism.** The source path (`/build/src`), `CARGO_HOME`
+(`/cache/cargo-home`), the target folder (`/cache/target`), the C compiler
+and every tool are fixed by the image, so cargo's path hashes and the
+`producers` section are the same in every build; `build.sh` remaps the
+source and `CARGO_HOME` paths (`--remap-path-prefix`) and sets
+`SOURCE_DATE_EPOCH=0`; the container also sets `TZ=UTC`, `LC_ALL=C.UTF-8`
+and `CARGO_INCREMENTAL=0`.
+
+Measured on 2026-12-12, on an Apple-silicon Mac under amd64 emulation: two
+builds from cold (`--clean`, each in a fresh container, all 284 crates
+compiled) gave byte-identical files, all 48 of them (the module is
+5,378,121 bytes); their manifests differed only where their inputs did (a
+build script edited between the two). The module names no build machine:
+its paths read `/src/...` and `/cargo/...`. The JavaScript emit is the
+same bytes as a macOS host's `npm run build`. Not yet known: whether a
+native x86_64 runner gives the same bytes as the emulated container (CI's
+first run says; `docs/ci.md`). Wall time from cold: 7 to 17 minutes here
+(the module's compile 6 to 16 of them, depending on the machine's other
+load); about 5 minutes with the volume warm.
+
+**The manifest's inputs** are recomputed without a build by
+`release-manifest.mjs check` (from `packages/chat-crypto/verify.sh` and
+CI): the base image digest (read from the Dockerfile's `FROM`) and the
+Dockerfile's sha256; the upstream URLs, commits and series hashes
+(`lib.sh`'s `series_hash`, the same bytes); tree hashes of exactly what the
+build reads (here: `UPSTREAM`, `rust-toolchain.toml`, `lib.sh`,
+`apply.sh`, `patches/`, `locks/`, the glue crate's `Cargo.toml` and
+`src/`, and in `wasm-binding/` the crate, `build.sh`, the npm files,
+`NOTICE`, the Dockerfile and the three release scripts;
+`packages/pqolm`'s `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` and
+`src/`; `packages/chat-crypto`'s `package.json`, lockfile, tsconfigs and
+`src/`; the repository's `LICENSE`); and each lockfile's sha256. A README
+or test edit does not make the release stale.
+
+**The third-party notice** is generated from Cargo's own output (no
+licence tool added): `cargo tree -e normal,no-proc-macro --target
+wasm32-unknown-unknown` for the crates linked into the module (feature
+resolver 2, as the build resolves them), `cargo tree -e normal,build` for
+those used only to build it, and `cargo metadata` for each crate's
+declared licence and folder, whose licence files (`LICENSE*`, `COPYING*`,
+`NOTICE*`, `COPYRIGHT*`, `UNLICENSE*`) it reproduces, each distinct text
+once; an upstream path crate takes its repository's `LICENSE`; the
+first-party crates (`hybrid-crypto-wasm`, `pqolm`, `hybrid-olm-glue`) take
+this repository's (AGPL-3.0-only), printed last.
+
+The first notice lists 211 crates linked into the module and 73 used only
+at build time. Its gaps section names, for counsel (D-LICENCE): 31 crates
+that ship no licence file (16 linked: `ruma` and four `ruma-*`, `eyeball`,
+`eyeball-im`, `readlock`, `readlock-tokio`, `matrix-pickle`,
+`matrix_indexed_db_futures`, `gloo-timers`, `gloo-utils`, `cms`,
+`decancer`, `wasm_evt_listener`), so no text is reproduced for them; the
+copyleft MPL-2.0 crates (`as_variant`, `eyeball`, `eyeball-im`,
+`readlock`, `readlock-tokio`, and `imbl` and `imbl-sized-chunks` as the
+deprecated `MPL-2.0+`); and eight crates (five linked) with the old
+`MIT/Apache-2.0` syntax. No GPL or LGPL crate is linked; AGPL-3.0-only appears only on this
+repository's three crates.
+
 ### What S3.7 still adds
 
 - S3.7c: the compare-and-swap head in a slot of its own (open item 16),
@@ -1121,10 +1226,12 @@ macOS checkout with Apple clang 21.
   `Migration`) and
   is the only importer of this module;
 - S3.7e: the cross-tab owner lock (Web Locks) and hand-over;
-- S3.7f: the checked-in built package with its reproducibility check, and
-  the frontend alias and Dockerfile.
+- S3.7f: the checked-in built package with its reproducibility check
+  (done: "The release build" above), and the web app's copy step and
+  Dockerfile (package F2).
 
-**S3.7f's entry criteria** (found in review of S3.7a; no code yet):
+**S3.7f's entry criteria** (found in review of S3.7a; what the release
+build does about each is in "The release build" above):
 
 - *Reproducibility.* The module is byte-reproducible only from the same
   absolute checkout path: cargo's hashes of path dependencies include the
@@ -2197,7 +2304,7 @@ when its owner's identity signs it.
 | `apply.sh`, `regen.sh`, `verify.sh`, `lib.sh` | The scripts described below |
 | `series-tests/` | The series' own tests, a crate of ours (see "The series' tests") |
 | `idb-tests/` | The series' IndexedDB tests, run in headless Chrome by `wasm-pack test`; its own workspace and committed `Cargo.lock`, seeded from `locks/sdk.Cargo.lock` as `series-tests/` is |
-| `wasm-binding/` | `hybrid-crypto-wasm`, the browser binding: a crate of ours that is the WebAssembly module (`src/lib.rs`), its committed `Cargo.lock` seeded from `locks/wasm.Cargo.lock`, `build.sh`, `export-check.mjs`, `tests/` (Node and headless Chrome), `NOTICE`, and Babel in `package-lock.json` for the build (see "The browser binding") |
+| `wasm-binding/` | `hybrid-crypto-wasm`, the browser binding: a crate of ours that is the WebAssembly module (`src/lib.rs`), its committed `Cargo.lock` seeded from `locks/wasm.Cargo.lock`, `build.sh`, `export-check.mjs`, `tests/` (Node and headless Chrome), `NOTICE`, and Babel in `package-lock.json` for the build (see "The browser binding"); and the release build: `Dockerfile` (the pinned container), `build-release.sh`, `release-manifest.mjs` and `third-party-notices.mjs` (see "The release build") |
 | `glue/` | `hybrid-olm-glue`, a crate of ours that the patched matrix-sdk-crypto depends on by path behind `x-hybrid-olm`: the prekeys' account code and the claim pairing (see "What lives outside the upstream tree") |
 | `.upstream/` (gitignored) | The clones that `apply.sh` makes: `matrix-rust-sdk/` and `matrix-sdk-crypto-wasm/` |
 | `target/` (gitignored) | Build output: `target/sdk/`, `target/wasm/`, `target/tests/`, `target/idb/`, `target/idb-upstream/`, `target/binding/` and `target/binding-upstream/` (cargo), `target/binding-pkg/` (the built packages: `release/`, `dev/`, and `upstream/` for the export check), and `target/tools/` (the wasm-bindgen CLI the binding's build installs) |
@@ -2450,3 +2557,9 @@ cargo's downloads and its two tools (wasm-pack, and the wasm-bindgen CLI in
 `target/tools/`); `target/` itself (about 13 GB, with dependencies built without debug info) is not cached, so each run
 builds from cold. Upstream's test counts there are Linux's (see "Upstream
 tests by platform"). See `docs/ci.md` for what its runs have proven.
+
+`.github/workflows/chat-crypto-release.yml` checks the checked-in release
+(`packages/chat-crypto/release/`) on the same paths: without a build, that
+it matches its manifest and this commit's inputs; and, with a build from
+cold in the pinned container, that every byte is the same ("The release
+build"). Not gating either.

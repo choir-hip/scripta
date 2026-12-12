@@ -22,7 +22,10 @@ imports ending in `.js`). Never import `src/`: its relative imports end in
 without `allowImportingTsExtensions` refuses (TS5097).
 `test/consumer/` is a project with the web app's settings (bundler
 resolution, ES2017, strict, isolated modules, `skipLibCheck: false`) that
-imports all four entry points; `verify.sh` typechecks it against `dist/`.
+imports all four entry points and hands the real binding module (its
+generated types) to `WasmCrypto` with no cast, as the web app's worker
+will; `verify.sh` typechecks it against `dist/`, with the binding build
+the tests use and with the checked-in release's (`release/binding/`).
 
 ## The port
 
@@ -1187,6 +1190,43 @@ with esbuild and runs it where there is no `process`), after
 `testTransport()`. Nothing in the main or `wasm` entry points imports it
 (`test/architecture.test.ts`).
 
+## The release (`release/`)
+
+`release/` is the checked-in, built module the web app is to ship (S3.7f;
+**nothing imports it yet**: the web app's copy step, package F2, is
+next). It is generated, never edited by hand, and is the only build of the
+binding checked into the repository:
+
+| Path | What it is |
+|---|---|
+| `release/binding/` | The release binding package (`../matrix-crypto/wasm-binding/build.sh`): only the files its `package.json` `files` ships, plus `package.json`; `BUILD-INFO` inside names its pins, hashes and tools. No `*.debug.wasm` or `*.symbols` |
+| `release/js/` | This package's emit (`npm run build`), without `testing/`: `FakeCrypto` cannot be imported from the release |
+| `release/THIRD-PARTY-NOTICES.txt` | Every crate linked into the module and every crate used only to build it, with its version, source and declared licence; the licence texts the crates ship (each distinct text once); the gaps to review; and this repository's licence (AGPL-3.0-only) for the first-party crates and the combined work. A record, not a legal opinion (D-LICENCE) |
+| `release/release-manifest.json` | Every other file's sha256 and size; the inputs (the build container's base image digest and Dockerfile hash, the upstream commits and patch-series hashes, hashes of the sources the build reads in `packages/matrix-crypto`, `packages/pqolm` and this package, of the repository's `LICENSE`, and of each lockfile); and the tool versions |
+
+**Regenerate it** (one command, from the repository root; it needs Docker,
+and runs under amd64 emulation on an Apple-silicon Mac: 7 to 17 minutes
+from cold, about 5 with its cargo volume warm):
+
+```bash
+packages/matrix-crypto/wasm-binding/build-release.sh
+```
+
+It builds only in the pinned container (`../matrix-crypto/README.md`,
+"The release build"), never on the host, and replaces `release/`. Commit
+the result on its own, apart from the source change that made it stale.
+
+**What checks it.** `verify.sh` (and CI's `chat-crypto-release.yml`,
+job `stale`) runs `release-manifest.mjs check` with no build: every file
+must match the manifest, no file may be missing or extra, and the
+manifest's inputs must equal this checkout's. So a change to any source
+the release is built from (this package's `src/`, `package.json`,
+lockfile or tsconfigs; the binding crate, the patch series, the pins,
+`packages/pqolm`'s sources, the build scripts or the Dockerfile) fails
+until the release is regenerated; a README or test edit does not. CI's
+job `rebuild` rebuilds it from cold in the same container and fails
+unless every byte is the same (`docs/ci.md`).
+
 ## Checks
 
 ```bash
@@ -1206,8 +1246,10 @@ a job runner), it stops the Chrome it started by its process id, never by
 name, waits up to 5 s for it to exit, removes the profile and exits 130
 or 143.
 
-`verify.sh` also checks the package's wording (no product name, no claim
-the audit has not cleared), and that a consumer typechecks against
+`verify.sh` also checks the release against its manifest (above), the
+package's wording (no product name, no claim the audit has not cleared;
+not inside `release/`, which carries upstream and third-party text, but
+its file names are checked), and that a consumer typechecks against
 `dist/` twice: with this package's TypeScript and strict settings, and
 with the web app's TypeScript version and `frontend/tsconfig.json` (the
 dev dependency `typescript-frontend` pins that version; the check fails,

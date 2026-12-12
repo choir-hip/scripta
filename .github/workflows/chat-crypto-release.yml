@@ -1,0 +1,93 @@
+# CI: the checked-in release of the browser crypto module
+# (packages/chat-crypto/release/: the binding package, the port's
+# JavaScript, the third-party notice and release-manifest.json).
+#
+# Two jobs:
+# - "stale" (no build, about a minute): every file matches the manifest's
+#   sha256 and size, and the manifest's recorded inputs (sources, lockfiles,
+#   upstream pins, patch series, the build container's Dockerfile) are this
+#   commit's. The same check runs in packages/chat-crypto/verify.sh.
+# - "rebuild": builds the pinned container (wasm-binding/Dockerfile, its
+#   base image pinned by digest, linux/amd64 as the runner is), runs
+#   wasm-binding/build-release.sh from cold in it, and fails unless the
+#   rebuilt manifest, and so every file, is byte-identical to the checked-in
+#   one. On a difference it prints which files differ and uploads the
+#   rebuilt folder: that folder is then the candidate release, to be
+#   reviewed and committed (docs/ci.md).
+#
+# Nothing deploys this release yet and the web app does not import it, so
+# it does not gate the staging deploy (docs/ci.md).
+name: chat-crypto-release
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "packages/matrix-crypto/**"
+      - "packages/pqolm/**"
+      - "packages/chat-crypto/**"
+      - "LICENSE"
+      - ".github/workflows/chat-crypto-release.yml"
+  pull_request:
+    paths:
+      - "packages/matrix-crypto/**"
+      - "packages/pqolm/**"
+      - "packages/chat-crypto/**"
+      - "LICENSE"
+      - ".github/workflows/chat-crypto-release.yml"
+
+concurrency:
+  group: chat-crypto-release-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+permissions:
+  contents: read
+
+jobs:
+  stale:
+    name: The release matches its manifest and this commit's inputs (no build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+      - name: release-manifest.mjs check
+        run: node packages/matrix-crypto/wasm-binding/release-manifest.mjs check
+
+  rebuild:
+    name: Rebuild the release in the pinned container and compare every byte
+    runs-on: ubuntu-latest
+    # Estimate (not yet measured on a runner): about 5 minutes for the image
+    # (its wasm-bindgen CLI compiles from source), 15 to 30 for the release
+    # build of the module from cold (one wasm32 target, LTO, codegen-units
+    # 1, then wasm-opt -Oz), and a minute for the rest. Nothing is cached:
+    # the image is built from its pinned inputs and cargo runs from cold in
+    # a fresh volume, so a cache cannot carry bytes from another build into
+    # this comparison.
+    timeout-minutes: 90
+    env:
+      # The disk rule's 60 GB floor is for laptops; a runner is thrown away.
+      RELEASE_MIN_FREE_GB: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+      - name: build-release.sh (in the pinned container)
+        run: packages/matrix-crypto/wasm-binding/build-release.sh --clean --out "$RUNNER_TEMP/rebuilt"
+      - name: Compare with the checked-in release
+        run: node packages/matrix-crypto/wasm-binding/release-manifest.mjs compare packages/chat-crypto/release "$RUNNER_TEMP/rebuilt"
+      # The candidate release when the bytes differ (or the build fails
+      # after writing it): review it, then commit it as
+      # packages/chat-crypto/release/.
+      - name: Upload the rebuilt release
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: chat-crypto-release-rebuilt
+          path: ${{ runner.temp }}/rebuilt
+          if-no-files-found: ignore
+          retention-days: 14
