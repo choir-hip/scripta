@@ -782,6 +782,12 @@ export class CryptoDriver implements CryptoPort {
             }
             this.replay = new ReplayGuard(this.storage, keys.digests, { readOnly: mode === "decrypt-only" });
             const rawCore = await this.options.core(checked);
+            if (!alive()) {
+                // Ended while its machine was made (`recreate()`, the store deleted): that machine is let go here,
+                // never put in place of the next open's.
+                await rawCore.close().catch(() => undefined);
+                throw new SessionEnded("the open ended while its machine was made");
+            }
             this.rawCore = rawCore;
             const core = sessionCore(rawCore, alive);
             if (mode === "full") await this.restoreOwnIdentity(core);

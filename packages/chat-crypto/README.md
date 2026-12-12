@@ -694,7 +694,15 @@ run a queued step only in the open it was queued in, and a `finally` that
 clears a flag clears only its own open's. The next open never waits for
 anything of the last one. The rule for new code in the driver: every wait
 in an operation is on the open's core, storage or transport, or goes
-through `bound()`.
+through `bound()`. An open that ends while its machine is being made
+closes that machine itself and never puts it in place of the next
+open's; an open whose own first drain is cut short answers `not-open`
+rather than opened.
+
+Each of these guards is needed on its own: every one has a test that
+fails without it (see the rules table), because a step after a wait
+reaches the instance's current storage and state, which by then may
+belong to the next open.
 
 ## A stopped module and `recreate()`
 
@@ -784,7 +792,7 @@ control broke.
 | Interactive auth on an identity upload is a failure, never answered | `transport.ts`, the caller's duties | "an identity upload carries no hint of interactive auth…"; probe (i) (the test homeserver demands it by default) |
 | The own-keys answer is untrusted | `serverMaster` | "the own-keys answer is untrusted…" |
 | Replay records under the store's own digest key | `open` (`ReplayGuard`) | "the driver's replay records use the store's own digest key…" |
-| An operation of an ended open stops and writes nothing to the next | `sessionCore`, `GuardedStorage`, `transportSend`, `afterQueue`, `bound`, `dropInstance` | "an open that ended…": the bootstrap held at its upload (the next open answers at once), a different user opened in between (control: the answer unbound), a held sync, a key upload's late answer; probe (j) |
+| An operation of an ended open stops and writes nothing to the next | `sessionCore`, `GuardedStorage`, `transportSend`, `afterQueue`, `bound`, `dropInstance` | "an open that ended…": the bootstrap held at its upload (the next open answers at once), a different user opened in between (control: the answer unbound), a held sync, a key upload's late answer; held inside the machine and at a storage read with another user opened after; closed with nothing opened after (a bootstrap, a sync in its digest, the open's own drain); ended while its machine was made; a queued step (control: the same open); probe (j) |
 | Keys held and no record: shut by default at open | `restoreOwnIdentity` | "keys held and no record at all…" (controls: the missing record read as accepted, and as none) |
 | The server read immediately before the identity upload | `setUpIdentity` | "another identity that appears while the device keys upload…" |
 | A genuine change of our own identity is an event | `checkIdentities` | "a genuine change of our own identity…" |
