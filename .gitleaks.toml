@@ -241,3 +241,7 @@ regexes = [
     '''^f46f34e1a8ccbec5af356d07208f06d760f96a18471fe1ed8fc45977991bffb3$''',
     '''^fd24eba284463a6525875da754806a2b41a6dc8f314bbcaf0f3b82a6985b4ea4$''',
 ]
+
+[[allowlists]]
+description = "chat-crypto probe fixture: the base64 of the words \"not a key\", used as a junk sender_key in a hostile to-device event (packages/chat-crypto/test/probes.test.ts)"
+regexes = ['''^bm90IGEga2V5$''']
