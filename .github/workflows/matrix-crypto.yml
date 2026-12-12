@@ -12,8 +12,9 @@
 # it, packages/chat-crypto (the crypto port over the binding) is checked
 # against the binding just built (packages/chat-crypto/verify.sh). Nothing
 # deploys this package yet, so it does not gate the staging deploy. See
-# docs/ci.md. Unproven: this workflow has not run on GitHub yet (it was
-# written and checked on macOS); its first run may need fixes.
+# docs/ci.md, which records what its runs have proven on Linux and what
+# is still unproven (its first run stopped at the upstream test baseline,
+# which is now pinned per platform).
 name: matrix-crypto
 
 on:
@@ -94,7 +95,7 @@ jobs:
           echo "$RUNNER_TEMP/binaryen-$BINARYEN/bin" >>"$GITHUB_PATH"
       # Downloaded crates only (about 0.4 GB). The build output is not
       # cached: target/ holds nine builds (native and wasm32, debug and
-      # release, feature off and on) and measured 24 GB on a laptop, over
+      # release, feature off and on) and measured 13 GB on a laptop, over
       # GitHub's 10 GB per repository, so caching it would evict every other
       # workflow's cache. Keyed on the lockfiles.
       - uses: actions/cache@v4

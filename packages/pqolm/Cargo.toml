@@ -46,6 +46,16 @@ unsafe_code = "forbid"
 [profile.release]
 opt-level = "s"
 
+# Dependencies build without debug info in the dev and test profiles: it is
+# most of the build output's size (in the shared cargo target folder, see
+# verify.sh), and nothing here reads it. This workspace's own crates keep it;
+# the release profile is untouched.
+[profile.dev.package."*"]
+debug = false
+
+[profile.test.package."*"]
+debug = false
+
 # wasm-pack: no wasm-opt pass (it would download a binary at build time and
 # is not needed for the tests).
 [package.metadata.wasm-pack.profile.release]

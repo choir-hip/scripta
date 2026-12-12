@@ -39,7 +39,8 @@ that introduces two machines to each other cross-signs both (S3.6's fix
 round), so the tests built on it meet the trust gate as trusted peers. Tests
 that make their machines some other way still meet it untrusted. 56 of
 `matrix-sdk-crypto`'s unit tests fail with the feature on (65 with the
-bindings' feature set), each by design and each pinned in `verify.sh` to
+bindings' feature set; one more of each on Linux, which compiles a test
+macOS does not), each by design and each pinned in `verify.sh` to
 its cause, in groups named by the refusal or rule (see "The series'
 tests"). All of them pass with the feature off.
 
@@ -1684,7 +1685,9 @@ when its owner's identity signs it.
   `session_manager/group_sessions/mod.rs`) also take a hybrid pair; they
   count as production lines because of their files' names.
 - **56 upstream tests fail with the feature on (65 with the bindings'
-  features), by design, and `verify.sh` lists each with its cause**
+  features) on macOS, 57 (66) on Linux, where upstream compiles one more
+  that fails (see "Upstream tests by platform" under "Apply, verify,
+  regenerate"), by design, and `verify.sh` lists each with its cause**
   (`failing_with_feature`, `failing_with_feature_bindings`: "name | cause",
   the cause a stable part of the test's output, which must appear in it once
   whitespace is collapsed; a listed test that passes or fails for another
@@ -1694,7 +1697,7 @@ when its owner's identity signs it.
 
   | Group | Default | Bindings' features | Why |
   | --- | --- | --- | --- |
-  | trust | 13 | 16 | These tests make their machines without the shared helper that cross-signs two users (two devices of one user, other helpers, fixtures): no session is used or made, nothing is sent (`MissingSession`), and a share stops at `CrossSigningNotSetup` (section 1) |
+  | trust | 13 (14 on Linux) | 16 (17 on Linux) | These tests make their machines without the shared helper that cross-signs two users (two devices of one user, other helpers, fixtures): no session is used or made, nothing is sent (`MissingSession`), and a share stops at `CrossSigningNotSetup` (section 1) |
   | strategy | 12 | 12 | The identity-based strategy is forced (so a device a test expects withheld from, cross-signed by the shared helper, gets the room key), and a pin or verification violation stops a share (section 1) |
   | backup | 7 | 7 | No key backup, its key neither kept nor asked for (section 12) |
   | export | 8 | 8 | Room key exports and imports, and secrets bundles, refused (section 12, decision) |
@@ -1706,7 +1709,7 @@ when its owner's identity signs it.
   | name | 1 | 1 | Ruma's own event types do not know the hybrid room algorithm's name, so parsing a hybrid room event with them fails (open item 44) |
   | snapshot | 3 | 3 | The hybrid room algorithm is the default and is recorded on inbound sessions, which changes three snapshots |
   | held | 3 | 3 | A message from a device that is unknown or not trusted is held (sections 9.1 and 1) |
-  | **all** | **56** | **65** | |
+  | **all** | **56** (57 on Linux) | **65** (66 on Linux) | |
 
   Of the S3.5 failures, `test_encrypted_to_device_from_deleted_device` is
   now held as from an untrusted device, `test_key_share_cycle_without_session`
@@ -2287,23 +2290,45 @@ exits non-zero. Re-running is safe:
    with the feature off, and 55 of them when it was forced on.
 7. **Upstream's tests.** It runs `matrix-sdk-crypto`'s own unit tests
    (`cargo test --lib`) with the feature off and on, as the regression gate.
-   Feature off must be exactly upstream's result at the pin: 474 passed, 0
-   failed, and upstream's own ignored test (named in `verify.sh`). Feature on
-   must report every one of those tests with the same outcome, except the six
-   in `ignored_with_feature`, which are ignored, and the 2 in
-   `failing_with_feature`, which fail: a test that vanishes, appears, fails
-   or is ignored without being listed, or a listed test that passes, fails
-   the check. Each listed failure is pinned by its cause: the entry is
-   `name | cause`, and the check also fails if the test's output no longer
-   contains that cause (a listed test that starts failing for another
-   reason is caught). At this revision feature on is 466 passed, 2 failed, 7
-   ignored. It runs them again with the bindings' feature set
+   Feature off must be exactly upstream's result at the pin on the platform
+   it runs on (see "Upstream tests by platform" below): 474 passed on macOS,
+   476 on Linux, 0 failed, and upstream's own ignored test (named in
+   `verify.sh`). Feature on must report every one of those tests with the
+   same outcome, except the six in `ignored_with_feature`, which are
+   ignored, and those in `failing_with_feature`, which fail: a test that
+   vanishes, appears, fails or is ignored without being listed, or a listed
+   test that passes, fails the check. Each listed failure is pinned by its
+   cause: the entry is `name | cause`, and the check also fails if the
+   test's output no longer contains that cause (a listed test that starts
+   failing for another reason is caught). At this revision feature on is
+   413 passed, 56 failed, 7 ignored on macOS and 414 passed, 57 failed, 7
+   ignored on Linux. It runs them again with the bindings' feature set
    (`unstable-msc3814,automatic-room-key-forwarding,qrcode`): off, only
-   upstream's own test is ignored and the counts are pinned (498 passed, 0
-   failed, 1 ignored); on, the same comparison by name with the four
-   dehydration tests of `ignored_with_feature_bindings` also ignored and the
-   one of `failing_with_feature_bindings` also failing (485 passed, 3
-   failed, 11 ignored).
+   upstream's own test is ignored and the counts are pinned (498 passed on
+   macOS, 500 on Linux, 0 failed, 1 ignored); on, the same comparison by
+   name with the four dehydration tests of `ignored_with_feature_bindings`
+   also ignored and those of `failing_with_feature_bindings` also failing
+   (424 passed, 65 failed, 11 ignored on macOS; 425, 66, 11 on Linux).
+   Both runs also check the Linux-only tests by name: on Linux each must
+   pass with the feature off and have its listed outcome with it on; on
+   macOS none of them may run.
+
+   **Upstream tests by platform.** Upstream compiles two of
+   `matrix-sdk-crypto`'s unit tests only on Linux (of the two platforms
+   `verify.sh` knows; any other stops with "no upstream test baseline"):
+
+   | Test | Why only there | Feature off | Feature on |
+   | --- | --- | --- | --- |
+   | `session_manager::sessions::tests::test_session_unwedging` | `#[cfg(target_os = "linux")]`: it backdates a session's creation time past the unwedging interval | passes | fails, group **trust**: it pairs with `bob_account()`, a device no identity signs, so `get_most_recent_session` finds no session to use with it and `mark_device_as_wedged` marks nothing (pinned cause `assertion failed: manager.is_device_wedged(&bob_device)`). Classical unwedging needs the classical session the series refuses to use with an untrusted device; the series' own unwedging is `initiator::test_a_wedged_hybrid_session_costs_one_pair_of_keys_and_is_replaced`, and the dummy message is not sent either way (rule 8, open item 28) |
+   | `verification::machine::tests::test_timing_out` | `#[cfg(not(target_os = "macos"))]`: setting an `Instant` 15 minutes back panics on macOS | passes | passes |
+
+   So the trust group has 14 entries on Linux (17 with the bindings'
+   features), and the totals are 57 (66). Both platforms' numbers were
+   measured by running `verify.sh` there: macOS on Apple silicon, Linux in
+   an `ubuntu:24.04` x86_64 container (and the first GitHub run, whose
+   feature-off count of 476 the container reproduced). The other
+   platform-dependent `cfg`s in the crate's tests are on
+   `target_family = "wasm"` and do not change the native counts.
 8. **The series' tests.** It runs `series-tests/` with the feature off and
    on and requires exactly the tests named in `series_tests_off` and
    `series_tests_on` to run and pass (4 and 112 at this revision), and the
@@ -2415,10 +2440,13 @@ them tests.)
 
 ## CI
 
-`.github/workflows/matrix-crypto.yml` runs `verify.sh` when this directory or
-`packages/pqolm/` changes. For the browser binding it also sets up Node 22
-and binaryen `version_133` (checked against its release sha256); the
-runner's clang and Chrome are used as they are. It does not gate the deploy and is not part of the
-gating `CI` workflow. It clones upstream from GitHub on every run. It caches
-downloaded crates and `target/`, keyed on the pins, series, lockfiles,
-toolchain and the linked crate. See `docs/ci.md`.
+`.github/workflows/matrix-crypto.yml` runs `verify.sh` on `ubuntu-latest`
+(x86_64) when this directory or `packages/pqolm/` changes. For the browser
+binding it also sets up Node 22 and binaryen `version_133` (checked against
+its release sha256); the runner's clang and Google Chrome are used as they
+are. It does not gate the deploy and is not part of the gating `CI`
+workflow. It clones upstream from GitHub on every run. It caches only
+cargo's downloads and its two tools (wasm-pack, and the wasm-bindgen CLI in
+`target/tools/`); `target/` itself (about 13 GB, with dependencies built without debug info) is not cached, so each run
+builds from cold. Upstream's test counts there are Linux's (see "Upstream
+tests by platform"). See `docs/ci.md` for what its runs have proven.

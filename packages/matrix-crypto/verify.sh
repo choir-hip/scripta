@@ -203,10 +203,36 @@ pqolm_wasm_exports_off() {
 run "pqolm's wasm exports stay out of the binding (feature graph)" pqolm_wasm_exports_off
 
 # ---- 5. Upstream's own matrix-sdk-crypto unit tests, as the regression gate.
-# Upstream's result at the pin (`cargo test -p matrix-sdk-crypto --lib`):
-# 474 passed, 0 failed, and this one test ignored by upstream itself.
-baseline_passed=474
+# Upstream's result at the pin (`cargo test -p matrix-sdk-crypto --lib`)
+# depends on the platform, because upstream compiles some tests only on some
+# (README.md "Upstream tests by platform"). Each platform's numbers were
+# measured on it; a platform without them fails here.
+#   macOS: 474 passed, 0 failed, 1 ignored (498 with the bindings' features)
+#   Linux: 476 passed, 0 failed, 1 ignored (500 with the bindings' features):
+#          macOS's tests and the two below
+# The one ignored test is ignored by upstream itself, on every platform.
 baseline_ignored=store::memorystore::integration_tests::cryptostore_integration_tests::test_save_inbound_group_session_from_old_backup
+# Upstream tests compiled only on Linux (of the two platforms measured):
+# `#[cfg(target_os = "linux")]` and `#[cfg(not(target_os = "macos"))]`.
+linux_only_tests=(
+	session_manager::sessions::tests::test_session_unwedging
+	verification::machine::tests::test_timing_out
+)
+case $(uname -s) in
+Darwin)
+	platform=macOS
+	baseline_passed=474
+	baseline_passed_bindings=498
+	platform_tests=()
+	;;
+Linux)
+	platform=Linux
+	baseline_passed=476
+	baseline_passed_bindings=500
+	platform_tests=("${linux_only_tests[@]}")
+	;;
+*) die "no upstream test baseline for $(uname -s): measure one (README.md \"Upstream tests by platform\")" ;;
+esac
 # Upstream tests ignored with the feature on: the first four build a
 # classical Olm session with a device that lists only the hybrid algorithm
 # (series tests initiator::* test the hybrid equivalents);
@@ -316,6 +342,20 @@ failing_with_feature_bindings=(
 	'gossiping::machine::tests::test_key_share_cycle_without_session | called `Result::unwrap()` on an `Err` value: Algorithm("m.megolm.v1.aes-sha2")'
 	'gossiping::machine::tests::test_reject_forward_from_another_user | called `Result::unwrap()` on an `Err` value: Algorithm("m.megolm.v1.aes-sha2")'
 )
+# The Linux-only tests (linux_only_tests) with the feature on, under both
+# feature sets: test_timing_out passes; test_session_unwedging fails, listed
+# here and added to the failing lists on Linux only.
+linux_only_on=(
+	'FAILED session_manager::sessions::tests::test_session_unwedging'
+	'ok verification::machine::tests::test_timing_out'
+)
+failing_with_feature_linux=(
+	# trust (1): SPEC 1: the test pairs with bob_account(), a device no identity signs, so no session is used with it: get_most_recent_session finds none and mark_device_as_wedged marks nothing. (Upstream's unwedge dummy is not sent either way: README rule 8, open item 28.) Series tests trust::*, initiator::test_a_wedged_hybrid_session_costs_one_pair_of_keys_and_is_replaced.
+	'session_manager::sessions::tests::test_session_unwedging | assertion failed: manager.is_device_wedged(&bob_device)'
+)
+if [ "$platform" = Linux ]; then
+	failing_with_feature+=("${failing_with_feature_linux[@]}")
+fi
 # The bindings' feature set: both bindings build matrix-sdk-crypto with
 # unstable-msc3814 (dehydrated devices), and the FFI with these two as well.
 # Upstream's tests are run off and on with it too. With the feature on,
@@ -522,9 +562,9 @@ $(cat "$tmp/diff")"
 
 run "matrix-sdk-crypto unit tests, feature off" crypto_tests "$tmp/off.log"
 run "matrix-sdk-crypto unit tests, feature on" crypto_tests_on "$tmp/on.log" --features x-hybrid-olm
-# Feature off: exactly upstream's own result at the pin.
+# Feature off: exactly upstream's own result at the pin, on this platform.
 [ "$(counts "$tmp/off.log" | cut -d';' -f1-3)" = "$baseline_passed passed; 0 failed; 1 ignored" ] ||
-	die "feature off: expected upstream's baseline ($baseline_passed passed, 0 failed, 1 ignored), got: $(counts "$tmp/off.log")"
+	die "feature off: expected upstream's baseline on $platform ($baseline_passed passed, 0 failed, 1 ignored), got: $(counts "$tmp/off.log")"
 [ "$(outcomes "$tmp/off.log" | grep '^ignored ')" = "ignored $baseline_ignored" ] ||
 	die "feature off: the ignored test is not upstream's own $baseline_ignored"
 # Feature on: exactly the same upstream tests, each with the same outcome,
@@ -569,19 +609,38 @@ pinned_causes() {
 	done
 	echo "$label: each of the $# listed failures has its pinned cause"
 }
+# The platform-only tests: on Linux each runs and passes with the feature off
+# and has its listed outcome with it on; elsewhere none of them runs.
+platform_only() {
+	local label=$1 off=$2 on=$3 name got_off got_on
+	for name in "${linux_only_tests[@]}"; do
+		got_off=$(outcomes "$off" | awk -v n="$name" '$2 == n')
+		got_on=$(outcomes "$on" | awk -v n="$name" '$2 == n')
+		if [ "$platform" = Linux ]; then
+			[ "$got_off" = "ok $name" ] || die "$label: the Linux-only test $name did not run and pass with the feature off (${got_off:-not run})"
+			printf '%s\n' "${linux_only_on[@]}" | grep -qxF "$got_on" ||
+				die "$label: the Linux-only test $name has not its listed outcome with the feature on (${got_on:-not run})"
+		else
+			[ -z "$got_off$got_on" ] || die "$label: the Linux-only test $name ran on $platform"
+		fi
+	done
+	echo "$label: the ${#linux_only_tests[@]} Linux-only upstream tests $([ "$platform" = Linux ] && echo "ran as listed" || echo "did not run, as expected on $platform")"
+}
 printf '%s\n' "${failing_with_feature[@]%% | *}" >"$tmp/failing"
+platform_only "matrix-sdk-crypto" "$tmp/off.log" "$tmp/on.log"
 same_but_listed "matrix-sdk-crypto, feature on" "$tmp/off.log" "$tmp/on.log" 1 "$tmp/failing" "${ignored_with_feature[@]}"
 pinned_causes "matrix-sdk-crypto, feature on" "$tmp/on.log" "${failing_with_feature[@]}"
 
 run "matrix-sdk-crypto unit tests, bindings' features, feature off" crypto_tests "$tmp/b-off.log" --features "$bindings_features"
 run "matrix-sdk-crypto unit tests, bindings' features, feature on" crypto_tests_on "$tmp/b-on.log" --features "$bindings_features,x-hybrid-olm"
-# Upstream's result at the pin with the bindings' features: 498 passed, 0
-# failed, upstream's own one ignored.
-[ "$(counts "$tmp/b-off.log" | cut -d';' -f1-3)" = "498 passed; 0 failed; 1 ignored" ] ||
-	die "bindings' features, feature off: expected upstream's baseline (498 passed, 0 failed, 1 ignored), got: $(counts "$tmp/b-off.log")"
+# Upstream's result at the pin with the bindings' features, on this
+# platform: upstream's own one ignored.
+[ "$(counts "$tmp/b-off.log" | cut -d';' -f1-3)" = "$baseline_passed_bindings passed; 0 failed; 1 ignored" ] ||
+	die "bindings' features, feature off: expected upstream's baseline on $platform ($baseline_passed_bindings passed, 0 failed, 1 ignored), got: $(counts "$tmp/b-off.log")"
 [ "$(outcomes "$tmp/b-off.log" | grep '^ignored ')" = "ignored $baseline_ignored" ] ||
 	die "bindings' features, feature off: expected only upstream's own ignored test"
 printf '%s\n' "${failing_with_feature[@]%% | *}" "${failing_with_feature_bindings[@]%% | *}" >"$tmp/b-failing"
+platform_only "matrix-sdk-crypto, bindings' features" "$tmp/b-off.log" "$tmp/b-on.log"
 same_but_listed "matrix-sdk-crypto, bindings' features, feature on" "$tmp/b-off.log" "$tmp/b-on.log" 1 "$tmp/b-failing" \
 	"${ignored_with_feature[@]}" "${ignored_with_feature_bindings[@]}"
 pinned_causes "matrix-sdk-crypto, bindings' features, feature on" "$tmp/b-on.log" \
@@ -717,6 +776,7 @@ fi
 binding_size=$(binding_sizes)
 
 echo
+echo "upstream matrix-sdk-crypto tests on $platform ($([ "$platform" = Linux ] && echo "with the ${#linux_only_tests[@]} Linux-only tests" || echo "no platform-only tests")):"
 echo "upstream matrix-sdk-crypto tests: feature off: $(counts "$tmp/off.log")"
 echo "upstream matrix-sdk-crypto tests: feature on:  $(counts "$tmp/on.log")"
 echo "  with the bindings' features ($bindings_features):"

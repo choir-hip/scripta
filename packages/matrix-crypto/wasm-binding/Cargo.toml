@@ -49,6 +49,16 @@ opt-level = "z"
 codegen-units = 1
 lto = true
 
+# Dependencies build without debug info in the dev and test profiles: it is
+# most of the build output's size (in the shared cargo target folder, see
+# lib.sh), and nothing here reads it. This workspace's own crates keep it;
+# the release profile is untouched.
+[profile.dev.package."*"]
+debug = false
+
+[profile.test.package."*"]
+debug = false
+
 # As wasm patch 0001 does for the binding: every matrix-rust-sdk crate from
 # the patched sibling checkout.
 [patch."https://github.com/matrix-org/matrix-rust-sdk"]

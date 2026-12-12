@@ -104,7 +104,7 @@ test('6.4 to 6.6: altered or foreign signatures are refused', () => {
   refuses(() => alice.create_outbound('@b:y', 'B', changed, JSON.stringify(otk), kid, JSON.stringify(kem)), 'BadSignature("device keys")');
   const [, motk] = only(mallory.generate_one_time_key());
   refuses(() => alice.create_outbound('@b:y', 'B', bob.device_keys(), JSON.stringify(motk), kid, JSON.stringify(kem)), 'BadSignature("one-time key")');
-  const flipped = { ...kem, key: (kem.key[10] === 'A' ? 'B' : 'A') + kem.key.slice(1) };
+  const flipped = { ...kem, key: (kem.key[0] === 'A' ? 'B' : 'A') + kem.key.slice(1) };
   refuses(() => alice.create_outbound('@b:y', 'B', bob.device_keys(), JSON.stringify(otk), kid, JSON.stringify(flipped)), 'BadSignature("kem prekey")');
   const { fallback, ...stripped } = kem;
   assert.equal(fallback, true);
