@@ -182,6 +182,8 @@ const WORKER_ENTRY = "src/app/lib/chat/crypto.worker.ts";
 interface ImportUse {
     spec: string;
     typeOnly: boolean;
+    /** import(), require() or new URL() with an argument that is not one plain string: its source text. */
+    computed?: boolean;
 }
 
 /** Every module a source names: static imports and re-exports (with whether they are type-only), import(), and new URL(...). */
@@ -208,6 +210,10 @@ function moduleUses(fileName: string, source: string): ImportUse[] {
         ) {
             const first = node.arguments?.[0];
             if (first && ts.isStringLiteralLike(first)) uses.push({ spec: first.text, typeOnly: false });
+            // A template with substitutions, a concatenation, a variable: the
+            // bundler may still resolve it (a template's static prefix becomes a
+            // context of every matching file), so its text is judged instead.
+            else if (first) uses.push({ spec: first.getText(sf), typeOnly: false, computed: true });
         }
         ts.forEachChild(node, visit);
     };
@@ -232,7 +238,13 @@ function cryptoImportViolations(files: { rel: string; source: string }[]): strin
     const out: string[] = [];
     for (const { rel, source } of files) {
         if (under(rel, VENDOR)) continue; // the copy's own files import each other
-        for (const { spec, typeOnly } of moduleUses(rel, source)) {
+        for (const { spec, typeOnly, computed } of moduleUses(rel, source)) {
+            if (computed) {
+                if (/vendor\/chat-crypto|chat-crypto|crypto\.worker|hybrid-crypto-wasm/.test(spec)) {
+                    out.push(`${rel} -> ${spec}: a computed import of the crypto release or its worker; name the module with one plain string`);
+                }
+                continue;
+            }
             const at = landsAt(rel, spec);
             if (under(at, VENDOR) && !typeOnly && rel !== WORKER_ENTRY) {
                 out.push(`${rel} -> ${spec}: only ${WORKER_ENTRY} may import the vendored release at run time`);
@@ -255,6 +267,40 @@ function cryptoImportViolations(files: { rel: string; source: string }[]): strin
         }
     }
     return out;
+}
+
+/** Rule 4: manifest paths that are a test double's entry (any case). */
+const testingEntries = (listed: string[]) => listed.filter((p) => /(^|\/)testing(\/|$)/i.test(p));
+
+/**
+ * Rule 4: once the release's worker-protocol entry exports the cross-tab
+ * owner lock's worker-side wrapper (`withStoreLocks`, S3.7e), the worker
+ * entry must serve the port through it, never with `serveCryptoPort` alone.
+ * Until a regenerated release exports it, this asks nothing.
+ */
+function lockWrapperProblems(protocolDeclarations: string, workerSource: string): string[] {
+    if (!/\bexport\s+(declare\s+)?(function|const)\s+withStoreLocks\b|export\s*\{[^}]*\bwithStoreLocks\b/.test(protocolDeclarations)) return [];
+    const sf = ts.createSourceFile(WORKER_ENTRY, workerSource, ts.ScriptTarget.Latest, true);
+    let imported = false;
+    let called = false;
+    const visit = (node: ts.Node) => {
+        if (
+            ts.isImportDeclaration(node) &&
+            ts.isStringLiteral(node.moduleSpecifier) &&
+            node.moduleSpecifier.text.endsWith("chat-crypto/js/worker-protocol/index.js") &&
+            !node.importClause?.isTypeOnly &&
+            node.importClause?.namedBindings &&
+            ts.isNamedImports(node.importClause.namedBindings) &&
+            node.importClause.namedBindings.elements.some((e) => !e.isTypeOnly && e.name.text === "withStoreLocks" && !e.propertyName)
+        )
+            imported = true;
+        if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "withStoreLocks") called = true;
+        ts.forEachChild(node, visit);
+    };
+    visit(sf);
+    return imported && called
+        ? []
+        : [`the release exports withStoreLocks: ${WORKER_ENTRY} must serve the port through it (packages/chat-crypto/README.md), not serveCryptoPort alone`];
 }
 
 /** Rule 4's Dockerfile check: the release is copied to where the copy script reads it, before the build. */
@@ -331,9 +377,51 @@ describe("the browser crypto release (rule 4)", () => {
         // Starting the worker.
         expect(sample("src/app/(pages)/x/page.tsx", 'new Worker(new URL("@/app/lib/chat/crypto.worker.ts", import.meta.url));')).toHaveLength(1);
         expect(sample("src/app/lib/chat/x.ts", 'new Worker(new URL("./crypto.worker.ts", import.meta.url), { type: "module" });')).toHaveLength(1);
+        // A computed import, in any file, the worker entry's included.
+        expect(sample("src/app/lib/chat/x.ts", "const m = await import(`@/vendor/chat-crypto/js/${leaf}`);")).toHaveLength(1);
+        expect(sample(WORKER_ENTRY, 'const m = await import("@/vendor/chat-crypto/js/" + leaf);')).toHaveLength(1);
+        expect(sample("src/app/lib/chat/x.ts", "new Worker(new URL(`./crypto.worker.${ext}`, import.meta.url));")).toHaveLength(1);
+        expect(sample("src/app/lib/chat/x.ts", "const m = await import(`@/app/lib/${leaf}`);")).toEqual([]);
+        // require() is read like import().
+        expect(sample("src/app/lib/chat/x.ts", 'const m = require("@/vendor/chat-crypto/js/index.js");')).toEqual([
+            "src/app/lib/chat/x.ts -> @/vendor/chat-crypto/js/index.js: only src/app/lib/chat/crypto.worker.ts may import the vendored release at run time",
+        ]);
+        expect(sample("src/app/lib/chat/x.ts", "const m = require(`@/vendor/chat-crypto/${leaf}`);")).toHaveLength(1);
+        // The test-double import path on its own, with no test double named.
+        expect(sample(WORKER_ENTRY, 'import { makeDouble } from "@/vendor/chat-crypto/js/testing/index.js";')).toEqual([
+            `${WORKER_ENTRY} -> @/vendor/chat-crypto/js/testing/index.js: a test double in production code`,
+        ]);
+        expect(sample(WORKER_ENTRY, 'import "../../../../../packages/chat-crypto/src/testing/fake-core";')).toContain(
+            `${WORKER_ENTRY} -> ../../../../../packages/chat-crypto/src/testing/fake-core: a test double in production code`,
+        );
         // The copy's own files are not checked; the worker entry may import it.
         expect(sample(`${VENDOR}/js/index.js`, 'export * from "./port.js";')).toEqual([]);
         expect(sample(WORKER_ENTRY, 'import * as binding from "@/vendor/chat-crypto/binding/index";')).toEqual([]);
+    });
+
+    it("once the release exports the owner lock's wrapper, the worker entry serves through it", () => {
+        const protocol = readFileSync(join(REPO, "packages/chat-crypto/release/js/worker-protocol/index.d.ts"), "utf8");
+        const worker = readFileSync(join(FRONTEND, WORKER_ENTRY), "utf8");
+        expect(lockWrapperProblems(protocol, worker)).toEqual([]);
+        // Controls: a release that exports it fails today's worker, and passes one that uses it.
+        const withLock = `${protocol}\nexport declare function withStoreLocks(endpoint: Endpoint, makePort: unknown): unknown;\n`;
+        expect(lockWrapperProblems(withLock, worker)).toHaveLength(1);
+        expect(lockWrapperProblems("export { serveCryptoPort, withStoreLocks } from './x.js';", worker)).toHaveLength(1);
+        const wrapped = worker
+            .replace("import { serveCryptoPort } from", "import { serveCryptoPort, withStoreLocks } from")
+            .replace(/serveCryptoPort\(self, /, "withStoreLocks(self, serveCryptoPort, ");
+        expect(wrapped).not.toBe(worker);
+        expect(lockWrapperProblems(withLock, wrapped)).toEqual([]);
+        // Imported but not called; called but not imported (a local stand-in); imported as a type only.
+        const importedOnly = worker.replace("import { serveCryptoPort } from", "import { serveCryptoPort, withStoreLocks } from");
+        expect(lockWrapperProblems(withLock, importedOnly)).toHaveLength(1);
+        const localStandIn = `${worker}\nfunction withStoreLocks(x: unknown) { return x; }\nwithStoreLocks(self);\n`;
+        expect(lockWrapperProblems(withLock, localStandIn)).toHaveLength(1);
+        expect(lockWrapperProblems(withLock, wrapped.replace("serveCryptoPort, withStoreLocks }", "serveCryptoPort, type withStoreLocks }"))).toHaveLength(1);
+        const typeClause = `import type { withStoreLocks } from "@/vendor/chat-crypto/js/worker-protocol/index.js";\n${worker.replace(/serveCryptoPort\(self, /, "withStoreLocks(self, serveCryptoPort, ")}`;
+        expect(lockWrapperProblems(withLock, typeClause)).toHaveLength(1);
+        // Named only in a comment is not using it.
+        expect(lockWrapperProblems(withLock, `${worker}\n// withStoreLocks(self)\n`)).toHaveLength(1);
     });
 
     it("the release and its copy have no test double entry", () => {
@@ -341,7 +429,9 @@ describe("the browser crypto release (rule 4)", () => {
         expect(existsSync(join(release, "js/index.js")), "the release is checked in").toBe(true);
         expect(existsSync(join(release, "js/testing"))).toBe(false);
         const listed = Object.keys(JSON.parse(readFileSync(join(release, "release-manifest.json"), "utf8")).files);
-        expect(listed.filter((p) => /(^|\/)testing(\/|$)/.test(p))).toEqual([]);
+        expect(testingEntries(listed)).toEqual([]);
+        // Control: a planted entry is found, in any case.
+        expect(testingEntries([...listed, "js/testing/index.js", "js/Testing/fake-core.js"])).toEqual(["js/testing/index.js", "js/Testing/fake-core.js"]);
         // The copy exists whenever this runs through npm (pretest).
         if (existsSync(join(FRONTEND, VENDOR))) {
             expect(existsSync(join(FRONTEND, VENDOR, "js/index.js"))).toBe(true);

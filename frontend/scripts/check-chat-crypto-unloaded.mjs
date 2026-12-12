@@ -3,7 +3,10 @@
 // (src/app/lib/chat/crypto.worker.ts), but nothing may start it yet, so no
 // browser asset may contain the worker, the binding or its .wasm, and no
 // file of the build, browser or server, may contain the package's test
-// double. Exits 1, naming each file and what it found.
+// double. Exits 1, naming each file and what it found, after removing the
+// build (everything in NEXT_DIR but Next's cache), so `next start` cannot
+// serve it: npm stops after a failed `postbuild`, but the output would
+// otherwise stay on disk, servable.
 //
 // When the chat's route starts the worker (docs/chat-client.md), the browser
 // markers are allowed in the chunks that route loads and nowhere else; this
@@ -11,7 +14,7 @@
 // than be dropped.
 //
 //   node scripts/check-chat-crypto-unloaded.mjs [NEXT_DIR]   (default .next)
-import { existsSync, lstatSync, readFileSync, readdirSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -57,12 +60,19 @@ export function findCryptoInBuild(nextDir) {
     return found;
 }
 
+/** Removes a build, keeping only Next's compile cache (not servable: `next start` needs BUILD_ID and the rest). */
+export function removeBuild(nextDir) {
+    for (const entry of readdirSync(nextDir)) if (!SKIP.has(entry)) rmSync(join(nextDir, entry), { recursive: true, force: true });
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
     const nextDir = resolve(process.argv[2] ?? join(dirname(fileURLToPath(import.meta.url)), "..", ".next"));
     const found = findCryptoInBuild(nextDir);
     if (found.length) {
         console.error("chat-crypto: the production build ships crypto that nothing may load yet (docs/chat-client.md):");
         for (const { file, marker } of found) console.error(`  ${file}: ${marker}`);
+        removeBuild(nextDir);
+        console.error(`chat-crypto: removed the build in ${nextDir} (its cache kept), so it cannot be served`);
         process.exit(1);
     }
     console.log("chat-crypto: no route loads the crypto worker or its .wasm, and no test double is in the build");

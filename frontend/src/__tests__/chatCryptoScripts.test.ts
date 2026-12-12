@@ -16,11 +16,22 @@ import {
     symlinkSync,
     writeFileSync,
 } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { MANIFEST, checkRelease, copyChatCrypto } from "../../scripts/copy-chat-crypto.mjs";
+import { MANIFEST, MAX_FILES, MAX_MANIFEST_BYTES, checkRelease, copyChatCrypto, duplicateKeys } from "../../scripts/copy-chat-crypto.mjs";
 import { findCryptoInBuild } from "../../scripts/check-chat-crypto-unloaded.mjs";
+
+const CHECK_SCRIPT = join(__dirname, "../../scripts/check-chat-crypto-unloaded.mjs");
+const runCheck = (dir: string) => {
+    try {
+        execFileSync(process.execPath, [CHECK_SCRIPT, dir], { stdio: "pipe" });
+        return 0;
+    } catch (error) {
+        return (error as { status: number }).status;
+    }
+};
 
 const sha256 = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
 
@@ -66,7 +77,7 @@ function listAll(dir: string): string[] {
 }
 
 function copy() {
-    return copyChatCrypto({ release, vendor, notices });
+    return copyChatCrypto({ release, vendor, notices, root: join(tmp, "frontend") });
 }
 
 beforeEach(() => {
@@ -202,9 +213,120 @@ describe("copy-chat-crypto", () => {
     });
 
     it("refuses a target that is the release or inside it", () => {
-        expect(() => copyChatCrypto({ release, vendor: join(release, "copy"), notices })).toThrow(/apart from the release/);
-        expect(() => copyChatCrypto({ release, vendor, notices: release })).toThrow(/apart from the release/);
+        expect(() => copyChatCrypto({ release, vendor: join(release, "copy"), notices, root: tmp })).toThrow(/apart from the release/);
+        expect(() => copyChatCrypto({ release, vendor, notices: release, root: tmp })).toThrow(/apart from the release/);
+        // The same release reached through a link is still the release.
+        symlinkSync(release, join(tmp, "release-link"));
+        expect(() => copyChatCrypto({ release: join(tmp, "release-link"), vendor: join(release, "copy"), notices, root: tmp })).toThrow(/apart from the release/);
         expect(listAll(release)).toEqual([...Object.keys(FIXTURE), MANIFEST].sort());
+    });
+
+    it("refuses a target reached through a symbolic link at or below the root, and one outside the root", () => {
+        const front = join(tmp, "frontend");
+        const elsewhere = join(tmp, "elsewhere");
+        mkdirSync(join(front, "src"), { recursive: true });
+        mkdirSync(elsewhere);
+        // A link in the middle of the path (src/vendor -> elsewhere): the copy would land outside.
+        symlinkSync(elsewhere, join(front, "src", "vendor"));
+        expect(() => copy()).toThrow(/a symbolic link on the way to the target: .*src\/vendor$/);
+        expect(readdirSync(elsewhere)).toEqual([]);
+        rmSync(join(front, "src", "vendor"));
+        // The target itself a link.
+        mkdirSync(join(front, "src", "vendor"));
+        symlinkSync(elsewhere, vendor);
+        expect(() => copy()).toThrow(/a symbolic link on the way to the target/);
+        expect(readdirSync(elsewhere)).toEqual([]);
+        rmSync(vendor);
+        // Outside the root, lexically.
+        expect(() => copyChatCrypto({ release, vendor: join(tmp, "out"), notices, root: front })).toThrow(/must be inside/);
+        // A link above the root is allowed (macOS's /var is one): the root's real path is used.
+        symlinkSync(front, join(tmp, "front-link"));
+        expect(
+            copyChatCrypto({
+                release,
+                vendor: join(tmp, "front-link", "src", "vendor", "chat-crypto"),
+                notices: join(tmp, "front-link", "public", "licences", "chat-crypto"),
+                root: join(tmp, "front-link"),
+            }).ok,
+        ).toBe(true);
+        expect(readdirSync(elsewhere)).toEqual([]);
+    });
+
+    it("refuses a symbolic-link release folder or manifest, and a manifest that is not a regular file", () => {
+        symlinkSync(release, join(tmp, "release-link"));
+        expect(checkRelease(join(tmp, "release-link")).problems).toEqual([`the release folder is a symbolic link: ${join(tmp, "release-link")}`]);
+
+        const manifest = join(release, MANIFEST);
+        const real = join(tmp, "manifest.json");
+        writeFileSync(real, readFileSync(manifest));
+        rmSync(manifest);
+        symlinkSync(real, manifest);
+        expect(checkRelease(release).problems).toEqual([`a symbolic link: ${MANIFEST}`]);
+
+        rmSync(manifest);
+        mkdirSync(manifest);
+        expect(checkRelease(release).problems).toEqual([`not a regular file: ${MANIFEST}`]);
+    });
+
+    it("refuses a manifest that lists itself", () => {
+        const m = manifestFor(FIXTURE);
+        writeRelease(FIXTURE, { ...m, files: { ...m.files, [MANIFEST]: { sha256: sha256(""), size: 0 } } });
+        expect(copy().problems.join("\n")).toMatch(/not a path inside the release \(the manifest listing itself\)/);
+    });
+
+    it("refuses a FIFO or other non-regular file, listed or not", () => {
+        expect(copy().ok).toBe(true);
+        execFileSync("mkfifo", [join(release, "js", "pipe")]);
+        refuses(/not a regular file: js\/pipe/);
+        const m = manifestFor(FIXTURE);
+        writeRelease(FIXTURE, { ...m, files: { ...m.files, "js/pipe": { sha256: sha256(""), size: 0 } } });
+        execFileSync("mkfifo", [join(release, "js", "pipe")]);
+        refuses(/not a regular file: js\/pipe/);
+    });
+
+    it("refuses a key twice in the manifest, and a file listed twice under another case or Unicode form", () => {
+        expect(copy().ok).toBe(true);
+        const text = JSON.stringify(manifestFor(FIXTURE));
+        const entry = `"js/index.js":{"sha256":"${sha256("other")}","size":5}`;
+        // JSON.parse would keep only the second "js/index.js".
+        writeFileSync(join(release, MANIFEST), text.replace('"files":{', `"files":{${entry},`));
+        refuses(/a key twice in release-manifest\.json: files › js\/index\.js/);
+
+        writeFileSync(join(release, MANIFEST), text.replace('"format":2', '"format":2,"format":2'));
+        refuses(/a key twice in release-manifest\.json: \(top\) › format/);
+
+        const m = manifestFor(FIXTURE);
+        writeRelease(FIXTURE, { ...m, files: { ...m.files, "JS/index.js": m.files["js/index.js"] } });
+        refuses(/a file listed twice \(differing only in case or Unicode form\): js\/index\.js and JS\/index\.js/);
+
+        const cafe = { ...FIXTURE, "js/caf\u00e9.js": "x" };
+        const mc = manifestFor(cafe);
+        writeRelease(cafe, { ...mc, files: { ...mc.files, "js/cafe\u0301.js": mc.files["js/caf\u00e9.js"] } });
+        refuses(/a file listed twice/);
+    });
+
+    it("finds duplicate keys at any depth and nowhere else", () => {
+        expect(duplicateKeys('{"a":1,"b":{"c":2,"c":3},"d":[{"e":1,"e":2}],"s":"\\"a\\":1,\\"a\\":2"}')).toEqual(["b › c", "d[] › e"]);
+        expect(duplicateKeys('{"a":{"x":1},"b":{"x":1},"c":["x","x"]}')).toEqual([]);
+    });
+
+    it("refuses a test double whatever its case", () => {
+        expect(copy().ok).toBe(true);
+        for (const path of ["js/Testing/index.js", "JS/TESTING/fake-core.js", "js/testing"]) {
+            const files = { ...FIXTURE, [path]: "x" };
+            writeRelease(files);
+            refuses(new RegExp(`a test double in the release: ${path.replace(/\//g, "\\/")}`));
+        }
+    });
+
+    it("refuses an oversized manifest or one listing too many files, unread", () => {
+        expect(copy().ok).toBe(true);
+        writeFileSync(join(release, MANIFEST), " ".repeat(MAX_MANIFEST_BYTES + 1));
+        refuses(new RegExp(`larger than ${MAX_MANIFEST_BYTES} bytes`));
+        const m = manifestFor(FIXTURE);
+        const many = Object.fromEntries(Array.from({ length: MAX_FILES + 1 }, (_, i) => [`js/f${i}.js`, { sha256: sha256(""), size: 0 }]));
+        writeRelease(FIXTURE, { ...m, files: { ...m.files, ...many } });
+        refuses(new RegExp(`lists more than ${MAX_FILES} files`));
     });
 
     it("accepts the checked-in release, with no test double and every notice", () => {
@@ -251,6 +373,24 @@ describe("check-chat-crypto-unloaded", () => {
     it("finds the test double anywhere in the build, server files included", () => {
         writeFileSync(join(next, "server", "app", "page.js"), '{"chat_crypto_test_double_NOT_ENCRYPTED":1}');
         expect(findCryptoInBuild(next)).toEqual([{ file: "server/app/page.js", marker: "chat_crypto_test_double" }]);
+    });
+
+    it("names FakeCrypto on its own as the test double", () => {
+        writeFileSync(join(next, "static", "chunks", "page.js"), "class FakeCrypto {}");
+        expect(findCryptoInBuild(next)).toEqual([{ file: "static/chunks/page.js", marker: "FakeCrypto" }]);
+        writeFileSync(join(next, "static", "chunks", "page.js"), "x.test-double.not-encrypted.olm");
+        expect(findCryptoInBuild(next)).toEqual([{ file: "static/chunks/page.js", marker: "x.test-double" }]);
+    });
+
+    it("on a finding, removes the build but its cache, so nothing can serve it; a clean build is left alone", () => {
+        writeFileSync(join(next, "BUILD_ID"), "abc");
+        expect(runCheck(next)).toBe(0);
+        expect(readdirSync(next).sort()).toEqual(["BUILD_ID", "cache", "server", "static"]);
+
+        writeFileSync(join(next, "static", "chunks", "w.js"), "chat-crypto.forbid-test-doubles");
+        expect(runCheck(next)).toBe(1);
+        expect(readdirSync(next)).toEqual(["cache"]);
+        expect(readFileSync(join(next, "cache", "x.js"), "utf8")).toContain("chat-crypto");
     });
 
     it("refuses a folder that is not a build", () => {
