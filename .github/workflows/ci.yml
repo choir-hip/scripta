@@ -223,6 +223,7 @@ jobs:
   # that check, so the release must also be what its sources build: when it
   # or anything it is built from changed since the last green commit on main
   # (scripts/ci/chat-crypto-release-gate.mjs says how that base is chosen),
+  # or when this file or the gate changed in the pushed range,
   # rebuild it from cold in the pinned container and compare every byte
   # (packages/chat-crypto/README.md, "The release"). About 7 minutes when it
   # runs (6.5 measured on a runner); otherwise the rebuild steps are skipped
@@ -249,6 +250,37 @@ jobs:
         with:
           node-version: 22
 
+      # Before the gate script, and beyond its reach: if this push or pull
+      # request changed the gate, its test or this file, rebuild whatever the
+      # script says, so a change to the gate cannot vouch for itself. The
+      # base is the pull request's base, or the push's previous tip when it
+      # is a real ancestor; anything else forces the rebuild.
+      - name: Did the gate itself change?
+        id: force
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = pull_request ]; then base="$PR_BASE"; else base="$BEFORE"; fi
+          force=true
+          if [ -n "$base" ] && [ "$base" != 0000000000000000000000000000000000000000 ] \
+            && git merge-base --is-ancestor "$base" HEAD 2>/dev/null; then
+            force=false
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                scripts/ci/chat-crypto-release-gate.mjs|scripts/ci/chat-crypto-release-gate.test.mjs|.github/workflows/ci.yml)
+                  echo "the gate changed: $path"
+                  force=true
+                  ;;
+              esac
+            done < <(git diff --name-only -z --no-renames "$base" HEAD)
+          else
+            echo "no ancestor base for $EVENT (base '${base}'): forcing the rebuild"
+          fi
+          echo "force=$force" >> "$GITHUB_OUTPUT"
+
       - name: The gate's own tests
         run: node --test scripts/ci/chat-crypto-release-gate.test.mjs
 
@@ -260,17 +292,17 @@ jobs:
         run: node scripts/ci/chat-crypto-release-gate.mjs
 
       - name: build-release.sh (in the pinned container)
-        if: steps.gate.outputs.rebuild != 'false'
+        if: steps.force.outputs.force != 'false' || steps.gate.outputs.rebuild != 'false'
         run: packages/matrix-crypto/wasm-binding/build-release.sh --clean --out "$RUNNER_TEMP/rebuilt"
 
       - name: Compare with the checked-in release
-        if: steps.gate.outputs.rebuild != 'false'
+        if: steps.force.outputs.force != 'false' || steps.gate.outputs.rebuild != 'false'
         run: node packages/matrix-crypto/wasm-binding/release-manifest.mjs compare packages/chat-crypto/release "$RUNNER_TEMP/rebuilt"
 
       # The candidate release when the bytes differ. Adopt it only from a run
       # on a main commit, never from a pull request's (docs/ci.md).
       - name: Upload the rebuilt release
-        if: failure() && steps.gate.outputs.rebuild != 'false'
+        if: failure() && (steps.force.outputs.force != 'false' || steps.gate.outputs.rebuild != 'false')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: chat-crypto-release-rebuilt

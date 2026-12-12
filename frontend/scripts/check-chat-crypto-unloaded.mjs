@@ -26,6 +26,12 @@ export const WORKER_MARKERS = [
     "matrix_sdk_crypto_wasm",
     // The worker entry's name, in a dev chunk or the source Turbopack publishes beside it.
     "crypto.worker",
+    // The worker protocol (js/worker-protocol/index.js), which carries none of
+    // the above: its own error messages, one shared and one from each side
+    // (CryptoWorkerClient, serveCryptoPort), so a bundle of either half is found.
+    "the client and the crypto side speak different protocol versions",
+    "the crypto side sent a malformed result",
+    "the client sent a malformed transport answer",
 ];
 /** What only the test double (FakeCrypto) carries. */
 export const TEST_DOUBLE_MARKERS = ["chat_crypto_test_double", "x.test-double", "FakeCrypto"];

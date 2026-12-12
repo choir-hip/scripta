@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { MANIFEST, MAX_FILES, MAX_MANIFEST_BYTES, checkRelease, copyChatCrypto, duplicateKeys } from "../../scripts/copy-chat-crypto.mjs";
-import { findCryptoInBuild } from "../../scripts/check-chat-crypto-unloaded.mjs";
+import { WORKER_MARKERS, findCryptoInBuild } from "../../scripts/check-chat-crypto-unloaded.mjs";
 
 const CHECK_SCRIPT = join(__dirname, "../../scripts/check-chat-crypto-unloaded.mjs");
 const runCheck = (dir: string) => {
@@ -237,6 +237,10 @@ describe("copy-chat-crypto", () => {
         expect(() => copy()).toThrow(/a symbolic link on the way to the target/);
         expect(readdirSync(elsewhere)).toEqual([]);
         rmSync(vendor);
+        // A file where a folder on the way should be.
+        writeFileSync(join(front, "public"), "not a folder");
+        expect(() => copy()).toThrow(/not a folder on the way to the target: .*frontend\/public$/);
+        rmSync(join(front, "public"));
         // Outside the root, lexically.
         expect(() => copyChatCrypto({ release, vendor: join(tmp, "out"), notices, root: front })).toThrow(/must be inside/);
         // A link above the root is allowed (macOS's /var is one): the root's real path is used.
@@ -373,6 +377,24 @@ describe("check-chat-crypto-unloaded", () => {
     it("finds the test double anywhere in the build, server files included", () => {
         writeFileSync(join(next, "server", "app", "page.js"), '{"chat_crypto_test_double_NOT_ENCRYPTED":1}');
         expect(findCryptoInBuild(next)).toEqual([{ file: "server/app/page.js", marker: "chat_crypto_test_double" }]);
+    });
+
+    it("finds the worker protocol, which carries no other marker, by its own messages", () => {
+        const vendored = join(__dirname, "../vendor/chat-crypto/js/worker-protocol/index.js");
+        const protocol = existsSync(vendored)
+            ? readFileSync(vendored, "utf8")
+            : readFileSync(join(__dirname, "../../../packages/chat-crypto/release/js/worker-protocol/index.js"), "utf8");
+        // Every protocol marker is really in the protocol's code, so a bundle of it is found.
+        for (const marker of WORKER_MARKERS.filter((m) => /protocol versions|malformed/.test(m))) expect(protocol).toContain(marker);
+        writeFileSync(join(next, "static", "chunks", "p.js"), protocol);
+        expect(findCryptoInBuild(next).map((f) => f.marker)).toEqual(
+            expect.arrayContaining([
+                "the client and the crypto side speak different protocol versions",
+                "the crypto side sent a malformed result",
+                "the client sent a malformed transport answer",
+            ]),
+        );
+        expect(findCryptoInBuild(next).some((f) => /forbid-test-doubles|matrix_sdk|crypto\.worker/.test(f.marker))).toBe(false);
     });
 
     it("names FakeCrypto on its own as the test double", () => {

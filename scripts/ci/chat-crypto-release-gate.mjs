@@ -8,28 +8,46 @@
 // The rebuild runs (about 7 minutes) when anything under ROOTS changed
 // between a trusted base and this commit, and otherwise is skipped:
 //
-//   push to main:  the base is the newest commit on main whose CI run passed
-//                  and which already had this gate. A green run there means
-//                  the release was rebuilt in that run or had not changed since
-//                  an earlier green one, so the release at the base is one a
-//                  rebuild reproduced. A red run in between does not move the
-//                  base, so a release change in a failed push is still
-//                  rebuilt by the next push.
+//   push to main:  the base is the newest commit whose CI run (a) was a push
+//                  or a workflow_dispatch, (b) ran on this repository's own
+//                  `main` (the API's head_repository and head_branch, not a
+//                  CLI filter: a fork's pull request from its own `main` also
+//                  has head_branch "main"), (c) succeeded, and whose job
+//                  JOB_NAME succeeded, (d) is an ancestor of this commit, and
+//                  (e) already had this gate. By induction the release at such
+//                  a base is one a rebuild reproduced: that run rebuilt it, or
+//                  nothing changed since an earlier such base (a
+//                  workflow_dispatch run always rebuilds). A red run in
+//                  between does not move the base, so a release change in a
+//                  failed push is still rebuilt by the next push.
 //   pull request:  the base is the merge base with the target branch (a pull
 //                  request does not deploy; main's own run decides again).
-//   anything else (workflow_dispatch, an unknown event), no base found, a
-//   base that is not an ancestor, a base without this gate, or git failing:
-//                  rebuild.
+//   anything else (workflow_dispatch, an unknown event), no base found, the
+//   API or git failing, or any doubt: rebuild.
+//
+// ci.yml also forces the rebuild, in shell before this script runs, when the
+// gate itself or ci.yml changed in the pushed range, so this script cannot
+// vouch for a change to itself (docs/ci.md).
 //
 //   node scripts/ci/chat-crypto-release-gate.mjs   (in CI; writes rebuild=true|false to $GITHUB_OUTPUT)
 import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
-/** Everything the release is built from, and the release itself (release-manifest.mjs's input sets lie inside these). */
-export const ROOTS = ["packages/chat-crypto/", "packages/matrix-crypto/", "packages/pqolm/", "LICENSE", "scripts/ci/chat-crypto-release-gate.mjs"];
+/** Everything the release is built from, the release itself, and the gate (release-manifest.mjs's input sets lie inside these). */
+export const ROOTS = [
+    "packages/chat-crypto/",
+    "packages/matrix-crypto/",
+    "packages/pqolm/",
+    "LICENSE",
+    "scripts/ci/chat-crypto-release-gate.mjs",
+    "scripts/ci/chat-crypto-release-gate.test.mjs",
+    ".github/workflows/ci.yml",
+];
 export const GATE_FILE = "scripts/ci/chat-crypto-release-gate.mjs";
+/** The job in ci.yml that runs this gate and the rebuild; a base's run must show it succeeded. */
+export const JOB_NAME = "Crypto release reproduces";
 
 export const touchesRelease = (path) => ROOTS.some((root) => (root.endsWith("/") ? path.startsWith(root) : path === root));
 
@@ -39,9 +57,9 @@ export const touchesRelease = (path) => ROOTS.some((root) => (root.endsWith("/")
  * is the list of paths changed from the base to this commit, or null when
  * git could not say.
  */
-export function decide({ event, base, baseIsAncestor, baseHasGate, changed }) {
+export function decide({ event, base, baseIsAncestor, baseHasGate, changed, why }) {
     if (event !== "push" && event !== "pull_request") return { rebuild: true, reason: `event ${event || "(none)"}: always rebuild` };
-    if (!base) return { rebuild: true, reason: "no trusted base commit: rebuild" };
+    if (!base) return { rebuild: true, reason: `no trusted base commit${why ? ` (${why})` : ""}: rebuild` };
     if (!baseIsAncestor) return { rebuild: true, reason: `the base ${base} is not an ancestor of this commit: rebuild` };
     if (event === "push" && !baseHasGate) return { rebuild: true, reason: `the base ${base} predates this gate, so its release was never rebuilt by it: rebuild` };
     if (!Array.isArray(changed)) return { rebuild: true, reason: "git could not list the changes: rebuild" };
@@ -50,58 +68,91 @@ export function decide({ event, base, baseIsAncestor, baseHasGate, changed }) {
     return { rebuild: false, reason: `no release input changed since ${base}` };
 }
 
-const git = (...args) => execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-const tryGit = (...args) => {
-    try {
-        return git(...args);
-    } catch {
-        return null;
-    }
+/** The real `git` and `gh api`, for CI. Both throw on failure. */
+export const realDeps = {
+    git: (...args) => execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }),
+    gh: (path) => JSON.parse(execFileSync("gh", ["api", path], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })),
 };
 
-/** The newest commit on main with a successful CI run, newest first; the gh CLI is on GitHub's runners. */
-function greenMainCommits() {
-    const out = execFileSync(
-        "gh",
-        ["run", "list", "--workflow", "ci.yml", "--branch", "main", "--status", "success", "--limit", "50", "--json", "headSha"],
-        { encoding: "utf8" },
-    );
-    return JSON.parse(out).map((r) => r.headSha);
+/** Paths changed from `base` to `head`, NUL-separated so no name is quoted; a rename counts as both of its paths. */
+export function changedPaths(git, base, head) {
+    return git("diff", "--name-only", "-z", "--no-renames", base, head).split("\0").filter(Boolean);
 }
 
-function gather(env) {
-    const event = env.GITHUB_EVENT_NAME;
-    const head = git("rev-parse", "HEAD");
-    let base = null;
-    if (event === "pull_request") {
-        base = env.PR_BASE_SHA ? tryGit("merge-base", env.PR_BASE_SHA, head) : null;
-    } else if (event === "push") {
-        let candidates = [];
-        try {
-            candidates = greenMainCommits();
-        } catch (error) {
-            console.log(`could not list CI's green runs on main (${error.message.split("\n")[0]})`);
-        }
-        // The newest green commit that is an ancestor of this one and has the gate.
-        base =
-            candidates.find(
-                (sha) => sha !== head && tryGit("merge-base", "--is-ancestor", sha, head) !== null && tryGit("cat-file", "-e", `${sha}:${GATE_FILE}`) !== null,
-            ) ?? null;
+function isAncestor(git, sha, head) {
+    try {
+        git("merge-base", "--is-ancestor", sha, head);
+        return true;
+    } catch {
+        return false;
     }
-    if (!base) return { event, base: null };
-    const baseIsAncestor = tryGit("merge-base", "--is-ancestor", base, head) !== null;
-    const baseHasGate = tryGit("cat-file", "-e", `${base}:${GATE_FILE}`) !== null;
-    const diff = tryGit("diff", "--name-only", "--no-renames", base, head);
-    return { event, base, baseIsAncestor, baseHasGate, changed: diff === null ? null : diff.split("\n").filter(Boolean) };
+}
+
+function hasGate(git, sha) {
+    try {
+        git("cat-file", "-e", `${sha}:${GATE_FILE}`);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/** The facts for decide(). Throws when the API or git fails in a way that leaves the base unknown; run() then rebuilds. */
+export function gather(env, { git, gh }) {
+    const event = env.GITHUB_EVENT_NAME;
+    const head = git("rev-parse", "HEAD").trim();
+    let base = null;
+    let why;
+    if (event === "pull_request") {
+        if (env.PR_BASE_SHA) base = git("merge-base", env.PR_BASE_SHA, head).trim();
+        else why = "no pull request base";
+    } else if (event === "push") {
+        const repo = env.GITHUB_REPOSITORY;
+        if (!repo) throw new Error("GITHUB_REPOSITORY is not set");
+        const runs = gh(`repos/${repo}/actions/workflows/ci.yml/runs?branch=main&status=success&per_page=100`).workflow_runs;
+        if (!Array.isArray(runs)) throw new Error("the API's answer has no workflow_runs");
+        const own = runs.filter(
+            (r) =>
+                (r.event === "push" || r.event === "workflow_dispatch") &&
+                r.head_branch === "main" &&
+                r.conclusion === "success" &&
+                r.head_repository?.full_name === repo &&
+                typeof r.head_sha === "string",
+        );
+        for (const run of own) {
+            // A base without the gate is refused by decide() (it never rebuilt anything).
+            if (run.head_sha === head || !isAncestor(git, run.head_sha, head)) continue;
+            const jobs = gh(`repos/${repo}/actions/runs/${run.id}/jobs?per_page=100`).jobs;
+            if (!Array.isArray(jobs)) throw new Error(`the API's answer for run ${run.id} has no jobs`);
+            const job = jobs.find((j) => j.name === JOB_NAME);
+            // Not proven by this run: an older one may be.
+            if (job?.conclusion !== "success") continue;
+            base = run.head_sha;
+            break;
+        }
+        if (!base) why = `no successful push run on ${repo}'s main with a successful "${JOB_NAME}" among the last ${runs.length} green runs`;
+    }
+    if (!base) return { event, base: null, why };
+    return {
+        event,
+        base,
+        baseIsAncestor: isAncestor(git, base, head),
+        baseHasGate: hasGate(git, base),
+        changed: changedPaths(git, base, head),
+    };
+}
+
+/** gather() then decide(); any failure rebuilds. */
+export function run(env, deps = realDeps) {
+    try {
+        return decide(gather(env, deps));
+    } catch (error) {
+        return { rebuild: true, reason: `the gate could not decide (${String(error?.message ?? error).split("\n")[0]}): rebuild` };
+    }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-    let decision;
-    try {
-        decision = decide(gather(process.env));
-    } catch (error) {
-        decision = { rebuild: true, reason: `the gate failed to decide (${error.message.split("\n")[0]}): rebuild` };
-    }
+    const decision = run(process.env);
     console.log(`${decision.rebuild ? "rebuild" : "skip"}: ${decision.reason}`);
     if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `rebuild=${decision.rebuild}\n`);
 }

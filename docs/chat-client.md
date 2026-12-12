@@ -150,7 +150,10 @@ threads.
   when any browser asset of the build (`.next/static/`) carries the worker
   (`chat-crypto.forbid-test-doubles`, the realm flag `forbidTestDoubles()`
   sets), the binding (`matrix_sdk_crypto_wasm`) or the worker entry's name
-  (`crypto.worker`), or when any file of the build, server files included,
+  (`crypto.worker`) or the worker protocol (three of its own error
+  messages, one shared and one from each of its two halves, since it
+  carries none of the other markers), or when any file of the build,
+  server files included,
   carries the test double (`chat_crypto_test_double`, `x.test-double`,
   `FakeCrypto`). On a finding it also removes the build (everything in
   `.next` but Next's cache), so `next start` cannot serve it. The smoke
@@ -164,11 +167,21 @@ threads.
   (`chat-crypto`, `hybrid-crypto-wasm`), imports or names a test double,
   or computes an `import()`, `require()` or `new URL()` argument (a
   template with substitutions, a concatenation) whose text names the
-  release, the package or the worker; when the copy is tracked or not
+  release, the package or the worker. A split string
+  (`"@/vendor/chat-" + "crypto/…"`) hides from that text check, and
+  Turbopack still bundles it, so any `import()`, `require()` or
+  `new URL(x, import.meta.url)` in production code under `src/` must name
+  its module with one string literal; two files that load a run-time URL
+  on purpose, with `turbopackIgnore`, are allowed by name and reason
+  (`browserModels.phonon.ts`, `vad.worker.ts`). It also fails when the copy is tracked or not
   ignored; when the Dockerfile stops copying the release before the build;
   when the release, its manifest or its copy has a `testing` entry; and,
-  once the release's worker-protocol entry exports `withStoreLocks`, when
-  the worker entry does not serve the port through it. Each rule has a
+  once the release's worker-protocol entry exports `withStoreLocks` (or
+  re-exports anything with `export *`), when the worker entry serves any
+  port that is not wrapped: every call of the imported `serveCryptoPort`
+  must take an inline factory whose returned expression is directly a call
+  of the imported `withStoreLocks`, both resolved by symbol, and
+  `serveCryptoPort` may not be used any other way. Each rule has a
   sample in the test that must fail, and does.
 - **At run time**, the smoke script records that `/login` requests no worker,
   crypto or `.wasm` file.
@@ -203,13 +216,17 @@ The session lifecycle and the UI packages (C3, C4):
 5. **The cross-tab owner lock.** When the lock (S3.7e, on a branch under
    review in `packages/chat-crypto`) lands and the release is regenerated
    with it, the worker entry must serve the port **through** the package's
-   worker-side wrapper, `withStoreLocks` from the worker-protocol entry, and
-   never call `serveCryptoPort` alone: two tabs would otherwise both open
+   worker-side wrapper, `withStoreLocks` from the worker-protocol entry, in
+   the package's documented shape,
+   `serveCryptoPort(self, (transport) => withStoreLocks(new WasmCrypto({ binding, transport })))`,
+   and never serve an unwrapped port: two tabs would otherwise both open
    one store in full mode. Rule 4 enforces it: the day the vendored
    worker-protocol entry exports `withStoreLocks`, the architecture test
-   fails until `crypto.worker.ts` imports it and calls it. Follow the
-   package README for its exact signature; this package did not make the
-   change because the wrapper is not on `main` yet.
+   fails until every `serveCryptoPort` call in `crypto.worker.ts` has that
+   shape. The package's lock will also refuse to open a persistent store
+   through an unwrapped port, so this rule is the second guard. This
+   package did not make the change because the wrapper is not on `main`
+   yet.
 
 ## The browser smoke check (opt-in, local)
 

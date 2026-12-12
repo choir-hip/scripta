@@ -266,6 +266,9 @@ function writeAll(root, dir, files) {
     if (problem) throw new Error(problem);
     rmSync(dir, { recursive: true, force: true });
     mkdirSync(dir, { recursive: true });
+    // Defence in depth, not reachable in a test without a race: targetProblem()
+    // above already refused a link on the way, so these two real-path checks
+    // fail only if a link appears between that check and the writes.
     const realDir = realpathSync(dir);
     if (!inside(realpathSync(root), realDir)) throw new Error(`the target resolves outside ${root}: ${dir}`);
     for (const [path, data] of files) {
