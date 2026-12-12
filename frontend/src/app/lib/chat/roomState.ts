@@ -587,14 +587,15 @@ function readDirect(response: JsonObject, current: ReadonlyMap<string, string>):
 }
 
 /**
- * The members a message is encrypted for (design D.7 `recipientsFor`, the
- * port's `EncryptInput.members`): the joined members, and the invited ones
- * where the room's history visibility lets an invited member read events
- * (`invited`, `shared`, `world_readable`, and an absent setting, which the
- * spec defines as `shared`). With `joined`, invited members get nothing
- * until they join. Any other value is read as `joined` (the strictest).
+ * The users a room's messages are encrypted for (`prepareRoom` and the
+ * port's `EncryptInput.members`): the JOINED members only, whatever the
+ * room's history visibility says. An invited member gets no key until they
+ * join, and then reads from the point they joined (the mission's default
+ * policy: no prior history for new members; unaccepted invites are
+ * refused). The room's `historyVisibility` stays in its state for the UI to
+ * show. Honouring `invited` or `shared` (keys to invited members) is an
+ * owner decision, not taken (README).
  */
-export function recipients(members: Readonly<Record<string, StoredMember>>, historyVisibility: string | null): string[] {
-    const invitedRead = historyVisibility === null || historyVisibility === "invited" || historyVisibility === "shared" || historyVisibility === "world_readable";
-    return Object.keys(members).filter((u) => members[u].m === "join" || (invitedRead && members[u].m === "invite"));
+export function recipients(members: Readonly<Record<string, StoredMember>>): string[] {
+    return Object.keys(members).filter((u) => members[u].m === "join");
 }

@@ -8,7 +8,10 @@
 //   commits all its writes or none;
 // - a deletion elsewhere fires `versionchange` with `newVersion: null`, an
 //   upgrade elsewhere with the new version; an open can be `blocked` and
-//   still succeed later, when the other connections close.
+//   still succeed later, when the other connections close;
+// - a connection its owner closes (`close()`, as the store does on
+//   `versionchange`) takes no new transaction, and the ones it already made
+//   still finish; one the browser closes (`closeAll`) aborts them.
 // Events are delivered on microtasks; no timers.
 
 type Handler = ((this: unknown, ev: Event) => unknown) | null;
@@ -100,9 +103,11 @@ class FakeTransaction {
             }
             this.finished = true;
             const failure = this.db.server.failNextCommit;
-            if (failure !== null || this.db.closed) {
+            // A connection closed by its owner (`close()`) lets the transactions it already made finish,
+            // as IndexedDB does; one the browser closed (`closeAll`, storage cleared) aborts them.
+            if (failure !== null || this.db.forced) {
                 this.db.server.failNextCommit = null;
-                this.error = failure === "quota" ? domError("QuotaExceededError") : domError(this.db.closed ? "AbortError" : "UnknownError");
+                this.error = failure === "quota" ? domError("QuotaExceededError") : domError(this.db.forced ? "AbortError" : "UnknownError");
                 this.onabort?.call(this, new Event("abort"));
             } else {
                 if (this.mode === "readwrite") for (const name of this.scope) entry.stores.set(name, staged.get(name) as Map<string, unknown>);
@@ -124,7 +129,10 @@ interface DatabaseEntry {
 class FakeConnection {
     onversionchange: Handler = null;
     onclose: Handler = null;
+    /** No new transactions (closed by its owner or by the browser). */
     closed = false;
+    /** Closed by the browser: transactions not finished abort. */
+    forced = false;
     constructor(
         readonly server: FakeIndexedDb,
         readonly name: string,
@@ -264,6 +272,7 @@ export class FakeIndexedDb {
     closeAll() {
         for (const db of [...this.connections]) {
             db.closed = true;
+            db.forced = true;
             this.connections.delete(db);
             db.onclose?.call(db, new Event("close"));
         }

@@ -21,7 +21,7 @@ and the session package (C3) are built on it.
 ```ts
 const client = new ChatClient({ session, crypto, store, clock?, random?, log?, classifySender?, filterRecipients?, tuning? });
 client.subscribe((e: ChatEvent) => …) // returns unsubscribe
-await client.start()                  // { ok } | already-running | not-signed-in | client-store
+await client.start()                  // { ok } | already-running | not-signed-in | client-store | cancelled (a stop() came first)
 await client.stop()                   // aborts what is in flight; nothing is applied afterwards
 await client.destroy()                // stop, then delete the client store (sign-out)
 client.status()                       // SyncStatus
@@ -61,9 +61,14 @@ client.acknowledgeContentLoss()
 6. Run `followUpError`, then `takeEvents`, then the to-device events.
 7. Retry events waiting for keys, decrypt new events, and pump the send
    queues.
-8. A sync that made no progress (`next_batch` equal to `since`) waits before
-   the next request: `idleMinMs` (1 s), doubling while it repeats, capped
-   at `pollTimeoutMs`. Any progress resets it. A server answering at once
+8. A sync that made no progress waits before the next request: `idleMinMs`
+   (1 s), doubling while it repeats, capped at `pollTimeoutMs`. Any
+   progress resets it. "No progress" means all three: the same
+   `next_batch` as its `since`, nothing in it, and an answer back in less
+   than half the long-poll timeout (`NO_PROGRESS_FRACTION`, measured on the
+   injected clock). An idle poll that ran its timeout (Synapse answers it
+   with the same `next_batch`) is normal, and the next request goes at once:
+   a quiet room's next message is never delayed. A server answering at once
    with nothing new is never asked again in a tight loop.
 
 `since` advances in step 5, only after `receiveSync` answered ok. The client
@@ -72,8 +77,9 @@ keeps its own position. It never takes one from a port error (for example,
 
 `start()` after a stop (the caller's, or one the loop made itself) first
 waits until every step of the previous run has settled, so the port never
-sees two `receiveSync` calls at once. A `stop()` while that wait is on ends
-the start there. An unexpected exception anywhere in the loop or in work
+sees two `receiveSync` calls at once. A `stop()` while that wait is on (or
+while the store is read) ends the start there, and `start()` answers
+`cancelled`. An unexpected exception anywhere in the loop or in work
 nobody awaits stops the loop with the `sync-stopped` signal (`internal`,
 code `exception`); nothing is left as an unhandled rejection.
 
@@ -170,9 +176,14 @@ else is logged.
 ### Replays
 
 Of the copies of one message (one room key and index), the copy first shown
-stays shown and every other copy is hidden, whatever its timestamp. A server
-that replays a ciphertext under a new event id with an earlier time can
-neither swap what a person sees nor weaken the warning beside it. Only when
+stays shown and every other copy is hidden, whatever its timestamp. What
+this does and does not stop: the server chooses which event id and which
+position in the timeline carry a message the sender really sent. A hostile
+server that puts its copy BEFORE the genuine one in the same sync gets its
+copy shown, as an ordinary message with the same shield, and the genuine
+one hidden; the client cannot tell them apart (the port's first-seen rule
+has the same edge). It cannot alter the content, the sender, or the trust
+shown: every copy decrypts to the same message under the same key. Only when
 the first copy is not loaded (a gap or a reload kept only the other copy)
 does a replayed copy show, with the caution `replayed-copy`, a shield
 derived from its trust (red unless `verified`, never weaker), and
@@ -244,22 +255,43 @@ is never encrypted under the old settings.
 
 ## The send path
 
-1. The room's members: `GET /members` once per run, then kept current from
-   each sync's membership changes (including those that arrive while the
-   request is out). A gap (a limited timeline), a start-over or a new run
-   fetches the list again; an answer that was out during a gap is not
-   trusted and is asked for again. A member who left gets no later key; a
-   member who joined does.
-2. Compute the recipients: joined members, plus invited members unless the
-   history visibility is `joined` (or a value the client does not know).
+1. The room's members: `GET /members?at=<the applied sync token>` once per
+   run, so the answer is the membership as of the point the client has
+   applied, and exactly the changes of the syncs applied after it (those
+   that arrive while the request is out) go on top. Then kept current from
+   each sync's membership changes. A gap (a limited timeline), a start-over
+   or a new run fetches the list again; an answer that was out during a gap
+   is not trusted and is asked for again. A server that refuses `at` (a 4xx)
+   is asked without it for the rest of the run; such an answer's position is
+   unknown, so it is used only when no sync was applied while it was out,
+   and otherwise asked for again once the next sync has been applied.
+2. Compute the recipients: `recipients()` in `roomState.ts`, the JOINED
+   members only, whatever the room's history visibility says (see "Owner
+   decisions"). The room's `historyVisibility` is in its summary for the UI.
 3. Apply the `filterRecipients` seam.
-4. `prepareRoom`.
-5. `encryptRoomEvent` with `{ msgtype: "m.text", body, "m.mentions": {} }`.
-   An `@` stays plain text; there is no mention API.
-6. `putOutbox`: the ciphertext and the transaction id. A message encrypted
+4. `prepareRoom` with that list.
+5. Check the list again, with no await before encrypting: a sync may have
+   applied a leave or a join while `prepareRoom` was out. If it changed,
+   `prepareRoom` again with the new list (the port rotates the room key
+   whenever a recipient is dropped). After `recipientRounds` (3) changes in
+   a row the message fails with `recipients-changing` (retryable), never
+   encrypted for a stale list. A member who has left by the time the list
+   is checked never gets the key; one who joined does.
+6. `encryptRoomEvent` for exactly the list just checked, with
+   `{ msgtype: "m.text", body, "m.mentions": {} }`. An `@` stays plain
+   text; there is no mention API. The ciphertext is kept even if a stop
+   lands while the call is out (it is the only copy of that index's
+   ciphertext): it is stored and sent after the restart, never encrypted
+   twice.
+
+   What no client can do: a leave the client has not applied yet (still on
+   its way in the next sync) is not known; a message sent before it is
+   encrypted for that member, as the stream the client has seen says. The
+   next message after the leave is applied rotates the key.
+7. `putOutbox`: the ciphertext and the transaction id. A message encrypted
    but not stored yet (the store was closed, or full) is stored before it
    is sent, without encrypting again.
-7. `sendEncrypted`.
+8. `sendEncrypted`.
 
 The transaction id is made once per message, with `newTxnId`. Every retry
 and every reload sends the same id and the same ciphertext bytes.
@@ -335,6 +367,11 @@ IndexedDB failures:
 | Open failed or blocked | `unavailable` | Emits `client-store-unavailable` and stops. A connection that opens after a blocked open is closed at once; the next call opens again. |
 | Another tab's upgrade, or the browser closed the connection | `closed` | Emits `client-store-unavailable` and stops. `reopen()` the store, then `start()` the same client: its queues (with their text) are still in memory and go out. |
 | Another tab deleted the database (a version change naming no version: a sign-out there) | `deleted` | Emits `client-store-unavailable` and stops. `reopen()` refuses; sign out here too. |
+| A deletion this connection did not see (it was already closed) | `deleted` | Caught by the instance id: a random id written in `meta` at the first open and kept in memory; every later open (and `reopen()`) compares it. A database without it, or with another, was replaced: `deleted`, and nothing is written to it. |
+
+A connection the store closes itself (on `versionchange`) lets a write
+already in flight finish, as IndexedDB does; the next call answers
+`closed`. A connection the browser closes aborts what is in flight.
 | Any other failure | `failed` | Starts over. |
 
 ## The crypto port
@@ -365,11 +402,21 @@ port contract:
 - a ciphertext decrypts only in its own room;
 - it enforces the replay rules.
 
+The double also shares room keys as the real port does: each room's
+outbound key has holders; `prepareRoom` and `encryptRoomEvent` add the
+listed members, and a holder missing from a list rotates the key.
+`holdersOf(content)` says who held the key a message was encrypted with,
+and `markLeft` makes a key given to a member who had left a violation.
+
 `chatPortDouble.test.ts` checks these rules. The client tests run on the
 IndexedDB double (`fakeIndexedDb.ts`), which serialises read-write
-transactions and models a deletion, an upgrade and a blocked open; after
-every client test a scan checks that no message text reached a request
-body, the client store or a log line.
+transactions and models a deletion, an upgrade, a blocked open, and an
+owner's close (in-flight writes finish) against the browser's (they
+abort). After every client test a scan checks that no message text reached
+a request body, any store write as it was made, the store's final
+contents, or a log line. Each harness allows at most 1,000 requests and
+20,000 rounds of waiting; past the request limit every request hangs until
+aborted, so a loop that spins on requests fails the test by name at once.
 
 `FakeCrypto` from `packages/chat-crypto/src/testing` does run under Vitest,
 but importing it fails the frontend typecheck (TS5097: the package uses
@@ -381,7 +428,7 @@ but importing it fails the frontend typecheck (TS5097: the package uses
   - with the `MatrixSession`;
   - with the open crypto port;
   - with `new IndexedDbClientStore(userId, indexedDB)`.
-- Call `start()`.
+- Call `start()`. `cancelled` means a `stop()` came first: nothing runs.
 - On a `session` event, act on the signal. The loop has already stopped.
   - `session-ended`: destroy the device's data, as the transport README
     says. Call `client.destroy()` too.
@@ -419,7 +466,8 @@ but importing it fails the frontend typecheck (TS5097: the package uses
 - Show the server's unread counts as hints. `unread.local` counts decrypted
   human messages after the fully-read marker; our own messages never count.
 - Map every `SendRefusal` and `SendFailure` code to its own message
-  (`room-gone`: the room is no longer in the list). For
+  (`room-gone`: the room is no longer in the list; `recipients-changing`:
+  the room's members kept changing while sending, offer a retry). For
   `identity-needs-acknowledgement`, offer acknowledgement through C6, then
   `retrySend`.
 
@@ -455,6 +503,20 @@ but importing it fails the frontend typecheck (TS5097: the package uses
 | `roomsNotShown`, `invitesNotShown` | "N more rooms (or invites) are not shown": the bounds were hit. |
 | `unsentAtRisk` | N messages are not saved yet: warn before the page closes. |
 
+## Owner decisions raised
+
+- **Keys for invited members.** The default is conservative: room keys go
+  to JOINED members only, whatever the room's history visibility says, so
+  an invited member reads from the point they join (the mission's default:
+  no prior history for new members; unaccepted invites are refused). Rooms
+  created elsewhere often have `shared` (or no) history visibility, which
+  the spec reads as letting invited members read. The alternative, raised
+  for the owner: honour `invited`, `shared` and `world_readable` by also
+  sending keys to invited members. It is one function (`recipients()` in
+  `roomState.ts`) and its tests.
+- **Keeping unsent text sealed at rest.** Still open; until decided, unsent
+  text lives in memory only (see "Plaintext").
+
 ## Ambiguities and the choices made
 
 - **A server that silently answers a stored `since` like an initial sync.**
@@ -466,8 +528,9 @@ but importing it fails the frontend typecheck (TS5097: the package uses
 - **History visibility values the client does not know.** They are treated
   as `joined`, the strictest. Invited members get no key.
 - **Recipients.** They come from `/members` once per run (the lazy-loaded
-  sync state may be incomplete), then from the sync's membership changes,
-  and from `/members` again after a gap or a start-over.
+  sync state may be incomplete), as of the applied sync token, then from
+  the sync's membership changes, and from `/members` again after a gap, a
+  start-over or a restart.
 - **`already-open`, `store-in-use`, `read-only`.** For decryption, these
   are stop codes, consistent with the sync path.
 - **`not-recorded` replay checks.** They are logged and shown as recorded.

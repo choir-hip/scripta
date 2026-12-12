@@ -600,7 +600,7 @@ describe("the position never advances before receiveSync answered ok, and a kill
         const starting = h2.client.start();
         const stopping = h2.client.stop();
         releaseLoad();
-        expect(await starting).toEqual({ ok: true });
+        expect(await starting).toEqual({ ok: false, code: "cancelled" });
         await stopping;
         await h2.until(() => false, "nothing").catch(() => undefined);
         expect(h2.hs.to(SYNC)).toHaveLength(0);

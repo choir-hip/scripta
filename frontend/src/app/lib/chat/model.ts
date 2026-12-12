@@ -108,6 +108,8 @@ export type SendFailure =
     | { readonly code: "room-unsupported" }
     /** The room was left, or forgotten by an initial sync, before the message went. */
     | { readonly code: "room-gone" }
+    /** The room's members kept changing while its key was being shared (a leave or a join each time): retry. */
+    | { readonly code: "recipients-changing" }
     | { readonly code: "could-not-reach-devices" }
     | { readonly code: "not-sent"; readonly retryable: boolean }
     | { readonly code: "too-long" }

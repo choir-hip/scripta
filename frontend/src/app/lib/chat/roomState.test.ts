@@ -420,11 +420,9 @@ describe("pages, m.direct and recipients", () => {
         expect([...none.direct]).toEqual([[R, BOB]]);
     });
 
-    it("recipients by history visibility", () => {
-        const members = { [ME]: { m: "join", n: null }, [BOB]: { m: "invite", n: null }, "@l:hs.example": { m: "leave", n: null }, "@k:hs.example": { m: "knock", n: null } } as const;
-        expect(recipients(members, null)).toEqual([ME, BOB]);
-        for (const v of ["invited", "shared", "world_readable"]) expect(recipients(members, v)).toEqual([ME, BOB]);
-        for (const v of ["joined", "anything"]) expect(recipients(members, v)).toEqual([ME]);
+    it("recipients: joined members only (never invited, left, banned or knocking)", () => {
+        const members = { [ME]: { m: "join", n: null }, [BOB]: { m: "invite", n: null }, "@l:hs.example": { m: "leave", n: null }, "@b:hs.example": { m: "ban", n: null }, "@k:hs.example": { m: "knock", n: null }, "@j:hs.example": { m: "join", n: null } } as const;
+        expect(recipients(members)).toEqual([ME, "@j:hs.example"]);
     });
 
     it("isMembership", () => {

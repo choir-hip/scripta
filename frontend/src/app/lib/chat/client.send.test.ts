@@ -98,8 +98,9 @@ describe("one message", () => {
         expect(putAt).toBeGreaterThan(membersAt);
         // A mention stays plain text: no mention API, and an empty m.mentions.
         const input = h.port.callsOf("encryptRoomEvent")[0][0] as EncryptInput;
-        expect(input).toEqual({ roomId: ROOM, members: [USER, BOB, CAROL], type: "m.room.message", content: { msgtype: "m.text", body: text, "m.mentions": {} } });
-        expect(h.port.callsOf("prepareRoom")[0]).toEqual([ROOM, [USER, BOB, CAROL]]);
+        // Joined members only: Carol (invited) gets no key until she joins.
+        expect(input).toEqual({ roomId: ROOM, members: [USER, BOB], type: "m.room.message", content: { msgtype: "m.text", body: text, "m.mentions": {} } });
+        expect(h.port.callsOf("prepareRoom")[0]).toEqual([ROOM, [USER, BOB]]);
         const put = sends(h)[0];
         expect(put.path.startsWith(sendPath())).toBe(true);
         expect(JSON.parse(put.body as string)).toMatchObject({ algorithm: expect.any(String), ciphertext: expect.stringMatching(/^opaque-/) });
@@ -144,21 +145,31 @@ describe("one message", () => {
         await h.client.stop();
     });
 
-    it("recipients follow history visibility; the filterRecipients seam can narrow them", async () => {
-        const vis = (v: unknown) => syncBody("s1", { join: { [ROOM]: joined({ state: [encryptionEvent(), { type: "m.room.history_visibility", state_key: "", sender: BOB, content: { history_visibility: v } }] }) } });
-        for (const [v, expected] of [["joined", [USER, BOB]], ["shared", [USER, BOB, CAROL]], ["invited", [USER, BOB, CAROL]], ["world_readable", [USER, BOB, CAROL]], ["weird", [USER, BOB]]] as const) {
-            const h = await harness();
-            await started(h, vis(v));
-            await send(h, "x");
-            await h.until(() => h.port.callsOf("prepareRoom").length === 1, "prepared");
-            expect(h.port.callsOf("prepareRoom")[0][1]).toEqual(expected);
-            await h.client.stop();
-        }
-        const h = await harness({ client: { filterRecipients: (_room, users) => users.filter((u) => u !== CAROL) } });
+    it.each<[string, unknown]>([
+        ["unset", undefined],
+        ["joined", "joined"],
+        ["invited", "invited"],
+        ["shared", "shared"],
+        ["world_readable", "world_readable"],
+        ["an unknown value", "weird"],
+    ])("history visibility %s: keys go to joined members only, never to an invited one; the room shows its visibility", async (_name, v) => {
+        const state = [encryptionEvent(), ...(v === undefined ? [] : [{ type: "m.room.history_visibility", state_key: "", sender: BOB, content: { history_visibility: v } }])];
+        const h = await harness();
+        await started(h, syncBody("s1", { join: { [ROOM]: joined({ state }) } }));
+        expect(h.client.room(ROOM)?.historyVisibility).toBe(typeof v === "string" ? v : null);
+        await send(h, "x");
+        await h.until(() => h.port.callsOf("encryptRoomEvent").length === 1, "encrypted");
+        expect(h.port.callsOf("prepareRoom")[0][1]).toEqual([USER, BOB]);
+        expect((h.port.callsOf("encryptRoomEvent")[0][0] as EncryptInput).members).toEqual([USER, BOB]);
+        await h.client.stop();
+    });
+
+    it("the filterRecipients seam can narrow the recipients", async () => {
+        const h = await harness({ client: { filterRecipients: (_room, users) => users.filter((u) => u !== BOB) } });
         await started(h);
         await send(h, "x");
         await h.until(() => h.port.callsOf("prepareRoom").length === 1, "prepared");
-        expect(h.port.callsOf("prepareRoom")[0][1]).toEqual([USER, BOB]);
+        expect(h.port.callsOf("prepareRoom")[0][1]).toEqual([USER]);
         await h.client.stop();
     });
 });

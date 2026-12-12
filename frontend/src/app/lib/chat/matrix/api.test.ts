@@ -414,6 +414,9 @@ describe("rooms", () => {
         hs.once("GET", path, () => ({ json: { chunk: [member("@carol:hs.example", "invite")] } }));
         expect(await api.members(session, { roomId: ROOM, notMembership: "leave" })).toMatchObject({ ok: true, value: { members: [{ membership: "invite" }] } });
         expect(last().query).toEqual({ not_membership: "leave" });
+        hs.once("GET", path, () => ({ json: { chunk: [] } }));
+        expect(await api.members(session, { roomId: ROOM, at: "s_72" })).toEqual({ ok: true, value: { members: [] } });
+        expect(last().query).toEqual({ at: "s_72" });
         hs.once("GET", path, () => ({ json: {} }));
         expect(await api.members(session, { roomId: ROOM })).toMatchObject({ code: "bad-response" });
     });
@@ -423,6 +426,8 @@ describe("rooms", () => {
         expect(await api.members(session, { roomId: "x" })).toMatchObject({ argument: "roomId" });
         expect(await api.members(session, { roomId: ROOM, membership: "all" as never })).toMatchObject({ argument: "membership" });
         expect(await api.members(session, { roomId: ROOM, notMembership: "x" as never })).toMatchObject({ argument: "notMembership" });
+        expect(await api.members(session, { roomId: ROOM, at: "" })).toMatchObject({ argument: "at" });
+        expect(await api.members(session, { roomId: ROOM, at: 5 as never })).toMatchObject({ argument: "at" });
     });
 
     it("reads the room's encryption state", async () => {

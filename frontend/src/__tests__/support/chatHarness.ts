@@ -3,9 +3,14 @@
 // double, with a manual clock. No network, no real timers. `until` waits for
 // a condition while work is still happening and fails by name as soon as
 // nothing is left to run (no new event, request or port call after a full
-// flush), or when work never stops (a bound on rounds), instead of counting
-// turns or waiting for a timeout. `installPlaintextScan()` checks, after
-// every test, that no message text reached a request, a store or a log.
+// flush), instead of counting turns or waiting for a timeout. Work that never
+// stops fails by name too: each harness allows at most `REQUEST_LIMIT`
+// requests and `ROUND_LIMIT` rounds of waiting in all; past the request
+// limit every request hangs (until aborted), so a loop that spins on
+// requests stops spinning and the test fails at once instead of exhausting
+// the worker. `installPlaintextScan()` checks, after every test, that no
+// message text reached a request, any store write (as it happened) or the
+// store's final contents, or a log.
 
 import { afterEach, expect } from "vitest";
 import { ChatClient, type ChatClientOptions } from "@/app/lib/chat/client";
@@ -14,6 +19,7 @@ import { MatrixSession } from "@/app/lib/chat/matrix/session";
 import { clientStoreName, IndexedDbClientStore, type ClientStore } from "@/app/lib/chat/store";
 import { HYBRID, PortDouble } from "./chatPortDouble";
 import { FakeIndexedDb } from "./fakeIndexedDb";
+import type { FetchLike } from "@/app/lib/chat/matrix/http";
 import { BASE, FakeClock, FakeHomeserver, flush, LOGIN_TOKEN, USER, type Reply, type Seen } from "./matrixFakeHomeserver";
 
 export const C = "/_matrix/client";
@@ -67,7 +73,10 @@ export class InspectableIdbStore extends IndexedDbClientStore implements Inspect
     }
 }
 
-const ROUND_LIMIT = 5_000;
+/** Rounds of waiting (`until`, `idle`) one harness may use in all. */
+export const ROUND_LIMIT = 20_000;
+/** Requests one harness may make in all (the busiest test makes a few dozen). */
+export const REQUEST_LIMIT = 1_000;
 
 // ---------------------------------------------------------------- the plaintext scan
 
@@ -88,7 +97,8 @@ export function installPlaintextScan(): void {
                 const body = (JSON.parse(p) as { body?: unknown }).body;
                 if (typeof body === "string") texts.add(body);
             }
-            const haystacks = [...h.hs.seen.map((x) => x.body ?? ""), h.store.dump(), JSON.stringify(h.logs)];
+            expect(h.runaway(), "a loop that never settles: more requests than the harness allows").toBeNull();
+            const haystacks = [...h.hs.seen.map((x) => x.body ?? ""), ...h.writes, h.store.dump(), JSON.stringify(h.logs)];
             for (const t of texts) {
                 if (t.length < 6) continue;
                 for (const hay of haystacks) expect(hay.includes(t), `message text ${JSON.stringify(t)} leaked`).toBe(false);
@@ -107,6 +117,10 @@ export interface Harness {
     readonly client: ChatClient;
     readonly events: ChatEvent[];
     readonly logs: ChatLogEntry[];
+    /** Every store write (commit, outbox), serialised as it was made: scanned for plaintext. */
+    readonly writes: string[];
+    /** Why the harness stopped serving requests (the request limit), or null. */
+    runaway(): string | null;
     /** Answers for the next sync requests, in order; with none left, a sync hangs (a long poll). */
     readonly syncs: SyncScript[];
     /** Answers for the next room-send requests; with none left, the server accepts with a new event id. */
@@ -119,12 +133,37 @@ export interface Harness {
     sendBodies(): string[];
 }
 
-export async function harness(options: { store?: InspectableStore; port?: PortDouble; members?: () => Reply | Promise<Reply>; tuning?: ChatClientOptions["tuning"]; client?: Partial<ChatClientOptions> } = {}): Promise<Harness> {
+export interface HarnessOptions {
+    store?: InspectableStore;
+    port?: PortDouble;
+    members?: (seen: Seen) => Reply | Promise<Reply>;
+    tuning?: ChatClientOptions["tuning"];
+    client?: Partial<ChatClientOptions>;
+    /**
+     * A long poll with nothing scripted runs its `timeout` on the clock, then
+     * answers with the same `next_batch` (Synapse's idle answer). Without it,
+     * it waits until the test pushes an answer.
+     */
+    idlePolls?: boolean;
+}
+
+export async function harness(options: HarnessOptions = {}): Promise<Harness> {
     const hs = new FakeHomeserver();
     const clock = new FakeClock();
+    let requests = 0;
+    let runaway: string | null = null;
+    const fetch: FetchLike = (input, init) => {
+        requests += 1;
+        if (requests > REQUEST_LIMIT) {
+            runaway = `more than ${REQUEST_LIMIT} requests (the last: ${new URL(input).pathname})`;
+            // Hangs until aborted: the loop making them stops spinning.
+            return new Promise((_resolve, reject) => init.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true }));
+        }
+        return hs.fetch(input, init);
+    };
     const session = new MatrixSession({
         bridge: { session: async () => ({ homeserver_base_url: BASE, user_id: USER, login_token: LOGIN_TOKEN }) },
-        fetch: hs.fetch,
+        fetch,
         clock,
     });
     expect((await session.start()).ok).toBe(true);
@@ -141,10 +180,17 @@ export async function harness(options: { store?: InspectableStore; port?: PortDo
     let filters = 0;
     let sent = 0;
     hs.on("GET", SYNC, async (s) => {
+        const since = s.query.get("since");
         while (syncs.length === 0) {
-            await new Promise<void>((resolve) => waiters.push(resolve));
+            let timer: unknown = null;
+            const timedOut = await new Promise<boolean>((resolve) => {
+                waiters.push(() => resolve(false));
+                if (options.idlePolls && since !== null) timer = clock.setTimeout(() => resolve(true), Number(s.query.get("timeout") ?? 0));
+            });
+            if (timer !== null) clock.clearTimeout(timer);
             // An aborted request never takes a scripted answer.
             if (s.init.signal?.aborted) return new Promise<Reply>(() => undefined);
+            if (timedOut && syncs.length === 0) return { json: { next_batch: since } };
         }
         const next = syncs.shift() as SyncScript;
         return typeof next === "function" ? next(s) : next;
@@ -160,6 +206,17 @@ export async function harness(options: { store?: InspectableStore; port?: PortDo
     });
     const port = options.port ?? new PortDouble();
     const store = options.store ?? new InspectableIdbStore();
+    const writes: string[] = [];
+    const commit = store.commit.bind(store);
+    const putOutbox = store.putOutbox.bind(store);
+    store.commit = (c) => {
+        writes.push(JSON.stringify(c));
+        return commit(c);
+    };
+    store.putOutbox = (r) => {
+        writes.push(JSON.stringify(r));
+        return putOutbox(r);
+    };
     const logs: ChatLogEntry[] = [];
     const client = new ChatClient({ session, crypto: port, store, clock, random: () => 0.5, log: (e) => logs.push(e), tuning: options.tuning, ...options.client });
     const sendText = client.sendText.bind(client);
@@ -170,6 +227,11 @@ export async function harness(options: { store?: InspectableStore; port?: PortDo
     const events: ChatEvent[] = [];
     client.subscribe((e) => events.push(e));
     const progress = () => events.length + hs.seen.length + port.calls.length + logs.length + clock.pending;
+    let rounds = 0;
+    const bounded = (what: string) => {
+        if (runaway !== null) throw new Error(`a loop that never settles: ${runaway}, and still not ${what}`);
+        if (++rounds > ROUND_LIMIT) throw new Error(`a loop that never settles: more than ${ROUND_LIMIT} rounds of waiting in this test, and still not ${what}`);
+    };
     const h: Harness = {
         hs,
         clock,
@@ -179,24 +241,26 @@ export async function harness(options: { store?: InspectableStore; port?: PortDo
         client,
         events,
         logs,
+        writes,
+        runaway: () => runaway,
         syncs,
         sends,
         async until(condition, what = "the condition") {
-            for (let round = 0; ; round += 1) {
+            for (;;) {
                 if (condition()) return;
-                if (round >= ROUND_LIMIT) throw new Error(`still working after ${ROUND_LIMIT} rounds (a loop that never settles), and still not ${what}`);
+                bounded(what);
                 const before = progress();
                 await flush();
                 if (!condition() && progress() === before) throw new Error(`nothing left to run, and still not ${what}`);
             }
         },
         async idle() {
-            for (let round = 0; round < ROUND_LIMIT; round += 1) {
+            for (;;) {
+                bounded("idle");
                 const before = progress();
                 await flush();
                 if (progress() === before) return;
             }
-            throw new Error(`still working after ${ROUND_LIMIT} rounds (a loop that never settles)`);
         },
         syncRequests: () =>
             hs.to(SYNC).map((s) => ({ since: s.query.get("since"), filter: s.query.get("filter"), timeout: s.query.get("timeout") })),

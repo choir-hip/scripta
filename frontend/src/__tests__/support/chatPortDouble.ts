@@ -259,22 +259,70 @@ export class PortDouble implements ChatCryptoPort {
         this.#unacknowledged.delete(userId);
     }
 
+    // ------------------------------------------------------------ room keys, as the real port shares them
+
+    /** Each room's outbound room key and the users holding it. */
+    readonly #outbound = new Map<string, { id: string; holders: Set<string> }>();
+    readonly #left = new Set<string>();
+    /** Every message encrypted: its room key and who held that key when it was used. */
+    readonly encrypted: Array<{ roomId: string; sessionId: string; holders: string[] }> = [];
+
+    /** A test says this user has left the room: a key shared with them from now on is a violation. */
+    markLeft(roomId: string, userId: string): void {
+        this.#left.add(`${roomId}|${userId}`);
+    }
+
+    /**
+     * Shares the room key with `members`, as the real port does for both
+     * `prepareRoom` and `encryptRoomEvent`: a holder missing from the list
+     * rotates the key (a new one, shared with the list only); otherwise the
+     * new members are added to the current key's holders.
+     */
+    #share(roomId: string, members: readonly string[], leftAtCall: readonly string[]): { id: string; holders: Set<string> } {
+        const current = this.#outbound.get(roomId);
+        let session = current;
+        if (current === undefined || [...current.holders].some((u) => !members.includes(u))) {
+            session = { id: `out-${roomId}-${this.#outbound.size}-${++this.#counter}`, holders: new Set() };
+            this.#outbound.set(roomId, session);
+        }
+        const s = session as { id: string; holders: Set<string> };
+        for (const u of leftAtCall) this.violations.push(`a room key went to ${u}, who had left when the call was made`);
+        for (const u of members) s.holders.add(u);
+        return s;
+    }
+
+    /** The users holding the room key a message (its encrypted content) was encrypted with. */
+    holdersOf(content: unknown): string[] {
+        const id = (content as { session_id?: unknown }).session_id;
+        return this.encrypted.find((e) => e.sessionId === id)?.holders ?? [];
+    }
+
+    /** The users in `members` a test had marked as left when the call was made (the list is fixed then). */
+    #leftIn(roomId: string, members: readonly string[]): string[] {
+        return members.filter((u) => this.#left.has(`${roomId}|${u}`));
+    }
+
     async prepareRoom(roomId: string, members: readonly string[]): Promise<Result<PrepareOutcome>> {
+        const leftAtCall = this.#leftIn(roomId, members);
         const scripted = (await this.#enter("prepareRoom", [roomId, members])) ?? this.#roomCheck(roomId) ?? this.#identityGate(members);
         if (scripted) return { ok: false, error: scripted };
+        this.#share(roomId, members, leftAtCall);
         return { ok: true, value: { claimRounds: 0, sharedWith: members.length } };
     }
 
     async encryptRoomEvent(input: EncryptInput): Promise<Result<EncryptedContent>> {
+        const leftAtCall = this.#leftIn(input.roomId, input.members);
         const scripted = (await this.#enter("encryptRoomEvent", [input])) ?? this.#roomCheck(input.roomId) ?? this.#identityGate(input.members);
         if (scripted) return { ok: false, error: scripted };
-        return { ok: true, value: { type: "m.room.encrypted", content: this.encryptAs(input.roomId, "@self", input.type, input.content, true) } };
+        const session = this.#share(input.roomId, input.members, leftAtCall);
+        this.encrypted.push({ roomId: input.roomId, sessionId: session.id, holders: [...session.holders] });
+        return { ok: true, value: { type: "m.room.encrypted", content: this.encryptAs(input.roomId, "@self", input.type, input.content, true, session.id) } };
     }
 
     /** Ciphertext content for a message (another member's when `own` is false; its key is not here until `deliverKey`). */
-    encryptAs(roomId: string, sender: string, type: string, content: Record<string, unknown>, own = false): Record<string, unknown> {
-        const key = `${roomId}|${sender}`;
-        const session = this.#sessions.get(key) ?? { id: `sess-${this.#sessions.size + 1}`, index: 0 };
+    encryptAs(roomId: string, sender: string, type: string, content: Record<string, unknown>, own = false, sessionId: string | null = null): Record<string, unknown> {
+        const key = sessionId === null ? `${roomId}|${sender}` : `${roomId}|${sender}|${sessionId}`;
+        const session = this.#sessions.get(key) ?? { id: sessionId ?? `sess-${this.#sessions.size + 1}`, index: 0 };
         this.#sessions.set(key, { ...session, index: session.index + 1 });
         const ciphertext = `opaque-${++this.#counter}`;
         this.#plain.set(ciphertext, { roomId, type, content: JSON.parse(JSON.stringify(content)) as Record<string, unknown>, sessionId: session.id, index: session.index, sender });

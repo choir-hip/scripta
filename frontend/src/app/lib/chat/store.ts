@@ -206,6 +206,8 @@ const META = "meta";
 const ROOMS = "rooms";
 const OUTBOX = "outbox";
 const META_KEY = "meta";
+/** This store's instance id, in `meta` beside the meta record: a replaced database has another one, or none. */
+const INSTANCE_KEY = "instance";
 
 function errorCode(error: unknown): StoreErrorCode {
     return error !== null && typeof error === "object" && (error as { name?: unknown }).name === "QuotaExceededError" ? "quota" : "failed";
@@ -218,26 +220,81 @@ function errorCode(error: unknown): StoreErrorCode {
  * connection, makes every later call answer `closed` until `reopen()`;
  * another tab deleting the database (a version change naming no version:
  * a sign-out there) makes every call answer `deleted`, for good.
+ *
+ * A deletion this connection did not see (it was already closed) is caught
+ * by the instance id: a random id written at the first open and kept in
+ * memory. Every later open compares it; a database without it, or with
+ * another, was replaced: every call answers `deleted`, and nothing is
+ * written to the new database.
  */
 export class IndexedDbClientStore implements ClientStore {
     readonly #name: string;
     readonly #factory: IDBFactory;
     #db: Promise<IDBDatabase | StoreErrorCode> | null = null;
     #state: "open" | "closed" | "deleted" = "open";
+    #instance: string | null = null;
 
     constructor(userId: string, factory: IDBFactory) {
         this.#name = clientStoreName(userId);
         this.#factory = factory;
     }
 
-    /** After `closed`: opens again at the next call. After `deleted`: refused. */
+    /**
+     * After `closed`: opens again, and checks the database is the one this
+     * store opened first (else `deleted`). After `deleted`: refused.
+     */
     async reopen(): Promise<StoreResult<null>> {
         if (this.#state === "deleted") return { ok: false, code: "deleted" };
-        const db = this.#db === null ? null : await this.#db;
-        if (db !== null && typeof db !== "string") db.close();
+        const old = this.#db === null ? null : await this.#db;
+        if (old !== null && typeof old !== "string") old.close();
         this.#db = null;
         this.#state = "open";
-        return { ok: true, value: null };
+        const db = await this.#open();
+        return typeof db === "string" ? { ok: false, code: db } : { ok: true, value: null };
+    }
+
+    /**
+     * The first open writes the instance id (or reads the one there); every
+     * later open compares it. Resolves the connection, or the refusal.
+     */
+    #checkInstance(db: IDBDatabase): Promise<IDBDatabase | StoreErrorCode> {
+        return new Promise((resolve) => {
+            let tx: IDBTransaction;
+            let replaced = false;
+            let written: string | null = null;
+            try {
+                tx = db.transaction([META], "readwrite");
+                const meta = tx.objectStore(META);
+                const read = meta.get(INSTANCE_KEY);
+                read.onsuccess = () => {
+                    const found: unknown = read.result;
+                    if (this.#instance !== null) {
+                        replaced = found !== this.#instance;
+                    } else if (typeof found === "string") {
+                        written = found;
+                    } else {
+                        written = globalThis.crypto.randomUUID();
+                        meta.put(written, INSTANCE_KEY);
+                    }
+                };
+            } catch (e) {
+                db.close();
+                return resolve(this.#refusedCode() ?? errorCode(e));
+            }
+            tx.oncomplete = () => {
+                if (replaced) {
+                    this.#state = "deleted";
+                    db.close();
+                    return resolve("deleted");
+                }
+                if (written !== null) this.#instance = written;
+                resolve(db);
+            };
+            tx.onabort = () => {
+                db.close();
+                resolve(this.#refusedCode() ?? errorCode(tx.error));
+            };
+        });
     }
 
     #open(): Promise<IDBDatabase | StoreErrorCode> {
@@ -272,12 +329,20 @@ export class IndexedDbClientStore implements ClientStore {
                 db.onclose = () => {
                     if (this.#state === "open") this.#state = "closed";
                 };
-                resolve(db);
+                void this.#checkInstance(db).then((checked) => {
+                    // A failed check: the next call opens again (a replaced store stays deleted).
+                    if (typeof checked === "string" && checked !== "deleted") this.#db = null;
+                    resolve(checked);
+                });
             };
             request.onerror = fail;
             request.onblocked = fail;
         });
         return this.#db;
+    }
+
+    #refusedCode(): StoreErrorCode | null {
+        return this.#state === "open" ? null : this.#state;
     }
 
     #refusal(): StoreResult<null> | null {

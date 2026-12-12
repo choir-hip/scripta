@@ -76,6 +76,13 @@ export interface Tuning {
      * it repeats, up to `pollTimeoutMs`.
      */
     readonly idleMinMs: number;
+    /**
+     * Rounds of `prepareRoom` for one message while its recipients keep
+     * changing under it (a sync applying a leave or a join meanwhile). Past
+     * it the message fails with `recipients-changing` (retryable), never
+     * encrypted for a stale list.
+     */
+    readonly recipientRounds: number;
 }
 
 const DEFAULT_TUNING: Tuning = {
@@ -87,7 +94,22 @@ const DEFAULT_TUNING: Tuning = {
     pageLimit: 20,
     olderMax: 1_000,
     idleMinMs: 1_000,
+    recipientRounds: 3,
 };
+
+/**
+ * A sync whose answer came back in less than this fraction of the long-poll
+ * timeout with the same `next_batch` and nothing in it made no progress. An
+ * idle poll that ran its timeout (Synapse answers it with the same
+ * `next_batch`) is normal: the next request goes at once.
+ */
+export const NO_PROGRESS_FRACTION = 0.5;
+
+/** Whether two recipient lists name the same users. */
+function sameMembers(a: readonly string[], b: readonly string[]): boolean {
+    const set = new Set(a);
+    return a.length === b.length && set.size === new Set(b).size && b.every((u) => set.has(u));
+}
 
 /** The smaller timeline limit after an oversized sync (the transport README's remedy), tried once. */
 export const SHRUNK_FILTER_LIMIT = 5;
@@ -169,7 +191,8 @@ interface Outgoing {
 
 export type SendRefusal = "not-running" | "unknown-room" | "not-joined" | "room-not-encrypted" | "room-encryption-pending" | "room-unsupported" | "empty" | "too-long" | "invalid-text" | "storage-full";
 
-export type StartResult = { readonly ok: true } | { readonly ok: false; readonly code: "already-running" | "not-signed-in" | "client-store" };
+/** `cancelled`: a `stop()` came while the start waited for the previous run or read the store; nothing runs. */
+export type StartResult = { readonly ok: true } | { readonly ok: false; readonly code: "already-running" | "not-signed-in" | "client-store" | "cancelled" };
 
 const IDLE: SyncStatus = {
     phase: "idle",
@@ -243,6 +266,11 @@ export class ChatClient {
     readonly #recipientCache = new Map<string, Record<string, StoredMember>>();
     /** Changes seen while a room's `/members` is in flight (null: a gap: fetch again). */
     readonly #membersFetching = new Map<string, Array<Readonly<Record<string, StoredMember>>> | null>();
+    /** `/members` with `at` (the applied sync token) until the server refuses it, for the run. */
+    #membersAt = true;
+    /** Syncs applied this run, and work waiting for the next one. */
+    #applied = 0;
+    #syncWaiters: Array<() => void> = [];
 
     // The start-over ladder and its companions.
     #startOver = false;
@@ -328,14 +356,14 @@ export class ChatClient {
             this.#starting = false;
         }
         // stop() while waiting: this start ends here.
-        if (this.#gen !== before) return { ok: true };
+        if (this.#gen !== before) return { ok: false, code: "cancelled" };
         this.#running = true;
         const gen = ++this.#gen;
         this.#abort = new AbortController();
         this.#ownUserId = userId;
         this.#setStatus({ ...IDLE, phase: "connecting", contentMayBeLost: this.#status.contentMayBeLost, heldUp: this.#stops.count >= HELD_UP_AFTER });
         const loaded = await this.#store.load();
-        if (gen !== this.#gen) return { ok: true };
+        if (gen !== this.#gen) return { ok: false, code: "cancelled" };
         if (!loaded.ok) {
             this.#halt(gen, { kind: "client-store-unavailable", code: loaded.code }, "client-store");
             return { ok: false, code: "client-store" };
@@ -353,6 +381,7 @@ export class ChatClient {
         this.#shrunk = false;
         this.#held = null;
         this.#idle = 0;
+        this.#membersAt = true;
         this.#recipientCache.clear();
         this.#notShown.rooms.clear();
         this.#notShown.invites.clear();
@@ -376,6 +405,7 @@ export class ChatClient {
             this.#running = false;
             this.#abort.abort();
             this.#setStatus({ phase: "stopped", stopReason: "stopped", backoff: null });
+            this.#wakeSyncWaiters();
         }
         // Also after a stop the loop made itself: the caller can await the old work.
         await this.#settle();
@@ -430,9 +460,19 @@ export class ChatClient {
         this.#gen = gen + 1;
         this.#running = false;
         this.#abort.abort();
+        this.#wakeSyncWaiters();
         this.#setStatus({ phase: "stopped", stopReason: reason, backoff: null });
         this.#emit({ type: "session", signal });
         this.#log({ event: "stopped", code: reason, count: null });
+    }
+
+    /** Resolves every wait for the next applied sync (also on a stop: the waiter re-checks its generation). */
+    #wakeSyncWaiters(): void {
+        for (const w of this.#syncWaiters.splice(0)) w();
+    }
+
+    #nextSync(gen: number): Promise<boolean> {
+        return new Promise((resolve) => this.#syncWaiters.push(() => resolve(gen === this.#gen)));
     }
 
     #haltCrypto(gen: number, code: CryptoErrorCode): void {
@@ -455,6 +495,8 @@ export class ChatClient {
         let since: string | null;
         let input: SyncInput;
         let response: JsonObject;
+        // Whether the answer came back well before the long poll's timeout (a held sync: it did).
+        let quick = true;
         if (this.#held !== null) {
             ({ input, response } = this.#held);
             since = input.since;
@@ -472,7 +514,9 @@ export class ChatClient {
                     this.#meta = { ...meta, filterId };
                 }
             }
+            const asked = this.#clock.now();
             const r = await api.sync(this.#session, { since, filterId, timeoutMs: since === null ? 0 : this.#t.pollTimeoutMs }, { signal });
+            quick = this.#clock.now() - asked < this.#t.pollTimeoutMs * NO_PROGRESS_FRACTION;
             if (gen !== this.#gen) return "stop";
             if (!r.ok) return this.#onTransportFailure(gen, r);
             response = r.value.response;
@@ -539,8 +583,8 @@ export class ChatClient {
         if (gen !== this.#gen) return "stop";
         for (const roomId of this.#queues.keys()) this.#pump(roomId, gen);
 
-        // 7. A sync that made no progress: never ask again at once.
-        if (since !== null && out.nextBatch === since) {
+        // 7. A sync that made no progress (answered early, same position, nothing in it): never ask again at once.
+        if (since !== null && out.nextBatch === since && quick && reduced.changed.size === 0 && reduced.removed.size === 0) {
             this.#idle += 1;
             const ms = Math.min(this.#t.pollTimeoutMs, this.#t.idleMinMs * 2 ** Math.min(this.#idle - 1, 20));
             this.#log({ event: "sync-no-progress", code: null, count: this.#idle });
@@ -639,6 +683,8 @@ export class ChatClient {
         for (const queue of this.#queues.values()) {
             for (const m of [...queue]) if (!m.echoed && txns.has(m.txnId)) this.#echoed(m, queue);
         }
+        this.#applied += 1;
+        this.#wakeSyncWaiters();
         this.#emit({ type: "rooms" });
         for (const id of reduced.changed) this.#emit({ type: "timeline", roomId: id });
     }
@@ -1176,7 +1222,12 @@ export class ChatClient {
     /**
      * The members a room's message is encrypted for: `/members` once per run
      * (and again after a gap), kept current from each sync's membership
-     * changes, including those that arrive while the request is out.
+     * changes. The request names the applied sync token (`at`), so its answer
+     * is the membership as of that token, and exactly the changes of the
+     * syncs applied after it (those arriving while it is out) go on top. A
+     * server that refuses `at`: the answer's position is unknown, so it is
+     * used only when no sync was applied while it was out; otherwise it is
+     * asked again once the next sync has been applied.
      */
     async #roomMembers(roomId: string, gen: number): Promise<{ ok: true; members: Record<string, StoredMember> } | { ok: false; failure: Failure } | "stop"> {
         for (;;) {
@@ -1186,18 +1237,36 @@ export class ChatClient {
             if (cached !== undefined) return { ok: true, members: cached };
             const pending: Array<Readonly<Record<string, StoredMember>>> = [];
             this.#membersFetching.set(roomId, pending);
-            const listed = await api.members(this.#session, { roomId }, { signal: this.#abort.signal });
+            const at = this.#membersAt ? this.#meta.since : null;
+            const applied = this.#applied;
+            const listed = await api.members(this.#session, at === null ? { roomId } : { roomId, at }, { signal: this.#abort.signal });
             const seen = this.#membersFetching.get(roomId);
             this.#membersFetching.delete(roomId);
             if (gen !== this.#gen) return "stop";
-            if (!listed.ok) return { ok: false, failure: listed };
+            if (!listed.ok) {
+                if (at === null || listed.code !== "refused") return { ok: false, failure: listed };
+                this.#log({ event: "members-at-refused", code: listed.code, count: null });
+                this.#membersAt = false;
+                continue;
+            }
             // A gap while it was out: what it says may be older than a change the gap hid.
             if (seen === null) continue;
+            if (at === null && this.#applied !== applied) {
+                if (!(await this.#nextSync(gen))) return "stop";
+                continue;
+            }
             const all: Record<string, StoredMember> = {};
             for (const x of listed.value.members) all[x.userId] = { m: x.membership, n: null };
             for (const changes of pending) Object.assign(all, changes);
             this.#recipientCache.set(roomId, all);
         }
+    }
+
+    /** The recipients kept changing under the message: it fails (retryable), never encrypted for a stale list. */
+    #unsettled(m: Outgoing): boolean {
+        this.#log({ event: "recipients-changing", code: null, count: null });
+        this.#fail(m, { code: "recipients-changing" });
+        return true;
     }
 
     /** One step for the head of a queue. Returns whether the pump goes on. */
@@ -1219,21 +1288,41 @@ export class ChatClient {
                 return true;
             }
             this.#setSendState(m, { s: "pending", phase: "encrypting", text: m.text });
-            const listed = await this.#roomMembers(m.roomId, gen);
-            if (listed === "stop") return false;
-            if (!listed.ok) return this.#sendFailed(m, listed.failure, gen);
-            // The room as it is now (a sync may have run meanwhile). Gone: the next turn fails the message (room-gone).
-            const now = this.#rooms.get(m.roomId);
-            if (now === undefined) return true;
-            const members = [...this.#filterRecipients(m.roomId, recipients(listed.members, now.historyVisibility))];
-            const prepared = await this.#crypto.prepareRoom(m.roomId, members);
-            if (gen !== this.#gen) return false;
-            if (!prepared.ok) return this.#cryptoSendFailed(m, prepared.error, gen);
+            // Prepared for a list, then that list checked again against the members as they are now
+            // (a sync may have applied a leave or a join while `prepareRoom` was out): encrypted only
+            // for a list that was prepared and is still current, checked with no await before encrypting.
+            let members: string[] | null = null;
+            let prepares = 0;
+            let fetches = 0;
+            for (;;) {
+                // The room went meanwhile: the next turn fails the message (room-gone).
+                if (!this.#rooms.has(m.roomId)) return true;
+                const cached = this.#recipientCache.get(m.roomId);
+                if (cached === undefined) {
+                    if (fetches++ >= this.#t.recipientRounds) return this.#unsettled(m);
+                    const listed = await this.#roomMembers(m.roomId, gen);
+                    if (listed === "stop") return false;
+                    if (!listed.ok) return this.#sendFailed(m, listed.failure, gen);
+                    continue;
+                }
+                const current = [...this.#filterRecipients(m.roomId, recipients(cached))];
+                if (members !== null && sameMembers(members, current)) break;
+                if (prepares++ >= this.#t.recipientRounds) return this.#unsettled(m);
+                members = current;
+                const prepared = await this.#crypto.prepareRoom(m.roomId, members);
+                if (gen !== this.#gen) return false;
+                if (!prepared.ok) return this.#cryptoSendFailed(m, prepared.error, gen);
+            }
+            // Encrypted for exactly the list just checked (no await since): never for someone who left.
             const enc = await this.#crypto.encryptRoomEvent({ roomId: m.roomId, members, type: "m.room.message", content: { msgtype: "m.text", body: m.text as string, "m.mentions": {} } });
+            // Kept whatever happened meanwhile: the only copy of this ciphertext. A stop now sends it after the restart, never encrypting again.
+            if (enc.ok) {
+                m.content = enc.value.content as JsonObject;
+                this.#updateUnsent();
+            }
             if (gen !== this.#gen) return false;
             if (!enc.ok) return this.#cryptoSendFailed(m, enc.error, gen);
             content = enc.value.content as JsonObject;
-            m.content = content;
         }
         if (!m.stored) {
             // Before the request: a reload after it resends the same ciphertext under the same id.
