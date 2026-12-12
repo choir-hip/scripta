@@ -20,13 +20,22 @@
 //   3. The build program excludes test-only files and nothing else. Every
 //      other file tsconfig.json sees must still be in the build, so an
 //      exclude pattern cannot quietly drop production code from type-checking.
+//   4. The browser crypto release (docs/chat-client.md) reaches the app only
+//      as the hash-checked copy in src/vendor/chat-crypto/: that folder is
+//      ignored by git, the Dockerfile copies the release where the copy
+//      script reads it, only the worker entry imports the copy at run time
+//      (other production files may import its types), no production file
+//      imports packages/chat-crypto or the package by name, nothing starts
+//      the worker yet, and no test double is in the copy or imported by
+//      production code.
 //
 // Test files may import shared fixtures and add-in sources from outside
 // `frontend/`; rule 3 is what keeps them out of the image. The faithful check
 // is `.github/workflows/docker-images.yml`, which builds the real image; this
 // test is the fast one that names the offending import.
 
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
@@ -161,5 +170,182 @@ describe("frontend build boundaries", () => {
 
         const testsInBuild = build.fileNames.map(relToFrontend).filter(isTestOnly);
         expect(testsInBuild, "tsconfig.build.json must exclude every test-only file").toEqual([]);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// Rule 4: the browser crypto release.
+
+const VENDOR = "src/vendor/chat-crypto";
+const WORKER_ENTRY = "src/app/lib/chat/crypto.worker.ts";
+
+interface ImportUse {
+    spec: string;
+    typeOnly: boolean;
+}
+
+/** Every module a source names: static imports and re-exports (with whether they are type-only), import(), and new URL(...). */
+function moduleUses(fileName: string, source: string): ImportUse[] {
+    const sf = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true);
+    const uses: ImportUse[] = [];
+    const visit = (node: ts.Node) => {
+        if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+            const clause = node.importClause;
+            const named = clause?.namedBindings && ts.isNamedImports(clause.namedBindings) ? clause.namedBindings : undefined;
+            const typeOnly =
+                !!clause &&
+                (clause.isTypeOnly ||
+                    (!clause.name && !!named && named.elements.length > 0 && named.elements.every((e) => e.isTypeOnly)));
+            uses.push({ spec: node.moduleSpecifier.text, typeOnly });
+        } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+            uses.push({ spec: node.moduleSpecifier.text, typeOnly: node.isTypeOnly });
+        } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument) && ts.isStringLiteral(node.argument.literal)) {
+            uses.push({ spec: node.argument.literal.text, typeOnly: true });
+        } else if (
+            (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) ||
+            (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "URL") ||
+            (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "require")
+        ) {
+            const first = node.arguments?.[0];
+            if (first && ts.isStringLiteralLike(first)) uses.push({ spec: first.text, typeOnly: false });
+        }
+        ts.forEachChild(node, visit);
+    };
+    visit(sf);
+    return uses;
+}
+
+/** Where a specifier lands, relative to frontend/ ("@/x" is src/x), or null for a package name. */
+function landsAt(fromRel: string, spec: string): string | null {
+    if (spec.startsWith("@/")) return posix.join("src", spec.slice(2));
+    if (spec.startsWith("./") || spec.startsWith("../")) return relToFrontend(resolve(FRONTEND, dirname(fromRel), spec));
+    return null;
+}
+
+const under = (rel: string | null, dir: string) => !!rel && (rel === dir || rel.startsWith(`${dir}/`));
+
+/**
+ * Rule 4's import checks over production sources ({ rel: path relative to
+ * frontend/, source }): what each file may not name.
+ */
+function cryptoImportViolations(files: { rel: string; source: string }[]): string[] {
+    const out: string[] = [];
+    for (const { rel, source } of files) {
+        if (under(rel, VENDOR)) continue; // the copy's own files import each other
+        for (const { spec, typeOnly } of moduleUses(rel, source)) {
+            const at = landsAt(rel, spec);
+            if (under(at, VENDOR) && !typeOnly && rel !== WORKER_ENTRY) {
+                out.push(`${rel} -> ${spec}: only ${WORKER_ENTRY} may import the vendored release at run time`);
+            }
+            if (at?.startsWith("../packages/chat-crypto") || /(^|\/)packages\/chat-crypto(\/|$)/.test(spec)) {
+                out.push(`${rel} -> ${spec}: production code takes the release from ${VENDOR}, never from packages/chat-crypto`);
+            }
+            if (/^(chat-crypto|hybrid-crypto-wasm)(\/|$)/.test(spec)) {
+                out.push(`${rel} -> ${spec}: the package is not a dependency of the web app; import ${VENDOR}`);
+            }
+            if (/chat-crypto\/(js\/|src\/)?testing(\/|$)|(^|\/)testing\/fake-|fake-core/.test(spec) || (under(at, VENDOR) && /\/testing(\/|$)/.test(at!))) {
+                out.push(`${rel} -> ${spec}: a test double in production code`);
+            }
+            if (/crypto\.worker/.test(spec) && rel !== WORKER_ENTRY) {
+                out.push(`${rel} -> ${spec}: nothing starts the crypto worker yet (docs/chat-client.md)`);
+            }
+        }
+        if (/\b(FakeCrypto|testTransport)\b/.test(source.replace(/\/\/.*$|\/\*[\s\S]*?\*\//gm, ""))) {
+            out.push(`${rel}: names the test double (FakeCrypto or testTransport)`);
+        }
+    }
+    return out;
+}
+
+/** Rule 4's Dockerfile check: the release is copied to where the copy script reads it, before the build. */
+function releaseCopyProblems(dockerfile: string, app: string): string[] {
+    const want = posix.resolve(app, "../packages/chat-crypto/release");
+    const lines = dockerfile.split("\n").map((l) => l.trim());
+    const copyAt = lines.findIndex((l) => {
+        const cp = /^COPY\s+(?:--\S+\s+)*(\S+)\s+(\S+)\s*$/.exec(l);
+        return !!cp && posix.normalize(cp[1]).replace(/\/$/, "") === "packages/chat-crypto/release" && posix.normalize(cp[2]).replace(/\/$/, "") === want;
+    });
+    const buildAt = lines.findIndex((l) => /^RUN\s+npm run build\b/.test(l));
+    if (copyAt === -1) return [`no COPY packages/chat-crypto/release ${want}`];
+    if (buildAt !== -1 && copyAt > buildAt) return ["the release is copied after RUN npm run build"];
+    return [];
+}
+
+describe("the browser crypto release (rule 4)", () => {
+    const build = loadProgram("tsconfig.build.json");
+    const production = build.fileNames
+        .map((f) => ({ rel: relToFrontend(f), source: readFileSync(f, "utf8") }))
+        .filter((f) => !under(f.rel, VENDOR));
+
+    it("the copy and the served notices are ignored by git, and none is tracked", () => {
+        for (const path of [`frontend/${VENDOR}/js/index.js`, "frontend/public/licences/chat-crypto/LICENSE.txt"]) {
+            // check-ignore exits 0 when the path is ignored, 1 when it is not.
+            expect(() => execFileSync("git", ["-C", REPO, "check-ignore", "-q", "--no-index", path]), path).not.toThrow();
+        }
+        const tracked = execFileSync("git", ["-C", REPO, "ls-files", `frontend/${VENDOR}`, "frontend/public/licences/chat-crypto"], {
+            encoding: "utf8",
+        });
+        expect(tracked.trim(), "copied release files are checked in").toBe("");
+        // Control: a path beside them is not ignored.
+        expect(() => execFileSync("git", ["-C", REPO, "check-ignore", "-q", "--no-index", "frontend/src/vendor/other/x.js"])).toThrow();
+    });
+
+    it("the Dockerfile copies the release to where the copy script reads it, before the build", () => {
+        const { app } = readDockerfile();
+        const dockerfile = readFileSync(join(FRONTEND, "Dockerfile"), "utf8");
+        expect(releaseCopyProblems(dockerfile, app)).toEqual([]);
+        // Controls.
+        expect(releaseCopyProblems("RUN npm run build\n", app)).toEqual([`no COPY packages/chat-crypto/release ${posix.resolve(app, "../packages/chat-crypto/release")}`]);
+        expect(releaseCopyProblems("COPY packages/chat-crypto/release /app/release\nRUN npm run build\n", app)).toHaveLength(1);
+        expect(releaseCopyProblems("RUN npm run build\nCOPY packages/chat-crypto/release /packages/chat-crypto/release\n", app)).toEqual([
+            "the release is copied after RUN npm run build",
+        ]);
+        // And the script reads the same place.
+        expect(readFileSync(join(FRONTEND, "scripts/copy-chat-crypto.mjs"), "utf8")).toContain(
+            'join(frontend, "..", "packages", "chat-crypto", "release")',
+        );
+    });
+
+    it("only the worker entry imports the copy at run time; nothing imports the package, a test double, or the worker", () => {
+        expect(production.map((f) => f.rel)).toContain(WORKER_ENTRY);
+        expect(cryptoImportViolations(production)).toEqual([]);
+    });
+
+    it("controls: each import rule fails on a sample that breaks it", () => {
+        const sample = (rel: string, source: string) => cryptoImportViolations([{ rel, source }]);
+        // A value import of the copy outside the worker entry; a type-only one passes.
+        expect(sample("src/app/lib/chat/x.ts", 'import { CryptoWorkerClient } from "@/vendor/chat-crypto/js/worker-protocol/index.js";')).toHaveLength(1);
+        expect(sample("src/app/lib/chat/x.ts", 'import { WasmCrypto } from "../../../vendor/chat-crypto/js/wasm/index.js";')).toHaveLength(1);
+        expect(sample("src/app/lib/chat/x.ts", 'export { forbidTestDoubles } from "@/vendor/chat-crypto/js/index.js";')).toHaveLength(1);
+        expect(sample("src/app/lib/chat/x.ts", 'const m = await import("@/vendor/chat-crypto/js/index.js");')).toHaveLength(1);
+        expect(sample("src/app/lib/chat/x.ts", 'import type { CryptoPort } from "@/vendor/chat-crypto/js/index.js";')).toEqual([]);
+        expect(sample("src/app/lib/chat/x.ts", 'import { type CryptoPort } from "@/vendor/chat-crypto/js/index.js";')).toEqual([]);
+        expect(sample("src/app/lib/chat/x.ts", 'type P = import("@/vendor/chat-crypto/js/index.js").CryptoPort;')).toEqual([]);
+        // The package outside frontend/, or by name.
+        expect(sample("src/app/lib/chat/x.ts", 'import type { CryptoPort } from "../../../../../packages/chat-crypto/src/port";')).toHaveLength(1);
+        expect(sample("src/app/lib/chat/x.ts", 'import { WasmCrypto } from "chat-crypto/wasm";')).toHaveLength(1);
+        expect(sample("src/app/lib/chat/x.ts", 'import * as b from "hybrid-crypto-wasm";')).toHaveLength(1);
+        // A test double.
+        expect(sample(WORKER_ENTRY, 'import { FakeCrypto } from "@/vendor/chat-crypto/js/testing/index.js";').length).toBeGreaterThan(0);
+        expect(sample(WORKER_ENTRY, "new FakeCrypto({ transport });")).toHaveLength(1);
+        // Starting the worker.
+        expect(sample("src/app/(pages)/x/page.tsx", 'new Worker(new URL("@/app/lib/chat/crypto.worker.ts", import.meta.url));')).toHaveLength(1);
+        expect(sample("src/app/lib/chat/x.ts", 'new Worker(new URL("./crypto.worker.ts", import.meta.url), { type: "module" });')).toHaveLength(1);
+        // The copy's own files are not checked; the worker entry may import it.
+        expect(sample(`${VENDOR}/js/index.js`, 'export * from "./port.js";')).toEqual([]);
+        expect(sample(WORKER_ENTRY, 'import * as binding from "@/vendor/chat-crypto/binding/index";')).toEqual([]);
+    });
+
+    it("the release and its copy have no test double entry", () => {
+        const release = join(REPO, "packages/chat-crypto/release");
+        expect(existsSync(join(release, "js/index.js")), "the release is checked in").toBe(true);
+        expect(existsSync(join(release, "js/testing"))).toBe(false);
+        const listed = Object.keys(JSON.parse(readFileSync(join(release, "release-manifest.json"), "utf8")).files);
+        expect(listed.filter((p) => /(^|\/)testing(\/|$)/.test(p))).toEqual([]);
+        // The copy exists whenever this runs through npm (pretest).
+        if (existsSync(join(FRONTEND, VENDOR))) {
+            expect(existsSync(join(FRONTEND, VENDOR, "js/index.js"))).toBe(true);
+            expect(existsSync(join(FRONTEND, VENDOR, "js/testing"))).toBe(false);
+        }
     });
 });
