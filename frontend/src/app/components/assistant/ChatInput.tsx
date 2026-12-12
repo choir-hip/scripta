@@ -11,6 +11,7 @@ import {
     useMemo,
     type ForwardedRef,
 } from "react";
+import { flushSync } from "react-dom";
 import {
     ArrowDown,
     ArrowRight,
@@ -628,7 +629,7 @@ function ChatInputForChatImpl(
     // back and forth.
     const compactControlsRef = useRef(false);
     const fullControlsWidthRef = useRef(0);
-    const measureControls = useCallback(() => {
+    const measureControls = useCallback((sync = false) => {
         const el = controlsRef.current;
         if (!el) return;
         if (!compactControlsRef.current) fullControlsWidthRef.current = el.scrollWidth;
@@ -636,17 +637,22 @@ function ChatInputForChatImpl(
             el.clientWidth < Math.max(COMPACT_CONTROLS_BELOW_PX, fullControlsWidthRef.current);
         if (compact === compactControlsRef.current) return;
         compactControlsRef.current = compact;
-        setCompactControls(compact);
+        if (sync) flushSync(() => setCompactControls(compact));
+        else setCompactControls(compact);
     }, []);
     useEffect(() => {
         const el = controlsRef.current;
         if (!el) return;
-        const observer = new ResizeObserver(measureControls);
+        // A resize (the sidebar sliding open, a rotation) is answered in the
+        // same frame, before it is painted: a deferred render would paint one
+        // frame of the labelled row overflowing the composer, with the send
+        // button off the screen at tablet widths.
+        const observer = new ResizeObserver(() => measureControls(true));
         observer.observe(el);
         return () => observer.disconnect();
     }, [measureControls]);
     // The labels change width too (the model's name), without resizing the row.
-    useLayoutEffect(measureControls);
+    useLayoutEffect(() => measureControls());
 
     useEffect(() => {
         if (!slashCommandsLoading) return;
