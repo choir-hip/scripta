@@ -9,42 +9,36 @@ import {
     flush,
     HANG,
     LOGIN_TOKEN,
+    outcome,
+    PENDING,
     USER,
 } from "@/__tests__/support/matrixFakeHomeserver";
 import type { OutgoingRequest, RequestKind } from "./cryptoTransportTypes";
 import { MatrixSession } from "./session";
-import { createCryptoTransport, MAX_REQUEST_BODY } from "./transport";
+import { createCryptoTransport, endpointFor, HANDLED_KINDS, MAX_REQUEST_BODY } from "./transport";
 
 afterAll(() => {
     assertFileInvariants();
     // No request in this file ever carried interactive auth, whatever the server asked.
     expect(everyRequest().some((r) => r.body?.includes('"auth"'))).toBe(false);
+    // No room event of the machine's was ever sent.
+    expect(everyRequest().some((r) => r.path.includes("/send/"))).toBe(false);
 });
 
 // Bodies as a machine might write them, with odd spacing and escapes that a
 // parse and re-serialise would change.
 const BODY = '{ "one_time_keys" : {"signed_curve25519:AAAA": {"key":"k\\u00e9"}} ,"n":1.0 }';
+const TO_DEVICE = "/_matrix/client/v3/sendToDevice/m.room.encrypted/txn%2F4%3F%23";
 
-/** One request of every kind, the exact method and path each must be sent to. */
+/** One request of every kind that is sent, the exact method and path each must be sent to. */
 const CASES: readonly (readonly [OutgoingRequest, string, string])[] = [
     [{ kind: "keys-upload", id: "r1", body: BODY }, "POST", "/_matrix/client/v3/keys/upload"],
     [{ kind: "keys-query", id: "r2", body: BODY }, "POST", "/_matrix/client/v3/keys/query"],
     [{ kind: "keys-claim", id: "r3", body: BODY }, "POST", "/_matrix/client/v3/keys/claim"],
-    [
-        { kind: "to-device", id: "r4", eventType: "m.room.encrypted", txnId: "txn/4?#", body: BODY },
-        "PUT",
-        "/_matrix/client/v3/sendToDevice/m.room.encrypted/txn%2F4%3F%23",
-    ],
+    [{ kind: "to-device", id: "r4", eventType: "m.room.encrypted", txnId: "txn/4?#", body: BODY }, "PUT", TO_DEVICE],
     [{ kind: "signature-upload", id: null, body: BODY }, "POST", "/_matrix/client/v3/keys/signatures/upload"],
     [{ kind: "signing-keys-upload", id: null, body: BODY }, "POST", "/_matrix/client/v3/keys/device_signing/upload"],
-    [
-        { kind: "room-message", id: "r7", roomId: "!room:hs.example", eventType: "m.key.verification.ready", txnId: "t7", body: BODY },
-        "PUT",
-        "/_matrix/client/v3/rooms/!room%3Ahs.example/send/m.key.verification.ready/t7",
-    ],
 ];
-
-const KINDS = CASES.map(([r]) => r.kind);
 
 async function setup(options: { deadlineMs?: number } = {}) {
     const hs = new FakeHomeserver();
@@ -61,10 +55,9 @@ async function setup(options: { deadlineMs?: number } = {}) {
 }
 
 describe("the crypto transport", () => {
-    it("covers every request kind", () => {
-        expect([...KINDS].sort()).toEqual<RequestKind[]>(
-            ["keys-claim", "keys-query", "keys-upload", "room-message", "signature-upload", "signing-keys-upload", "to-device"],
-        );
+    it("handles every request kind: six sent, room-message refused", () => {
+        expect(Object.keys(HANDLED_KINDS).sort()).toEqual([...CASES.map(([r]) => r.kind), "room-message" as RequestKind].sort());
+        expect(endpointFor({ kind: "room-message", id: "r", roomId: "!r:hs.example", eventType: "m.room.encrypted", txnId: "t", body: "{}" })).toBeNull();
     });
 
     it.each(CASES)("sends %j as %s %s, the body byte for byte, the token only in the header", async (request, method, path) => {
@@ -82,18 +75,31 @@ describe("the crypto transport", () => {
         expect(r).toEqual({ ok: true, body: answer });
     });
 
-    it.each(CASES)("answers a 401 with interactive-auth flows on %j as a non-retryable failure, sending nothing more", async (request, method) => {
+    it.each(CASES)("answers a 401 with interactive-auth flows on %j as a non-retryable failure, sending nothing more", async (request, method, path) => {
         const { hs, transport } = await setup();
-        const challenge = () => ({
+        hs.on(method, path, () => ({
             status: 401,
             json: { flows: [{ stages: ["m.login.password"] }, { stages: ["org.matrix.login.jwt"] }], params: {}, session: "IA-SESSION" },
-        });
-        for (const [, m, p] of CASES) if (m === method) hs.on(m, p, challenge);
+        }));
         const before = hs.seen.length;
         const r = await transport.send(request);
         expect(r).toEqual({ ok: false, retryable: false, message: `${request.kind} failed: interactive-auth-required 401` });
         expect(hs.seen.length - before).toBe(1);
         expect(hs.seen.some((s) => s.body?.includes("IA-SESSION"))).toBe(false);
+    });
+
+    it.each([
+        "m.key.verification.request",
+        "m.key.verification.ready",
+        "m.key.verification.start",
+        "m.room.encrypted",
+        "m.room.message",
+    ])("refuses a room-message of type %s: nothing is sent, not retryable", async (eventType) => {
+        const { hs, transport } = await setup();
+        const before = hs.seen.length;
+        const request: OutgoingRequest = { kind: "room-message", id: "r7", roomId: "!room:hs.example", eventType, txnId: "t7", body: '{"body":"plaintext"}' };
+        expect(await transport.send(request)).toEqual({ ok: false, retryable: false, message: "room-message failed: unencrypted-refused" });
+        expect(hs.seen).toHaveLength(before);
     });
 
     it("hands the machine's to-device body on unchanged, and sends nothing of its own", async () => {
@@ -105,15 +111,38 @@ describe("the crypto transport", () => {
         expect(hs.seen.slice(before).map((s) => s.body)).toEqual([body]);
     });
 
-    it("sends a retried request with the same transaction id (the homeserver makes it one event)", async () => {
+    it("repeats a to-device send with the same transaction id after a renewal", async () => {
         const { hs, transport } = await setup();
-        const path = "/_matrix/client/v3/rooms/!r%3Ahs.example/send/m.room.encrypted/t9";
-        hs.once("PUT", path, () => ({ status: 502, json: {} }));
-        hs.on("PUT", path, () => ({ json: { event_id: "$e" } }));
-        const request: OutgoingRequest = { kind: "room-message", id: "9", roomId: "!r:hs.example", eventType: "m.room.encrypted", txnId: "t9", body: "{}" };
-        expect(await transport.send(request)).toEqual({ ok: false, retryable: true, message: "room-message failed: server-error 502" });
-        expect(await transport.send(request)).toEqual({ ok: true, body: '{"event_id":"$e"}' });
-        expect(hs.to(path)).toHaveLength(2);
+        hs.on("PUT", TO_DEVICE, () => ({ json: {} }));
+        hs.expireTokens();
+        expect(await transport.send(CASES[3][0])).toEqual({ ok: true, body: "{}" });
+        const sends = hs.to(TO_DEVICE);
+        expect(sends).toHaveLength(2);
+        expect(sends[1].url).toBe(sends[0].url);
+        expect(sends[1].body).toBe(sends[0].body);
+        expect(hs.to("/_matrix/client/v3/refresh")).toHaveLength(1);
+    });
+
+    it("repeats a to-device send with the same transaction id after a rate-limit wait", async () => {
+        const { hs, transport, clock } = await setup();
+        hs.once("PUT", TO_DEVICE, () => ({ status: 429, json: { errcode: "M_LIMIT_EXCEEDED", retry_after_ms: 100 } }));
+        hs.on("PUT", TO_DEVICE, () => ({ json: {} }));
+        const pending = transport.send(CASES[3][0]);
+        await flush();
+        clock.advance(100);
+        expect(await outcome(pending)).toEqual({ ok: true, body: "{}" });
+        const sends = hs.to(TO_DEVICE);
+        expect(sends.map((s) => s.url)).toEqual([sends[0].url, sends[0].url]);
+        expect(new URL(sends[0].url).pathname).toBe(TO_DEVICE);
+    });
+
+    it("a send the driver retries later reuses the machine's transaction id", async () => {
+        const { hs, transport } = await setup();
+        hs.once("PUT", TO_DEVICE, () => ({ status: 502, json: {} }));
+        hs.on("PUT", TO_DEVICE, () => ({ json: {} }));
+        expect(await transport.send(CASES[3][0])).toEqual({ ok: false, retryable: true, message: "to-device failed: server-error 502" });
+        expect(await transport.send(CASES[3][0])).toEqual({ ok: true, body: "{}" });
+        expect(hs.to(TO_DEVICE)).toHaveLength(2);
     });
 
     it.each([
@@ -145,6 +174,13 @@ describe("the crypto transport", () => {
         expect(await transport.send({ kind: "keys-upload", id: "1", body: "{}" })).toEqual({ ok: false, retryable: true, message: "keys-upload failed: network" });
     });
 
+    it("answers a renewal that fails under its own code", async () => {
+        const { hs, transport } = await setup();
+        hs.expireTokens();
+        hs.once("POST", "/_matrix/client/v3/refresh", () => ({ status: 503, json: {} }));
+        expect(await transport.send({ kind: "keys-query", id: "1", body: "{}" })).toEqual({ ok: false, retryable: true, message: "keys-query failed: renewal-failed 503" });
+    });
+
     it("waits out a rate limit, then sends again", async () => {
         const { hs, transport, clock } = await setup();
         hs.once("POST", "/_matrix/client/v3/keys/claim", () => ({ status: 429, json: { errcode: "M_LIMIT_EXCEEDED", retry_after_ms: 500 } }));
@@ -152,50 +188,57 @@ describe("the crypto transport", () => {
         const pending = transport.send({ kind: "keys-claim", id: "1", body: "{}" });
         await flush();
         clock.advance(500);
-        expect(await pending).toEqual({ ok: true, body: "{}" });
+        expect(await outcome(pending)).toEqual({ ok: true, body: "{}" });
     });
 
-    it("renews a soft-logged-out token once and sends again", async () => {
-        const { hs, transport } = await setup();
-        hs.on("POST", "/_matrix/client/v3/keys/query", () => ({ json: { device_keys: {} } }));
-        hs.expireTokens();
-        expect(await transport.send({ kind: "keys-query", id: "1", body: "{}" })).toEqual({ ok: true, body: '{"device_keys":{}}' });
-        expect(hs.to("/_matrix/client/v3/refresh")).toHaveLength(1);
-        expect(hs.to("/_matrix/client/v3/keys/query")).toHaveLength(2);
-    });
-
-    it("stops the HTTP request when the port's signal aborts, and answers once it has stopped", async () => {
-        const { hs, transport } = await setup();
+    it("stops the HTTP request when the port's signal aborts, and answers only once it has stopped", async () => {
+        const { hs, transport, clock } = await setup();
+        hs.abortLatency = { clock, ms: 1_000 };
         hs.on("POST", "/_matrix/client/v3/keys/upload", HANG);
         const controller = new AbortController();
         const pending = transport.send({ kind: "keys-upload", id: "1", body: "{}" }, { signal: controller.signal });
         await flush();
         controller.abort();
-        expect(await pending).toEqual({ ok: false, retryable: true, message: "keys-upload failed: aborted" });
         expect(hs.to("/_matrix/client/v3/keys/upload")[0].aborted).toBe(true);
+        expect(await outcome(pending)).toBe(PENDING);
+        clock.advance(999);
+        expect(await outcome(pending)).toBe(PENDING);
+        clock.advance(1);
+        expect(await outcome(pending)).toEqual({ ok: false, retryable: true, message: "keys-upload failed: aborted" });
+    });
+
+    it("gives up at the 120 s deadline, and answers only once the request has stopped", async () => {
+        const { hs, transport, clock } = await setup();
+        hs.abortLatency = { clock, ms: 1_000 };
+        hs.on("POST", "/_matrix/client/v3/keys/claim", HANG);
+        const pending = transport.send({ kind: "keys-claim", id: "1", body: "{}" });
+        await flush();
+        clock.advance(120_000);
+        expect(hs.to("/_matrix/client/v3/keys/claim")[0].aborted).toBe(true);
+        expect(await outcome(pending)).toBe(PENDING);
+        clock.advance(1_000);
+        expect(await outcome(pending)).toEqual({ ok: false, retryable: true, message: "keys-claim failed: deadline" });
     });
 
     it("sends nothing for a request already aborted", async () => {
         const { hs, transport } = await setup();
         const before = hs.seen.length;
-        expect(await transport.send({ kind: "keys-upload", id: "1", body: "{}" }, { signal: AbortSignal.abort() })).toMatchObject({ ok: false, retryable: true });
+        expect(await transport.send({ kind: "keys-upload", id: "1", body: "{}" }, { signal: AbortSignal.abort() })).toEqual({
+            ok: false,
+            retryable: true,
+            message: "keys-upload failed: aborted",
+        });
         expect(hs.seen).toHaveLength(before);
     });
 
-    it("gives up at the 120 s deadline", async () => {
-        const { hs, transport, clock } = await setup();
-        hs.on("POST", "/_matrix/client/v3/keys/claim", HANG);
-        const pending = transport.send({ kind: "keys-claim", id: "1", body: "{}" });
-        await flush();
-        clock.advance(120_000);
-        expect(await pending).toEqual({ ok: false, retryable: true, message: "keys-claim failed: deadline" });
-        expect(hs.to("/_matrix/client/v3/keys/claim")[0].aborted).toBe(true);
-    });
-
     it.each([
-        ["a room id that is not one", { kind: "room-message", id: "1", roomId: "room", eventType: "m.x", txnId: "t", body: "{}" }, "room-message"],
         ["a dot-dot transaction id", { kind: "to-device", id: "1", eventType: "m.x", txnId: "..", body: "{}" }, "to-device"],
+        ["a transaction id with a space", { kind: "to-device", id: "1", eventType: "m.x", txnId: "a b", body: "{}" }, "to-device"],
+        ["an empty transaction id", { kind: "to-device", id: "1", eventType: "m.x", txnId: "", body: "{}" }, "to-device"],
+        ["a transaction id over 255 characters", { kind: "to-device", id: "1", eventType: "m.x", txnId: "t".repeat(256), body: "{}" }, "to-device"],
         ["an event type with a lone surrogate", { kind: "to-device", id: "1", eventType: "m.\uD800", txnId: "t", body: "{}" }, "to-device"],
+        ["an event type with a control character", { kind: "to-device", id: "1", eventType: "m.\u0007", txnId: "t", body: "{}" }, "to-device"],
+        ["an empty event type", { kind: "to-device", id: "1", eventType: "", txnId: "t", body: "{}" }, "to-device"],
         ["a body that is not a string", { kind: "keys-query", id: "1", body: { a: 1 } }, "keys-query"],
         ["an unknown kind", { kind: "room-keys", id: "1", body: "{}" }, "request"],
         ["a __proto__ kind", { kind: "__proto__", id: "1", body: "{}" }, "request"],
@@ -207,6 +250,13 @@ describe("the crypto transport", () => {
         expect(hs.seen).toHaveLength(before);
     });
 
+    it("sends a transaction id of exactly 255 characters", async () => {
+        const { hs, transport } = await setup();
+        const txnId = "t".repeat(255);
+        hs.on("PUT", `/_matrix/client/v3/sendToDevice/m.x/${txnId}`, () => ({ json: {} }));
+        expect(await transport.send({ kind: "to-device", id: "1", eventType: "m.x", txnId, body: "{}" })).toEqual({ ok: true, body: "{}" });
+    });
+
     it("refuses a body past the bound without sending it", async () => {
         const { hs, transport } = await setup();
         const before = hs.seen.length;
@@ -215,7 +265,7 @@ describe("the crypto transport", () => {
         expect(hs.seen).toHaveLength(before);
     });
 
-    it("answers not-signed-in after the session was signed out", async () => {
+    it("answers logged-out after the session was signed out", async () => {
         const { hs, transport, session } = await setup();
         hs.on("POST", "/_matrix/client/v3/logout", () => ({ json: {} }));
         await session.logout();

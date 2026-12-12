@@ -137,9 +137,11 @@ function classify(status: number, json: JsonObject | null, retryAfterHeader: str
         if (json && (own(json, "flows") !== undefined || own(json, "session") !== undefined)) {
             return fail(failure("interactive-auth-required", false, extra));
         }
-        if (errcode === "M_UNKNOWN_TOKEN" || errcode === "M_MISSING_TOKEN") {
+        if (errcode === "M_UNKNOWN_TOKEN") {
             return fail(failure("token-rejected", true, extra), json !== null && own(json, "soft_logout") === true);
         }
+        // The token never arrived (a proxy stripped the header): not the token's fault, so nothing is renewed or ended.
+        if (errcode === "M_MISSING_TOKEN") return fail(failure("token-missing", true, extra));
         return fail(failure("refused", false, extra));
     }
     if (status === 429 || errcode === "M_LIMIT_EXCEEDED") {
@@ -180,7 +182,10 @@ export async function exchange(input: ExchangeInput): Promise<Exchange> {
             headers,
             body: input.body,
             signal: input.signal,
-            redirect: "error",
+            // "manual": a redirect is not followed (so nothing, the
+            // Authorization header included, reaches another origin) and
+            // comes back as an opaque or 3xx response, refused below.
+            redirect: "manual",
             credentials: "omit",
             cache: "no-store",
             mode: "cors",

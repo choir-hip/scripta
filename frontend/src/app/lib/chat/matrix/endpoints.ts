@@ -23,7 +23,8 @@ export type Endpoint =
     | { readonly name: "send-to-device"; readonly eventType: string; readonly txnId: string }
     | { readonly name: "signatures-upload" }
     | { readonly name: "device-signing-upload" }
-    | { readonly name: "room-send"; readonly roomId: string; readonly eventType: string; readonly txnId: string }
+    /** Encrypted room events only: a plaintext send cannot be built. */
+    | { readonly name: "room-send"; readonly roomId: string; readonly eventType: "m.room.encrypted"; readonly txnId: string }
     | { readonly name: "sync"; readonly query: Readonly<Record<string, string>> }
     | { readonly name: "filter-upload"; readonly userId: string }
     | { readonly name: "create-room" }
@@ -112,6 +113,8 @@ function segments(e: Endpoint): readonly string[] {
         case "device-signing-upload":
             return ["v3", "keys", "device_signing", "upload"];
         case "room-send":
+            // The type says so; this holds it at run time too.
+            if (e.eventType !== "m.room.encrypted") throw new TypeError("only encrypted room events are sent");
             return ["v3", "rooms", e.roomId, "send", e.eventType, e.txnId];
         case "sync":
             return ["v3", "sync"];

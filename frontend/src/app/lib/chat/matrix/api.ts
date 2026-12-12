@@ -96,6 +96,12 @@ export interface SyncArgs {
  * One `GET /v3/sync` (no loop: C2 owns it). Presence is always offline. The
  * response is the parsed object, for the sync loop to read; only
  * `next_batch` is checked here.
+ *
+ * A 400 on a sync that carried a `since` is `since-refused` (start over
+ * with an initial sync): real servers do not send `M_UNKNOWN_POS` (Synapse
+ * answers a malformed `since` with 400 `M_UNKNOWN`), and some answer an
+ * unknown `since` with 200 and a full initial sync (Tuwunel), which this
+ * call cannot tell from an incremental one.
  */
 export function sync(session: MatrixSession, args: SyncArgs, options?: CallOptions): Promise<Result<{ nextBatch: string; response: JsonObject }>> {
     if (args.since !== null && !isToken(args.since)) return Promise.resolve(invalid("since"));
@@ -108,7 +114,11 @@ export function sync(session: MatrixSession, args: SyncArgs, options?: CallOptio
     return call(session, { name: "sync", query }, null, options, (json) => {
         const nextBatch = own(json, "next_batch");
         return isToken(nextBatch) ? { nextBatch, response: json } : null;
-    });
+    }).then((r) =>
+        !r.ok && args.since !== null && r.status === 400 && r.code === "refused"
+            ? failure("since-refused", false, { status: r.status, errcode: r.errcode })
+            : r,
+    );
 }
 
 /** `POST /v3/user/{own id}/filter`. The filter is the sync loop's (design A.6). */

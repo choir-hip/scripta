@@ -8,6 +8,7 @@ import {
     flush,
     HANG,
     LOGIN_TOKEN,
+    outcome,
     USER,
     type Handler,
 } from "@/__tests__/support/matrixFakeHomeserver";
@@ -111,9 +112,59 @@ describe("sync", () => {
         }
     });
 
-    it("M_UNKNOWN_POS comes back as a typed failure for the loop to start over", async () => {
-        const { session } = await setup(["GET", `${C}/v3/sync`, () => ({ status: 400, json: { errcode: "M_UNKNOWN_POS" } })]);
-        expect(await api.sync(session, { since: "old", filterId: null, timeoutMs: 0 })).toMatchObject({ ok: false, code: "refused", errcode: "M_UNKNOWN_POS" });
+    it("a 400 on a sync with a since is since-refused (Synapse's answer to a malformed since)", async () => {
+        const { session } = await setup(["GET", `${C}/v3/sync`, () => ({ status: 400, json: { errcode: "M_UNKNOWN", error: "Invalid stream token" } })]);
+        expect(await api.sync(session, { since: "bogus", filterId: null, timeoutMs: 0 })).toEqual({
+            ok: false,
+            code: "since-refused",
+            retryable: false,
+            status: 400,
+            errcode: "M_UNKNOWN",
+            retryAfterMs: null,
+            argument: null,
+        });
+    });
+
+    it("a 400 on an initial sync stays refused; other failures of a sync with a since are unchanged", async () => {
+        const { session, hs } = await setup();
+        hs.once("GET", `${C}/v3/sync`, () => ({ status: 400, json: { errcode: "M_BAD_JSON" } }));
+        expect(await api.sync(session, { since: null, filterId: "f", timeoutMs: 0 })).toMatchObject({ code: "refused", status: 400 });
+        hs.once("GET", `${C}/v3/sync`, () => ({ status: 403, json: { errcode: "M_FORBIDDEN" } }));
+        expect(await api.sync(session, { since: "s", filterId: null, timeoutMs: 0 })).toMatchObject({ code: "forbidden" });
+        hs.once("GET", `${C}/v3/sync`, () => ({ status: 503, json: {} }));
+        expect(await api.sync(session, { since: "s", filterId: null, timeoutMs: 0 })).toMatchObject({ code: "server-error", retryable: true });
+    });
+
+    it("an unknown since answered with a full initial sync (Tuwunel) reads as an ordinary answer", async () => {
+        const { session } = await setup(["GET", `${C}/v3/sync`, () => ({ json: { next_batch: "1", rooms: { join: {} } } })]);
+        expect(await api.sync(session, { since: "99999", filterId: null, timeoutMs: 0 })).toMatchObject({ ok: true, value: { nextBatch: "1" } });
+    });
+
+    it("encodes since and filter so a token cannot add or change a parameter", async () => {
+        const { session, hs } = await setup(["GET", `${C}/v3/sync`, () => ({ json: { next_batch: "n" } })]);
+        const since = "s1&set_presence=online#x+y=%";
+        const filterId = "f&timeout=99999";
+        expect((await api.sync(session, { since, filterId, timeoutMs: 0 })).ok).toBe(true);
+        const sent = hs.seen.at(-1)!;
+        expect([...sent.query.entries()]).toEqual([
+            ["timeout", "0"],
+            ["set_presence", "offline"],
+            ["since", since],
+            ["filter", filterId],
+        ]);
+        expect(new URL(sent.url).hash).toBe("");
+    });
+
+    it("accepts a Synapse-shaped token and one of exactly 4,096 characters; refuses whitespace and longer", async () => {
+        const { session, hs } = await setup(["GET", `${C}/v3/sync`, () => ({ json: { next_batch: "n" } })]);
+        expect((await api.sync(session, { since: "s99999999_1_2_3_4_5_6_7_8", filterId: null, timeoutMs: 0 })).ok).toBe(true);
+        expect((await api.sync(session, { since: "s".repeat(4096), filterId: null, timeoutMs: 0 })).ok).toBe(true);
+        const before = hs.seen.length;
+        expect(await api.sync(session, { since: "s".repeat(4097), filterId: null, timeoutMs: 0 })).toMatchObject({ code: "invalid-argument", argument: "since" });
+        expect(await api.sync(session, { since: "a b", filterId: null, timeoutMs: 0 })).toMatchObject({ code: "invalid-argument", argument: "since" });
+        expect(await api.sync(session, { since: "a\tb", filterId: null, timeoutMs: 0 })).toMatchObject({ code: "invalid-argument", argument: "since" });
+        expect(await api.sync(session, { since: "é", filterId: null, timeoutMs: 0 })).toMatchObject({ code: "invalid-argument", argument: "since" });
+        expect(hs.seen).toHaveLength(before);
     });
 
     it("the long poll stops when the caller aborts", async () => {
@@ -122,7 +173,7 @@ describe("sync", () => {
         const pending = api.sync(session, { since: null, filterId: null, timeoutMs: 30_000 }, { signal: controller.signal });
         await flush();
         controller.abort();
-        expect(await pending).toMatchObject({ ok: false, code: "aborted" });
+        expect(await outcome(pending)).toMatchObject({ ok: false, code: "aborted" });
         expect(hs.to(`${C}/v3/sync`)[0].aborted).toBe(true);
     });
 
@@ -251,6 +302,29 @@ describe("rooms", () => {
         expect(await api.sendEncrypted(session, { roomId: ROOM, txnId: "m0001", content })).toEqual({ ok: true, value: { eventId: "$ev" } });
         expect(hs.to(path).map((s) => s.body)).toEqual([JSON.stringify(content), JSON.stringify(content)]);
         expect(last()).toMatchObject({ method: "PUT", body: content });
+    });
+
+    it("repeats an encrypted send with the same transaction id after a renewal", async () => {
+        const path = `${C}/v3/rooms/${ROOM_PATH}/send/m.room.encrypted/m0002`;
+        const { session, hs } = await setup(["PUT", path, () => ({ json: { event_id: "$ev" } })]);
+        hs.expireTokens();
+        expect(await api.sendEncrypted(session, { roomId: ROOM, txnId: "m0002", content: { ciphertext: "c" } })).toEqual({ ok: true, value: { eventId: "$ev" } });
+        const sends = hs.to(path);
+        expect(sends).toHaveLength(2);
+        expect(sends[1].url).toBe(sends[0].url);
+        expect(sends[1].body).toBe(sends[0].body);
+    });
+
+    it("repeats an encrypted send with the same transaction id after a rate-limit wait", async () => {
+        const path = `${C}/v3/rooms/${ROOM_PATH}/send/m.room.encrypted/m0003`;
+        const { session, hs, clock } = await setup();
+        hs.once("PUT", path, () => ({ status: 429, json: { errcode: "M_LIMIT_EXCEEDED", retry_after_ms: 50 } }));
+        hs.on("PUT", path, () => ({ json: { event_id: "$ev" } }));
+        const pending = api.sendEncrypted(session, { roomId: ROOM, txnId: "m0003", content: { ciphertext: "c" } });
+        await flush();
+        clock.advance(50);
+        expect(await outcome(pending)).toEqual({ ok: true, value: { eventId: "$ev" } });
+        expect(hs.to(path).map((s) => s.url)).toEqual([hs.to(path)[0].url, hs.to(path)[0].url]);
     });
 
     it("refuses bad send arguments and a bad answer", async () => {

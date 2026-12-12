@@ -10,7 +10,7 @@ import type { CryptoTransport, OutgoingRequest, RequestKind, TransportResponse }
 import type { Endpoint } from "./endpoints";
 import type { Failure } from "./result";
 import type { MatrixSession } from "./session";
-import { isEventType, isRoomId, isTxnId } from "./validate";
+import { isEventType, isTxnId } from "./validate";
 
 /** The largest request body passed on: the crypto package's bound on one answer. */
 export const MAX_REQUEST_BODY = 64 * 1_048_576;
@@ -44,9 +44,8 @@ export function endpointFor(request: OutgoingRequest): Endpoint | null {
         case "signing-keys-upload":
             return { name: "device-signing-upload" };
         case "room-message":
-            return isRoomId(request.roomId) && isEventType(request.eventType) && isTxnId(request.txnId)
-                ? { name: "room-send", roomId: request.roomId, eventType: request.eventType, txnId: request.txnId }
-                : null;
+            // Never sent: see UNENCRYPTED_REFUSED below.
+            return null;
         default: {
             const unhandled: never = request;
             void unhandled;
@@ -64,11 +63,24 @@ function refused(kind: RequestKind | "request", code: Failure["code"]): Transpor
     return { ok: false, retryable: false, message: message(kind, { code, status: null }) };
 }
 
+/**
+ * The `room-message` kind is refused. The binding emits it only for an
+ * in-room verification flow (matrix-rust-sdk's RoomMessageRequest), whose
+ * content is a plaintext `m.key.verification.*` event that the SDK's room
+ * layer would encrypt before sending; the crypto port starts verifications
+ * only over to-device (`requestVerification` of a device or of our own
+ * identity, packages/chat-crypto/src/wasm/core.ts) and has no way to feed
+ * in-room verification events, so no documented event type is sent raw.
+ * Sending its body as is would put plaintext into an encrypted room.
+ */
+export const UNENCRYPTED_REFUSED: RequestKind = "room-message";
+
 export function createCryptoTransport(session: MatrixSession): CryptoTransport {
     return {
         async send(request, options) {
             const kind = typeof request === "object" && request !== null && Object.hasOwn(HANDLED_KINDS, request.kind) ? request.kind : null;
             if (kind === null) return refused("request", "invalid-argument");
+            if (kind === UNENCRYPTED_REFUSED) return refused(kind, "unencrypted-refused");
             if (typeof request.body !== "string" || request.body.length > MAX_REQUEST_BODY) return refused(kind, "invalid-argument");
             const endpoint = endpointFor(request);
             if (endpoint === null) return refused(kind, "invalid-argument");

@@ -21,6 +21,14 @@ export type FailureCode =
     | "logged-out"
     /** The access token was refused and renewing it did not fix that. */
     | "token-rejected"
+    /** The request reached the server without its access token (a proxy dropped the header). Nothing is renewed or ended. */
+    | "token-missing"
+    /** Renewing the access token failed (refresh or sign-in again); `status`, `errcode` and `retryable` are the renewal's. */
+    | "renewal-failed"
+    /** A sync that carried a `since` was refused with a 400: start over with an initial sync. */
+    | "since-refused"
+    /** A room event the crypto machine asked to send unencrypted; this layer sends none. */
+    | "unencrypted-refused"
     /** A 401 carrying interactive-auth flows. Never completed by this layer. */
     | "interactive-auth-required"
     | "rate-limited"
@@ -29,7 +37,7 @@ export type FailureCode =
     | "aborted"
     /** The layer's own deadline passed. */
     | "deadline"
-    /** The server answered with a redirect; redirects are never followed. */
+    /** The server answered with a redirect; redirects are never followed (fetch runs with `redirect: "manual"`). */
     | "redirect"
     | "server-error"
     | "forbidden"

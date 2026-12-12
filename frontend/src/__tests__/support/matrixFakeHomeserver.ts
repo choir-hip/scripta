@@ -55,7 +55,7 @@ export function assertFileInvariants(): void {
         for (const [name, value] of Object.entries(s.headers)) {
             if (name !== "authorization" && /SECRET/.test(value)) throw new Error(`a token in header ${name}`);
         }
-        if (s.init.redirect !== "error" || s.init.credentials !== "omit") throw new Error("redirects or credentials allowed");
+        if (s.init.redirect !== "manual" || s.init.credentials !== "omit") throw new Error("redirects or credentials allowed");
     }
 }
 
@@ -74,7 +74,22 @@ export class FakeHomeserver {
     unknownToken: "soft" | "hard" = "soft";
     /** Whether /login issues a refresh token. */
     issueRefreshTokens = true;
+    /** Refresh tokens the server accepts. */
     readonly refreshTokens = new Set<string>();
+    /** Refresh tokens issued and since expired or spent (rotated away). */
+    readonly spentRefreshTokens = new Set<string>();
+    /**
+     * What `/refresh` answers for an expired or spent refresh token.
+     * "synapse": 403 M_FORBIDDEN, as Synapse 1.167 does (the default).
+     * "soft-logout": 401 M_UNKNOWN_TOKEN with soft_logout, as another server might.
+     * An unknown refresh token is always 401 M_UNKNOWN_TOKEN without soft_logout (Synapse).
+     */
+    deadRefresh: "synapse" | "soft-logout" = "synapse";
+    /**
+     * When set, an aborted fetch rejects only after this many ms of the
+     * clock (a network that takes time to let go of a request).
+     */
+    abortLatency: { readonly clock: Clock; readonly ms: number } | null = null;
 
     constructor() {
         this.on("POST", "/_matrix/client/v3/login", (r) => {
@@ -91,9 +106,15 @@ export class FakeHomeserver {
         });
         this.on("POST", "/_matrix/client/v3/refresh", (r) => {
             const { refresh_token } = JSON.parse(r.body ?? "{}") as { refresh_token?: string };
-            if (!refresh_token || !this.refreshTokens.delete(refresh_token)) {
-                return { status: 401, json: { errcode: "M_UNKNOWN_TOKEN", error: "refresh token does not exist", soft_logout: true } };
+            if (refresh_token && this.spentRefreshTokens.has(refresh_token)) {
+                return this.deadRefresh === "synapse"
+                    ? { status: 403, json: { errcode: "M_FORBIDDEN", error: "refresh token isn't valid anymore" } }
+                    : { status: 401, json: { errcode: "M_UNKNOWN_TOKEN", error: "refresh token expired", soft_logout: true } };
             }
+            if (!refresh_token || !this.refreshTokens.delete(refresh_token)) {
+                return { status: 401, json: { errcode: "M_UNKNOWN_TOKEN", error: "refresh token does not exist" } };
+            }
+            this.spentRefreshTokens.add(refresh_token);
             const next = `refresh-${this.#issued + 1}`;
             this.refreshTokens.add(next);
             return { json: { access_token: this.issue(), refresh_token: next, expires_in_ms: 900_000 } };
@@ -110,6 +131,18 @@ export class FakeHomeserver {
     /** Makes every access token so far expire (the next use answers soft logout). */
     expireTokens(): void {
         this.valid.clear();
+    }
+
+    /** Makes every refresh token so far expire (403 from Synapse). */
+    expireRefreshTokens(): void {
+        for (const t of this.refreshTokens) this.spentRefreshTokens.add(t);
+        this.refreshTokens.clear();
+    }
+
+    /** Forgets every refresh token, as when the device was removed (401 without soft logout). */
+    forgetRefreshTokens(): void {
+        this.refreshTokens.clear();
+        this.spentRefreshTokens.clear();
     }
 
     /** A handler for every request to `method path` (after any `once` handlers). */
@@ -169,7 +202,8 @@ export class FakeHomeserver {
         const reply = await new Promise<Reply>((resolve, reject) => {
             const onAbort = () => {
                 seen.aborted = true;
-                reject(abortError());
+                if (this.abortLatency) this.abortLatency.clock.setTimeout(() => reject(abortError()), this.abortLatency.ms);
+                else reject(abortError());
             };
             signal?.addEventListener("abort", onAbort, { once: true });
             Promise.resolve(handler(seen)).then(
@@ -243,7 +277,55 @@ export class FakeClock implements Clock {
     }
 }
 
-/** Lets pending promise callbacks run. */
+/** Lets pending promise callbacks run, and the platform's stream callbacks (a few event-loop turns, no timers). */
 export async function flush(times = 20): Promise<void> {
     for (let i = 0; i < times; i += 1) await Promise.resolve();
+    for (let i = 0; i < 3; i += 1) await new Promise<void>((resolve) => setImmediate(resolve));
+    for (let i = 0; i < times; i += 1) await Promise.resolve();
+}
+
+export const PENDING = Symbol("pending");
+
+/**
+ * What `p` has settled to after the work that is ready has run, or PENDING.
+ * Use it where a hang is the failure: the assertion fails at once instead of
+ * at the test timeout.
+ */
+export async function outcome<T>(p: Promise<T>): Promise<T | typeof PENDING> {
+    let value: T | typeof PENDING = PENDING;
+    void p.then((v) => {
+        value = v;
+    });
+    await flush();
+    return value;
+}
+
+/**
+ * A body of exactly `size` bytes, made as it is read from one reused chunk
+ * (nothing of that size is allocated by the fake), then closed. `pulls`
+ * counts the chunks handed out; it stops by itself, so a reader that does
+ * not stop at a bound still finishes.
+ */
+export function lazyBody(size: number, prefix = "", chunk = 1_048_576): { stream: ReadableStream<Uint8Array>; pulls: () => number; cancelled: () => boolean } {
+    const head = new TextEncoder().encode(prefix);
+    const filler = new Uint8Array(chunk).fill(0x78);
+    let sent = 0;
+    let pulls = 0;
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>(
+        {
+            pull(controller) {
+                if (sent >= size) return controller.close();
+                pulls += 1;
+                const part = sent === 0 && head.length > 0 ? head : filler.subarray(0, Math.min(chunk, size - sent));
+                sent += part.byteLength;
+                controller.enqueue(part);
+            },
+            cancel() {
+                cancelled = true;
+            },
+        },
+        { highWaterMark: 0 },
+    );
+    return { stream, pulls: () => pulls, cancelled: () => cancelled };
 }

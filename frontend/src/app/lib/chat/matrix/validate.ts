@@ -41,8 +41,14 @@ export const isEventType = (value: unknown): value is string => opaque(value, fa
 export const isDeviceId = (value: unknown): value is string => opaque(value, true);
 /** Transaction ids: opaque, no whitespace. */
 export const isTxnId = (value: unknown): value is string => opaque(value, false);
-/** Sync tokens and pagination tokens. */
-export const isToken = (value: unknown): value is string => bounded(value, 4096) && !CONTROL.test(value);
+/**
+ * Sync, pagination and filter tokens: visible ASCII, no whitespace, at most
+ * 4,096 characters. Opaque in the spec; Synapse's look like
+ * `s99999999_1_2_3` and Tuwunel's are digits. A token goes into a query
+ * string, encoded by URLSearchParams.
+ */
+export const isToken = (value: unknown): value is string =>
+    typeof value === "string" && value.length > 0 && value.length <= 4096 && /^[\x21-\x7e]+$/.test(value);
 
 /** A credential carried in a header or a JSON body: visible ASCII only. */
 export const isCredential = (value: unknown, max = 8192): value is string =>

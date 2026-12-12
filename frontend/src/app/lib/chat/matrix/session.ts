@@ -22,9 +22,10 @@ export interface BridgeSession {
 
 /**
  * The backend bridge, injected so the layer runs in a worker: the page calls
- * `createMatrixSession` (mikeApi.ts) and hands the answer across. A rejection
- * is a failure; only a numeric `status` and a short snake_case `code` of the
- * rejection are read, never its message.
+ * `createMatrixSession` (mikeApi.ts) and hands the answer across. On a
+ * failure the page forwards a plain `{ status }` (an error object loses its
+ * fields across `postMessage`); a rejection is `bridge-failed`, and only a
+ * numeric `status` of it is read, never anything else.
  */
 export interface MatrixBridge {
     session(signal: AbortSignal): Promise<BridgeSession>;
@@ -82,6 +83,8 @@ export class MatrixSession {
     /** Bumped at every new access token, so a request that failed with an old one does not renew again. */
     #generation = 0;
     #renewing: Promise<Failure | null> | null = null;
+    /** The sign-in in flight, shared by concurrent `start()` calls (one device, not two). */
+    #starting: Promise<Result<{ userId: string; deviceId: string }>> | null = null;
     #ended: "logged-out" | null = null;
     /** Set by `logout()`: from then on the token may be refreshed (for the sign-out request) but never signed in again. */
     #signingOut = false;
@@ -114,12 +117,27 @@ export class MatrixSession {
         return this.#access !== null;
     }
 
-    /** Signs in through the bridge (keeping this device's id when it has one). */
-    start(signal?: AbortSignal): Promise<Result<{ userId: string; deviceId: string }>> {
-        return this.#bounded(signal, "login", async (s) => {
-            const f = await this.#login(s);
-            return f ?? ok({ userId: this.#userId!, deviceId: this.#deviceId! });
-        });
+    /**
+     * Signs in through the bridge (keeping this device's id when it has one).
+     * Signed in already: answers at once, sending nothing. Concurrent calls
+     * share one sign-in. The sign-in runs under the session's lifetime and
+     * the deadline; a caller's abort stops that caller waiting, not the
+     * sign-in (use `abortAll()` to stop it).
+     */
+    async start(signal?: AbortSignal): Promise<Result<{ userId: string; deviceId: string }>> {
+        if (signal?.aborted) return this.#logged("login", failure("aborted", true));
+        if (this.#ended) return this.#logged("login", failure(this.#ended, false));
+        if (this.#access !== null) return ok({ userId: this.#userId!, deviceId: this.#deviceId! });
+        if (this.#starting === null) {
+            const starting: Promise<Result<{ userId: string; deviceId: string }>> = this.#underDeadline(undefined, async (s) => {
+                const f = await this.#login(s);
+                return f ?? ok({ userId: this.#userId!, deviceId: this.#deviceId! });
+            }).finally(() => {
+                if (this.#starting === starting) this.#starting = null;
+            });
+            this.#starting = starting;
+        }
+        return this.#logged("login", await untilAborted(this.#starting, signal));
     }
 
     /**
@@ -133,7 +151,8 @@ export class MatrixSession {
             const auth = ENDPOINTS[endpoint.name].auth;
             let renewed = false;
             for (;;) {
-                if (auth && this.#access === null) return this.#notSignedIn();
+                // No homeserver address before the first sign-in (the bridge gives it).
+                if (this.#base === null || (auth && this.#access === null)) return this.#notSignedIn();
                 const generation = this.#generation;
                 const r = await this.#limited(endpoint, body, auth ? this.#access : null, s);
                 if (r.ok) return ok({ status: r.status, text: r.text, json: r.json });
@@ -164,10 +183,16 @@ export class MatrixSession {
         return r.ok ? ok(null) : r;
     }
 
-    /** Aborts every request in flight (a hand-over or a sign-out). The session stays usable. */
+    /**
+     * Aborts every request in flight, a renewal or sign-in included (a
+     * hand-over or a sign-out). The session stays usable: a later request
+     * renews on its own, never waiting on the aborted renewal.
+     */
     abortAll(): void {
         const old = this.#lifetime;
         this.#lifetime = new AbortController();
+        this.#renewing = null;
+        this.#starting = null;
         old.abort();
     }
 
@@ -254,18 +279,27 @@ export class MatrixSession {
     async #renew(generation: number): Promise<Failure | null> {
         if (generation !== this.#generation) return null;
         if (this.#renewing === null) {
-            this.#renewing = this.#underDeadline(undefined, async (s) => {
+            const renewing: Promise<Failure | null> = this.#underDeadline(undefined, async (s) => {
                 const f = await this.#renewNow(s);
                 return f ?? ok(null);
             })
-                .then((r) => (r.ok ? null : r))
+                .then((r) => (r.ok ? null : this.#renewFailed(r)))
                 .finally(() => {
-                    this.#renewing = null;
+                    if (this.#renewing === renewing) this.#renewing = null;
                 });
+            this.#renewing = renewing;
         }
         return this.#renewing;
     }
 
+    /**
+     * Refreshes the access token, or signs in again as this device when the
+     * refresh token is dead. What Synapse 1.167 answers on `/refresh`: an
+     * expired or already used refresh token is 403 `M_FORBIDDEN`; an unknown
+     * one (the device was removed) is 401 `M_UNKNOWN_TOKEN` without
+     * `soft_logout`. A server that answers 401 with `soft_logout: true` is
+     * treated as the expired case.
+     */
     async #renewNow(signal: AbortSignal): Promise<Failure | null> {
         if (this.#refresh !== null) {
             const r = await this.#limited({ name: "refresh" }, JSON.stringify({ refresh_token: this.#refresh }), null, signal);
@@ -273,29 +307,38 @@ export class MatrixSession {
                 const access = own(r.json, "access_token");
                 const refresh = own(r.json, "refresh_token");
                 if (!isCredential(access) || (refresh !== undefined && !isCredential(refresh))) {
-                    return this.#renewFailed(failure("bad-response", false, { status: r.status }));
+                    return failure("bad-response", false, { status: r.status });
                 }
                 // A refresh for a request made during the sign-out, landing after it: take nothing.
                 if (this.#ended) return failure(this.#ended, false);
                 this.#access = access;
+                // The server rotates the refresh token: the old one is spent.
                 if (refresh !== undefined) this.#refresh = refresh;
                 this.#generation += 1;
                 this.#log({ event: "token-renewed", endpoint: "refresh", code: null, status: r.status, errcode: null });
                 return null;
             }
-            if (r.failure.code !== "token-rejected") return this.#renewFailed(r.failure);
-            if (!r.softLogout) return this.#endAsLoggedOut(r.failure);
-            // The refresh token expired: sign in again below.
+            const f = r.failure;
+            if (f.code === "token-rejected" && !r.softLogout) return this.#endAsLoggedOut(f);
+            if (f.status !== 403 && f.code !== "token-rejected") return f;
+            // The refresh token is dead (expired or spent): sign in again below, as this device.
+            this.#refresh = null;
         }
         const f = await this.#login(signal);
-        if (f) return this.#renewFailed(f);
+        if (f) return f;
         this.#log({ event: "token-renewed", endpoint: "login", code: null, status: null, errcode: null });
         return null;
     }
 
+    /**
+     * A renewal's failure under its own code, so a caller can tell it from
+     * the endpoint's own refusal. Kept as they are: the session ended, a
+     * mismatch, an abort, the deadline.
+     */
     #renewFailed(f: Failure): Failure {
         this.#log({ event: "renew-failed", endpoint: "renew", code: f.code, status: f.status, errcode: f.errcode });
-        return f;
+        if (f.code === "logged-out" || f.code === "session-mismatch" || f.code === "aborted" || f.code === "deadline") return f;
+        return failure("renewal-failed", f.retryable, { status: f.status, errcode: f.errcode, retryAfterMs: f.retryAfterMs });
     }
 
     /** Asks the bridge for a login token and signs in with it. */
@@ -337,6 +380,8 @@ export class MatrixSession {
             return failure("bad-response", false, { status: r.status });
         }
         if (userId !== session.user_id || (this.#deviceId !== null && deviceId !== this.#deviceId)) {
+            // The server made a device we will not use: sign it out again (one try, best effort).
+            await exchange({ fetch: this.#fetch, base, endpoint: { name: "logout" }, body: "{}", token: access, signal });
             return failure("session-mismatch", false);
         }
         this.#userId = userId;
@@ -350,3 +395,14 @@ export class MatrixSession {
 
 /** Work under a request's signal; `stopped` settles `aborted` when that signal aborts. */
 type Work<T> = (signal: AbortSignal, stopped: Promise<Failure>) => Promise<Result<T>>;
+
+/** `p`, or `aborted` as soon as `signal` aborts (the signal is not aborted on entry). */
+function untilAborted<T>(p: Promise<Result<T>>, signal: AbortSignal | undefined): Promise<Result<T>> {
+    if (signal === undefined) return p;
+    let onAbort!: () => void;
+    const aborted = new Promise<Failure>((resolve) => {
+        onAbort = () => resolve(failure("aborted", true));
+        signal.addEventListener("abort", onAbort, { once: true });
+    });
+    return Promise.race([p, aborted]).finally(() => signal.removeEventListener("abort", onAbort));
+}

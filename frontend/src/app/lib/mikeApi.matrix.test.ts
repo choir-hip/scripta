@@ -41,7 +41,8 @@ describe("chat bridge API", () => {
         fetchMock.mockResolvedValueOnce(json(session));
         const controller = new AbortController();
         await expect(createMatrixSession(controller.signal)).resolves.toEqual(session);
-        expect(calls()[0]).toMatchObject({ method: "POST", body: undefined, signal: controller.signal });
+        expect(calls()[0]).toMatchObject({ method: "POST", body: undefined });
+        expect(calls()[0].signal).toBe(controller.signal);
         expect(calls()[0].url).toMatch(/\/api\/matrix\/session$/);
     });
 

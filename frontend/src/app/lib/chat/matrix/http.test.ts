@@ -6,12 +6,15 @@ import {
     FakeClock,
     FakeHomeserver,
     flush,
+    lazyBody,
+    outcome,
     respond,
     streamOf,
     type Reply,
 } from "@/__tests__/support/matrixFakeHomeserver";
 import { checkHomeserverBase, type HomeserverBase } from "./baseUrl";
 import type { Endpoint } from "./endpoints";
+import { ENDPOINTS, type EndpointName } from "./endpoints";
 import { exchange, parseObject, sleep, systemClock, type FetchLike } from "./http";
 
 afterAll(assertFileInvariants);
@@ -68,7 +71,7 @@ describe("one exchange", () => {
         const [seen] = hs.seen;
         expect(seen.url).toBe(`${BASE}/_matrix/client/v3/devices`);
         expect(seen.headers).toEqual({ accept: "application/json", authorization: "Bearer T" });
-        expect(seen.init).toMatchObject({ method: "GET", body: null, redirect: "error", credentials: "omit", cache: "no-store", mode: "cors", referrerPolicy: "no-referrer" });
+        expect(seen.init).toMatchObject({ method: "GET", body: null, redirect: "manual", credentials: "omit", cache: "no-store", mode: "cors", referrerPolicy: "no-referrer" });
     });
 
     it("hands back the body text exactly as received", async () => {
@@ -178,10 +181,12 @@ describe("one exchange", () => {
         [500, {}, "server-error", true],
         [502, { errcode: "M_UNKNOWN" }, "server-error", true],
         [400, { errcode: "M_BAD_JSON" }, "refused", false],
-        [400, { errcode: "M_UNKNOWN_POS" }, "refused", false],
+        // What Synapse answers a sync with a malformed `since` (there is no M_UNKNOWN_POS on real servers).
+        [400, { errcode: "M_UNKNOWN", error: "Invalid stream token" }, "refused", false],
         [401, {}, "refused", false],
         [401, { errcode: "M_UNKNOWN_TOKEN" }, "token-rejected", true],
-        [401, { errcode: "M_MISSING_TOKEN", soft_logout: true }, "token-rejected", true],
+        [401, { errcode: "M_MISSING_TOKEN" }, "token-missing", true],
+        [401, { errcode: "M_MISSING_TOKEN", soft_logout: true }, "token-missing", true],
         [401, { flows: [{ stages: ["m.login.password"] }], params: {}, session: "S" }, "interactive-auth-required", false],
         [401, { errcode: "M_UNKNOWN_TOKEN", flows: [] }, "interactive-auth-required", false],
         [401, { session: "S" }, "interactive-auth-required", false],
@@ -271,6 +276,72 @@ describe("one exchange", () => {
         const fetch: FetchLike = async () => respond({ stream });
         const r = await exchange({ fetch, base, endpoint: DEVICES, body: null, token: null, signal: controller.signal });
         expect(r).toMatchObject({ ok: false, failure: { code: "aborted" } });
+    });
+});
+
+describe("the response-size bound of each class, counted while streaming", () => {
+    /** One endpoint of each class, and the bound the class has. */
+    const CLASSES: readonly (readonly [string, Endpoint, number])[] = [
+        ["sync", { name: "sync", query: {} }, 64 * MiB],
+        ["the crypto requests", { name: "keys-claim" }, 64 * MiB],
+        ["messages", { name: "messages", roomId: "!r:hs.example", query: {} }, 16 * MiB],
+        ["members", { name: "members", roomId: "!r:hs.example", query: {} }, 16 * MiB],
+        ["devices", DEVICES, 4 * MiB],
+        ["the default class", { name: "profile", userId: "@a:hs.example" }, MiB],
+    ];
+
+    it("lists every endpoint in one of the tested classes", () => {
+        const tested = new Set(CLASSES.map(([, , bound]) => bound));
+        for (const name of Object.keys(ENDPOINTS) as EndpointName[]) expect(tested.has(ENDPOINTS[name].maxResponse)).toBe(true);
+    });
+
+    it.each(CLASSES)("%s: a body one byte over the bound is refused, and reading stops there", async (_, endpoint, bound) => {
+        // 1 MiB chunks: the bound is passed in the chunk after `bound / 1 MiB` full ones.
+        const body = lazyBody(bound + 1);
+        const r = await outcome(exchange({ fetch: raw(body.stream), base, endpoint, body: null, token: null, signal: new AbortController().signal }));
+        expect(r).toMatchObject({ ok: false, failure: { code: "response-too-large", retryable: false } });
+        expect(body.pulls()).toBe(bound / MiB + 1);
+        expect(body.cancelled()).toBe(true);
+    });
+
+    it.each(CLASSES)("%s: a declared length one byte over the bound is refused before reading", async (_, endpoint, bound) => {
+        const body = lazyBody(bound + 1);
+        const r = await outcome(
+            exchange({ fetch: raw(body.stream, { headers: { "Content-Length": String(bound + 1) } }), base, endpoint, body: null, token: null, signal: new AbortController().signal }),
+        );
+        expect(r).toMatchObject({ ok: false, failure: { code: "response-too-large" } });
+        expect(body.pulls()).toBe(0);
+    });
+
+    it("the default class: a body of exactly the bound is read", async () => {
+        const body = lazyBody(MiB, '{"displayname":"a","pad":"', 4096);
+        // Close the JSON in the last bytes: replace the filler's tail by reading through a transform.
+        const closing = new TextEncoder().encode('"}');
+        let seen = 0;
+        const stream = body.stream.pipeThrough(
+            new TransformStream<Uint8Array, Uint8Array>({
+                transform(chunk, controller) {
+                    seen += chunk.byteLength;
+                    if (seen < MiB) return controller.enqueue(chunk);
+                    const copy = chunk.slice();
+                    copy.set(closing, copy.byteLength - closing.byteLength);
+                    controller.enqueue(copy);
+                },
+            }),
+        );
+        const r = await outcome(exchange({ fetch: raw(stream), base, endpoint: { name: "profile", userId: "@a:hs.example" }, body: null, token: null, signal: new AbortController().signal }));
+        expect(r).toMatchObject({ ok: true, json: { displayname: "a" } });
+    });
+
+    it("error bodies: read up to 64 KiB, and not parsed past it", async () => {
+        const answer429 = (size: number) => {
+            const head = '{"errcode":"M_LIMIT_EXCEEDED","retry_after_ms":7,"pad":"';
+            const text = `${head}${"x".repeat(size - head.length - 2)}"}`;
+            expect(text.length).toBe(size);
+            return outcome(exchange({ fetch: raw(new Response(text).body, { status: 429 }), base, endpoint: DEVICES, body: null, token: null, signal: new AbortController().signal }));
+        };
+        expect(await answer429(65_536)).toMatchObject({ ok: false, failure: { code: "rate-limited", retryAfterMs: 7, errcode: "M_LIMIT_EXCEEDED" } });
+        expect(await answer429(65_537)).toMatchObject({ ok: false, failure: { code: "rate-limited", retryAfterMs: null, errcode: null } });
     });
 });
 

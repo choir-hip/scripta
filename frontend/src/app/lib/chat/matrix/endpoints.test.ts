@@ -104,9 +104,23 @@ describe("the endpoint allowlist", () => {
     });
 
     it("percent-encodes identifiers so they stay one segment", () => {
-        const url = endpointUrl(base, { name: "room-send", roomId: "!a/../b?c#d:hs", eventType: "m.x", txnId: "t%2F" });
-        expect(new URL(url).pathname).toBe("/m/_matrix/client/v3/rooms/!a%2F..%2Fb%3Fc%23d%3Ahs/send/m.x/t%252F");
+        const url = endpointUrl(base, { name: "room-send", roomId: "!a/../b?c#d:hs", eventType: "m.room.encrypted", txnId: "t%2F" });
+        expect(new URL(url).pathname).toBe("/m/_matrix/client/v3/rooms/!a%2F..%2Fb%3Fc%23d%3Ahs/send/m.room.encrypted/t%252F");
         expect(new URL(url).search).toBe("");
+    });
+
+    it("builds room sends for encrypted events only: a type error, and a throw at run time", () => {
+        // @ts-expect-error -- a plaintext room event cannot be named
+        const plaintext: Endpoint = { name: "room-send", roomId: "!r:hs.example", eventType: "m.room.message", txnId: "t" };
+        expect(() => endpointUrl(base, plaintext)).toThrow(TypeError);
+    });
+
+    it("encodes query values so a token cannot add or change a parameter", () => {
+        const since = "s1&filter=evil#x+y z=%";
+        const url = new URL(endpointUrl(base, { name: "sync", query: { since, timeout: "0" } }));
+        expect([...url.searchParams.keys()]).toEqual(["since", "timeout"]);
+        expect(url.searchParams.get("since")).toBe(since);
+        expect(url.hash).toBe("");
     });
 
     it.each(["", ".", ".."])("refuses %j as a path segment", (segment) => {
