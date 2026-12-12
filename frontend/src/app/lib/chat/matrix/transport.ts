@@ -78,13 +78,25 @@ export const UNENCRYPTED_REFUSED: RequestKind = "room-message";
 export function createCryptoTransport(session: MatrixSession): CryptoTransport {
     return {
         async send(request, options) {
-            const kind = typeof request === "object" && request !== null && Object.hasOwn(HANDLED_KINDS, request.kind) ? request.kind : null;
+            // The request is read once, into primitives; nothing after reads
+            // `request` again (a getter could answer differently).
+            let fields: { kind: unknown; body: unknown; eventType: unknown; txnId: unknown };
+            let signal: AbortSignal | undefined;
+            try {
+                const { kind, body, eventType, txnId } = request as unknown as Record<string, unknown>;
+                fields = { kind, body, eventType, txnId };
+                signal = options?.signal;
+            } catch {
+                return refused("request", "invalid-argument");
+            }
+            const kind = typeof fields.kind === "string" && Object.hasOwn(HANDLED_KINDS, fields.kind) ? (fields.kind as RequestKind) : null;
             if (kind === null) return refused("request", "invalid-argument");
             if (kind === UNENCRYPTED_REFUSED) return refused(kind, "unencrypted-refused");
-            if (typeof request.body !== "string" || request.body.length > MAX_REQUEST_BODY) return refused(kind, "invalid-argument");
-            const endpoint = endpointFor(request);
+            const body = fields.body;
+            if (typeof body !== "string" || body.length > MAX_REQUEST_BODY) return refused(kind, "invalid-argument");
+            const endpoint = endpointFor(Object.freeze({ ...fields, kind, body }) as unknown as OutgoingRequest);
             if (endpoint === null) return refused(kind, "invalid-argument");
-            const r = await session.request(endpoint, request.body, options?.signal);
+            const r = await session.request(endpoint, body, signal);
             if (r.ok) return { ok: true, body: r.value.text };
             return { ok: false, retryable: r.retryable, message: message(kind, r) };
         },
