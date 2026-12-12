@@ -21,16 +21,21 @@ import { FAKE_ROOM_ALGORITHM, FakeCore, newFakeStore, type FakeControls, type Fa
 
 export { FakeCore, NOT_ENCRYPTED_FIELD, FAKE_OLM_ALGORITHM, FAKE_ROOM_ALGORITHM, type FakeControls, type FakeStoreState } from "./fake-core.ts";
 
-const TEST_TRANSPORT = Symbol.for("chat-crypto.test-transport");
+/**
+ * The transports `testTransport()` marked. Private to this module: no
+ * property, symbol or registry entry marks one, so nothing outside can
+ * forge the mark (a `Symbol.for` key could be set by anyone in the realm).
+ */
+const MARKED = new WeakSet<object>();
 
 /** Marks a transport as a test one (an in-memory homeserver or a test server): the only kind `FakeCrypto` accepts. */
 export function testTransport<T extends CryptoTransport>(transport: T): T {
-    Object.defineProperty(transport, TEST_TRANSPORT, { value: true });
+    MARKED.add(transport);
     return transport;
 }
 
 function isTestTransport(t: unknown): boolean {
-    return typeof t === "object" && t !== null && (t as Record<symbol, unknown>)[TEST_TRANSPORT] === true;
+    return typeof t === "object" && t !== null && MARKED.has(t);
 }
 
 /** Fake "stores" by name, shared in this realm (so a reopen or `recreate()` finds what was there, like a store on disk). */

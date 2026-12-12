@@ -28,7 +28,9 @@
 //   replays caught by the per-session records (`replayCheck`), and a
 //   share's rotation kept within what the records cover (`shareSettings`);
 // - kept to-device events handed out once (`dedupeToDevice`);
-// - decrypt-only mode sends nothing and writes nothing (`writable`,
+// - decrypt-only mode sends nothing and writes nothing to the driver's
+//   storage (the machine's construction rewrites one marker in the crypto
+//   store: README, "Two processes on one store") (`writable`,
 //   `sendAndMark`);
 // - prekey health read after every sync, problems surfaced, retirement only
 //   when health asks or after a named restore (`checkHealth`,
@@ -48,6 +50,7 @@ import {
     type AcknowledgeOutcome,
     type ClientToDeviceEvent,
     type CrossSigningState,
+    RESET_CONFIRMATION,
     type CryptoError,
     type CryptoEvent,
     type CryptoPort,
@@ -79,7 +82,7 @@ import {
 } from "./port.ts";
 import { MAX_INDEX, ReplayGuard, type ReplayVerdict } from "./replay.ts";
 import { driverKeys, SealedDriverStorage } from "./sealed-storage.ts";
-import { StorageFailure, StorageUnavailable, type DriverStorage, type DriverStorageFactory } from "./storage.ts";
+import { StorageFailure, StorageUnavailable, StoreDeleted, type DriverStorage, type DriverStorageFactory } from "./storage.ts";
 import type { CryptoTransport, OutgoingRequest, TransportResponse } from "./transport.ts";
 import * as v from "./validate.ts";
 
@@ -100,9 +103,28 @@ export interface DriverLimits {
     readonly eventQueue: number;
     /** Failed requests kept for a retry. */
     readonly retryQueue: number;
+    /** To-device events given to the machine in one call (README, "Large syncs"). */
+    readonly sliceEvents: number;
+    /** JSON size of the to-device events given to the machine in one call. */
+    readonly sliceBytes: number;
+    /** A to-device event larger than this as JSON is dropped (and counted). */
+    readonly maxEventBytes: number;
+    /** Failed attempts of the same sync after which a refused slice is fed event by event. */
+    readonly isolateAfterFailures: number;
 }
 
-export const DEFAULT_LIMITS: DriverLimits = { claimRounds: 8, flushPasses: 8, uploadStuckReports: 3, eventQueue: 1_000, retryQueue: 256 };
+export const DEFAULT_LIMITS: DriverLimits = {
+    claimRounds: 8,
+    flushPasses: 8,
+    uploadStuckReports: 3,
+    eventQueue: 1_000,
+    retryQueue: 256,
+    // Measured on the release binding: 500 encrypted events take about 0.3 s, and the machine's cost grows faster than linearly.
+    sliceEvents: 500,
+    sliceBytes: 4 * v.MAX_JSON,
+    maxEventBytes: v.MAX_JSON,
+    isolateAfterFailures: 3,
+};
 
 export interface DriverOptions {
     /** Opens the machine. A second call (recreate) must give an instance sharing nothing in memory with the first. */
@@ -135,6 +157,14 @@ const openKey = (mode: OpenMode, name: string) => `${mode}|${name}`;
 const POSITION_KEY = "sync:position";
 const LAST_SYNC_KEY = "sync:last";
 const OPENED_KEY = "store:opened";
+const PROGRESS_KEY = "sync:progress";
+const RESET_PENDING_KEY = "identity:reset-pending";
+
+/** A reset's uploads, kept until the server accepted them. */
+interface PendingReset {
+    readonly signingKeys: OutgoingRequest;
+    readonly signatures: OutgoingRequest;
+}
 const acceptedKey = (user: string) => `identity:accepted:${user}`;
 const unsupportedKey = (room: string) => `room:unsupported:${room}`;
 
@@ -143,29 +173,100 @@ interface StoredPosition {
     readonly expected: string;
 }
 
-interface StoredSync {
+/** A sync, named by its position and its contents (a digest), so that a re-feed is matched only when it is the same sync. */
+interface SyncId {
     readonly since: string | null;
     readonly nextBatch: string;
+    readonly digest: string;
+}
+
+interface StoredSync extends SyncId {
     readonly output: SyncOutput;
+}
+
+/** What the slices of one sync handed back so far, for the client. */
+interface SyncPart {
+    readonly candidates: ClientToDeviceEvent[];
+    readonly roomKeys: RoomKeyArrival[];
+    undecryptable: number;
+    refused: number;
+    readonly verificationRequests: Readonly<Record<string, unknown>>[];
+    readonly flows: [string, string][];
+}
+
+/** A sync fed in slices: how many the machine has stored, and their part. */
+interface SyncProgress extends SyncId {
+    readonly done: number;
+    /** Attempts of this sync so far (each failure adds one). */
+    readonly attempts: number;
+    readonly part: SyncPart;
+}
+
+/** To-device events dropped before the machine, by reason. */
+export interface Dropped {
+    readonly tooLarge: number;
+    readonly malformed: number;
+}
+
+const emptyPart = (): SyncPart => ({ candidates: [], roomKeys: [], undecryptable: 0, refused: 0, verificationRequests: [], flows: [] });
+
+function mergeParts(a: SyncPart, b: SyncPart): SyncPart {
+    return {
+        candidates: [...a.candidates, ...b.candidates],
+        roomKeys: [...a.roomKeys, ...b.roomKeys],
+        undecryptable: a.undecryptable + b.undecryptable,
+        refused: a.refused + b.refused,
+        verificationRequests: [...a.verificationRequests, ...b.verificationRequests],
+        flows: [...a.flows, ...b.flows],
+    };
+}
+
+const sameSync = (a: SyncId, b: SyncId) => a.since === b.since && a.nextBatch === b.nextBatch && a.digest === b.digest;
+
+/** The to-device events in slices of at most `events` events and `bytes` of JSON (always at least one slice, maybe empty). */
+function sliceToDevice(all: readonly ToDeviceEventJson[], events: number, bytes: number): ToDeviceEventJson[][] {
+    const slices: ToDeviceEventJson[][] = [];
+    let current: ToDeviceEventJson[] = [];
+    let size = 0;
+    for (const e of all) {
+        const n = JSON.stringify(e).length;
+        if (current.length > 0 && (current.length >= events || size + n > bytes)) {
+            slices.push(current);
+            current = [];
+            size = 0;
+        }
+        current.push(e);
+        size += n;
+    }
+    slices.push(current);
+    return slices;
 }
 
 /** Every storage error is a `StorageFailure`, so the driver can say so (`storage-failed`). */
 class GuardedStorage implements DriverStorage {
     private readonly inner: DriverStorage;
-    constructor(inner: DriverStorage) {
+    /** The storage as opened (under any sealing): it says whether it was deleted. */
+    private readonly raw: DriverStorage;
+    constructor(inner: DriverStorage, raw: DriverStorage) {
         this.inner = inner;
+        this.raw = raw;
+    }
+    get deleted(): boolean {
+        return this.raw.deleted === true;
     }
     async get(key: string): Promise<unknown> {
         try {
             return await this.inner.get(key);
-        } catch {
+        } catch (e) {
+            if (e instanceof StoreDeleted || this.deleted) throw new StoreDeleted("read");
             throw new StorageFailure("read");
         }
     }
     async write(entries: ReadonlyArray<readonly [string, unknown]>): Promise<void> {
         try {
             await this.inner.write(entries);
-        } catch {
+        } catch (e) {
+            if (e instanceof StoreDeleted || this.deleted) throw new StoreDeleted("write");
             throw new StorageFailure("write");
         }
     }
@@ -175,6 +276,23 @@ class GuardedStorage implements DriverStorage {
 }
 
 class ReadOnly extends Error {}
+
+/**
+ * An isolated slice whose events went through (one by one) but whose
+ * device lists and key counts the machine refused: the events are the
+ * machine's now and must be handed out; only the lists remain.
+ */
+class ListsRefused extends Error {
+    readonly processed: CoreToDevice[];
+    readonly refused: number;
+    readonly reason: unknown;
+    constructor(processed: CoreToDevice[], refused: number, cause: unknown) {
+        super("the machine refused the sync's device lists");
+        this.processed = processed;
+        this.refused = refused;
+        this.reason = cause;
+    }
+}
 
 /** To-device event types that belong to the crypto protocol, never handed to the client. */
 const INTERNAL_TO_DEVICE = new Set([
@@ -203,8 +321,12 @@ export class CryptoDriver implements CryptoPort {
     protected replay: ReplayGuard | null = null;
     protected mode: OpenMode | null = null;
     protected dead: Dead | null = null;
+    /** The open store's name, once it was deleted under this instance (latched until close()). */
+    protected deletedStore: string | null = null;
     /** A processed sync whose result could not be stored: the same sync, fed again, gets it. */
     protected unsaved: { readonly sync: StoredSync; readonly entries: ReadonlyArray<readonly [string, unknown]> } | null = null;
+    /** The slices of a sync processed so far (ahead of storage when a progress write failed). */
+    protected partial: SyncProgress | null = null;
 
     // The sync pump.
     protected syncing = false;
@@ -247,6 +369,7 @@ export class CryptoDriver implements CryptoPort {
 
     /** Runs an operation: refused once dead or before open; any failure becomes a typed error. */
     protected async run<T>(needsOpen: boolean, fn: (core: CryptoCore) => Promise<Result<T>>): Promise<Result<T>> {
+        if (this.storeDeleted()) return err(this.deletedError());
         if (this.dead) return err(this.stoppedError());
         if (needsOpen && !this.core) return err({ code: "not-open", message: "open the crypto store first" });
         try {
@@ -254,6 +377,25 @@ export class CryptoDriver implements CryptoPort {
         } catch (e) {
             return err(this.failure(e));
         }
+    }
+
+    /**
+     * Whether the open store was deleted under this instance (another tab's
+     * `destroy()`, the site's data cleared). Latched: once seen, every call
+     * answers `store-deleted` until `close()`; the machine is let go at
+     * once (its databases are gone, and its connections would hold up the
+     * deleting tab).
+     */
+    protected storeDeleted(seen = false): boolean {
+        if (this.deletedStore === null && (seen || this.storage?.deleted === true) && this.params?.storeName) {
+            this.deletedStore = this.params.storeName;
+            void this.dropInstance();
+        }
+        return this.deletedStore !== null;
+    }
+
+    protected deletedError(): CryptoError {
+        return { code: "store-deleted", message: "the store was deleted under this instance (another tab's destroy(), or the site's data cleared): close() it" };
     }
 
     protected stoppedError(): CryptoError {
@@ -268,6 +410,7 @@ export class CryptoDriver implements CryptoPort {
      */
     protected failure(e: unknown): CryptoError {
         if (e instanceof v.InvalidArgument) return e.toError();
+        if (this.storeDeleted(e instanceof StoreDeleted)) return this.deletedError();
         if (e instanceof ReadOnly) return { code: "read-only", message: "opened decrypt-only: this call would send or write" };
         if (e instanceof StorageFailure) return { code: "storage-failed", message: `the driver's storage refused a ${e.message}: nothing was handed out; try again` };
         if (e instanceof StorageUnavailable || (e instanceof CoreError && e.code === "store-unavailable")) {
@@ -313,6 +456,7 @@ export class CryptoDriver implements CryptoPort {
     // ------------------------------------------------------------ lifecycle
 
     async open(params: OpenParams): Promise<Result<OpenInfo>> {
+        if (this.deletedStore !== null) return err(this.deletedError());
         if (this.dead) return err(this.stoppedError());
         if (this.core) return err({ code: "already-open", message: "this instance already has a store open" });
         let checked: OpenParams;
@@ -343,7 +487,7 @@ export class CryptoDriver implements CryptoPort {
             // The driver's own storage first: it is cheap, and a store a decrypt-only process may not create stops here.
             const raw = await this.options.storage.open(checked.storeName);
             const keys = await driverKeys(checked.passphrase);
-            this.storage = new GuardedStorage(checked.passphrase === null ? raw : new SealedDriverStorage(raw, keys));
+            this.storage = new GuardedStorage(checked.passphrase === null ? raw : new SealedDriverStorage(raw, keys), raw);
             if (mode === "decrypt-only" && (await this.storage.get(OPENED_KEY)) !== true) {
                 throw new StorageUnavailable("the main process has not opened this store yet");
             }
@@ -385,11 +529,13 @@ export class CryptoDriver implements CryptoPort {
         this.flushQueued = null;
         this.syncing = false;
         this.unsaved = null;
+        this.partial = null;
     }
 
     async close(): Promise<Result<null>> {
-        if (!this.core && !this.dead) return err({ code: "not-open", message: "nothing is open" });
+        if (!this.core && !this.dead && this.deletedStore === null) return err({ code: "not-open", message: "nothing is open" });
         await this.dropInstance();
+        this.deletedStore = null;
         this.params = null;
         this.mode = null;
         this.failedSince = null;
@@ -409,6 +555,7 @@ export class CryptoDriver implements CryptoPort {
         if (this.params?.storeName === name) {
             // Never calls a stopped module: dropInstance closes only a live one.
             await this.dropInstance();
+            if (this.deletedStore === name) this.deletedStore = null;
             this.params = null;
             this.mode = null;
             this.failedSince = null;
@@ -426,6 +573,7 @@ export class CryptoDriver implements CryptoPort {
     }
 
     async health(): Promise<Result<HealthReport>> {
+        if (this.storeDeleted()) return err(this.deletedError());
         const base = {
             open: this.core !== null,
             moduleStopped: this.dead !== null,
@@ -441,6 +589,7 @@ export class CryptoDriver implements CryptoPort {
 
     async recreate(): Promise<Result<OpenInfo>> {
         const params = this.params;
+        if (this.storeDeleted()) return err(this.deletedError());
         if (!params) return err({ code: "not-open", message: "nothing was open to recreate" });
         if (this.dead && !this.options.recreateAfterStop) return err(this.stoppedError());
         await this.dropInstance();
@@ -457,21 +606,28 @@ export class CryptoDriver implements CryptoPort {
      * Syncs in order: a failed sync is fed again before any other, and with
      * a position stored, each sync's `since` is the last `nextBatch`
      * released (an older or skipped sync is refused). An initial sync
-     * (`since` null) is always accepted: a client starting over. Returns the
-     * refusal, or null.
+     * (`since` null) is always accepted, even after a failure: a client
+     * starting over (after `M_UNKNOWN_POS`, or to leave a sync that keeps
+     * failing). Returns the refusal, or null.
      */
     protected syncGate(sync: SyncInput, position: StoredPosition | null): CryptoError | null {
+        if (sync.since === null) return null;
         if (this.failedSince && this.failedSince.since !== sync.since) {
             return {
                 code: "sync-out-of-order",
-                message: "the last sync's crypto processing failed: feed that sync again (from the same position) first",
+                message: "the last sync's crypto processing failed: feed that sync again (from the same position) first, or start over with an initial sync",
                 expectedSince: this.failedSince.since,
             };
         }
-        if (position && sync.since !== null && sync.since !== position.expected) {
+        if (position && sync.since !== position.expected) {
             return { code: "sync-out-of-order", message: "this sync does not continue from the position last released", expectedSince: position.expected };
         }
         return null;
+    }
+
+    /** The sync's contents, digested: two syncs at the same position with different events are different syncs. */
+    protected syncDigest(input: SyncInput, dropped: Dropped): Promise<string> {
+        return v.digest(v.canonicalJson([input.since, input.nextBatch, input.toDevice, input.deviceLists, input.oneTimeKeyCounts, input.unusedFallbackKeyTypes, dropped]), 43);
     }
 
     /** One sync at a time. */
@@ -479,54 +635,143 @@ export class CryptoDriver implements CryptoPort {
         return this.syncing ? { code: "sync-in-flight", message: "a sync is being processed" } : null;
     }
 
-    /** A sync whose crypto processing failed: no position is released, and the same sync must come again. */
-    protected syncFailed(sync: SyncInput, error: CryptoError): Result<SyncOutput> {
+    /** A sync whose crypto processing failed: no position is released, and the same sync must come again (or an initial one). */
+    protected syncFailed(sync: SyncInput, error: CryptoError, isolated = false): Result<SyncOutput> {
         this.failedSince = { since: sync.since };
-        return err(error.code === "module-stopped" ? error : { code: "sync-failed", message: `the sync's crypto processing failed (${error.code})` });
+        if (error.code === "module-stopped" || error.code === "storage-failed" || error.code === "store-deleted") return err(error);
+        if (isolated) {
+            return err({ code: "sync-unprocessable", message: `the sync failed even event by event (${error.code}): start over with an initial sync (since: null)` });
+        }
+        return err({ code: "sync-failed", message: `the sync's crypto processing failed (${error.code})` });
     }
 
     async receiveSync(sync: SyncInput): Promise<Result<SyncOutput>> {
         return this.run(true, async (core) => {
             this.writable();
-            const input = checkSync(sync);
+            const { input, dropped } = checkSync(sync, this.limits.maxEventBytes);
             const busy = this.syncSingleFlight();
             if (busy) return err(busy);
             this.syncing = true;
             try {
+                const digest = await this.syncDigest(input, dropped);
                 // The same sync again, after its answer was lost: the same result, from storage, without the machine.
-                const again = await this.storedResult(input);
+                const again = await this.storedResult(input, digest);
                 if (again) return ok({ ...again, fromStore: true });
                 const position = ((await this.store.get(POSITION_KEY)) as StoredPosition | undefined) ?? null;
                 const refused = this.syncGate(input, position);
                 if (refused) return err(refused);
-                let processed: readonly CoreToDevice[];
-                try {
-                    processed = await core.receiveSyncChanges({
-                        toDevice: input.toDevice,
-                        changed: input.deviceLists.changed,
-                        left: input.deviceLists.left,
-                        // A sync without counts must not read as "zero keys": the last known counts stand in.
-                        counts: input.oneTimeKeyCounts ?? this.lastCounts ?? {},
-                        unusedFallback: input.unusedFallbackKeyTypes,
-                    });
-                } catch (e) {
-                    return this.syncFailed(input, this.failure(e));
+                const progress = await this.syncProgress();
+                const id = { since: input.since, nextBatch: input.nextBatch, digest };
+                const resume = progress !== null && sameSync(progress, id);
+                // An abandoned sync's part (a reset, or other contents under the same position): handed out with this one, never lost.
+                const carried = resume ? emptyPart() : mergeParts(progress?.part ?? emptyPart(), this.unsavedPart());
+                let part = resume ? progress.part : emptyPart();
+                const slices: (readonly ToDeviceEventJson[])[] = sliceToDevice(input.toDevice, this.limits.sliceEvents, this.limits.sliceBytes);
+                const attempt = resume ? progress.attempts + 1 : 1;
+                const start = resume ? progress.done : 0;
+                // Every slice's events went through, but not the lists (an isolated feed): only the lists are left.
+                if (start === slices.length) slices.push([]);
+                for (let k = start; k < slices.length; k++) {
+                    const last = k === slices.length - 1;
+                    let got: { processed: CoreToDevice[]; refused: number };
+                    const isolated = attempt > this.limits.isolateAfterFailures;
+                    try {
+                        got = await this.feedSlice(core, input, slices[k] as ToDeviceEventJson[], last, isolated);
+                    } catch (e) {
+                        // Events the machine took before its lists were refused are the machine's: handed out, never fed again.
+                        const done = e instanceof ListsRefused ? k + 1 : k;
+                        if (e instanceof ListsRefused) part = await this.collect(part, e.processed, e.refused);
+                        const error = this.failure(e instanceof ListsRefused ? e.reason : e);
+                        // How far the machine got is remembered, in memory even if storage refuses it, for the same sync fed again.
+                        await this.keepProgress({ ...id, done, attempts: attempt, part: mergeParts(carried, part) }).catch(() => undefined);
+                        return this.syncFailed(input, error, isolated);
+                    }
+                    part = await this.collect(part, got.processed, got.refused);
+                    if (!last) {
+                        try {
+                            await this.keepProgress({ ...id, done: k + 1, attempts: attempt, part: mergeParts(carried, part) });
+                        } catch (e) {
+                            return this.syncFailed(input, this.failure(e));
+                        }
+                    }
                 }
                 // Stored by the machine: from here on the position is released, whatever follows fails.
                 this.failedSince = null;
+                this.partial = null;
+                this.unsaved = null;
                 if (input.oneTimeKeyCounts) this.lastCounts = { ...input.oneTimeKeyCounts };
-                const { output, window } = await this.afterSync(core, input, processed);
-                return this.releaseSync(input, output, window);
+                const whole = mergeParts(carried, part);
+                const { output, window } = await this.afterSync(core, input, whole, dropped);
+                return this.releaseSync(input, digest, output, window);
             } finally {
                 this.syncing = false;
             }
         });
     }
 
-    /** A result stored (or kept after a failed write) for exactly this sync. */
-    protected async storedResult(input: SyncInput): Promise<SyncOutput | null> {
-        const same = (s: StoredSync) => s.since === input.since && s.nextBatch === input.nextBatch;
-        if (this.unsaved && same(this.unsaved.sync)) {
+    /**
+     * One slice to the machine. Device lists and key counts go with the last
+     * slice only (earlier ones carry the last known counts, which never read
+     * as "no keys"). After `isolateAfterFailures` failed attempts of the
+     * same sync, a slice the machine refuses is fed event by event, and the
+     * events it still refuses on their own are dropped and counted.
+     */
+    protected async feedSlice(core: CryptoCore, input: SyncInput, events: readonly ToDeviceEventJson[], last: boolean, isolate: boolean): Promise<{ processed: CoreToDevice[]; refused: number }> {
+        const known = this.lastCounts ?? {};
+        const feed = (toDevice: readonly ToDeviceEventJson[], withLists: boolean) =>
+            core.receiveSyncChanges({
+                toDevice,
+                changed: withLists ? input.deviceLists.changed : [],
+                left: withLists ? input.deviceLists.left : [],
+                // A sync without counts must not read as "zero keys": the last known counts stand in.
+                counts: withLists ? (input.oneTimeKeyCounts ?? known) : known,
+                unusedFallback: withLists ? input.unusedFallbackKeyTypes : null,
+            });
+        if (!isolate) return { processed: [...(await feed(events, last))], refused: 0 };
+        const processed: CoreToDevice[] = [];
+        let refused = 0;
+        for (const event of events) {
+            try {
+                processed.push(...(await feed([event], false)));
+            } catch (e) {
+                if (e instanceof CoreError && e.code === "module-stopped") throw e;
+                if (!core.healthy()) throw e;
+                refused += 1;
+            }
+        }
+        if (last) {
+            try {
+                processed.push(...(await feed([], true)));
+            } catch (e) {
+                throw new ListsRefused(processed, refused, e);
+            }
+        }
+        return { processed, refused };
+    }
+
+    /** The stored progress of a sync fed in slices (the in-memory copy first: it may be ahead of storage). */
+    protected async syncProgress(): Promise<SyncProgress | null> {
+        if (this.partial) return this.partial;
+        const stored = (await this.store.get(PROGRESS_KEY)) as SyncProgress | null | undefined;
+        return stored ?? null;
+    }
+
+    protected async keepProgress(progress: SyncProgress): Promise<void> {
+        this.partial = progress;
+        await this.store.write([[PROGRESS_KEY, progress]]);
+    }
+
+    /** A processed sync whose result could not be stored, as a part (for a reset that abandons it). */
+    private unsavedPart(): SyncPart {
+        const out = this.unsaved?.sync.output;
+        if (!out) return emptyPart();
+        return { candidates: [...out.toDevice], roomKeys: [...out.roomKeys], undecryptable: out.undecryptableToDevice, refused: out.droppedToDevice.refused, verificationRequests: [], flows: [] };
+    }
+
+    /** A result stored (or kept after a failed write) for exactly this sync: same position, same contents. */
+    protected async storedResult(input: SyncInput, digest: string): Promise<SyncOutput | null> {
+        const id = { since: input.since, nextBatch: input.nextBatch, digest };
+        if (this.unsaved && sameSync(this.unsaved.sync, id)) {
             await this.store.write(this.unsaved.entries);
             const output = this.unsaved.sync.output;
             this.unsaved = null;
@@ -534,26 +779,28 @@ export class CryptoDriver implements CryptoPort {
             return output;
         }
         const last = (await this.store.get(LAST_SYNC_KEY)) as StoredSync | undefined;
-        return last && same(last) ? last.output : null;
+        return last && sameSync(last, id) ? last.output : null;
     }
 
     /**
      * Records the sync as handed out, in one write: the new position, the
-     * result itself (for a re-feed after a lost answer), and the to-device
-     * dedupe window. Only then is the result returned. A failed write keeps
-     * the result in memory for the same sync fed again.
+     * result itself (for a re-feed after a lost answer), the to-device
+     * dedupe window, and the slices' progress cleared. Only then is the
+     * result returned. A failed write keeps the result in memory for the
+     * same sync fed again.
      */
-    protected async releaseSync(input: SyncInput, output: SyncOutput, window: readonly string[]): Promise<Result<SyncOutput>> {
-        const stored: StoredSync = { since: input.since, nextBatch: input.nextBatch, output };
+    protected async releaseSync(input: SyncInput, digest: string, output: SyncOutput, window: readonly string[]): Promise<Result<SyncOutput>> {
+        const stored: StoredSync = { since: input.since, nextBatch: input.nextBatch, digest, output };
         const entries: [string, unknown][] = [
             [POSITION_KEY, { expected: input.nextBatch } satisfies StoredPosition],
             [LAST_SYNC_KEY, stored],
             [DEDUPE_KEY, window],
+            [PROGRESS_KEY, null],
         ];
         try {
             await this.store.write(entries);
         } catch (e) {
-            // Kept for the same sync fed again; no other sync is taken before it.
+            // Kept for the same sync fed again; no other sync is taken before it (but an initial one).
             this.unsaved = { sync: stored, entries };
             this.failedSince = { since: input.since };
             return err(this.failure(e));
@@ -562,15 +809,19 @@ export class CryptoDriver implements CryptoPort {
         return ok(output);
     }
 
-    /** Everything after a stored sync. Failures are reported, never withhold the position. */
-    protected async afterSync(core: CryptoCore, input: SyncInput, processed: readonly CoreToDevice[]): Promise<{ output: SyncOutput; window: readonly string[] }> {
-        const roomKeys: RoomKeyArrival[] = [];
-        const candidates: ClientToDeviceEvent[] = [];
-        const verificationRequests: Readonly<Record<string, unknown>>[] = [];
-        let undecryptable = 0;
+    /** What the machine handed back for one slice, added to the sync's part. */
+    protected async collect(part: SyncPart, processed: readonly CoreToDevice[], refused: number): Promise<SyncPart> {
+        const next: SyncPart = {
+            candidates: [...part.candidates],
+            roomKeys: [...part.roomKeys],
+            undecryptable: part.undecryptable,
+            refused: part.refused + refused,
+            verificationRequests: [...part.verificationRequests],
+            flows: [...part.flows],
+        };
         for (const p of processed) {
             if (p.kind === "undecryptable" || p.kind === "invalid") {
-                undecryptable += 1;
+                next.undecryptable += 1;
                 continue;
             }
             const event = p.event;
@@ -579,18 +830,18 @@ export class CryptoDriver implements CryptoPort {
             const sender = p.kind === "decrypted" ? p.sender : typeof event.sender === "string" ? event.sender : "";
             if (type === "m.room_key" && p.kind === "decrypted") {
                 if (typeof content.room_id === "string" && typeof content.session_id === "string") {
-                    roomKeys.push({ roomId: content.room_id, sessionId: content.session_id, sender });
+                    next.roomKeys.push({ roomId: content.room_id, sessionId: content.session_id, sender });
                 }
                 continue;
             }
             if (INTERNAL_TO_DEVICE.has(type)) continue;
             if (type.startsWith("m.key.verification.")) {
-                if (typeof content.transaction_id === "string" && sender) this.flows.set(content.transaction_id, sender);
-                if (type === "m.key.verification.request" && p.kind === "plaintext") verificationRequests.push(event);
+                if (typeof content.transaction_id === "string" && sender) next.flows.push([content.transaction_id, sender]);
+                if (type === "m.key.verification.request" && p.kind === "plaintext") next.verificationRequests.push(event);
                 continue;
             }
             const senderDevice = p.kind === "decrypted" ? p.senderDevice : null;
-            candidates.push({
+            next.candidates.push({
                 id: await toDeviceId(p.kind === "decrypted" ? "d" : "p", sender, senderDevice, type, content),
                 sender,
                 senderDevice,
@@ -599,14 +850,20 @@ export class CryptoDriver implements CryptoPort {
                 encrypted: p.kind === "decrypted",
             });
         }
+        return next;
+    }
+
+    /** Everything after a stored sync. Failures are reported, never withhold the position. */
+    protected async afterSync(core: CryptoCore, input: SyncInput, part: SyncPart, dropped: Dropped): Promise<{ output: SyncOutput; window: readonly string[] }> {
+        for (const [flow, sender] of part.flows) this.flows.set(flow, sender);
         const previous = (await this.store.get(DEDUPE_KEY)) as string[] | undefined;
-        const { events: toDevice, window } = this.dedupeToDevice(candidates, Array.isArray(previous) ? previous : []);
+        const { events: toDevice, window } = this.dedupeToDevice(part.candidates, Array.isArray(previous) ? previous : []);
         let followUpError: CryptoError | null = null;
         let requests: FlushReport = { sent: 0, failed: 0, failedKinds: [] };
         try {
             requests = await this.flush();
             await this.serveClaims(core);
-            await this.refeedVerificationRequests(core, verificationRequests);
+            await this.refeedVerificationRequests(core, part.verificationRequests);
             await this.pollVerifications(core);
             await this.checkIdentities(core);
             await this.checkHealth(core);
@@ -614,7 +871,19 @@ export class CryptoDriver implements CryptoPort {
         } catch (e) {
             followUpError = this.failure(e);
         }
-        return { output: { nextBatch: input.nextBatch, toDevice, roomKeys, undecryptableToDevice: undecryptable, requests, followUpError, fromStore: false }, window };
+        return {
+            output: {
+                nextBatch: input.nextBatch,
+                toDevice,
+                roomKeys: part.roomKeys,
+                undecryptableToDevice: part.undecryptable,
+                droppedToDevice: { tooLarge: dropped.tooLarge, malformed: dropped.malformed, refused: part.refused },
+                requests,
+                followUpError,
+                fromStore: false,
+            },
+            window,
+        };
     }
 
     /**
@@ -1182,6 +1451,7 @@ export class CryptoDriver implements CryptoPort {
         else if (!allKeys) status = "waiting-for-secrets";
         else if (!thisDeviceSigned) status = "needs-bootstrap";
         else status = "ready";
+        if (status !== "ready" && this.storage && (await this.pendingReset())) status = "reset-pending";
         return {
             status,
             hasMaster: cs.hasMaster,
@@ -1206,8 +1476,11 @@ export class CryptoDriver implements CryptoPort {
         return this.run(true, (core) => this.setUpIdentity(core, false));
     }
 
-    async resetCrossSigning(): Promise<Result<CrossSigningState>> {
-        return this.run(true, (core) => this.setUpIdentity(core, true));
+    async resetCrossSigning(confirmation: typeof RESET_CONFIRMATION): Promise<Result<CrossSigningState>> {
+        return this.run(true, (core) => {
+            if (confirmation !== RESET_CONFIRMATION) throw new v.InvalidArgument("confirmation", `must be "${RESET_CONFIRMATION}" (the person confirmed the reset)`);
+            return this.setUpIdentity(core, true);
+        });
     }
 
     /**
@@ -1220,25 +1493,27 @@ export class CryptoDriver implements CryptoPort {
     private async setUpIdentity(core: CryptoCore, reset: boolean): Promise<Result<CrossSigningState>> {
         this.writable();
         try {
-            // What the server holds now, not what we last heard.
-            await this.sendRequired(await core.queryKeysForUsers([core.userId]));
-            const cs = await core.crossSigningStatus();
-            if (!reset && (await core.identity(core.userId)) && !cs.hasMaster) {
-                return err({ code: "identity-exists", message: "an identity exists and this device holds none of its keys: verify this device from another one, or reset the identity" });
+            const pending = await this.pendingReset();
+            if (pending) {
+                if (!reset) return err({ code: "identity-reset-pending", message: "a reset of the identity did not finish: finish it with resetCrossSigning, which sends the same keys again" });
+                // The same keys again: the machine stored the new identity before handing out its upload.
+                await this.uploadIdentity(core, pending);
+            } else {
+                // What the server holds now, not what we last heard.
+                await this.sendRequired(await core.queryKeysForUsers([core.userId]));
+                const cs = await core.crossSigningStatus();
+                if (!reset && (await core.identity(core.userId)) && !cs.hasMaster) {
+                    return err({ code: "identity-exists", message: "an identity exists and this device holds none of its keys: verify this device from another one, or reset the identity" });
+                }
+                await this.flush();
+                const b = await core.bootstrapCrossSigning(reset);
+                const upload: PendingReset = { signingKeys: b.signingKeys, signatures: b.signatures };
+                // Kept before anything is sent: a failure, or a stop, resumes with these keys rather than making others.
+                if (reset) await this.store.write([[RESET_PENDING_KEY, upload]]);
+                if (b.keysUpload) await this.sendUploadWaiting(b.keysUpload);
+                await this.uploadIdentity(core, upload);
             }
-            await this.flush();
-            const b = await core.bootstrapCrossSigning(reset);
-            if (b.keysUpload) await this.sendUploadWaiting(b.keysUpload);
-            let res: TransportResponse;
-            try {
-                res = await this.options.transport.send(b.signingKeys);
-            } catch (e) {
-                res = { ok: false, retryable: true, message: e instanceof Error ? e.message : String(e) };
-            }
-            if (!res.ok) throw new TransportFailure(res.message, res.retryable);
-            await this.sendRequired(b.signatures);
-            await this.sendRequired(await core.queryKeysForUsers([core.userId]));
-            await this.flush();
+            if (reset) await this.store.write([[RESET_PENDING_KEY, null]]);
         } catch (e) {
             if (e instanceof TransportFailure) return err({ code: "transport-failed", message: e.message, retryable: e.retryable });
             throw e;
@@ -1248,8 +1523,30 @@ export class CryptoDriver implements CryptoPort {
         return ok(state);
     }
 
+    /** A reset whose upload has not gone through, or null. */
+    protected async pendingReset(): Promise<PendingReset | null> {
+        const p = (await this.store.get(RESET_PENDING_KEY)) as PendingReset | null | undefined;
+        return p ?? null;
+    }
+
+    /** The identity's keys, then this device's signature with them, then our keys as the server now holds them. */
+    private async uploadIdentity(core: CryptoCore, upload: PendingReset): Promise<void> {
+        let res: TransportResponse;
+        try {
+            res = await this.options.transport.send(upload.signingKeys);
+        } catch (e) {
+            res = { ok: false, retryable: true, message: e instanceof Error ? e.message : String(e) };
+        }
+        if (!res.ok) throw new TransportFailure(res.message, res.retryable);
+        // The same check as every other answer: only a JSON object is one.
+        if (!this.isAnswer(res.body)) throw new TransportFailure("the server's answer to the identity upload is not a JSON object", true);
+        await this.sendRequired(upload.signatures);
+        await this.sendRequired(await core.queryKeysForUsers([core.userId]));
+        await this.flush();
+    }
+
     /** A key upload an operation needs: waits for one in flight to get its answer instead of sending a second. */
-    private async sendUploadWaiting(r: OutgoingRequest): Promise<void> {
+    protected async sendUploadWaiting(r: OutgoingRequest): Promise<void> {
         while (this.uploadInFlight) await this.uploadSettled;
         await this.sendRequired(r);
     }
@@ -1581,20 +1878,34 @@ function optionalCount(value: unknown, argument: string): number | null {
     return value === undefined || value === null ? null : v.count(value, argument);
 }
 
-/** A sync's input, checked: every field the right shape before any of it reaches the core. */
-function checkSync(sync: SyncInput): SyncInput {
+/**
+ * A sync's input, checked: every field the right shape before any of it
+ * reaches the core. The to-device events come from other users through the
+ * server, so one that is not an event, or too large, is dropped and
+ * counted rather than refusing the sync (which would stop it for good).
+ */
+function checkSync(sync: SyncInput, maxEventBytes: number): { input: SyncInput; dropped: Dropped } {
     if (!v.isPlainObject(sync)) throw new v.InvalidArgument("sync", "must be an object");
     const since = sync.since === null ? null : v.syncToken(sync.since, "since");
     const nextBatch = v.syncToken(sync.nextBatch, "nextBatch");
     if (!Array.isArray(sync.toDevice)) throw new v.InvalidArgument("toDevice", "must be an array");
-    if (sync.toDevice.length > v.MAX_TO_DEVICE_EVENTS) throw new v.InvalidArgument("toDevice", "has too many events");
-    const toDevice = sync.toDevice.map((e, i) => {
+    let tooLarge = 0;
+    let malformed = 0;
+    const toDevice: ToDeviceEventJson[] = [];
+    for (const e of sync.toDevice as unknown[]) {
         if (!v.isPlainObject(e) || typeof e.sender !== "string" || typeof e.type !== "string" || !v.isPlainObject(e.content)) {
-            throw new v.InvalidArgument(`toDevice[${i}]`, "must be an event with sender, type and content");
+            malformed += 1;
+            continue;
         }
-        v.jsonObject(e, `toDevice[${i}]`);
-        return e as ToDeviceEventJson;
-    });
+        try {
+            v.jsonObject(e, "toDevice[]", maxEventBytes);
+        } catch (x) {
+            if (x instanceof v.InvalidArgument && /longer than/.test(x.message)) tooLarge += 1;
+            else malformed += 1;
+            continue;
+        }
+        toDevice.push(e as ToDeviceEventJson);
+    }
     const lists = sync.deviceLists;
     if (!v.isPlainObject(lists)) throw new v.InvalidArgument("deviceLists", "must be { changed, left }");
     const counts = sync.oneTimeKeyCounts;
@@ -1603,11 +1914,14 @@ function checkSync(sync: SyncInput): SyncInput {
     const fallback = sync.unusedFallbackKeyTypes;
     if (fallback !== null && (!Array.isArray(fallback) || fallback.length > 64)) throw new v.InvalidArgument("unusedFallbackKeyTypes", "must be an array or null");
     return {
-        since,
-        nextBatch,
-        toDevice,
-        deviceLists: { changed: v.users(lists.changed, "deviceLists.changed"), left: v.users(lists.left, "deviceLists.left") },
-        oneTimeKeyCounts: checkedCounts,
-        unusedFallbackKeyTypes: fallback === null ? null : fallback.map((t, i) => v.eventType(t, `unusedFallbackKeyTypes[${i}]`)),
+        input: {
+            since,
+            nextBatch,
+            toDevice,
+            deviceLists: { changed: v.users(lists.changed, "deviceLists.changed"), left: v.users(lists.left, "deviceLists.left") },
+            oneTimeKeyCounts: checkedCounts,
+            unusedFallbackKeyTypes: fallback === null ? null : fallback.map((t, i) => v.eventType(t, `unusedFallbackKeyTypes[${i}]`)),
+        },
+        dropped: { tooLarge, malformed },
     };
 }

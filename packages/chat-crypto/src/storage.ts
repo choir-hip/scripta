@@ -17,10 +17,23 @@
 /** The storage could not be opened (or deleted) in time: blocked by another connection, or hung. */
 export class StorageUnavailable extends Error {}
 
+/**
+ * The store was deleted under this process (another tab's `destroy()`, or
+ * the browser clearing the site's data): nothing more can be read or
+ * written. Permanent for this open; the driver answers `store-deleted`.
+ */
+export class StoreDeleted extends Error {}
+
 /** A read or write of the driver's storage failed (a quota, a closed database, a broken record). */
 export class StorageFailure extends Error {}
 
 export interface DriverStorage {
+    /**
+     * True once the storage was deleted (or force-closed) under this
+     * process. Optional: storage that cannot be deleted from outside
+     * (memory) leaves it out.
+     */
+    readonly deleted?: boolean;
     get(key: string): Promise<unknown>;
     /** Writes every entry, all or none. A value of `undefined` deletes the key. */
     write(entries: ReadonlyArray<readonly [string, unknown]>): Promise<void>;

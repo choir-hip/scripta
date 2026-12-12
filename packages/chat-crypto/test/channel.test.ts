@@ -12,6 +12,7 @@ import type { CryptoTransport } from "../src/transport.ts";
 import type { HybridBinding } from "../src/wasm/binding.ts";
 import { WasmCrypto } from "../src/wasm/index.ts";
 import { CryptoWorkerClient, serveCryptoPort, type Endpoint, type ServeOptions, type SpawnedCryptoSide } from "../src/worker-protocol/index.ts";
+import { ManualClock } from "./support/clock.ts";
 import { Net } from "./support/net.ts";
 import { bindingDir, loadBinding, must, Party, settle } from "./support/parties.ts";
 
@@ -73,8 +74,10 @@ describe("the whole port over a MessageChannel", () => {
         client.terminate();
     });
 
-    // P7: a slow but healthy network, scaled (each request 150 ms; transport deadline 400 ms, call timeout 600 ms).
+    // P7: a slow but healthy network, on a test clock: each request takes 250 ms of it while it is with the
+    // client (transport deadline 400 ms, call timeout 600 ms, so three requests in one call add up past it).
     test("a slow network does not stop a healthy crypto side: network time does not count against a call", async () => {
+        const clock = new ManualClock();
         const net = new Net();
         const bob = new Party(net, BOB, "BOB1", new WasmCrypto({ binding: b, transport: net.transport(BOB, "BOB1") }));
         await bob.open();
@@ -87,34 +90,40 @@ describe("the whole port over a MessageChannel", () => {
             async send(r) {
                 if (slow) {
                     requests += 1;
-                    await new Promise((resolve) => setTimeout(resolve, 150));
+                    await clock.advance(250);
                 }
                 return base.send(r);
             },
         };
         const client = new CryptoWorkerClient({
-            spawn: channelSide((t) => new WasmCrypto({ binding: b, transport: t }), { transportTimeoutMs: 400 }),
+            spawn: channelSide((t) => new WasmCrypto({ binding: b, transport: t }), { transportTimeoutMs: 400, clock }),
             transport,
             callTimeoutMs: 600,
+            clock,
         });
         const alice = new Party(net, ALICE, "ALICE1", client);
         await alice.open();
         must(await client.bootstrapCrossSigning());
         must(await client.setRoomEncryption(ROOM, HYBRID));
         await settle([alice, bob], 1);
-        slow = true;
-        const sent = await client.encryptRoomEvent({ roomId: ROOM, members: [ALICE, BOB], type: "m.room.message", content: { body: "over a slow network" } });
-        assert.ok(sent.ok, !sent.ok ? `${sent.error.code}: ${sent.error.message}` : "");
-        assert.ok(requests >= 3, `only ${requests} slow requests: the test did not exercise the slow path`);
-        assert.equal(client.spawned, 1, "the crypto side was replaced");
-        slow = false;
-        must(await client.close());
-        client.terminate();
+        try {
+            slow = true;
+            const sent = await client.encryptRoomEvent({ roomId: ROOM, members: [ALICE, BOB], type: "m.room.message", content: { body: "over a slow network" } });
+            assert.ok(sent.ok, !sent.ok ? `${sent.error.code}: ${sent.error.message}` : "");
+            assert.ok(requests >= 3, `only ${requests} slow requests: the test did not exercise the slow path`);
+            assert.ok(clock.now >= 750, "the requests' time added up past the call timeout");
+            assert.equal(client.spawned, 1, "the crypto side was replaced");
+            slow = false;
+            must(await client.close());
+        } finally {
+            client.terminate();
+        }
     });
 
-    // P8: a key upload that outlives the transport deadline; the machine must not get a second one out meanwhile.
+    // P8: a key upload that outlives the transport deadline (on a test clock); the machine must not get a second one out meanwhile.
     test("at most one key upload on the network, even past the transport deadline", async () => {
         const net = new Net();
+        const clock = new ManualClock();
         let inFlight = 0;
         let most = 0;
         let uploads = 0;
@@ -125,18 +134,23 @@ describe("the whole port over a MessageChannel", () => {
                 uploads += 1;
                 inFlight += 1;
                 most = Math.max(most, inFlight);
-                await new Promise((resolve) => setTimeout(resolve, 300));
+                // Past the 50 ms deadline: the abort comes, the other flushes run meanwhile.
+                await clock.advance(300);
                 inFlight -= 1;
                 return base.send(r);
             },
         };
-        const client = new CryptoWorkerClient({ spawn: channelSide((t) => new WasmCrypto({ binding: b, transport: t }), { transportTimeoutMs: 50 }), transport, callTimeoutMs: 10_000 });
-        must(await client.open({ userId: ALICE, deviceId: "ALICE1", storeName: null, passphrase: null }));
-        await Promise.all([client.flushRequests(), client.flushRequests(), client.flushRequests()]);
-        assert.ok(uploads >= 1, "no key upload was made");
-        assert.equal(most, 1, `${most} key uploads were on the network at once`);
-        must(await client.close());
-        client.terminate();
+        const client = new CryptoWorkerClient({ spawn: channelSide((t) => new WasmCrypto({ binding: b, transport: t }), { transportTimeoutMs: 50, clock }), transport, callTimeoutMs: 10_000, clock });
+        try {
+            must(await client.open({ userId: ALICE, deviceId: "ALICE1", storeName: null, passphrase: null }));
+            await Promise.all([client.flushRequests(), client.flushRequests(), client.flushRequests()]);
+            assert.ok(uploads >= 1, "no key upload was made");
+            assert.equal(most, 1, `${most} key uploads were on the network at once`);
+            must(await client.close());
+        } finally {
+            // Answers whatever is still waiting and closes the channel, so a failure ends the test here.
+            client.terminate();
+        }
     });
 });
 

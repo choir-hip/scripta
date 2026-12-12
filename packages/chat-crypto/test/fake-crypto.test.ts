@@ -81,6 +81,14 @@ describe("guards", () => {
         assert.throws(() => new FakeCrypto({ transport: { send: async () => ({ ok: true, body: "{}" }) } }), /testTransport/);
     });
 
+    test("refuses a transport that forges the old registry-wide mark (only testTransport() marks one)", () => {
+        const forged = { send: async () => ({ ok: true as const, body: "{}" }) };
+        Object.defineProperty(forged, Symbol.for("chat-crypto.test-transport"), { value: true });
+        assert.throws(() => new FakeCrypto({ transport: forged }), /testTransport/);
+        // Control: the same object, marked by the factory, is accepted.
+        assert.ok(new FakeCrypto({ transport: testTransport(forged) }));
+    });
+
     test("writes only its own algorithm names, never the hybrid build's", () => {
         assert.notEqual(FAKE_ROOM_ALGORITHM, HYBRID_ROOM_ALGORITHM);
         assert.match(FAKE_ROOM_ALGORITHM, /test-double\.not-encrypted/);
@@ -210,7 +218,7 @@ for (const via of ["in place", "over JSON"] as const) describe(`the contract (${
 });
 
 describe("two processes on one store", () => {
-    test("a decrypt-only port reads what the main port's keys allow, sends nothing, writes nothing", async () => {
+    test("a decrypt-only port reads what the main port's keys allow, sends nothing, writes nothing to the driver's storage", async () => {
         const net = new Net();
         const storage = memoryStorageFactory();
         const params = { userId: BOB, deviceId: "BOB1", storeName: "fake-bob-shared", passphrase: "p" };

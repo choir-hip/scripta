@@ -1,7 +1,7 @@
 // The port over the built WebAssembly binding. The binding module is handed
 // in (`binding`): this package never imports it by path. S3.7f wires the
-// checked-in build for the web app; tests pass the build in
-// packages/matrix-crypto/target/binding-pkg/.
+// checked-in build for the web app; tests pass the release build from the
+// machine's shared build folder (binding.sh prints where).
 //
 // Run it in a dedicated worker (worker-protocol/): a stopped module cannot
 // be unloaded from its realm, so after a stop `recreate()` here answers

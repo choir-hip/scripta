@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { before, describe, test } from "node:test";
-import { PORT_METHODS, type DecryptOutcome, type RoomEncryptionContent } from "../src/port.ts";
+import { PORT_METHODS, RESET_CONFIRMATION, type DecryptOutcome, type RoomEncryptionContent } from "../src/port.ts";
 import type { ReplayGuard } from "../src/replay.ts";
 import { memoryStorageFactory } from "../src/storage.ts";
 import type { HybridBinding } from "../src/wasm/binding.ts";
@@ -218,26 +218,84 @@ describe("sending", () => {
 });
 
 describe("identity", () => {
-    test("resetCrossSigning(): a new identity, uploaded with interactive auth asked for; others see the change with the old key", async () => {
+    test("resetCrossSigning(): a new identity through the homeserver's interactive auth; others see the change with the old key", async () => {
         const net = new Net();
         const [alice, bob] = (await users(net, [[ALICE, "A1"], [BOB, "B1"]])) as [Party, Party];
+        net.hs.requireAuthForReset();
         const hello = await bob.send(ROOM, [ALICE, BOB], "hello", "$h");
         await alice.catchUp();
         await alice.read(ROOM, hello);
         const before = must(await alice.port.identityState(BOB));
         assert.equal(before.kind, "pinned");
         const own = must(await bob.port.identityState(BOB));
-        assert.equal(must(await bob.port.resetCrossSigning()).status, "ready");
+        assert.equal(must(await bob.port.resetCrossSigning(RESET_CONFIRMATION)).status, "ready");
         const upload = net.sentBy(BOB, "B1", "signing-keys-upload").at(-1)?.request;
         assert.equal(upload?.kind === "signing-keys-upload" && upload.interactiveAuth, "identity-reset");
         const after = must(await bob.port.identityState(BOB));
         assert.ok(own.kind === "own" && after.kind === "own" && own.masterKey !== after.masterKey, "the identity is new");
+        // The documented exchange, in order: 401 with a session, the app's backend approves it, the upload again with it, finish.
+        assert.deepEqual(authLog(net), ["401 uia0", "approved uia0", "accepted uia0", "finished uia0"]);
         await settle([alice], 2);
         const seen = must(await alice.port.identityState(BOB));
         assert.deepEqual(
             seen.kind === "changed" && [seen.previousMasterKey, seen.masterKey],
             before.kind === "pinned" && after.kind === "own" && [before.masterKey, after.masterKey],
         );
+    });
+});
+
+const authLog = (net: Net) => (net.hs.state as unknown as { auth: { log: string[] } }).auth.log;
+
+describe("identity reset through interactive auth (the test homeserver enforces it)", () => {
+    async function resetSetUp() {
+        const net = new Net();
+        const [bob] = (await users(net, [[BOB, "B1"]])) as [Party];
+        net.hs.requireAuthForReset();
+        const old = net.hs.state.master[BOB];
+        return { net, bob, old };
+    }
+
+    test("an upload replacing the identity without auth is refused by the homeserver", async () => {
+        const { net, old } = await resetSetUp();
+        const t = net.transport(BOB, "B1");
+        const r = await t.send({ kind: "signing-keys-upload", id: null, body: JSON.stringify({ master_key: { keys: { "ed25519:x": "x" } } }), interactiveAuth: null });
+        assert.equal(r.ok, false);
+        assert.deepEqual(net.hs.state.master[BOB], old, "the identity on the server is unchanged");
+    });
+
+    test("the backend refuses: transport-failed, reset-pending; once it approves, the same keys go up, no new ones", async () => {
+        const { net, bob, old } = await resetSetUp();
+        net.resetBackend = () => false;
+        const refused = await bob.port.resetCrossSigning(RESET_CONFIRMATION);
+        assert.equal(!refused.ok && refused.error.code, "transport-failed");
+        assert.deepEqual(net.hs.state.master[BOB], old, "the identity on the server is unchanged");
+        assert.equal(must(await bob.port.crossSigningStatus()).status, "reset-pending");
+        const loop = await bob.port.bootstrapCrossSigning();
+        assert.equal(!loop.ok && loop.error.code, "identity-reset-pending", "a bootstrap does not start another reset");
+        net.resetBackend = (user, session) => net.hs.approveReset(user, session);
+        assert.equal(must(await bob.port.resetCrossSigning(RESET_CONFIRMATION)).status, "ready");
+        const masters = net.identityUploads.slice(-2).map((b) => JSON.stringify(b.master_key));
+        assert.equal(masters[0], masters[1], "the resumed reset sent the same identity");
+        assert.equal(JSON.stringify(net.hs.state.master[BOB]), masters[1]);
+        assert.deepEqual(authLog(net), ["401 uia0", "401 uia1", "approved uia1", "accepted uia1", "finished uia1"]);
+    });
+
+    test("a wrong session is refused (401 again): transport-failed, and the identity on the server is unchanged", async () => {
+        const { net, bob, old } = await resetSetUp();
+        net.resetSession = () => "uia-not-this-one";
+        const r = await bob.port.resetCrossSigning(RESET_CONFIRMATION);
+        assert.equal(!r.ok && r.error.code, "transport-failed");
+        assert.deepEqual(net.hs.state.master[BOB], old);
+        assert.deepEqual(authLog(net), ["401 uia0", "approved uia0", "401 uia1 (offered uia-not-this-one)"]);
+        assert.equal(must(await bob.port.crossSigningStatus()).status, "reset-pending");
+    });
+
+    test("the backend allows three resets per user, then refuses", async () => {
+        const { net, bob } = await resetSetUp();
+        for (let i = 0; i < 3; i++) assert.equal(must(await bob.port.resetCrossSigning(RESET_CONFIRMATION)).status, "ready");
+        const fourth = await bob.port.resetCrossSigning(RESET_CONFIRMATION);
+        assert.equal(!fourth.ok && fourth.error.code, "transport-failed");
+        assert.ok(authLog(net).at(-1)?.startsWith("refused"));
     });
 });
 
@@ -270,6 +328,34 @@ describe("QR verification", () => {
         assert.equal(await alice2.body(ROOM, event), "to both");
     });
 
+    test("the other direction: the new device shows the code, the trusted device scans it, the new one confirms", async () => {
+        const net = new Net();
+        const [alice1, bob] = (await users(net, [[ALICE, "A1"], [BOB, "B1"]])) as [Party, Party];
+        const alice2 = party(net, ALICE, "A2");
+        await alice2.open();
+        must(await alice2.port.setRoomEncryption(ROOM, HYBRID));
+        await settle([alice1, alice2], 2);
+        assert.equal(must(await alice2.port.crossSigningStatus()).thisDeviceTrusted, false, "the new device starts untrusted");
+        const flow = must(await alice2.port.startVerification(ALICE, null)).flowId;
+        await until([alice1], "the request arrives", () => alice1.verificationEvents().some((s) => s.flowId === flow));
+        must(await alice1.port.acceptVerification(flow));
+        await until([alice2], "ready", async () => must(await alice2.port.verification(flow)).phase === "ready");
+        const shown = must(await alice2.port.showQrCode(flow));
+        assert.equal(shown.phase, "qr-shown");
+        assert.ok(shown.qrCode && /^[A-Za-z0-9_-]+$/.test(shown.qrCode), "the code's bytes, as base64url");
+        const scanned = must(await alice1.port.scanQrCode(flow, shown.qrCode as string));
+        assert.equal(scanned.phase, "qr-reciprocated");
+        await until([alice2], "the trusted device says it scanned", async () => must(await alice2.port.verification(flow)).phase === "qr-scanned-by-other");
+        must(await alice2.port.confirmQrScanned(flow));
+        await until([alice1, alice2], "done on both", async () => must(await alice1.port.verification(flow)).phase === "done" && must(await alice2.port.verification(flow)).phase === "done");
+        await until([alice1, alice2], "the new device is trusted", async () => must(await alice2.port.crossSigningStatus()).status === "ready");
+        assert.equal(must(await alice2.port.crossSigningStatus()).thisDeviceTrusted, true);
+        await settle([bob], 1);
+        const event = await bob.send(ROOM, [ALICE, BOB], "to both", "$both");
+        await settle([alice1, alice2], 2);
+        assert.equal(await alice2.body(ROOM, event), "to both");
+    });
+
     test("a code that is not one is invalid-argument; a scan of garbage is refused without stopping anything", async () => {
         const net = new Net();
         const [alice1] = (await users(net, [[ALICE, "A1"]])) as [Party];
@@ -288,3 +374,50 @@ describe("QR verification", () => {
     });
 });
 
+// P11 (seat A): a to-device batch larger than one call of the machine can take stopped the sync for good
+// (sync-failed forever; a reset and a restart did not help). The driver feeds it in slices.
+describe("large to-device batches never stop the sync (P11)", () => {
+    const junk = (pad: number) => ({
+        sender: MALLORY,
+        type: "m.room.encrypted",
+        content: { algorithm: "m.olm.v1.curve25519-aes-sha2", sender_key: "bm90IGEga2V5", ciphertext: { junk: { type: 0, body: "A".repeat(pad) } } },
+    });
+
+    test("19 events of 900 KB (17 MiB) from another user: the sync goes through, and the next message still reads", async () => {
+        const net = new Net();
+        const [alice, bob] = (await users(net, [[ALICE, "A1"], [BOB, "B1"]])) as [Party, Party];
+        for (let i = 0; i < 19; i++) net.hs.deliver(BOB, "B1", junk(900_000));
+        const out = await bob.sync();
+        assert.deepEqual(out.droppedToDevice, { tooLarge: 0, malformed: 0, refused: 0 });
+        const m = await alice.send(ROOM, [ALICE, BOB], "after the flood", "$after");
+        await bob.catchUp(); // a first message from Alice is held one sync (README, "Held messages")
+        assert.equal(await bob.body(ROOM, m), "after the flood");
+    });
+
+    test("12,000 to-device events in one sync: all handed out, in order", async () => {
+        const net = new Net();
+        const [bob] = (await users(net, [[BOB, "B1"]])) as [Party];
+        for (let i = 0; i < 12_000; i++) net.hs.deliver(BOB, "B1", { sender: MALLORY, type: "org.example.flood", content: { n: i } });
+        const out = await bob.sync();
+        assert.equal(out.toDevice.length, 12_000);
+        assert.deepEqual(
+            out.toDevice.slice(0, 3).map((e) => e.content.n),
+            [0, 1, 2],
+        );
+        await bob.sync();
+    });
+
+    test("one event of 20 MiB: dropped and counted, the rest of the sync processed", async () => {
+        const net = new Net();
+        const [bob] = (await users(net, [[BOB, "B1"]])) as [Party];
+        net.hs.deliver(BOB, "B1", junk(20 * 1_048_576));
+        net.hs.deliver(BOB, "B1", { sender: MALLORY, type: "org.example.after", content: { ok: true } });
+        const out = await bob.sync();
+        assert.equal(out.droppedToDevice.tooLarge, 1);
+        assert.deepEqual(
+            out.toDevice.map((e) => e.type),
+            ["org.example.after"],
+        );
+        await bob.sync();
+    });
+});

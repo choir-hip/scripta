@@ -5,7 +5,8 @@
 // - `process.env.NODE_ENV === "production"`, read literally, so that a
 //   bundler (esbuild, webpack, Vite, Next) replaces it with the build's
 //   value: a production browser bundle refuses even with no `process`
-//   at run time (test/bundle.test.ts builds one and checks);
+//   at run time (test/fake-crypto.test.ts builds one with esbuild and
+//   checks);
 // - `forbidTestDoubles()`, which sets a flag on this realm's global object.
 //   Per realm: a worker, an iframe or a Node `vm` context each have their
 //   own, so call it in each realm that could construct a test double.

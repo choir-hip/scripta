@@ -35,11 +35,26 @@ export type CryptoError =
     /**
      * Not the sync expected next: the last one failed and must be fed again,
      * or this one's `since` is not the position last released (an older
-     * sync, or one skipped). `expectedSince` is what is expected.
+     * sync, or one skipped). `expectedSince` is what is expected. The way
+     * out, whatever the state: an initial sync (`since: null`), which is
+     * always accepted (README, "Starting over").
      */
     | { readonly code: "sync-out-of-order"; readonly message: string; readonly expectedSince: string | null }
-    /** This sync's crypto processing failed: keep the old sync position and feed the same sync again. */
+    /**
+     * This sync's crypto processing failed: keep the old sync position and
+     * feed the same sync again (it resumes where it stopped), or start over
+     * with an initial sync. A sync the driver's storage refused answers
+     * `storage-failed` instead.
+     */
     | { readonly code: "sync-failed"; readonly message: string }
+    /**
+     * This sync failed again even fed event by event (after three failed
+     * attempts): feeding it again will not help. Keep the old position and
+     * start over with an initial sync (`since: null`), as after
+     * `M_UNKNOWN_POS` (README, "Starting over"). What the abandoned sync had
+     * already collected is handed out with the initial sync's result.
+     */
+    | { readonly code: "sync-unprocessable"; readonly message: string }
     /** The client's transport could not deliver a request the operation needed. */
     | { readonly code: "transport-failed"; readonly message: string; readonly retryable: boolean }
     /** The room has no stored encryption settings yet: feed its `m.room.encryption` state with `setRoomEncryption`. */
@@ -64,10 +79,25 @@ export type CryptoError =
     | { readonly code: "verification-step-refused"; readonly message: string; readonly phase: VerificationPhase }
     /** Bootstrap refused: an identity exists on the server and this device holds none of its keys; verify this device from another one. */
     | { readonly code: "identity-exists"; readonly message: string }
+    /**
+     * A reset of our identity did not finish (its upload failed, or the
+     * process stopped): `bootstrapCrossSigning` will not start another.
+     * Finish it with `resetCrossSigning(RESET_CONFIRMATION)`, which sends
+     * the same keys again (README, "Identity reset").
+     */
+    | { readonly code: "identity-reset-pending"; readonly message: string }
     /** No identity is known for this user yet. */
     | { readonly code: "unknown-identity"; readonly message: string }
     /** The driver's own storage refused a read or write: nothing was handed out; try again. */
     | { readonly code: "storage-failed"; readonly message: string }
+    /**
+     * The open store was deleted under this instance: another tab's
+     * `destroy()`, or the browser clearing the site's data. Permanent:
+     * every call answers this (no retry helps) until `close()` (or
+     * `destroy()` of that store), after which a new store may be opened,
+     * as a new device (README, "Two tabs and `destroy()`").
+     */
+    | { readonly code: "store-deleted"; readonly message: string }
     /** A store could not be opened in time (another tab holds it, or the open hung). */
     | { readonly code: "store-unavailable"; readonly message: string }
     /** Opened in decrypt-only mode: this call would send or write, so it is refused. */
@@ -103,7 +133,10 @@ export interface OpenParams {
     /**
      * "full" (the default; left out or null means it) or "decrypt-only": a
      * second process on the same store (a notification extension) that
-     * sends nothing, writes nothing, and only decrypts with the keys it has.
+     * sends nothing, writes nothing to the driver's storage, and only
+     * decrypts with the keys it has. Opening it rewrites one marker in the
+     * crypto store (README, "Two processes on one store"): open it only
+     * while holding the store's lease.
      */
     readonly mode?: OpenMode | null;
 }
@@ -170,6 +203,13 @@ export interface SyncOutput {
     readonly roomKeys: readonly RoomKeyArrival[];
     /** To-device events that could not be decrypted (held or refused), counted. */
     readonly undecryptableToDevice: number;
+    /**
+     * To-device events never given to the machine, counted (README, "Large
+     * syncs"): larger than 1 MiB as JSON, not an event (no sender, type or
+     * content), or refused by the machine on their own after the sync's
+     * processing failed three times. A sync never stops on its events.
+     */
+    readonly droppedToDevice: { readonly tooLarge: number; readonly malformed: number; readonly refused: number };
     /** What happened to the requests sent after the sync. */
     readonly requests: FlushReport;
     /**
@@ -407,14 +447,20 @@ export interface AcknowledgeOutcome {
     readonly syncWithinMs: number;
 }
 
+/** What `resetCrossSigning` must be given: the person confirmed replacing the identity. */
+export const RESET_CONFIRMATION = "reset-identity";
+
 export interface CrossSigningState {
     /**
      * - "needs-bootstrap": no identity on the server; call `bootstrapCrossSigning` (first login);
      * - "verify-this-device": an identity exists that this device holds no keys of; verify it from another device;
      * - "waiting-for-secrets": verified from another device, waiting for the identity's keys to arrive;
-     * - "ready": this device holds the keys, the identity is verified and this device is signed.
+     * - "ready": this device holds the keys, the identity is verified and this device is signed;
+     * - "reset-pending": a reset of the identity was started here and its upload did not go
+     *   through; call `resetCrossSigning(RESET_CONFIRMATION)` once, to send the same keys again
+     *   (no new keys; the transport's interactive auth runs again).
      */
-    readonly status: "needs-bootstrap" | "verify-this-device" | "waiting-for-secrets" | "ready";
+    readonly status: "needs-bootstrap" | "verify-this-device" | "waiting-for-secrets" | "ready" | "reset-pending";
     readonly hasMaster: boolean;
     readonly hasSelfSigning: boolean;
     readonly hasUserSigning: boolean;
@@ -548,11 +594,17 @@ export interface CryptoPort {
     bootstrapCrossSigning(): Promise<Result<CrossSigningState>>;
     /**
      * Replaces our identity with a new one made here (every device lost).
-     * Its signing-keys upload carries `interactiveAuth: "identity-reset"`:
-     * the transport runs the homeserver's interactive auth for it (README,
-     * "Identity reset") and answers only once the upload is accepted.
+     * Every contact sees the identity change, and the backend allows few
+     * resets a day, so the caller must pass `RESET_CONFIRMATION` (the
+     * literal "reset-identity") once the person confirmed; anything else is
+     * `invalid-argument`. Its signing-keys upload carries
+     * `interactiveAuth: "identity-reset"`: the transport runs the
+     * homeserver's interactive auth for it (README, "Identity reset") and
+     * answers only once the upload is accepted. The upload is kept until it
+     * is: if it fails, status reads "reset-pending", and calling this again
+     * sends the same keys rather than new ones.
      */
-    resetCrossSigning(): Promise<Result<CrossSigningState>>;
+    resetCrossSigning(confirmation: typeof RESET_CONFIRMATION): Promise<Result<CrossSigningState>>;
 
     /**
      * Starts an emoji verification with one device: another of ours, or

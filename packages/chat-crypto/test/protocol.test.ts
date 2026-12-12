@@ -11,7 +11,7 @@ import { PORT_METHODS, type CryptoPort } from "../src/port.ts";
 import { FakeCrypto, resetFakeStores, testTransport } from "../src/testing/index.ts";
 import type { CryptoTransport, OutgoingRequest, TransportResponse } from "../src/transport.ts";
 import { CryptoWorkerClient, PROTOCOL_VERSION, serveCryptoPort, type CryptoWorkerClientOptions, type Endpoint } from "../src/worker-protocol/index.ts";
-import { ManualClock, settled } from "./support/clock.ts";
+import { answered, ManualClock, settled } from "./support/clock.ts";
 import { jsonPair, jsonSide } from "./support/json-channel.ts";
 
 const ALICE = "@alice:a.test";
@@ -88,9 +88,15 @@ describe("the protocol", () => {
                 return { endpoint: end, terminate: () => undefined };
             },
             transport: { send: ok },
+            clock: new ManualClock(),
         });
-        const r = await client.health();
-        assert.deepEqual(!r.ok && r.error.code === "protocol-mismatch" && [r.error.expected, r.error.received], [PROTOCOL_VERSION, 1]);
+        try {
+            // Answered at once, from the "ready" alone: the side never answers a call.
+            const r = await answered(client.health(), "a call to a side of another version");
+            assert.deepEqual(!r.ok && r.error.code === "protocol-mismatch" && [r.error.expected, r.error.received], [PROTOCOL_VERSION, 1]);
+        } finally {
+            client.terminate();
+        }
     });
 
     test("an argument that cannot be sent is invalid-argument (a MessageChannel cannot clone a function)", async () => {
@@ -101,11 +107,15 @@ describe("the protocol", () => {
                 return { endpoint: port2 as unknown as Endpoint, terminate: () => (served.close(), port1.close(), port2.close()) };
             },
             transport: { send: ok },
+            clock: new ManualClock(),
         });
-        const r = await client.decryptRoomEvent({ roomId: "!r:a.test", event: { f: () => 1 } as unknown as Record<string, unknown> });
-        assert.deepEqual(!r.ok && [r.error.code, r.error.code === "invalid-argument" && r.error.argument], ["invalid-argument", "args"]);
-        must(await client.health());
-        client.terminate();
+        try {
+            const r = await answered(client.decryptRoomEvent({ roomId: "!r:a.test", event: { f: () => 1 } as unknown as Record<string, unknown> }), "an argument that cannot be sent");
+            assert.deepEqual(!r.ok && [r.error.code, r.error.code === "invalid-argument" && r.error.argument], ["invalid-argument", "args"]);
+            must(await client.health());
+        } finally {
+            client.terminate();
+        }
     });
 });
 
@@ -216,20 +226,25 @@ describe("time", () => {
                 return { ok: true, body: JSON.stringify({ one_time_key_counts: {} }) };
             },
         };
-        const client = new CryptoWorkerClient({ spawn: fakeSide({ transportTimeoutMs: 100, clock }), transport });
-        const opening = client.open(OPEN);
-        await reached;
-        assert.equal(uploads, 1);
-        await clock.advance(1_000);
-        assert.equal(aborted, true, "the client was asked to abort the request");
-        const flushes = [client.flushRequests(), client.flushRequests()];
-        await settled();
-        assert.equal(most, 1, "a second key upload went out while the first was still on the network");
-        release();
-        must(await opening);
-        for (const f of flushes) must(await f);
-        assert.equal(most, 1);
-        client.terminate();
+        // The client's timers on the test clock too: a failure here ends the test at once, with nothing left waiting.
+        const client = new CryptoWorkerClient({ spawn: fakeSide({ transportTimeoutMs: 100, clock }), transport, clock: new ManualClock() });
+        try {
+            const opening = client.open(OPEN);
+            await reached;
+            assert.equal(uploads, 1);
+            await clock.advance(1_000);
+            assert.equal(aborted, true, "the client was asked to abort the request");
+            const flushes = [client.flushRequests(), client.flushRequests()];
+            await settled();
+            assert.equal(most, 1, "a second key upload went out while the first was still on the network");
+            release();
+            must(await answered(opening, "open, once the upload was answered"));
+            for (const f of flushes) must(await answered(f, "the flushes"));
+            assert.equal(most, 1);
+        } finally {
+            release();
+            client.terminate();
+        }
     });
 
     test("destroy() after the module stopped replaces the crypto side first, then deletes", async () => {

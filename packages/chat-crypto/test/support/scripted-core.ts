@@ -24,6 +24,15 @@ export class ScriptedCore implements CryptoCore {
     syncs: (CoreError | readonly CoreToDevice[])[] = [];
     /** Blocks the sync until resolved. */
     syncGate: Promise<void> | null = null;
+    /** Every sync input, in order (to see how a sync was sliced). */
+    readonly syncInputs: CoreSyncInput[] = [];
+    /** Called before each sync (its number, from 0, and its input); may throw or wait. */
+    beforeSync: ((n: number, input: CoreSyncInput) => Promise<void> | void) | null = null;
+    /**
+     * When set, a sync with no scripted answer answers each event through
+     * this (the machine's processing of it), instead of nothing.
+     */
+    echo: ((event: Record<string, unknown>) => CoreToDevice) | null = null;
     rooms = new Map<string, RoomEncryptionSettings>();
     shareRequests: OutgoingRequest[] = [];
     shareErrors: CoreError[] = [];
@@ -72,8 +81,11 @@ export class ScriptedCore implements CryptoCore {
     }
     async receiveSyncChanges(input: CoreSyncInput): Promise<readonly CoreToDevice[]> {
         this.alive(`receiveSyncChanges:${input.toDevice.length}`);
+        this.syncInputs.push(input);
+        if (this.beforeSync) await this.beforeSync(this.syncInputs.length - 1, input);
         if (this.syncGate) await this.syncGate;
-        const next = this.syncs.shift() ?? [];
+        const echo = this.echo;
+        const next = this.syncs.shift() ?? (echo ? input.toDevice.map((e) => echo(e as Record<string, unknown>)) : []);
         if (next instanceof CoreError) throw next;
         return next;
     }
@@ -153,8 +165,11 @@ export class ScriptedCore implements CryptoCore {
         this.alive("crossSigningStatus");
         return { hasMaster: false, hasSelfSigning: false, hasUserSigning: false };
     }
+    /** Called while the identity is made (to start something else meanwhile). */
+    beforeBootstrap: (() => Promise<void>) | null = null;
     async bootstrapCrossSigning(reset: boolean): Promise<CoreBootstrap> {
         this.alive(`bootstrapCrossSigning:${reset}`);
+        if (this.beforeBootstrap) await this.beforeBootstrap();
         if (!this.bootstrap) throw new CoreError("failed", "no bootstrap scripted");
         return this.bootstrap;
     }

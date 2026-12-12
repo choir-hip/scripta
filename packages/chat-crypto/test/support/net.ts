@@ -14,7 +14,18 @@ interface HomeserverLike {
     unusedFallbacks(user: string, device: string): string[];
     takeInbox(user: string, device: string): Record<string, unknown>[];
     deliver(user: string, device: string, event: Record<string, unknown>): void;
+    requireAuthForReset(): void;
+    approveReset(user: string, session: string): boolean;
+    finishReset(user: string, session: string): void;
 }
+
+/** The homeserver's 401 (AuthRequired in homeserver.mjs). */
+interface AuthRequired {
+    readonly status: 401;
+    readonly body: { readonly session: string };
+}
+
+const isAuthRequired = (e: unknown): e is AuthRequired => typeof e === "object" && e !== null && (e as { status?: unknown }).status === 401;
 
 // A dynamic specifier: the shared module is plain JavaScript without declarations.
 const shared = "../../../matrix-crypto/test-support/homeserver.mjs";
@@ -37,6 +48,8 @@ export interface Sent {
     readonly ok: boolean;
 }
 
+class ResetRefused extends Error {}
+
 export class Net {
     readonly hs: HomeserverLike = new hsModule.Homeserver();
     readonly faults: Fault[] = [];
@@ -44,6 +57,12 @@ export class Net {
     private readonly tokens = new Map<string, number>();
     /** Optional hook run before each request is answered (to hold a request in flight). */
     gate: ((r: OutgoingRequest, user: string, device: string) => Promise<void>) | null = null;
+    /** The app's backend approving an identity reset's session (POST /matrix/identity-reset); a test can refuse. */
+    resetBackend: (user: string, session: string) => boolean = (user, session) => this.hs.approveReset(user, session);
+    /** The session the transport retries with (a test can give a wrong one). */
+    resetSession: (session: string) => string = (session) => session;
+    /** Every identity upload body the transport tried, in order. */
+    readonly identityUploads: Record<string, unknown>[] = [];
 
     fail(fault: Fault): void {
         this.faults.push(fault);
@@ -60,7 +79,14 @@ export class Net {
                     this.sent.push({ user, device, request: r, ok: false });
                     return { ok: false, retryable: fault.retryable, message: "injected transport failure" };
                 }
-                const body = this.answer(r, user, device);
+                let body: Record<string, unknown>;
+                try {
+                    body = r.kind === "signing-keys-upload" ? this.identityUpload(r, user, device) : this.answer(r, user, device);
+                } catch (e) {
+                    if (!(e instanceof ResetRefused) && !isAuthRequired(e)) throw e;
+                    this.sent.push({ user, device, request: r, ok: false });
+                    return { ok: false, retryable: false, message: e instanceof ResetRefused ? e.message : "the homeserver asked for interactive auth" };
+                }
                 this.sent.push({ user, device, request: r, ok: true });
                 return { ok: true, body: JSON.stringify(body) };
             },
@@ -70,6 +96,27 @@ export class Net {
     private answer(r: OutgoingRequest, user: string, device: string): Record<string, unknown> {
         const eventType = r.kind === "to-device" || r.kind === "room-message" ? r.eventType : undefined;
         return this.hs.answer(r.kind, user, device, JSON.parse(r.body), eventType);
+    }
+
+    /**
+     * The identity upload, as the app's transport must send it (README,
+     * "Identity reset"): as it is; for a reset, on the homeserver's 401 the
+     * app's backend approves the session, the upload goes again with
+     * `auth: { session }`, and the backend is told it finished.
+     */
+    private identityUpload(r: Extract<OutgoingRequest, { kind: "signing-keys-upload" }>, user: string, device: string): Record<string, unknown> {
+        const body = JSON.parse(r.body) as Record<string, unknown>;
+        this.identityUploads.push(body);
+        try {
+            return this.hs.answer(r.kind, user, device, body);
+        } catch (e) {
+            if (!isAuthRequired(e) || r.interactiveAuth !== "identity-reset") throw e;
+            const session = e.body.session;
+            if (!this.resetBackend(user, session)) throw new ResetRefused("the app's backend refused the identity reset");
+            const answer = this.hs.answer(r.kind, user, device, { ...body, auth: { session: this.resetSession(session) } });
+            this.hs.finishReset(user, session);
+            return answer;
+        }
     }
 
     /** The next sync of a device (its to-device events, changed users, counts), from its last position. */

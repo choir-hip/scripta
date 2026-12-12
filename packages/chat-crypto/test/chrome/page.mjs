@@ -7,7 +7,7 @@
 // a replay recorded before the reload still caught), a new message both
 // ways; a second, decrypt-only port on Bob's store (a third worker, as a
 // notification extension would be) reads with the keys there, sends and
-// writes nothing; then Alice's module traps, every call answers
+// writes only the machine's marker; then Alice's module traps, every call answers
 // module-stopped, and recreate() starts a new worker that continues from
 // the store; last, destroy() deletes every database of both stores.
 import { CryptoWorkerClient } from "/dist/worker-protocol/index.js";
@@ -35,8 +35,16 @@ function must(r, what) {
     return r.value;
 }
 
+/** Identity uploads tried, and whether they are made to fail (the reset test). */
+const identityUploads = [];
+let failIdentityUploads = false;
+
 const transport = (who) => ({
     async send(r) {
+        if (r.kind === "signing-keys-upload") {
+            identityUploads.push(JSON.parse(r.body));
+            if (failIdentityUploads) return { ok: false, retryable: false, message: "the interactive auth was not finished" };
+        }
         const eventType = r.kind === "to-device" || r.kind === "room-message" ? r.eventType : undefined;
         return { ok: true, body: JSON.stringify(hs.answer(r.kind, who.user, who.device, JSON.parse(r.body), eventType)) };
     },
@@ -143,9 +151,11 @@ async function afterReload() {
     const fresh = await send(a, ALICE, "first read by the decrypt-only port", "$6");
     await catchUp(b, BOB);
     const sent = [];
+    let readerWorker = null;
     const reader = new CryptoWorkerClient({
         spawn: () => {
-            const worker = new Worker("/chrome/worker.mjs", { type: "module" });
+            const worker = new Worker("/chrome/worker.mjs?instrument=1", { type: "module" });
+            readerWorker = worker;
             return { endpoint: worker, terminate: () => worker.terminate() };
         },
         transport: { send: async (r) => (sent.push(r), { ok: false, retryable: false, message: "a decrypt-only port must not send" }) },
@@ -158,6 +168,19 @@ async function afterReload() {
     const refused = await reader.receiveSync({ since: null, nextBatch: "x1", toDevice: [], deviceLists: { changed: [], left: [] }, oneTimeKeyCounts: null, unusedFallbackKeyTypes: null });
     check(!refused.ok && refused.error.code === "read-only", "it refuses a sync");
     check(sent.length === 0, "it sent nothing");
+    // What it wrote, from the worker's own IndexedDB calls: the machine's construction rewrites one marker
+    // (README, "Two processes on one store"), and nothing else is written, in the crypto store or the driver's.
+    const writeLog = new Promise((resolve) => readerWorker.addEventListener("message", (e) => e.data?.t === "test-writes" && resolve(e.data.writes)));
+    readerWorker.postMessage({ t: "test-writes" });
+    const writes = await writeLog;
+    window.readerWrites = writes;
+    const cryptoDb = `${BOB.store}::matrix-sdk-crypto`;
+    const ops = writes.filter((w) => w.op !== "readwrite");
+    const txs = writes.filter((w) => w.op === "readwrite");
+    check(
+        ops.length === 1 && ops[0].op === "put" && ops[0].db === cryptoDb && ops[0].store === "core" && ops[0].key === "x-hybrid-olm.prekeys" && txs.length === 1 && txs[0].db === cryptoDb,
+        `a decrypt-only open writes exactly one value, the machine's marker in the crypto store's "core" (wrote: ${JSON.stringify(writes)})`,
+    );
     must(await reader.close(), "reader close");
     reader.terminate();
     const recorded = await read(b, fresh);
@@ -180,11 +203,41 @@ async function afterReload() {
     const third = await send(a, ALICE, "after the trap", "$5");
     await catchUp(b, BOB);
     check((await read(b, third)).kind === "decrypted", "and sends again");
+    // An identity reset whose upload fails, then a reload: still pending, finished with the same keys.
+    failIdentityUploads = true;
+    const reset = await a.resetCrossSigning("reset-identity");
+    check(!reset.ok && reset.error.code === "transport-failed", "a reset whose upload fails answers transport-failed");
+    check(must(await a.crossSigningStatus(), "cs").status === "reset-pending", "and leaves the reset pending");
+    const attempted = JSON.stringify(identityUploads.at(-1).master_key);
     must(await a.close(), "close");
-    must(await b.close(), "close");
+    a.terminate();
+    const a2 = client(ALICE);
+    must(await open(a2, ALICE), "reopen after the failed reset");
+    check(must(await a2.crossSigningStatus(), "cs").status === "reset-pending", "after a reload (a new worker on the store) the reset is still pending");
+    const loop = await a2.bootstrapCrossSigning();
+    check(!loop.ok && loop.error.code === "identity-reset-pending", "a bootstrap does not start another reset");
+    failIdentityUploads = false;
+    check(must(await a2.resetCrossSigning("reset-identity"), "finish the reset").status === "ready", "finishing it: cross-signing ready");
+    check(JSON.stringify(identityUploads.at(-1).master_key) === attempted && JSON.stringify(hs.state.master[ALICE.user]) === attempted, "with the same identity the failed upload carried, from the store");
+    must(await a2.close(), "close");
+
+    // Bob's store deleted from another tab (here another worker, never opened) while Bob's port holds it open.
+    const other = client(BOB);
+    const deletedAt = performance.now();
+    must(await other.destroy(BOB.store), "destroy Bob's store from elsewhere");
+    const destroyMs = Math.round(performance.now() - deletedAt);
+    check(destroyMs < 5000, `the other tab's destroy() is not held up by the open port (${destroyMs} ms)`);
+    other.terminate();
+    for (let round = 0; round < 2; round++) {
+        for (const r of [await b.decryptRoomEvent({ roomId: ROOM, event: back }), await b.flushRequests(), await b.health(), await b.crossSigningStatus()]) {
+            check(!r.ok && r.error.code === "store-deleted", `the open port answers store-deleted, every call, every time (round ${round + 1})`);
+        }
+    }
+    check(b.spawned === 1, "and no new worker was started for it (no retry loop)");
+    must(await b.close(), "close after store-deleted");
 
     // Sign-out: every database of both stores deleted.
-    must(await a.destroy(ALICE.store), "destroy Alice");
+    must(await a2.destroy(ALICE.store), "destroy Alice");
     must(await b.destroy(BOB.store), "destroy Bob");
     must(await b.destroy(BOB.store), "destroy Bob again");
     const left = (await indexedDB.databases()).map((d) => d.name ?? "").filter((n) => n.startsWith(ALICE.store) || n.startsWith(BOB.store));

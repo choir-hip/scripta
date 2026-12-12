@@ -15,7 +15,6 @@ export const MAX_JSON = 1_048_576;
  */
 export const MAX_RESPONSE = 64 * 1_048_576;
 export const MAX_USERS = 10_000;
-export const MAX_TO_DEVICE_EVENTS = 10_000;
 
 export class InvalidArgument extends Error {
     readonly argument: string;
@@ -52,7 +51,14 @@ function string(value: unknown, argument: string, max: number): string {
     if (typeof value !== "string") throw new InvalidArgument(argument, "must be a string");
     if (value.length === 0) throw new InvalidArgument(argument, "must not be empty");
     if (value.length > max) throw new InvalidArgument(argument, `is longer than ${max}`);
+    // A lone UTF-16 surrogate becomes U+FFFD inside the binding, so two different ids would name the same thing there.
+    if (!wellFormed(value)) throw new InvalidArgument(argument, "must be well-formed Unicode (no lone surrogate)");
     return value;
+}
+
+/** No lone UTF-16 surrogate (String.prototype.isWellFormed, which ES2017 typings do not declare). */
+export function wellFormed(value: string): boolean {
+    return !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(value);
 }
 
 /** An opaque identifier: no control characters, and no whitespace unless allowed. */
@@ -70,8 +76,16 @@ function opaque(value: unknown, argument: string, what: string, pattern: RegExp 
 export function userId(value: unknown, argument = "userId"): string {
     const s = opaque(value, argument, "a user id (@localpart:server)", null);
     const colon = s.indexOf(":");
-    if (!s.startsWith("@") || colon < 2 || !SERVER.test(s.slice(colon + 1))) throw new InvalidArgument(argument, "is not a user id (@localpart:server)");
+    if (!s.startsWith("@") || colon < 2 || !serverName(s.slice(colon + 1))) throw new InvalidArgument(argument, "is not a user id (@localpart:server)");
     return s;
+}
+
+/** The spec's server-name grammar, with a port of at most 65535. */
+function serverName(s: string): boolean {
+    const m = SERVER.exec(s);
+    if (!m) return false;
+    const port = /:([0-9]{1,5})$/.exec(s);
+    return !port || Number(port[1]) <= 65_535;
 }
 
 export const roomId = (value: unknown, argument = "roomId"): string => opaque(value, argument, "a room id (!...)", ROOM);

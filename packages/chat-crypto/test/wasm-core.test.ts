@@ -10,6 +10,7 @@ import type { SenderTrust } from "../src/port.ts";
 import type { HybridBinding } from "../src/wasm/binding.ts";
 import * as v from "../src/validate.ts";
 import { stopModule, WasmCore, type WasmCoreOptions } from "../src/wasm/core.ts";
+import { memoryStorageFactory } from "../src/storage.ts";
 import { WasmCrypto } from "../src/wasm/index.ts";
 import { ManualClock, settled } from "./support/clock.ts";
 
@@ -30,6 +31,7 @@ interface Script {
     initialized: number;
     calls: string[];
     outgoing: () => Promise<unknown[]>;
+    sync: () => Promise<unknown[]>;
     encrypt: () => Promise<string>;
     decrypt: () => Promise<unknown>;
 }
@@ -41,6 +43,7 @@ function fakeBinding(): { b: HybridBinding; s: Script } {
         initialized: 0,
         calls: [],
         outgoing: async () => [],
+        sync: async () => [],
         encrypt: async () => JSON.stringify({ algorithm: "x", ciphertext: "c" }),
         decrypt: async () => {
             throw new Error("not scripted");
@@ -54,6 +57,10 @@ function fakeBinding(): { b: HybridBinding; s: Script } {
         outgoingRequests: () => {
             s.calls.push("outgoingRequests");
             return s.outgoing();
+        },
+        receiveSyncChanges: () => {
+            s.calls.push("receiveSyncChanges");
+            return s.sync();
         },
         markRequestAsSent: async (_id: string, _type: number, body: string) => {
             s.calls.push(`markRequestAsSent:${body.length}`);
@@ -284,6 +291,28 @@ describe("a stopped module is fatal", () => {
         assert.equal(outcome, "module-stopped", "the hung call was not stopped at its deadline");
     };
     test("a hung call is stopped at its deadline, not before (on a test clock)", () => hungCallStops(60_000));
+
+    // A sync's processing has its own, longer guard (measured: README, "Timeouts"): not the call's.
+    const hungSyncStops = async (options: { callTimeoutMs: number; syncTimeoutMs: number }) => {
+        const { b, s } = fakeBinding();
+        const clock = new ManualClock();
+        const core = await WasmCore.open(b, params, { ...options, openTimeoutMs: 1_000, clock });
+        s.sync = never;
+        let outcome = "pending";
+        core.receiveSyncChanges({ toDevice: [], changed: [], left: [], counts: {}, unusedFallback: null }).then(
+            () => (outcome = "settled"),
+            (e: unknown) => (outcome = e instanceof CoreError ? e.code : "other"),
+        );
+        await clock.advance(299_999);
+        assert.equal(outcome, "pending", "a sync was stopped before the sync guard (by the call's?)");
+        await clock.advance(1);
+        stopModule(b, "test cleanup");
+        assert.equal(outcome, "module-stopped", "the hung sync was not stopped at its deadline");
+    };
+    test("a hung sync is stopped at the sync deadline (300 s), not the call's (60 s)", () => hungSyncStops({ callTimeoutMs: 60_000, syncTimeoutMs: 300_000 }));
+    test("fails without it: a sync guarded by the call's deadline", async () => {
+        await assert.rejects(hungSyncStops({ callTimeoutMs: 60_000, syncTimeoutMs: 60_000 }), assert.AssertionError);
+    });
     test("fails without it: a guard whose deadline never comes", async () => {
         await assert.rejects(hungCallStops(Number.MAX_SAFE_INTEGER), assert.AssertionError);
     });
@@ -349,5 +378,34 @@ describe("a stopped module is fatal", () => {
         const again = await port.recreate();
         assert.ok(!again.ok && again.error.code === "module-stopped" && again.error.restartRealm);
         assert.equal(s.initialized, 1, "the stopped module was not used to open again");
+    });
+});
+
+describe("destroy()", () => {
+    test("WasmCrypto deletes the crypto store's two databases (upstream's names), where the realm has IndexedDB", async () => {
+        const deleted: string[] = [];
+        const had = Object.getOwnPropertyDescriptor(globalThis, "indexedDB");
+        // Just enough of IndexedDB for a deletion: each request succeeds on the next turn.
+        Object.defineProperty(globalThis, "indexedDB", {
+            configurable: true,
+            value: {
+                deleteDatabase(name: string) {
+                    deleted.push(name);
+                    const request: { onsuccess?: () => void; onerror?: () => void } = {};
+                    setImmediate(() => request.onsuccess?.());
+                    return request;
+                },
+            },
+        });
+        try {
+            const { b } = fakeBinding();
+            const port = new WasmCrypto({ binding: b, transport: { send: async () => ({ ok: true, body: "{}" }) }, storage: memoryStorageFactory() });
+            const r = await port.destroy("store-x");
+            assert.equal(r.ok, true, JSON.stringify(r));
+            assert.deepEqual(deleted, ["store-x::matrix-sdk-crypto", "store-x::matrix-sdk-crypto-meta"]);
+        } finally {
+            if (had) Object.defineProperty(globalThis, "indexedDB", had);
+            else delete (globalThis as { indexedDB?: unknown }).indexedDB;
+        }
     });
 });

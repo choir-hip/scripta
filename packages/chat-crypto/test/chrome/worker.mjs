@@ -3,13 +3,46 @@
 // /binding/), the port the built package (/dist/). One message outside the
 // protocol, for this test only: { t: "test-trap" } makes the module trap
 // (a synchronous panic in an upstream call on a throwaway machine).
-import * as binding from "/binding/index.mjs";
+//
+// Loaded as worker.mjs?instrument=1, it records every IndexedDB write made
+// in it (each readwrite transaction, and each put, add, delete and clear,
+// with its database, object store and key) from before the binding loads,
+// and answers { t: "test-writes" } with them: how the decrypt-only test
+// pins what that process writes.
+const writes = [];
+if (new URL(self.location.href).searchParams.get("instrument") === "1") {
+    const tx = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function (stores, mode, ...rest) {
+        if (mode === "readwrite") writes.push({ op: "readwrite", db: this.name, stores: [].concat(stores).map(String) });
+        return tx.call(this, stores, mode, ...rest);
+    };
+    const keyText = (k) => {
+        if (k === undefined) return null;
+        if (typeof k === "string") return k;
+        if (k instanceof ArrayBuffer || ArrayBuffer.isView(k)) return `bytes:${new TextDecoder().decode(k)}`;
+        if (Array.isArray(k)) return k.map(keyText).join("/");
+        return String(k);
+    };
+    for (const op of ["put", "add", "delete", "clear"]) {
+        const f = IDBObjectStore.prototype[op];
+        IDBObjectStore.prototype[op] = function (...args) {
+            const key = op === "put" || op === "add" ? (args[1] ?? (this.keyPath ? null : undefined)) : args[0];
+            writes.push({ op, db: this.transaction.db.name, store: this.name, key: keyText(key) });
+            return f.apply(this, args);
+        };
+    }
+}
+const binding = await import("/binding/index.mjs");
 import { WasmCrypto } from "/dist/wasm/index.js";
 import { serveCryptoPort } from "/dist/worker-protocol/index.js";
 
 await binding.initAsync();
 
 self.addEventListener("message", async (e) => {
+    if (e.data?.t === "test-writes") {
+        self.postMessage({ t: "test-writes", writes });
+        return;
+    }
     if (e.data?.t !== "test-trap") return;
     const m = await binding.OlmMachine.initialize(new binding.UserId("@trap:test"), new binding.DeviceId("TRAP"));
     try {
