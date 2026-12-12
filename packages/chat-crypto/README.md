@@ -76,7 +76,9 @@ until it does. `signal` is aborted when the driver gives up on the request
 answer. The real transport (auth, rate limits, the Matrix endpoints) is
 S5's.
 
-**Identity reset.** A `signing-keys-upload` request carries
+### Identity reset
+
+A `signing-keys-upload` request carries
 `interactiveAuth`: `null` for a first identity (send it as is: a homeserver
 lets a first upload through), `"identity-reset"` when it replaces one. For
 that one the transport runs the homeserver's interactive auth
@@ -91,12 +93,47 @@ that one the transport runs the homeserver's interactive auth
 and answers `{ ok: true, body }` once step 3 is accepted. Step 4 is best
 effort: the identity is in place once step 3 is accepted, so a failed
 finish must not turn that into a failure (the transport logs it, and the
-app's backend closes the session itself). A failure at steps 1 to 3 is
-`{ ok: false, retryable, message }`, and `resetCrossSigning` answers
-`transport-failed` with that message, for the log. The port does not type
-which step failed: the transport knows (a 401 again, the backend's refusal,
-its limit of three a day), so it keeps that reason itself and the UI asks
-it, for example to say "try again tomorrow" after the limit.
+app's backend closes the session itself at its two-minute deadline). A
+failure at steps 1 to 3 is `{ ok: false, retryable, message }`, and
+`resetCrossSigning` answers `transport-failed` with that message, for the
+log.
+
+**Which step failed, and what it cost.** The backend takes one of the
+three daily resets at step 2, when it approves the session
+(`docs/matrix-identity.md`, step 4 there). So:
+
+- a failure at step 1 (the network, or no 401 with a session) costs
+  nothing;
+- a refusal at step 2 (the limit, a sign-in too old, a recent credential
+  change) costs nothing either: nothing was released;
+- a failure at step 3 after the approval has spent one. The approved
+  session stays usable until its deadline (two minutes): the transport
+  should retry step 3 with the same session itself, before answering,
+  rather than answer a failure that makes the next attempt start at step
+  1 and spend a second reset.
+
+`transport-failed` carries `request`, the kind of request that failed.
+For `resetCrossSigning`, `"signing-keys-upload"` means the upload and its
+interactive auth: the transport knows which step and why (a 401 again,
+the backend's refusal and its reason), keeps that for the last
+`signing-keys-upload` with `interactiveAuth: "identity-reset"` it was
+given (clearing it when the next one starts), and the UI asks it, for
+example to say "try again tomorrow" after the limit. Any other `request`
+(`"keys-query"`, `"keys-upload"`, `"signature-upload"`) is the network:
+say "try again"; a retry costs no reset.
+
+**The check-then-upload window.** Before resuming a pending reset the
+driver checks the server's identity (below), then hands the upload to the
+transport, whose interactive auth can take minutes (the person
+re-authenticates). Another device's reset that completes inside that
+window is overwritten by this one: the transport cannot be given a check
+to run between steps 2 and 3, because the worker protocol carries
+requests, not callbacks. The transport author closes it: read the
+account's own master key (`POST /keys/query` for the user) at step 1 and
+again just before step 3, and if it changed, answer `{ ok: false,
+retryable: false }` without sending step 3. The driver's next
+`resetCrossSigning` then finds the other identity and answers
+`identity-reset-stale`.
 `test/probes.test.ts` runs exactly this against the test homeserver in its
 enforcing mode (`requireAuthForReset`): the sequence, a backend that
 refuses, a wrong session (401 again), the backend's limit of three resets
@@ -123,10 +160,14 @@ stages:
   server.
 
 `crossSigningStatus` reports the stage in its own field, `resetPending`
-(`"signing-keys"`, `"signatures"` or `null`), beside `status`, which it
-never hides. While one is pending, `bootstrapCrossSigning` answers
-`identity-reset-pending`, so a UI following the status cannot loop into
-new keys. There are two ways out:
+(`"signing-keys"`, `"signatures"` or `null`), beside `status`. While one is
+pending, the machine holds the reset's identity as ours and verified,
+though the server has not accepted it (or this device has not signed
+it): the driver reports it as **not verified** (`ownIdentityVerified:
+false`, `identityState(ourUserId).verified: false`, `thisDeviceTrusted:
+false`), so the status reads `verify-this-device` until the reset
+finishes. `bootstrapCrossSigning` answers `identity-reset-pending`, so a UI
+following the status cannot loop into new keys. There are two ways out:
 
 - `resetCrossSigning(RESET_CONFIRMATION)` again finishes it with the same
   keys, after a reload too (the Chrome test reloads between the two). It
@@ -149,8 +190,19 @@ new keys. There are two ways out:
   reset fails, B2 resets, and B1's finish answers `identity-changed`
   without touching B2's identity.
 - `abandonIdentityReset(ABANDON_RESET_CONFIRMATION)` (the literal
-  `"abandon-reset"`, once the person chose another way) drops it without
-  sending anything. Anything else is `invalid-argument`.
+  `"abandon-reset"`, once the person chose another way) drops it, sending
+  nothing of it. It reads our own keys from the server and gives the
+  answer to the machine, so the machine lets go of the reset's identity
+  and returns to the server's: the status then reads `verify-this-device`
+  with `hasMaster: false`, `identityState` shows the server's identity as
+  not verified, and `bootstrapCrossSigning` answers `identity-exists`
+  ("the identity on the server is not one this device holds the keys
+  of"), all consistent, and a verification from another device works.
+  If that read fails (`transport-failed`), the reset stays pending and
+  abandoning again retries. Anything else than the literal is
+  `invalid-argument`. The probes run this on the real binding: B2's reset
+  is refused, B2 abandons it, and B1 then verifies B2 by QR (each
+  direction) and by emoji, and B2 ends `ready` and trusted.
 
 A pending `signing-keys` reset survives only as long as this device does
 not process its own keys again: the machine discards the new identity's
@@ -361,14 +413,33 @@ same way.
 databases: the driver's first (its marker says the main process opened
 the store), then the crypto store's two (`<storeName>::matrix-sdk-crypto`
 and `…-meta`). A destroy that fails part way leaves no store a later open
-would mistake for an opened one: either the driver's database is gone
-(the store then reads as never opened) or nothing was deleted; call
-`destroy()` again. It is idempotent, and works after the module
+would mistake for an opened one: either the driver's database is gone or
+nothing was deleted; call `destroy()` again. A crypto store without its
+driver storage has no replay records, no sync position and no accepted
+identities: opened as it is, the replay window would reopen once per
+message index and any `since` would be accepted. So `open` refuses it:
+decrypt-only with `store-unavailable` (the main process never opened it),
+full mode with `store-incomplete` (`WasmCrypto` reads the database list,
+`indexedDB.databases()`, for the crypto store's main database before it
+opens; a native app passes `coreStoreExists`). The way out is
+`destroy()` again, then a new store. Where the platform cannot list its
+databases, the check is skipped (`coreStoreExists` absent): such a store
+opens with empty driver state, the residual this check closes in Chrome.
+It is idempotent, and works after the module
 stopped: it never calls into a stopped module, and the worker client first
 replaces a stopped worker (which still holds the databases open). A delete
 that does not finish within `openTimeoutMs` (an old connection elsewhere
 that does not give way) answers `store-unavailable`; IndexedDB keeps the delete
 queued, and `destroy()` again finishes it.
+
+## Held first messages
+
+The machine holds a to-device message from a sender whose device keys it
+has not fetched yet, and asks for them; the message is processed at a
+later sync, once the keys arrived. So a first message from a new contact
+(or a room key sent with it) reads one sync late: the probes call
+`catchUp()` (two syncs) after a first message. Keep syncing: nothing
+releases held messages but a later sync.
 
 ## Large syncs
 
@@ -385,8 +456,13 @@ well-formed Unicode, such as a lone surrogate anywhere in it (`malformed`).
 Two more reasons come from the machine (below): `refused` and `trapped`.
 `droppedToDevice.details` names up to 32 of them, each with its sender and
 type (null when missing, longer than 255 characters or not Unicode) and
-its reason, for the
+its reason (`too-large`, `malformed`, `lone-surrogate`, `refused` or
+`trapped`; a `lone-surrogate` drop is counted under `malformed`), for the
 log. A sync never stops on its events.
+What a `refused` or `trapped` drop carried is lost to the client, as for
+a possibly processed event (below): retry decrypting the timeline's
+pending events, and say that a verification in progress may need
+restarting.
 
 **Progress per event.** Each event is known by a digest of its canonical
 JSON (plus its occurrence, for identical copies). Before each call the
@@ -416,20 +492,44 @@ undecryptable is counted in `possiblyProcessedToDevice`, not in
 - an encrypted application event or a verification step did not reach
   the client: say that a verification may need restarting.
 
-This is the one loss a stop can cause; nothing else is lost or handed out
-twice. `test/rules.test.ts` stops the worker after the machine stored a
+An event in flight at a stop that a re-fetch leaves out is counted the
+same way: it was fed, and its outcome is unknown, so it is counted in
+`possiblyProcessedToDevice` (and not fed again if it comes back later).
+
+This is what a stop can lose: the content of the events in flight at it,
+counted. Nothing settled before it is lost or handed out twice. `test/rules.test.ts` stops the worker after the machine stored a
 slice and before it did (the control: no in-flight record, and the loss
 goes unreported), and the probes do the same on the real binding: the
 room keys the machine stored before the stop count as possibly processed,
 and the messages sent with them still decrypt.
 
-**An event that stops the module.** An event in flight in a slice at
-`stopsPerEvent` (2) stops is fed alone from then on; alone at two stops,
-it is dropped as `trapped`, and the rest of the sync goes on. A slice in
-flight at one stop with a single event counts as alone already. So an
-event that traps the module costs four stops at most, each answered
-`module-stopped` (recreate and feed again). The device lists, if they stop
-the module twice on their own, answer `sync-unprocessable`.
+**An event that stops the module.** The driver counts a stop against the
+events in flight only as far as it can tell the stop was theirs. The core
+says which of its calls stopped the module (`CryptoCore.stoppedIn`):
+`WasmCore` names a trap in, or the guard of, this machine's own call, and
+nothing else (another machine's call, another call of this one, a panic
+found later). When it names the sync call, the driver records the stop as
+a trap of the events in flight (best effort, in its own storage, which
+the module's stop does not touch). Then:
+
+- an event in flight at `trapsPerEvent` (2) traps is fed alone from then
+  on, from a slice of any size, one event too; alone, at two more, it is
+  dropped as `trapped`. Four traps in all, each answered `module-stopped`
+  (recreate and feed again); the rest of the sync goes on;
+- every other stop with the event in flight (the page's 360 s timeout
+  replacing the worker, a reload, a crash of the tab, another call's
+  trap, a core that cannot attribute stops) counts only toward
+  `stopsPerEvent` (8): alone after eight, dropped after eight more. A
+  single-event sync stopped twice by something else is fed again and
+  delivered (the probe on the real binding).
+
+The second kind of loss is that bound: an innocent event in flight at
+sixteen stops that are not its own (eight in its slice, eight alone) is
+dropped as `trapped`. The bound is there for what the driver cannot see:
+a hang the module's guard does not catch (the worker busy in the module,
+so only the page's timeout ends it) would otherwise stop the sync on
+every attempt, for good. The device lists, stopped on their own at either
+limit, answer `sync-unprocessable`.
 
 **Refusals.** Only the machine's refusals count (an error that is not a
 stop, a storage failure or a deleted store): stops and storage failures
@@ -438,14 +538,37 @@ never do. After `isolateAfterFailures` (3) refusals of a sync from one
 slices stay as they are. An event refused alone is dropped as `refused`;
 the lists refused alone after that answer `sync-unprocessable`.
 
+**What a sync not released holds.** The results of the fed steps (the
+decrypted to-device events among them) are held in the driver's storage
+until the sync is released, sealed under the passphrase like everything
+else there. They are bounded: past `maxHeldEvents` (50,000) events or
+`maxHeldBytes` (64 MiB of JSON) for one sync, the driver clears them and
+answers `sync-unprocessable` (a server that adds events and one the
+machine refuses on every re-fetch could otherwise grow them without end).
+What the cleared steps gave is lost to the client: the third kind of
+loss, counted by nothing, after an attack or a broken server only. The
+held results are cleared when the sync is released, at that bound, and by
+`destroy()`; the list of isolated events and their stop counts is stored
+apart, written only when it changes.
+
 **The cost, measured.** Each refusal ends its call, so one call feeds at
 most one refused step (500 events) one event at a time, and the rest in
 slices. On IndexedDB in headless Chrome (the real binding, sealed storage,
-an Apple M1; `node test/chrome/run.mjs --measure`): 12,000 events in
-slices, 0.6 s; 500 events one at a time, 4.4 s (about 9 ms each, one
-storage write per event); the worst single call (that step plus 23
-slices), 5.1 s. Encrypted events add the machine's own time (about
-0.33 s per 500, above). All far below the page's 360 s timeout.
+an Apple M1; `node test/chrome/run.mjs --measure`, and `--throttle=6` for
+Chrome's CPU slowed six times):
+
+| Case | Unthrottled | CPU ×6 |
+|---|---|---|
+| 12,000 events in slices of 500 | 0.6 s | 3.5 s |
+| 500 events one at a time (one storage write each) | 4.6 s | 24.3 s |
+| One call's worst case: a refused step's 500 one at a time, the other 23 slices | 4.3 s | 28.2 s |
+| Every slice refused, always: the worst of its 27 calls | 4.8 s | 28.1 s |
+| … all 27 calls | 95.0 s | 578.9 s |
+
+Encrypted events add the machine's own time (about 0.33 s per 500 here,
+above). The worst single call stays far below the page's 360 s timeout,
+throttled too; the total of a sync whose every slice is refused is spread
+over its calls, each a separate `receiveSync`.
 
 ## Starting over
 
@@ -458,7 +581,9 @@ once. The refusals and the lists' stops are counted again from zero for
 the new `since`; an event's own stops are kept, so a trapping event is
 still dropped. An initial sync after `sync-unprocessable` re-feeds only
 the events not fed yet: repeating it costs nothing for those already
-taken.
+taken. After the bound on held results (above), nothing is held: the
+initial sync starts from nothing, and the events the server delivers
+again that the machine already took come back undecryptable.
 
 ## Timeouts
 
@@ -538,7 +663,13 @@ control broke.
 | A stop between slices resumes, each event handed out once | `keepProgress`, `syncProgress` | "a worker killed between slices…" (progress not kept) |
 | Progress per event, not per response: a re-fetch skips what was fed | `eventKeys`, `syncProgress` | "a re-fetch for the same since…" (keyed on the response); "a re-fetch after the module stopped and recreate()…"; probes |
 | An in-flight record before each feed; fed again after a stop, counted as possibly processed | `feedSync`, `collect` | "a stop after the machine stored a slice…" (no in-flight record); probes (round 3) |
-| An event that stops the module isolated, then dropped as trapped | `feedSync` (stops) | "a to-device event that stops the module…" (`stopsPerEvent` unbounded); probes |
+| An event that stops the module isolated, then dropped as trapped | `feedSync` (stops) | "a to-device event that stops the module…" (limits unbounded); probes |
+| Only stops the core attributes to the sync call count as traps; a lone event needs four | `feedSync`, `CryptoCore.stoppedIn` | "a lone event is dropped as trapped only after four stops…" (every stop a trap; the round-3 rule); `wasm-core.test.ts` "a stop is attributed…"; probes |
+| In-flight events a re-fetch leaves out counted as possibly processed | `feedSync` (omitted) | "a re-fetch that leaves out the events in flight…" (not counted); probes |
+| In-flight events fed again first | `feedOrder` | "events in flight at a stop are fed again first…" (fed last) |
+| An event's key: canonical JSON and its occurrence | `eventKeys` | "an event's key counts its occurrence…"; "an event's key is its canonical JSON…" |
+| What a sync not released holds is bounded, sealed and cleared | `feedSync` (`HeldTooMuch`), `clearHeld`, `releaseSync` | "what a sync not released holds is bounded…" (no bound); "held results are sealed…" |
+| Drop details bounded at 32; names over 255 characters null | `checkSync`, `mergeParts`, `afterSync`, `dropDetail` | "drop details are bounded at 32…" |
 | Only refusals count, only the refused step isolated | `feedSync` (attempts) | "only the machine's refusals count…" (`isolateAfterFailures: 1`) |
 | An oversized or malformed event dropped, counted and named | `checkSync` | "a to-device event too large, not an event, or not Unicode…" |
 | A slice that keeps failing fed event by event | `feedSlice` (isolation) | "a slice the machine keeps refusing…" (never isolated) |
@@ -571,10 +702,15 @@ control broke.
 | A reset that did not finish is resumed, never restarted | `pendingReset`, `setUpIdentity` | "a reset whose upload failed is finished with the same keys…" (not stored); Chrome reload |
 | A pending reset resumed only against the identity it replaces, with its keys held | `resumable`, `serverMaster`, `heldMaster` | "a pending reset is dropped, nothing sent…" (resumed unchecked); probes with two devices |
 | An accepted reset finished with the signatures only | `setUpIdentity` (stages) | "a reset whose identity was accepted…" (one stage only); probes |
-| A pending reset abandoned only with its literal | `abandonIdentityReset` | "abandoning a pending reset…" |
+| A pending reset abandoned only with its literal, and the machine back on the server's identity | `abandonIdentityReset`, `returnToServerIdentity` | "abandoning a pending reset…" (only the record forgotten); probes: QR both ways and emoji after an abandon |
+| A pending reset's identity reported as not verified | `crossSigningNow`, `identityNow` | "abandoning a pending reset…"; probes |
+| A failed request named in `transport-failed` | `TransportFailure` | "an identity reset…", "a reset whose identity was accepted…" |
 | A store deleted under the port: `store-deleted`, every call | `storeDeleted` | "a store deleted under the instance…" (not latched); Chrome |
 | An upgrade or closed connection is `store-unavailable`, recoverable | `IndexedDbDriverStorage` | "a connection closed under the instance…"; Chrome (both) |
 | `destroy` deletes the driver's database first | `destroyStores` | "a destroy that fails before the crypto store is deleted…" (crypto store first) |
+| A crypto store without its driver storage is refused | `storeIncomplete` | "a full open of a crypto store whose driver storage is gone…" (not checked); Chrome |
+| A delete (no new version) is deleted; an upgrade or a closed connection is not | `IndexedDbDriverStorage` | `idb-storage.test.ts` (a double of IndexedDB); Chrome |
+| The worker client starts no worker for a deleted store | `CryptoWorkerClient.recreate` | `protocol.test.ts` "recreate() after store-deleted…"; Chrome |
 | Prekey health read after every sync; retirement only when asked | `checkHealth`, `retirementAllowed` | "retirement only when health asks…" (always allowed; not read) |
 | An identity change a typed result naming the users | `shareFailure` | "a share stopped by an identity change…" (not typed) |
 | A verification request from an unknown device fed again | `refeedVerificationRequests` | integration "a request from a device not known yet…" (never arrives) |
@@ -607,8 +743,9 @@ declarations (`any`, casts through `unknown`, computed members, eval).
 
 ## The caller's duties
 
-- **Keep syncing.** Held first messages are released only by a later sync,
-  and the machine's requests go out after each one.
+- **Keep syncing.** Held first messages are released only by a later sync
+  ("Held first messages"), and the machine's requests go out after each
+  one.
 - **Trust is fixed at first use** of each room key: show `trust` as it is
   reported, never upgrade an old message after a verification.
 - **One owner per store.** One tab (or process) opens a store in full
@@ -620,15 +757,29 @@ declarations (`any`, casts through `unknown`, computed members, eval).
   open that timed out, another tab's upgrade, a connection the browser
   closed): `recreate()`, or close and open. **`sync-unprocessable`** means
   start over with an initial sync ("Starting over").
-- **`possiblyProcessedToDevice`** above zero: retry decrypting the
-  timeline's pending events, and say that a verification in progress may
-  need restarting ("Large syncs"). Log `droppedToDevice.details`.
+- **`sync-failed`**: keep the old position and feed the same sync again
+  (or a re-fetch from the same `since`); it resumes where it stopped.
+  **`module-stopped`**: `recreate()`, then the same.
+- **`possiblyProcessedToDevice`**, or **`droppedToDevice.refused` or
+  `.trapped`**, above zero: what those events carried is lost to the
+  client. Retry decrypting the timeline's pending events, and say that a
+  verification in progress may need restarting ("Large syncs"). Log
+  `droppedToDevice.details`.
+- **`store-incomplete`** from `open`: a `destroy()` did not finish; call
+  `destroy()` again, then sign in as a new device.
 - **A reset retry costs one of three a day.** While `resetPending` is
   `"signing-keys"`, each `resetCrossSigning` runs the interactive auth
-  again and uses one of the backend's three resets a day; at
-  `"signatures"` it costs nothing. Say so before the person retries, and
-  offer `abandonIdentityReset` (for example to verify from another device
-  instead). On `identity-reset-stale`, follow the new status.
+  again and uses one of the backend's three resets a day once the backend
+  approves it; at `"signatures"` it costs nothing. A failure with
+  `request` other than `"signing-keys-upload"` is the network and costs
+  nothing. Say so before the person retries, and offer
+  `abandonIdentityReset` (for example to verify from another device
+  instead). On `identity-reset-stale`, follow the new status. While a
+  reset is pending, our own identity reads as not verified: do not show
+  the device as trusted.
+- **The reset transport** retries step 3 with an approved session before
+  answering, keeps the reason of a failed interactive auth for the UI, and
+  re-reads the account's master key before step 3 ("Identity reset").
 - **The passphrase** is a per-device random secret (32 random bytes,
   encoded), made when the device first opens its store, kept on this
   device only (the browser's storage for it, the platform keychain) and
@@ -745,7 +896,12 @@ A native app can speak the same messages over its bridge, or implement
   reuses `CryptoDriver` (with a `DriverStorage` of its own, meeting the
   two-process contract above), or implements `CryptoPort` natively and
   speaks the worker protocol over its bridge as JSON. The rules table is
-  the checklist either way.
+  the checklist either way. A native `CryptoCore` should implement
+  `stoppedIn()` (which of its calls a stop came from): without it, no
+  stop counts as a trap, and an event that traps the module is dropped
+  only after sixteen stops ("Large syncs"). Its `DriverStorage` reports a
+  closed connection as `StorageUnavailable`, never as deleted, and it
+  passes `coreStoreExists` so a half-destroyed store is refused.
 - **S8 (reports)**: reporting a message "with proof" (showing a third
   party that a sender wrote it) needs a design first: Megolm messages are
   deniable by construction (anyone holding the room key could have written
@@ -781,9 +937,13 @@ export HYBRID_BINDING_PKG=$(bash binding.sh)   # the binding's build in the shar
 npm test                          # Node: rules and controls, WasmCore, the double (in place and over JSON), the protocol, the real binding, the probes
 npm run test:chrome               # build, then the test in headless Chrome
 node test/measure/timeouts.ts     # the binding's call times (not a test)
-npm run build && node test/chrome/run.mjs --measure   # the sync feed's worst case on IndexedDB (not a test)
+npm run build && node test/chrome/run.mjs --measure   # the sync feed's worst case on IndexedDB (not a test); add --throttle=6 for a slow CPU
 CHAT_CRYPTO_P6_MESSAGES=2010 npm test    # probe P6 at its original size (default 300: the rules' flood test covers the bound)
 ```
+
+The Chrome runner starts Chrome with a fresh profile in the temporary
+folder (`chat-crypto-chrome-*`) and removes it on every way out, once
+Chrome has exited.
 
 `verify.sh` also checks the package's wording (no product name, no claim
 the audit has not cleared), and that a consumer typechecks against
