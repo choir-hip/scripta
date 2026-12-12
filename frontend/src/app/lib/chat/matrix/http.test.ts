@@ -92,53 +92,38 @@ describe("one exchange", () => {
         expect(r).toMatchObject({ ok: false, failure: { code: "bad-response", retryable: false, status: 200 } });
     });
 
+    // Every body below is finite and stops by itself: a reader that loses its
+    // bound still finishes (and fails the assertion) instead of hanging.
     it("refuses a body the server declares too large without reading it", async () => {
-        let pulled = 0;
-        let cancelled = false;
-        const stream = new ReadableStream<Uint8Array>(
-            { pull: (c) => (pulled++, c.enqueue(new Uint8Array(10))), cancel: () => void (cancelled = true) },
-            { highWaterMark: 0 },
-        );
-        const r = await run(raw(stream, { headers: { "Content-Length": String(4 * MiB + 1) } }));
+        const body = lazyBody(4 * MiB + 1);
+        const r = await outcome(run(raw(body.stream, { headers: { "Content-Length": String(4 * MiB + 1) } })));
         expect(r).toMatchObject({ ok: false, failure: { code: "response-too-large", retryable: false } });
-        expect(pulled).toBe(0);
-        expect(cancelled).toBe(true);
+        expect(body.pulls()).toBe(0);
+        expect(body.cancelled()).toBe(true);
     });
 
     it("stops reading a body as soon as it passes the bound, while it streams", async () => {
-        let pulled = 0;
-        let cancelled = false;
-        const stream = new ReadableStream<Uint8Array>(
-            {
-                pull: (c) => {
-                    pulled += 1;
-                    c.enqueue(new Uint8Array(256 * 1024));
-                },
-                cancel: () => {
-                    cancelled = true;
-                },
-            },
-            { highWaterMark: 0 },
-        );
-        const r = await run(raw(stream));
+        const body = lazyBody(8 * MiB, "", 256 * 1024);
+        const r = await outcome(run(raw(body.stream)));
         expect(r).toMatchObject({ ok: false, failure: { code: "response-too-large" } });
-        expect(pulled).toBe(17); // the bound on /devices is 4 MiB: 16 chunks fit, the 17th passes it
-        expect(cancelled).toBe(true);
+        expect(body.pulls()).toBe(17); // the bound on /devices is 4 MiB: 16 chunks fit, the 17th passes it
+        expect(body.cancelled()).toBe(true);
     });
 
     it("refuses a redirect with no body, and ignores a cancel that fails", async () => {
         expect(await run(raw(null, { status: 307 }))).toMatchObject({ ok: false, failure: { code: "redirect" } });
+        const chunk = new Uint8Array(5 * MiB);
+        let sent = 0;
         const stream = new ReadableStream<Uint8Array>(
             {
-                pull: (c) => c.enqueue(new Uint8Array(5 * MiB)),
+                pull: (c) => (sent++ < 2 ? c.enqueue(chunk) : c.close()),
                 cancel: () => {
                     throw new Error("cancel failed");
                 },
             },
             { highWaterMark: 0 },
         );
-        expect(await run(raw(stream))).toMatchObject({ ok: false, failure: { code: "response-too-large" } });
-        await flush();
+        expect(await outcome(run(raw(stream)))).toMatchObject({ ok: false, failure: { code: "response-too-large" } });
     });
 
     it("answers bad-response for a success with no body", async () => {

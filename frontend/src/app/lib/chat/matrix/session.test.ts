@@ -664,12 +664,15 @@ describe("signing out", () => {
     });
 
     it("is not reported aborted when a renewal was in flight: it renews on its own", async () => {
-        const { hs, session } = await started();
+        const { hs, session, clock } = await started();
+        // The aborted renewal takes a while to let go, so the sign-out's own 401 arrives first.
+        hs.abortLatency = { clock, ms: 10_000 };
         hs.expireTokens();
         hs.once("POST", REFRESH, HANG);
         const other = session.request({ name: "devices" }, null);
         await flush();
         expect(await outcome(session.logout())).toEqual({ ok: true, value: null });
+        clock.advance(10_000);
         expect(await outcome(other)).toMatchObject({ code: "aborted" });
     });
 
