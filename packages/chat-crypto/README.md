@@ -156,21 +156,48 @@ sending answers `device-not-verified`, new messages from contacts stay
 undecryptable until this device is verified from the device that made the
 new identity, and nothing is signed or uploaded meanwhile (no retry loop).
 
-**Never over another identity.** Before uploading keys the record does
-not call accepted, the bootstrap reads the server's master key itself: a
-failed read answers `transport-failed` (`request: "keys-query"`) and
-nothing is uploaded; another identity is never uploaded over (the machine
-is moved to it and checked, as after a sync, and the bootstrap answers
-`identity-exists`). An identity that appears on the server between that
-read and the upload is the server's to refuse: a real homeserver demands
-interactive auth to replace an identity, and the transport must never
-complete it (the caller's duties).
+**Never over another identity.** Immediately before uploading keys the
+record does not call accepted (after the device keys, whose upload can
+wait on one in flight), the bootstrap reads the server's master key
+itself: a failed read answers `transport-failed` (`request: "keys-query"`)
+and nothing is uploaded; another identity is never uploaded over (the
+machine is moved to it and checked, as after a sync, and the bootstrap
+answers `identity-exists`). The residual is that one request's round
+trip: an identity another device uploads between the read and this
+upload is the server's to refuse. A real homeserver demands interactive
+auth to replace an identity, and the transport must never complete it
+(the caller's duties); on a lenient server that does not, the later
+upload would win.
+
+**What "accepted" means.** The driver has seen the server hold exactly
+this master key once (the upload's success, or one own-keys answer it read
+itself); it is not confirmed again on later syncs. A server that lies once
+(answers success, or shows our key, without holding it) is believed. It
+gains nothing by that it could not get by withholding the identity: the
+device signs with keys others cannot verify, so contacts see an unsigned
+device and share it nothing, as they would if the server had refused the
+upload. If the server later holds another identity (another client
+replaced it), the machine learns that from the own-keys answers syncs
+bring, and the device reads `verify-this-device` (above).
 
 **One at a time, and read before sending.** The check and the bootstrap
 take turns (each read-then-write of the record runs alone), so a check
 reading the server while a bootstrap is accepted cannot write its stale
-answer over the bootstrap's. A bootstrap of keys the record does not call
-accepted reads the server first: when an earlier upload went through and
+answer over the bootstrap's. The turn is not bounded by the binding's
+guards (they cover binding calls): a sync whose own-identity check waits
+behind a bootstrap waits for the bootstrap's requests, at most about six
+(the own-keys query, the device keys, the server read, the identity, the
+signature, the own-keys query again, and the moving of the machine's
+view when another identity is found), each bounded by the transport
+deadline (120 s by default behind the worker, so about 12 minutes in the
+worst case, and only if the client answers aborted requests; an in-process
+transport that never answers has no bound). Meanwhile the caller sees that
+`receiveSync` has not answered (another sync answers `sync-in-flight`);
+nothing is lost, and the sync answers once the bootstrap ends. Closing the
+store ends the turn at once ("Closing while calls wait").
+
+A bootstrap of keys the record does not call accepted reads the server
+before uploading them: when an earlier upload went through and
 only its answer was lost, the server already holds exactly these keys and
 nothing is uploaded again (a server that asks for interactive auth on a
 second upload is never asked). A check that fails at `open` (the network,
@@ -654,6 +681,21 @@ again that the machine already took come back undecryptable.
   still waits for its answer, so the one-key-upload gate stays closed until
   the network has let go of the request.
 
+## Closing while calls wait
+
+`close()`, `recreate()` and a store deleted under the port end the open:
+every call still waiting from it (on the network, the machine or
+storage) stops at its next wait and answers `not-open` ("the store was
+closed while this call ran"), and nothing of it reaches the next open,
+even one of another user on the same instance. An open is a session: its
+machine, its storage and the answers to its requests are bound to it, the
+queues it started (the identity turn, the request drain, a room's shares)
+run a queued step only in the open it was queued in, and a `finally` that
+clears a flag clears only its own open's. The next open never waits for
+anything of the last one. The rule for new code in the driver: every wait
+in an operation is on the open's core, storage or transport, or goes
+through `bound()`.
+
 ## A stopped module and `recreate()`
 
 The binding marks its module stopped after a trap (a panic); a call that
@@ -742,6 +784,9 @@ control broke.
 | Interactive auth on an identity upload is a failure, never answered | `transport.ts`, the caller's duties | "an identity upload carries no hint of interactive auth…"; probe (i) (the test homeserver demands it by default) |
 | The own-keys answer is untrusted | `serverMaster` | "the own-keys answer is untrusted…" |
 | Replay records under the store's own digest key | `open` (`ReplayGuard`) | "the driver's replay records use the store's own digest key…" |
+| An operation of an ended open stops and writes nothing to the next | `sessionCore`, `GuardedStorage`, `transportSend`, `afterQueue`, `bound`, `dropInstance` | "an open that ended…": the bootstrap held at its upload (the next open answers at once), a different user opened in between (control: the answer unbound), a held sync, a key upload's late answer; probe (j) |
+| Keys held and no record: shut by default at open | `restoreOwnIdentity` | "keys held and no record at all…" (controls: the missing record read as accepted, and as none) |
+| The server read immediately before the identity upload | `setUpIdentity` | "another identity that appears while the device keys upload…" |
 | A genuine change of our own identity is an event | `checkIdentities` | "a genuine change of our own identity…" |
 | A failed request named in `transport-failed`, with a fixed message | `TransportFailure` | "a transport failure's own text never reaches an answer…" (every path: queries, uploads, the identity upload) |
 | The markers written sealed first, then unsealed | `open` | "the markers are written sealed first…" (a stop between the two) |

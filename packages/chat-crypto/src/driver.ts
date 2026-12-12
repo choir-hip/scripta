@@ -2032,10 +2032,13 @@ export class CryptoDriver implements CryptoPort {
             const master = masterOfUpload(b.signingKeys.body);
             const record = (await this.store.get(OWN_IDENTITY_KEY)) as OwnIdentityRecord | null | undefined;
             let accepted = master !== null && record?.master === master && record.accepted;
+            // Recorded as not accepted before anything is sent: a failure, or a stop, leaves the gate shut.
+            if (master !== null && !accepted) await this.keepOwnIdentity({ master, accepted: false });
+            if (b.keysUpload) await this.sendUploadWaiting(b.keysUpload);
             if (master !== null && !accepted) {
-                // The server read first, never an upload blind (a failed read answers transport-failed, keys-query).
-                // Exactly these keys: an upload that went through with its answer lost; nothing is sent again.
-                // Another identity: never uploaded over; the machine is moved to it.
+                // The server read immediately before the upload, never an upload blind (a failed read answers
+                // transport-failed, keys-query). Exactly these keys: an upload that went through with its answer
+                // lost; nothing is sent again. Another identity: never uploaded over; the machine is moved to it.
                 const server = await this.serverMaster(core);
                 if (server !== null) {
                     await this.settleWithServer(core, master, server);
@@ -2045,9 +2048,6 @@ export class CryptoDriver implements CryptoPort {
                     accepted = true;
                 }
             }
-            // Recorded as not accepted before anything is sent: a failure, or a stop, leaves the gate shut.
-            if (master !== null && !accepted) await this.keepOwnIdentity({ master, accepted: false });
-            if (b.keysUpload) await this.sendUploadWaiting(b.keysUpload);
             if (!accepted) await this.sendSigningKeys(b.signingKeys);
             // The server holds this identity: the device may act on it (its own signature goes out next).
             if (master !== null) await this.keepOwnIdentity({ master, accepted: true });

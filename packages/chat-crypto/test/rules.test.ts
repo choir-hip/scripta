@@ -2294,6 +2294,22 @@ describe("another of our devices set up an identity first (the server holds anot
         assert.deepEqual([must(await c.d.crossSigningStatus()).heldIdentity, c.core.heldMaster, signingUploadsOf(c)], ["none", null, ["NEW-1"]]);
     });
 
+    test("another identity that appears while the device keys upload (a lenient server): read just before the identity upload, nothing uploaded over it", async () => {
+        const { h } = await unaccepted();
+        h.core.ownAnswerDiscards = true;
+        h.core.bootstrap = { ...(h.core.bootstrap as NonNullable<ScriptedCore["bootstrap"]>), keysUpload: { kind: "keys-upload", id: "device-keys", body: "{}" } };
+        // A server that would let any identity upload through (no interactive auth): only the driver keeps it.
+        h.respond = (r) => {
+            if (r.kind === "keys-upload") h.core.identities.set("@alice:test", ownIdentity("OTHER"));
+            if (r.kind === "keys-upload" || r.kind === "signing-keys-upload") return { ok: true, body: JSON.stringify({ one_time_key_counts: {} }) };
+            return serverAnswer(h.core, r);
+        };
+        failed(await h.d.bootstrapCrossSigning(), "identity-exists");
+        assert.deepEqual(signingUploadsOf(h), ["NEW-1"], "nothing uploaded over OTHER (only the first, failed upload)");
+        const kinds = h.sent.map((r) => r.kind);
+        assert.ok(kinds.indexOf("keys-upload") < kinds.lastIndexOf("keys-query"), "the server read after the device keys");
+    });
+
     test("the bootstrap whose read of the server fails uploads nothing: transport-failed, keys-query", async () => {
         const { h } = await unaccepted();
         let queries = 0;

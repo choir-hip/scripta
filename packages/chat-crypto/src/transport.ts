@@ -16,7 +16,10 @@
  * - `signature-upload`: POST /_matrix/client/v3/keys/signatures/upload
  * - `signing-keys-upload`: POST /_matrix/client/v3/keys/device_signing/upload.
  *   Always a first identity (or the same keys again): send it as is, a
- *   homeserver lets a first upload through without interactive auth. This
+ *   homeserver lets a first upload through without interactive auth. That
+ *   it also lets the same keys again through without it is assumed (the
+ *   test homeserver does), not verified against a real homeserver; if one
+ *   asks, the upload fails as below and the device stays not accepted. This
  *   package never asks for an identity to be replaced (README, "What the
  *   port does not offer"). A 401 with interactive-auth flows is a FAILURE
  *   to report as `{ ok: false, retryable: false }`, never a challenge to
