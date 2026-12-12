@@ -8,7 +8,9 @@
 # builds and tests the browser binding (wasm-binding/: its export check, its
 # Node tests and its headless-Chrome test), all through
 # packages/matrix-crypto/verify.sh. The series builds against
-# packages/pqolm by path, so it also runs when that crate changes. Nothing
+# packages/pqolm by path, so it also runs when that crate changes. After
+# it, packages/chat-crypto (the crypto port over the binding) is checked
+# against the binding just built (packages/chat-crypto/verify.sh). Nothing
 # deploys this package yet, so it does not gate the staging deploy. See
 # docs/ci.md. Unproven: this workflow has not run on GitHub yet (it was
 # written and checked on macOS); its first run may need fixes.
@@ -21,11 +23,13 @@ on:
     paths:
       - "packages/matrix-crypto/**"
       - "packages/pqolm/**"
+      - "packages/chat-crypto/**"
       - ".github/workflows/matrix-crypto.yml"
   pull_request:
     paths:
       - "packages/matrix-crypto/**"
       - "packages/pqolm/**"
+      - "packages/chat-crypto/**"
       - ".github/workflows/matrix-crypto.yml"
 
 concurrency:
@@ -102,4 +106,9 @@ jobs:
           key: matrix-crypto-cargo-${{ runner.os }}-${{ hashFiles('packages/matrix-crypto/UPSTREAM', 'packages/matrix-crypto/locks/*', 'packages/matrix-crypto/*/Cargo.lock') }}
           restore-keys: matrix-crypto-cargo-${{ runner.os }}-
       - name: verify.sh
+        run: ./verify.sh
+      # The port over the binding just built: types, Node tests (with the
+      # real binding), build, and its test in headless Chrome.
+      - name: packages/chat-crypto/verify.sh
+        working-directory: packages/chat-crypto
         run: ./verify.sh
