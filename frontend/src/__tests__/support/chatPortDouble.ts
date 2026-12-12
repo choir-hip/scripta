@@ -1,0 +1,276 @@
+// A test double of the crypto port's part the chat client calls
+// (`ChatCryptoPort`), written to the port's documented contract
+// (packages/chat-crypto/README.md and src/port.ts), with no cryptography.
+// Its "ciphertext" is an opaque counter: the plaintext is kept in this
+// object, never in what it hands out, so a test can scan every request body
+// and the client's store for plaintext.
+//
+// What it keeps of the contract:
+// - Sync position: one released position; a sync whose `since` is not it
+//   answers `sync-out-of-order` (with `expectedSince`), except the same sync
+//   again (same since, same contents), which answers the stored result with
+//   `fromStore: true`. An initial sync (`since: null`) is always accepted. A
+//   failed sync must be fed again (same since) or start over. Single flight.
+// - Room settings written once; another algorithm unsupported for good.
+// - Replay records per (session, index): `same` for the same event,
+//   `replay` for another, `earlierThanFirstSeen` by origin_server_ts.
+// - `missing-key` until the session's key "arrives" (`deliverKey`), which
+//   the next sync reports in `roomKeys`.
+
+import type {
+    ChatCryptoPort,
+    CryptoError,
+    CryptoEvent,
+    DecryptInput,
+    DecryptOutcome,
+    EncryptInput,
+    EncryptedContent,
+    PrepareOutcome,
+    Result,
+    RoomEncryptionContent,
+    RoomEncryptionOutcome,
+    RoomKeyArrival,
+    SenderTrust,
+    SyncInput,
+    SyncOutput,
+} from "@/app/lib/chat/cryptoPortTypes";
+
+export const HYBRID = "x.test.hybrid-room";
+export const OTHER_ALGORITHM = "m.megolm.v1.aes-sha2";
+
+type Method = keyof ChatCryptoPort;
+
+const err = (code: string, extra: Record<string, unknown> = {}): CryptoError => ({ code, message: `${code} (double)`, ...extra }) as CryptoError;
+export { err as portError };
+
+interface Plain {
+    readonly type: string;
+    readonly content: Record<string, unknown>;
+    readonly sessionId: string;
+    readonly index: number;
+    readonly sender: string;
+}
+
+interface Deferred {
+    readonly promise: Promise<void>;
+    release(): void;
+}
+
+function deferred(): Deferred {
+    let release = () => undefined as void;
+    const promise = new Promise<void>((resolve) => {
+        release = resolve;
+    });
+    return { promise, release };
+}
+
+function digest(input: SyncInput): string {
+    return JSON.stringify(input);
+}
+
+export class PortDouble implements ChatCryptoPort {
+    /** Every call, in order: the method and its arguments (deep-copied). */
+    readonly calls: Array<{ method: Method; args: unknown[] }> = [];
+    /** Errors to answer, per method, in order (then the normal behaviour). */
+    readonly errors: Partial<Record<Method, CryptoError[]>> = {};
+    /** setRoomEncryption on a known room answers kept-stored instead of unchanged. */
+    keptStored = false;
+    /** Decryptions answer that the replay record could not be written. */
+    notRecorded = false;
+    /** Contract violations seen (a test asserts none). */
+    readonly violations: string[] = [];
+
+    released: string | null = null;
+    #failedSince: string | null | undefined = undefined;
+    #last: { since: string | null; digest: string; output: SyncOutput } | null = null;
+    #inFlight = false;
+
+    readonly rooms = new Map<string, { algorithm: string } | "unsupported">();
+    readonly #plain = new Map<string, Plain>();
+    readonly #sessions = new Map<string, { id: string; index: number }>();
+    readonly #keysHere = new Set<string>();
+    readonly #records = new Map<string, { eventId: string; ts: number | null; plain: Plain }>();
+    #nextKeys: RoomKeyArrival[] = [];
+    #counter = 0;
+    /** What the next successful sync reports beside the room keys. */
+    nextOutput: Partial<Pick<SyncOutput, "possiblyProcessedToDevice" | "droppedToDevice" | "followUpError" | "toDevice">> = {};
+    readonly events: CryptoEvent[] = [];
+    trust: SenderTrust = "unverified";
+    /** Sessions whose index past this reads `unverifiable`. */
+    unverifiableFrom = Number.MAX_SAFE_INTEGER;
+    readonly #holds = new Map<Method, Deferred[]>();
+
+    /** The next call of `method` waits until the returned function is called. */
+    hold(method: Method): () => void {
+        const d = deferred();
+        this.#holds.set(method, [...(this.#holds.get(method) ?? []), d]);
+        return () => d.release();
+    }
+
+    held(method: Method): boolean {
+        return (this.#holds.get(method)?.length ?? 0) > 0;
+    }
+
+    async #enter(method: Method, args: unknown[]): Promise<CryptoError | null> {
+        this.calls.push({ method, args: JSON.parse(JSON.stringify(args)) as unknown[] });
+        const hold = this.#holds.get(method)?.shift();
+        if (hold) await hold.promise;
+        return this.errors[method]?.shift() ?? null;
+    }
+
+    callsOf(method: Method): unknown[][] {
+        return this.calls.filter((c) => c.method === method).map((c) => c.args);
+    }
+
+    // ------------------------------------------------------------ sync
+
+    async receiveSync(sync: SyncInput): Promise<Result<SyncOutput>> {
+        if (this.#inFlight) {
+            this.violations.push("two syncs at once");
+            return { ok: false, error: err("sync-in-flight") };
+        }
+        this.#inFlight = true;
+        try {
+            const scripted = await this.#enter("receiveSync", [sync]);
+            if (scripted) {
+                if (scripted.code === "sync-failed" || scripted.code === "storage-failed" || scripted.code === "module-stopped") this.#failedSince = sync.since;
+                return { ok: false, error: scripted };
+            }
+            if (sync.since !== null) {
+                if (this.#last !== null && this.#last.since === sync.since && this.#last.digest === digest(sync)) {
+                    return { ok: true, value: { ...this.#last.output, fromStore: true } };
+                }
+                if (this.#failedSince !== undefined && this.#failedSince !== sync.since) return { ok: false, error: err("sync-out-of-order", { expectedSince: this.#failedSince }) };
+                if (this.#failedSince === undefined && sync.since !== this.released) return { ok: false, error: err("sync-out-of-order", { expectedSince: this.released }) };
+            }
+            for (const u of [...sync.deviceLists.changed, ...sync.deviceLists.left]) if (!/^@[^:]+:.+$/.test(u)) this.violations.push("a malformed user id reached the port");
+            const output: SyncOutput = {
+                nextBatch: sync.nextBatch,
+                toDevice: this.nextOutput.toDevice ?? [],
+                roomKeys: this.#nextKeys,
+                undecryptableToDevice: 0,
+                possiblyProcessedToDevice: this.nextOutput.possiblyProcessedToDevice ?? 0,
+                droppedToDevice: this.nextOutput.droppedToDevice ?? { tooLarge: 0, malformed: 0, refused: 0, trapped: 0, details: [] },
+                requests: { sent: 0, failed: 0, failedKinds: [], refusedRoomEvents: 0 },
+                fromStore: false,
+                followUpError: this.nextOutput.followUpError ?? null,
+            };
+            this.nextOutput = {};
+            this.#nextKeys = [];
+            this.released = sync.nextBatch;
+            this.#failedSince = undefined;
+            this.#last = { since: sync.since, digest: digest(sync), output };
+            return { ok: true, value: output };
+        } finally {
+            this.#inFlight = false;
+        }
+    }
+
+    // ------------------------------------------------------------ rooms
+
+    async setRoomEncryption(roomId: string, content: RoomEncryptionContent): Promise<Result<RoomEncryptionOutcome>> {
+        const scripted = await this.#enter("setRoomEncryption", [roomId, content]);
+        if (scripted) return { ok: false, error: scripted };
+        const current = this.rooms.get(roomId);
+        if (current === "unsupported") return { ok: true, value: { status: "unsupported", algorithm: content.algorithm } };
+        if (content.algorithm !== HYBRID || (current !== undefined && current.algorithm !== content.algorithm)) {
+            this.rooms.set(roomId, "unsupported");
+            return { ok: true, value: { status: "unsupported", algorithm: content.algorithm } };
+        }
+        if (current !== undefined) return { ok: true, value: this.keptStored ? { status: "kept-stored", stored: { algorithm: current.algorithm, rotationPeriodMs: null, rotationPeriodMessages: null } } : { status: "unchanged" } };
+        this.rooms.set(roomId, { algorithm: content.algorithm });
+        return { ok: true, value: { status: "stored" } };
+    }
+
+    #roomCheck(roomId: string): CryptoError | null {
+        const room = this.rooms.get(roomId);
+        if (room === undefined) return err("room-not-encrypted");
+        if (room === "unsupported") return err("room-unsupported", { algorithm: null });
+        return null;
+    }
+
+    async prepareRoom(roomId: string, members: readonly string[]): Promise<Result<PrepareOutcome>> {
+        const scripted = (await this.#enter("prepareRoom", [roomId, members])) ?? this.#roomCheck(roomId);
+        if (scripted) return { ok: false, error: scripted };
+        return { ok: true, value: { claimRounds: 0, sharedWith: members.length } };
+    }
+
+    async encryptRoomEvent(input: EncryptInput): Promise<Result<EncryptedContent>> {
+        const scripted = (await this.#enter("encryptRoomEvent", [input])) ?? this.#roomCheck(input.roomId);
+        if (scripted) return { ok: false, error: scripted };
+        return { ok: true, value: { type: "m.room.encrypted", content: this.encryptAs(input.roomId, "@self", input.type, input.content, true) } };
+    }
+
+    /** Ciphertext content for a message (another member's when `own` is false; its key is not here until `deliverKey`). */
+    encryptAs(roomId: string, sender: string, type: string, content: Record<string, unknown>, own = false): Record<string, unknown> {
+        const key = `${roomId}|${sender}`;
+        const session = this.#sessions.get(key) ?? { id: `sess-${this.#sessions.size + 1}`, index: 0 };
+        this.#sessions.set(key, { ...session, index: session.index + 1 });
+        const ciphertext = `opaque-${++this.#counter}`;
+        this.#plain.set(ciphertext, { type, content: JSON.parse(JSON.stringify(content)) as Record<string, unknown>, sessionId: session.id, index: session.index, sender });
+        if (own) this.#keysHere.add(session.id);
+        return { algorithm: HYBRID, ciphertext, session_id: session.id, sender_key: "k", device_id: "D" };
+    }
+
+    /** The room key of `sessionId` arrives: reported in the next sync's `roomKeys`, decryptable from then on. */
+    deliverKey(roomId: string, sessionId: string, sender = "@bob:hs.example"): void {
+        this.#keysHere.add(sessionId);
+        this.#nextKeys.push({ roomId, sessionId, sender });
+    }
+
+    async decryptRoomEvent(input: DecryptInput): Promise<Result<DecryptOutcome>> {
+        const scripted = await this.#enter("decryptRoomEvent", [input]);
+        if (scripted) return { ok: false, error: scripted };
+        const event = input.event as { event_id: string; content: { ciphertext?: unknown }; origin_server_ts?: number };
+        const plain = this.#plain.get(String(event.content.ciphertext));
+        if (plain === undefined) return { ok: true, value: { kind: "undecryptable", eventId: event.event_id, reason: "failed", withheldCode: null } };
+        if (!this.#keysHere.has(plain.sessionId)) return { ok: true, value: { kind: "undecryptable", eventId: event.event_id, reason: "missing-key", withheldCode: null } };
+        const recordKey = `${plain.sessionId}|${plain.index}`;
+        const record = this.#records.get(recordKey);
+        const ts = typeof event.origin_server_ts === "number" ? event.origin_server_ts : null;
+        if (record !== undefined && record.eventId !== event.event_id) {
+            const earlier = ts !== null && record.ts !== null && ts < record.ts;
+            return {
+                ok: true,
+                value: {
+                    kind: "replay",
+                    eventId: event.event_id,
+                    sessionId: plain.sessionId,
+                    messageIndex: plain.index,
+                    firstSeenOriginServerTs: record.ts,
+                    earlierThanFirstSeen: earlier,
+                    earlierCopy: earlier ? { type: plain.type, content: plain.content, trust: this.trust } : null,
+                },
+            };
+        }
+        if (record === undefined && plain.index < this.unverifiableFrom) this.#records.set(recordKey, { eventId: event.event_id, ts, plain });
+        return {
+            ok: true,
+            value: {
+                kind: "decrypted",
+                eventId: event.event_id,
+                sender: plain.sender === "@self" ? String((input.event as { sender: string }).sender) : plain.sender,
+                senderDevice: "D",
+                type: plain.type,
+                content: plain.content,
+                trust: this.trust,
+                shieldStrict: { color: "none", code: null, message: null },
+                shieldLax: { color: "none", code: null, message: null },
+                sessionId: plain.sessionId,
+                messageIndex: plain.index,
+                replayCheck: this.notRecorded ? "not-recorded" : plain.index >= this.unverifiableFrom ? "unverifiable" : record === undefined ? "recorded" : "same",
+            },
+        };
+    }
+
+    /** The plaintexts this double knows (for scans: none of them may appear in a request body or the store). */
+    plaintexts(): string[] {
+        return [...this.#plain.values()].map((p) => JSON.stringify(p.content));
+    }
+
+    async takeEvents(): Promise<Result<readonly CryptoEvent[]>> {
+        const scripted = await this.#enter("takeEvents", []);
+        if (scripted) return { ok: false, error: scripted };
+        return { ok: true, value: this.events.splice(0) };
+    }
+}

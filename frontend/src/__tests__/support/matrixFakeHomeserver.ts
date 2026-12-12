@@ -67,6 +67,7 @@ export class FakeHomeserver {
     readonly seen: Seen[] = [];
     readonly #once = new Map<string, Handler[]>();
     readonly #always = new Map<string, Handler>();
+    readonly #prefixes: Array<{ readonly method: string; readonly prefix: string; readonly handler: Handler }> = [];
     /** Access tokens the server accepts. */
     readonly valid = new Set<string>();
     #issued = 0;
@@ -164,6 +165,12 @@ export class FakeHomeserver {
         return this;
     }
 
+    /** A handler for every request to a path below `prefix` that has no exact handler (paths with a transaction id). */
+    onPrefix(method: string, prefix: string, handler: Handler): this {
+        this.#prefixes.push({ method, prefix, handler });
+        return this;
+    }
+
     /** A handler for the next request to `method path` only. */
     once(method: string, path: string, handler: Handler): this {
         const key = `${method} ${path}`;
@@ -203,7 +210,7 @@ export class FakeHomeserver {
         // A scripted `once` answer is given whatever the token; the standing
         // handlers answer only a valid token.
         const scripted = this.#once.get(key)?.shift();
-        let handler = scripted ?? this.#always.get(key);
+        let handler = scripted ?? this.#always.get(key) ?? this.#prefixes.find((p) => p.method === seen.method && seen.path.startsWith(p.prefix))?.handler;
         const auth = headers.authorization;
         const token = auth?.replace(/^Bearer /, "");
         if (scripted === undefined && token !== undefined && !this.valid.has(token)) {
