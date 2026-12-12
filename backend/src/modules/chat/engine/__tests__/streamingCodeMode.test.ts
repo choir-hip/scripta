@@ -317,6 +317,27 @@ describe("code mode", () => {
     expect(streamChatWithTools).toHaveBeenCalledTimes(2);
   });
 
+  it("runs a guest's turn where the host's own turn runs when there are no VMs, still asking the host", async () => {
+    // Development and the e2e stack: no workstation configured, local kernels.
+    const request = vi.fn(async () => "once" as const);
+    const guest = {
+      ...baseParams(),
+      userId: "guest",
+      workstationUserId: "host",
+      conversationId: "shared-chat",
+      guestCode: { hostName: "Pat", standing: false, request },
+    };
+    const [ran] = await turn([cell("print('from the guest')")], guest);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(ran.content).toContain("from the guest");
+    expect(section(streamChatWithTools.mock.calls[0][0], "workstation")).toContain("asks Pat for permission");
+
+    // Without local kernels it is refused like the host's turn, with the reason.
+    vi.stubEnv("CODE_MODE_LOCAL_KERNEL_DIR", "");
+    await expect(runLLMStream(guest as never)).rejects.toThrow("No workstation is set up");
+    expect(streamChatWithTools).toHaveBeenCalledTimes(1);
+  });
+
   it("routes the cell's tool calls through the dispatcher", async () => {
     const [result] = await turn([
       cell(`docs = await tools.gather(*[tools.read_document(doc_id=i) for i in ["a", "b"]])

@@ -677,8 +677,11 @@ export async function runLLMStream(params: {
   // Code mode is the only mode: the model works through run_python in a
   // persistent kernel in the user's workstation (lib/codemode), and every
   // tool below is a function there. A turn with no kernel to run in does
-  // not start: it is refused below, before the model is called.
-  const kernelLauncher = isGuest && !workstation ? null : kernelLauncherFor(workstation);
+  // not start: it is refused below, before the model is called. A guest's
+  // kernel is the host's, found the same way as the host's own turn finds it
+  // (in development with no VMs, the local kernel): only a surface that
+  // cannot ask the host for permission leaves a guest without one.
+  const kernelLauncher = isGuest && !guestCode ? null : kernelLauncherFor(workstation);
   const backgroundAgents =
     !!params.backgroundAgents && !!params.includeSubagents && !isGuest && !!params.durableTurn && !!conversationId;
   const memoryEditTarget: MemoryEditTarget | null =
@@ -782,7 +785,7 @@ export async function runLLMStream(params: {
     { key: "code-mode", text: CODE_MODE_GUIDE },
     { key: "tool-index", text: pythonToolIndex(pythonSpecs) },
     ...(pythonSession ? [{ key: "python-session", text: pythonSession }] : []),
-    ...(isGuest && workstation
+    ...(isGuest && kernelLauncher
       ? [{ key: "workstation", text: guestWorkstationPrompt(guestCode?.hostName ?? null, guestAllowed) }]
       : []),
     // Accepted inputs and the on-demand layer list, at the point of use.

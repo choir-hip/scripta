@@ -217,13 +217,14 @@ describe("AppSidebar account dropdown", () => {
     { isOpen: true, toggleName: "Close sidebar" },
     { isOpen: false, toggleName: "Open sidebar" },
   ])(
-    "keeps the header row at a fixed height when isOpen is $isOpen",
+    "keeps the header row the same height open or closed, growing only for a name that wraps, when isOpen is $isOpen",
     ({ isOpen, toggleName }) => {
       render(<AppSidebar isOpen={isOpen} onToggle={vi.fn()} />);
 
-      expect(
-        screen.getByRole("button", { name: toggleName }).parentElement,
-      ).toHaveClass("h-11", "shrink-0");
+      const row = screen.getByRole("button", { name: toggleName }).parentElement;
+      expect(row).toHaveClass("min-h-11", "shrink-0");
+      // A fixed height would clip a long product name (a per-install setting).
+      expect(row).not.toHaveClass("h-11");
     },
   );
 

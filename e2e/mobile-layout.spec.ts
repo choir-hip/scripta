@@ -177,9 +177,35 @@ for (const [width, height] of [[768, 1024], [834, 1194]] as const) {
 
         await page.goto("/assistant/chat/mobile-chat");
         await expect(page.getByPlaceholder("How can I help?")).toBeVisible();
+        // While the sidebar slides open, the controls drop their labels in the
+        // same frame the row gets too narrow for them: no frame shows the row
+        // overflowing. (Created after the composer's own observer, so it runs
+        // after it on each resize; fonts and timing do not change the result.)
+        await page.evaluate(() => {
+            const row = document.querySelector<HTMLElement>('[data-slot="chat-input-controls"]')!;
+            const probe = window as unknown as { rowOverflow: number };
+            probe.rowOverflow = 0;
+            new ResizeObserver(() => {
+                probe.rowOverflow = Math.max(probe.rowOverflow, row.scrollWidth - row.clientWidth);
+            }).observe(row);
+        });
         // The rail, even though the sidebar was last left open at a wider size.
         await page.getByRole("button", { name: "Open sidebar" }).click();
         await expect(page.getByRole("button", { name: "Close sidebar" })).toBeVisible();
+        // The slide is a CSS transition; wait for it (and only it) to end.
+        await page.evaluate(() =>
+            Promise.all(
+                document
+                    .getAnimations()
+                    .filter((animation) => animation instanceof CSSTransition)
+                    // A transition cut short ends too (its promise rejects).
+                    .map((animation) => animation.finished.catch(() => undefined)),
+            ),
+        );
+        expect(
+            await page.evaluate(() => (window as unknown as { rowOverflow: number }).rowOverflow),
+            "the controls row never overflows while the sidebar opens",
+        ).toBe(0);
 
         const send = await page.getByRole("button", { name: /^Send/ }).boundingBox();
         expect(send, "the send button is on screen").not.toBeNull();
