@@ -51,6 +51,9 @@ if (packages.length === 0) steps.push({ label: "npm run typecheck:e2e", cwd: "."
 // docs/renaming.md): a second or two, no network, no dependencies.
 if (packages.length === 0) steps.push({ label: "npm run brand:check", cwd: ".", command: "npm", args: ["run", "brand:check"] });
 if (packages.length === 0) steps.push({ label: "npm run brand:test", cwd: ".", command: "npm", args: ["run", "brand:test"] });
+// The gate that decides when CI rebuilds the browser crypto release (ci.yml,
+// "Crypto release reproduces"); the rebuild itself needs Docker and runs in CI.
+if (packages.length === 0) steps.push({ label: "chat-crypto release gate tests", cwd: ".", command: "node", args: ["--test", "scripts/ci/chat-crypto-release-gate.test.mjs"] });
 if (named("pqolm")) steps.push({ label: "packages/pqolm/verify.sh", cwd: "packages/pqolm", command: "bash", args: ["verify.sh"] });
 if (named("matrix-crypto")) steps.push({ label: "packages/matrix-crypto/verify.sh", cwd: "packages/matrix-crypto", command: "bash", args: ["verify.sh"] });
 if (named("chat-crypto")) steps.push({ label: "packages/chat-crypto/verify.sh", cwd: "packages/chat-crypto", command: "bash", args: ["verify.sh"] });

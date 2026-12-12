@@ -15,8 +15,13 @@
 #   rebuilt folder: that folder is then the candidate release, to be
 #   reviewed and committed (docs/ci.md).
 #
-# Nothing deploys this release yet and the web app does not import it, so
-# it does not gate the staging deploy (docs/ci.md).
+# The web image ships this release (frontend/scripts/copy-chat-crypto.mjs).
+# What gates the staging deploy is ci.yml's job "Crypto release reproduces":
+# the same rebuild and comparison, run whenever the release or its inputs
+# changed since the last green commit on main. This workflow keeps the quick
+# staleness check on every change to these paths, and runs its own rebuild
+# only by hand (workflow_dispatch), so a change does not pay for the
+# 7-minute rebuild twice (docs/ci.md).
 name: chat-crypto-release
 
 on:
@@ -59,11 +64,10 @@ jobs:
 
   rebuild:
     name: Rebuild the release in the pinned container and compare every byte
+    # On pushes and pull requests, ci.yml's gating job runs this rebuild.
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    # Estimate (not yet measured on a runner): about 5 minutes for the image
-    # (its wasm-bindgen CLI compiles from source), 15 to 30 for the release
-    # build of the module from cold (one wasm32 target, LTO, codegen-units
-    # 1, then wasm-opt -Oz), and a minute for the rest. Nothing is cached:
+    # Measured on a runner: 6.5 minutes in all. Nothing is cached:
     # the image is built from its pinned inputs and cargo runs from cold in
     # a fresh volume, so a cache cannot carry bytes from another build into
     # this comparison.

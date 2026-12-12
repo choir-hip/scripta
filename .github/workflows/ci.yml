@@ -218,6 +218,66 @@ jobs:
 
       - run: npm run brand:test
 
+  # The browser crypto release ships in the web image. The copy step checks
+  # its files against its manifest, but a commit that changes both passes
+  # that check, so the release must also be what its sources build: when it
+  # or anything it is built from changed since the last green commit on main
+  # (scripts/ci/chat-crypto-release-gate.mjs says how that base is chosen),
+  # rebuild it from cold in the pinned container and compare every byte
+  # (packages/chat-crypto/README.md, "The release"). About 7 minutes when it
+  # runs (6.5 measured on a runner); otherwise the rebuild steps are skipped
+  # and the job passes in under a minute. chat-crypto-release.yml keeps the
+  # no-build staleness check, and its own rebuild for runs by hand.
+  chat-crypto-release:
+    name: Crypto release reproduces
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      # gh run list: the newest green CI run on main is the trusted base.
+      actions: read
+    env:
+      # The disk rule's 60 GB floor is for laptops; a runner is thrown away.
+      RELEASE_MIN_FREE_GB: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The gate diffs against an earlier commit of main.
+          fetch-depth: 0
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+
+      - name: The gate's own tests
+        run: node --test scripts/ci/chat-crypto-release-gate.test.mjs
+
+      - name: Did the release or its inputs change?
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: node scripts/ci/chat-crypto-release-gate.mjs
+
+      - name: build-release.sh (in the pinned container)
+        if: steps.gate.outputs.rebuild != 'false'
+        run: packages/matrix-crypto/wasm-binding/build-release.sh --clean --out "$RUNNER_TEMP/rebuilt"
+
+      - name: Compare with the checked-in release
+        if: steps.gate.outputs.rebuild != 'false'
+        run: node packages/matrix-crypto/wasm-binding/release-manifest.mjs compare packages/chat-crypto/release "$RUNNER_TEMP/rebuilt"
+
+      # The candidate release when the bytes differ. Adopt it only from a run
+      # on a main commit, never from a pull request's (docs/ci.md).
+      - name: Upload the rebuilt release
+        if: failure() && steps.gate.outputs.rebuild != 'false'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chat-crypto-release-rebuilt
+          path: ${{ runner.temp }}/rebuilt
+          if-no-files-found: ignore
+          retention-days: 14
+
   # The images a fresh install builds. A file reaching outside an image's
   # build context only fails here (see docker-images.yml), and that shipped to
   # main three times before this check existed, so it gates the deploy too.
