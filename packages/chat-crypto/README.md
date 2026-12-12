@@ -10,7 +10,7 @@ Unaudited, like the build under it: not for real conversations yet.
 
 | Entry point | What it holds |
 |---|---|
-| `chat-crypto` | `CryptoPort` and its types, `CryptoDriver` (the rules), `CryptoCore` (what a driver drives), driver storage (memory, IndexedDB, sealed), `forbidTestDoubles()` |
+| `chat-crypto` | `CryptoPort` and its types, `CryptoDriver` (the rules), `CryptoCore` (what a driver drives), driver storage (memory, IndexedDB, sealed), `forbidTestDoubles()`, the owner lock across tabs (`openOwned` and its parts) |
 | `chat-crypto/wasm` | `WasmCrypto`: the driver over the WebAssembly binding, which the caller hands in. The only code that touches the binding |
 | `chat-crypto/worker-protocol` | `serveCryptoPort` (the worker's side) and `CryptoWorkerClient` (the page's side) |
 | `chat-crypto/testing` | `FakeCrypto`, a test double with no encryption (below) |
@@ -300,16 +300,201 @@ store, such as a notification extension. It:
   conversation from the main process;
 - refuses a store the main process never opened (`store-unavailable`).
 
-Because of that one write, a decrypt-only process must hold the same
-store lease as the owner for the duration of its open (the cross-tab and
-cross-process lease is S3.7e's in the browser, S7's natively): never open
-it while another process is constructing a machine on the store.
+Because of that one write, a decrypt-only process must hold the store's
+lease for the whole of its open: never open it while another process is
+constructing a machine on the store, or deleting it. In the browser the
+lease is the store's owner lock taken shared (`openReader`, "The owner
+lock"), which admits a reader only while no owner has the store; natively
+it is S7's.
 
 The `DriverStorage` contract for two processes: a `write` applies all its
 entries or none; a `get` after a resolved `write` sees it, in any process
 on that storage; only the main process writes. The crypto store itself is
 upstream's: a decrypt-only machine reads the sessions the main one wrote
 before it opened (keys that arrive later need a reopen).
+
+## The owner lock: one writer per store across tabs
+
+A store must have exactly one writer. Inside one JavaScript realm the
+driver keeps that itself (one machine per store, `store-in-use`). Across
+the tabs, windows and workers of one origin nothing in the driver can see
+the others: two tabs could each start a worker and open the same store,
+and the binding's generation check would then refuse the stale writer's
+account writes and lose its syncs to contention (`packages/matrix-crypto/README.md`,
+"One machine per store"). `src/ownership.ts`, in the main entry, keeps
+the rule with the Web Locks API (`navigator.locks`), and a
+`BroadcastChannel` carries the hand-over. It runs on a page or in a
+worker. The driver never takes the lock (it also runs in Node and in
+native shells): the web client takes it around its `CryptoWorkerClient`.
+
+**The lock.** One per store, named `chat-crypto-store:<store name>` (the
+store's name only: never the passphrase, never a product name; the
+hand-over channel is `chat-crypto-store-handover:<store name>`).
+
+| Who | Mode | Held |
+|---|---|---|
+| The owner (full mode) | exclusive | from before its `open` until after its `close` or `destroy` |
+| A decrypt-only reader | shared | from before its `open` until after its `close` |
+| `destroyStore` from a context without the store | exclusive, if free | for the delete |
+
+Taking it never waits in the lock's queue unless the caller asks
+("Use here", below): a store held elsewhere answers `held` at once, with
+who holds it (`owner`, `readers`, or `this-context`: one hold per store
+per context).
+
+**The helper.** `openOwned({ params, client, takeOver?, handOver?, closeWithinMs? })`
+takes the lock, then opens; and keeps the order of every way out:
+
+```js
+import { openOwned } from "chat-crypto";
+const r = await openOwned({ params, client: new CryptoWorkerClient({ spawn, transport }) });
+switch (r.status) {
+    case "opened":      // use r.store.port; watch r.store.ended
+    case "held":        // "Chat is open in another tab", with "Use here"
+    case "declined":    // the other tab kept it
+    case "unsupported": // refuse chat (r.missing)
+    case "open-failed": // the lock was taken and released again; r.error is the open's
+}
+// "Use here":
+await openOwned({ params, client: freshClient, takeOver: { answerWithinMs: 5_000, releaseWithinMs: 30_000 } });
+```
+
+`r.store.port` is the port to use: once the hold ends, every call answers
+`not-open`, `recreate()` included (so a stale tab's recovery never starts
+a worker that opens the store again). `r.store.ended` settles with why the
+hold ended: `closed`, `destroyed`, `handed-over`, `stolen`,
+`context-ending` (the page is unloading) or `failed`. `r.store.close()`
+and `r.store.destroy()` close (or delete) the store under the lock, then
+release it, then stop the worker. A client serves one hold: after it ends,
+the client is terminated, and a new attempt takes a new client.
+
+`acquireStore`, `takeOverStore`, `openReader` and `destroyStore` are the
+parts, for a caller that needs them alone; `StoreOwnership` is the class
+they share (one instance per environment); `ownershipSupport()` is the
+feature check; `OwnershipEnv` makes every platform object injectable.
+
+**Hand-over ("Use here").** The requester first joins the lock's queue (so
+the lock comes straight to it when let go), then asks on the channel who
+holds the store, then asks that holder, by its tenure (a random id per
+hold), to hand over:
+
+1. The owner decides (`handOver`, default yes). No: `declined`, and the
+   requester leaves the queue.
+2. The owner checks a requester still waits in the queue (one that died
+   left it): none, and the request is ignored.
+3. It answers `accepted`, refuses every port call, and calls `close()`
+   (bounded by `closeWithinMs`, 10 s by default; past it the worker is
+   terminated: one whose close does not answer cannot be trusted to have
+   stopped writing). The calls in flight end without an answer kept: they
+   answer `not-open` ("Closing while calls wait"), or `module-stopped` when
+   the worker is terminated (step 5) before their answer reached the page
+   (Chrome shows the second for a sync waiting on a request). A sync among
+   them is fed again by the next owner from the same position ("A stop in
+   the middle"); the Chrome test reads the message whose room key it
+   carried.
+4. It checks again that a requester waits. If it died meanwhile, the owner
+   opens the store again and keeps the lock.
+5. It releases the lock, then terminates its worker. The lock goes to the
+   head of the queue, which opens from the store (no cached machine
+   survives a hand-over).
+
+**Steal.** A holder that does not answer within `answerWithinMs` (a frozen
+or hung tab) loses the lock to `navigator.locks.request(name, { steal: true })`.
+Before stealing for an unanswered request, the requester asks again who
+holds the store: an owner that handed over to someone else meanwhile could
+not answer, and the new owner is not stolen from (`held`). An owner that
+answered `accepted` is never stolen from either: past `releaseWithinMs`
+the answer is `held` (another requester may have been ahead in the queue).
+Readers do not hand over: an owner's "Use here" gives them
+`releaseWithinMs`, then steals.
+
+**What "stop" means on a steal.** The old holder's lock request rejects
+with an `AbortError`; the hold reports `stolen` and, synchronously and
+before anything else, the helper refuses every call of the old port and
+terminates the old worker (`CryptoWorkerClient.terminate()`), then posts
+`stopped`. Terminating, not closing: the old worker can no longer be
+trusted to close cleanly (it may be the reason nothing answered), a close
+runs more of a machine that no longer owns the store, and the binding's
+rule for an instance that may have been interrupted is to drop it and
+reload from the store (`packages/matrix-crypto/README.md`, "Reload is
+required after a stop"). The driver cannot refuse instead: it runs in the
+worker, which does not hear of the page's loss. The new owner waits up to
+`answerWithinMs` for every holder it heard from to say `stopped`
+(`previousStopped`), and only then opens. IndexedDB runs transactions
+over the same object stores in the order they were made, so a transaction
+the old worker made before it was terminated finishes before the new
+owner's.
+
+**What the generation check still backstops.** The window the lock cannot
+close: a holder that does not hear of the steal in time (a frozen tab
+whose worker runs again before its page does), or a tab that ignores the
+lock (a bug, an old build). There, the binding's compare-and-swap refuses
+every account write of the stale machine that does not follow the stored
+one, so a first message is never accepted twice and no prekey is spent
+twice. It does not cover the rest: Olm sessions, inbound room keys (added,
+so harmless), the outbound room key a stale machine could write back (a
+later reload of the new owner could then reuse a message index), and the
+driver's own storage (replay records, the sync position, the dedupe
+window), which a stale writer could roll back. That is why the lock, and
+not the check, is the rule.
+
+**Readers.** A decrypt-only reader takes the same lock shared
+(`openReader`): readers share with each other, and are admitted only while
+no owner holds the store, and an owner only while no reader is open. So a
+reader's open (which rewrites the marker in the crypto store, and in one
+rare case saves the account: "Two processes on one store") never overlaps
+an owner's open, its machine's construction or a `destroy()`, and a
+reader never reads a store another machine is writing. The other design
+(readers taking a second lock that excludes only an owner's open and
+destroy, so they could read beside a running owner) was not chosen: it
+needs two locks and an order between them, and buys nothing in the
+browser, where the web client has no decrypt-only process (the owner tab
+shows what arrives). A native notification extension beside the running
+app is S7's, with its own lock.
+
+**Destroy.** An owner deletes its store with `r.store.destroy()`, under
+its lock. `destroyStore(storeName, client)` from a context that does not
+have the store takes the lock if it is free and deletes; held by an owner
+or a reader, it answers `held` and deletes nothing (sign-out from another
+tab asks the owner, which already hears the app's sign-out broadcast).
+
+**Unsupported.** Without `navigator.locks` or `BroadcastChannel`
+(`ownershipSupport()`), nothing is opened: `unsupported`, with what is
+missing. The web client then refuses chat (design H9): it never opens a
+store without the lock.
+
+**Scope.** A Web Lock and a `BroadcastChannel` are scoped like IndexedDB:
+per origin and storage partition (a private window, or a third-party frame
+partitioned by its top-level site, has its own). The lock's scope is
+therefore exactly the store's: two tabs in different partitions have
+different stores (and different locks), never one store with two owners.
+The module does not detect private windows; whether to offer chat in one
+is the client's (design H9).
+
+**What the web client must do.** Check `ownershipSupport()` first. Take a
+new `CryptoWorkerClient` for each attempt and open only through
+`openOwned`. On `held`, show "Chat is open in another tab" with "Use
+here", which calls `openOwned` again with `takeOver`. On `declined`, say
+that the other tab kept the chat. When `ended` settles with anything but
+`closed` or `destroyed`, stop the sync loop and abort the transport's
+requests, and show the same notice; never retry with the old port. Never
+call the port's `open`, `close` or `destroy` directly (use the store's).
+
+**Without the lock** (the Chrome test's control, two tabs opening one
+store directly): both machines open (`store-in-use` is per realm), both
+write the one crypto store, and the next syncs of both answer
+`sync-out-of-order`: the two drivers share one stored sync position, and
+each one's release moved it under the other. The binding's generation
+check redoes a refused account write inside the machine, so the syncs
+before that answered `ok` on both sides: nothing at the port says that two
+writers are racing. That is the hazard the lock exists for.
+
+Tests: `test/ownership.test.ts` (every rule with its control, on a double
+of Web Locks and `BroadcastChannel` in `test/support/web-locks.ts`, which
+can drop, hold back and reorder messages and steal notices, and kill a
+context) and `test/chrome/tabs-runner.mjs` (several real tabs in headless
+Chrome, on the real binding and IndexedDB, with the control of two tabs
+and no lock). Firefox and WebKit have not run it.
 
 ## The replay records
 
@@ -822,7 +1007,7 @@ reopens in place.
 ## The rules, where they are kept, and the tests that fail without them
 
 Every rule is a named method of `CryptoDriver` (`src/driver.ts`), or of
-`WasmCore` or the worker protocol. Each has a test that runs a control (a
+`WasmCore`, the worker protocol or `StoreOwnership` (`src/ownership.ts`). Each has a test that runs a control (a
 subclass with that method's rule taken out, or the limit set to the unsafe
 value) and requires the same check to fail; the report prints what the
 control broke.
@@ -928,6 +1113,18 @@ its name; the file limit is an hour, for a loaded machine.
 | Network time does not count against a call | `CryptoWorkerClient.pauseTimers` | `protocol.test.ts` "network time does not count…" (timers run on); `channel.test.ts` P7 |
 | Arguments checked before anything crosses | `src/validate.ts`, `checkSync` | "arguments are checked…"; probes "odd arguments through every method" |
 | One machine per store in a realm | `open` | "one machine per store in a realm" |
+| One owner per store across contexts: taken before the open, never queued, `held` at once | `StoreOwnership.lockMode`, `waitWhenHeld`, `lockBeforeOpen` | `ownership.test.ts` "one owner: a second context reads `held` at once…" (controls: queued; the owner's lock shared; no lock); Chrome 1, and the control 9 (two tabs, no lock: two machines, both writing) |
+| No lock, no chat | `StoreOwnership.support` | "unsupported: without Web Locks or BroadcastChannel…" (no detection) |
+| A hand-over closes the store, then releases the lock | `handOverSteps` | "a hand-over: the owner stops its calls, closes, and only then releases…" (released first; the old port not refused); "a hand-over during a sync…" (released first); Chrome 2, 3 |
+| The owner's answer is followed | `handOverAgreed` | "a declined hand-over…" (answer ignored) |
+| On a loss the crypto side stops at once, before the new owner opens | `stopOnLoss`, `awaitStoppedAfterSteal` | "an owner that does not answer is stolen from…" (not stopped; no wait), "a context being unloaded…", "readers do not hand over…" (not stopped); Chrome 4 (its writes counted), 5, 6 |
+| After a loss every call refused, `recreate()` too | `refuseAfterEnd` (`guardedPort`) | "after a loss, the old context never reaches the store again…" (not refused) |
+| Readers and an owner never at once | `lockMode` | "readers and an owner are never open at once…" (the owner's lock shared); Chrome 7 |
+| Exactly one of racing requesters acquires; nobody steals from an owner that accepted or took over | `stealAfterAccepted`, `askAgainBeforeSteal` | "two requesters racing…" (a steal after an accepted hand-over; no second ask) |
+| A requester that died leaves the owner owning | `requesterWaiting` | "a requester that dies mid-hand-over…" (no check, before and while closing) |
+| A request is for one hold only (its tenure) | `addressedToThisHold` | "a stale request cannot release a later owner…" (any tenure) |
+| One hold of a store per context | `heldInThisContext` | "no deadlock when both sides call each other's operations" (not kept) |
+| `destroy` under the lock: refused while another context owns or reads | `StoreOwnership.destroy`, `lockBeforeOpen` | "destroy() while another context owns…" (no lock); Chrome 8 |
 
 ## What the port does not offer, and why
 
@@ -959,9 +1156,9 @@ declarations (`any`, casts through `unknown`, computed members, eval).
 - **Trust is fixed at first use** of each room key: show `trust` as it is
   reported, never upgrade an old message after a verification.
 - **One owner per store.** One tab (or process) opens a store in full
-  mode; the cross-tab lock is S3.7e. A second process opens it
-  decrypt-only, holding the same lease while it opens (its machine
-  rewrites one marker, above).
+  mode, and only under the store's owner lock (`openOwned`, "The owner
+  lock"); without Web Locks, chat is refused. A decrypt-only reader holds
+  the same lock shared for the whole of its open.
 - **The store errors**, and what the UI does for each:
 
   | Error | What happened | What the UI does |

@@ -11,9 +11,18 @@
 // pins what that process writes. It also keeps the driver's database
 // connections, and { t: "test-drop" } closes them the way a browser does
 // (WebKit, when an app is backgrounded): closed, then a close event.
+//
+// With &live=<label> as well, each readwrite transaction that commits is
+// also announced on the BroadcastChannel "chat-crypto-test-writes" as
+// { label, db, stores, at } (`at` on the clock every context of the origin
+// shares, performance.timeOrigin + now()): how the owner-lock test sees
+// what a worker wrote, and when, from another tab.
 const writes = [];
 const driverConnections = [];
-if (new URL(self.location.href).searchParams.get("instrument") === "1") {
+const search = new URL(self.location.href).searchParams;
+const live = search.get("live");
+const announce = live ? new BroadcastChannel("chat-crypto-test-writes") : null;
+if (search.get("instrument") === "1") {
     const open = IDBFactory.prototype.open;
     IDBFactory.prototype.open = function (name, ...rest) {
         const r = open.call(this, name, ...rest);
@@ -23,7 +32,13 @@ if (new URL(self.location.href).searchParams.get("instrument") === "1") {
     const tx = IDBDatabase.prototype.transaction;
     IDBDatabase.prototype.transaction = function (stores, mode, ...rest) {
         if (mode === "readwrite") writes.push({ op: "readwrite", db: this.name, stores: [].concat(stores).map(String) });
-        return tx.call(this, stores, mode, ...rest);
+        const t = tx.call(this, stores, mode, ...rest);
+        if (mode === "readwrite" && announce) {
+            const db = this.name;
+            const names = [].concat(stores).map(String);
+            t.addEventListener("complete", () => announce.postMessage({ label: live, db, stores: names, at: performance.timeOrigin + performance.now() }));
+        }
+        return t;
     };
     const keyText = (k) => {
         if (k === undefined) return null;

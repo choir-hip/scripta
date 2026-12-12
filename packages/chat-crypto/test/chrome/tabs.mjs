@@ -1,0 +1,252 @@
+// One tab of the owner-lock test (run.mjs drives several at once over the
+// DevTools protocol, tabs-runner.mjs says what each does). Every tab of the
+// test is this page, on the same origin, so they share the real Web Locks,
+// BroadcastChannel and IndexedDB of that origin. The homeserver is one, in
+// the runner's own process (/hs/*), so every tab talks to the same server.
+//
+// The page offers `window.tab`, a set of steps the runner calls one at a
+// time: open a store through openOwned (or a reader through openReader, or
+// with no lock at all for the control), sync, send, read, close, destroy,
+// and the observations: what happened when (on the clock every context of
+// the origin shares, performance.timeOrigin + now()), and what each
+// instrumented worker wrote (worker.mjs announces every committed write on
+// the channel "chat-crypto-test-writes", labelled by worker).
+import { CryptoWorkerClient } from "/dist/worker-protocol/index.js";
+import { destroyStore, openOwned, openReader, storeLockName } from "/dist/index.js";
+
+const id = new URL(location.href).searchParams.get("id") ?? "?";
+const now = () => performance.timeOrigin + performance.now();
+const HYBRID = { algorithm: "x.megolm.v1.aes-sha2.olm-mlkem768" };
+
+/** What happened in this tab, in order: { what, at }. */
+const events = [];
+const note = (what) => events.push({ what, at: now() });
+/** Every committed write any instrumented worker of the origin announced. */
+const writes = [];
+new BroadcastChannel("chat-crypto-test-writes").onmessage = (e) => writes.push(e.data);
+
+const hs = async (path, body) => {
+    const r = await fetch(`/hs/${path}`, { method: "POST", body: JSON.stringify(body) });
+    if (!r.ok) throw new Error(`/hs/${path}: ${r.status} ${await r.text()}`);
+    return r.json();
+};
+
+/** Requests of these kinds wait until `releaseHeld()`: how a sync is held in flight. */
+let holdKinds = new Set();
+let heldRelease = () => {};
+let held = new Promise((resolve) => (heldRelease = resolve));
+
+function transport(who, label) {
+    return {
+        async send(r) {
+            if (holdKinds.has(r.kind)) {
+                note(`${label}:request-held:${r.kind}`);
+                await held;
+            }
+            const eventType = r.kind === "to-device" || r.kind === "room-message" ? r.eventType : undefined;
+            const answer = await hs("answer", { kind: r.kind, user: who.user, device: who.device, body: JSON.parse(r.body), eventType });
+            return { ok: true, body: JSON.stringify(answer) };
+        },
+    };
+}
+
+/** A worker client on an instrumented worker labelled `label`; its open and terminate noted. */
+function client(who, label) {
+    const c = new CryptoWorkerClient({
+        spawn: () => {
+            const worker = new Worker(`/chrome/worker.mjs?instrument=1&live=${encodeURIComponent(label)}`, { type: "module" });
+            return {
+                endpoint: worker,
+                terminate: () => {
+                    note(`${label}:terminate`);
+                    worker.terminate();
+                },
+            };
+        },
+        transport: transport(who, label),
+    });
+    const open = c.open.bind(c);
+    c.open = (p) => {
+        note(`${label}:open-start`);
+        return open(p).then((r) => (note(`${label}:open-${r.ok ? "ok" : r.error.code}`), r));
+    };
+    const close = c.close.bind(c);
+    c.close = () => {
+        note(`${label}:close-start`);
+        return close().then((r) => (note(`${label}:close-${r.ok ? "ok" : r.error.code}`), r));
+    };
+    return c;
+}
+
+/** Stores this tab has, by label: { store, port, who, ended }. */
+const stores = new Map();
+const params = (who, mode) => ({ userId: who.user, deviceId: who.device, storeName: who.store, passphrase: who.passphrase, ...(mode ? { mode } : {}) });
+const summary = (r) => (r.status === "opened" ? { status: r.status, via: r.via, previousStopped: r.previousStopped, identityKeys: r.info.identityKeys, mode: r.info.mode } : r);
+
+function keep(label, who, r) {
+    if (r.status !== "opened") return;
+    const entry = { store: r.store, port: r.store.port, who, ended: null };
+    stores.set(label, entry);
+    r.store.ended.then((e) => {
+        entry.ended = e;
+        note(`${label}:ended:${e}`);
+    });
+}
+
+function must(r, what) {
+    if (!r.ok) throw new Error(`${what}: ${r.error.code}: ${r.error.message}`);
+    return r.value;
+}
+
+const port = (label) => {
+    const s = stores.get(label);
+    if (!s) throw new Error(`no store ${label} in tab ${id}`);
+    return s;
+};
+
+window.tab = {
+    id,
+    events: () => events,
+    writes: () => writes,
+    now,
+
+    async openOwned(label, who, options = {}) {
+        const handOver = options.handOver === "never" ? () => new Promise(() => {}) : options.handOver === "no" ? () => false : undefined;
+        const r = await openOwned({ params: params(who), client: client(who, label), takeOver: options.takeOver, handOver, closeWithinMs: options.closeWithinMs });
+        note(`${label}:openOwned:${r.status}`);
+        keep(label, who, r);
+        return summary(r);
+    },
+
+    async openReader(label, who) {
+        const r = await openReader({ params: params(who, "decrypt-only"), client: client(who, label) });
+        note(`${label}:openReader:${r.status}`);
+        keep(label, who, r);
+        return summary(r);
+    },
+
+    /** The control: the store opened with no lock (what two tabs do without this package's lock). */
+    async openUnlocked(label, who) {
+        const c = client(who, label);
+        const r = await c.open(params(who));
+        if (r.ok) stores.set(label, { store: null, port: c, who, ended: null });
+        return r.ok ? { status: "opened", identityKeys: r.value.identityKeys } : { status: "error", code: r.error.code };
+    },
+
+    async setUp(label) {
+        const { port: p } = port(label);
+        const cs = must(await p.bootstrapCrossSigning(), "bootstrap").status;
+        const room = must(await p.setRoomEncryption("!room:a.test", HYBRID), "room").status;
+        return { cs, room };
+    },
+
+    async status(label) {
+        const { port: p } = port(label);
+        return { crossSigning: must(await p.crossSigningStatus(), "cs").status, room: must(await p.roomSupport("!room:a.test"), "room").status };
+    },
+
+    /** One sync from the homeserver's view of this device; the position moves on only after a success. */
+    async sync(label, { lowCounts = false } = {}) {
+        const { port: p, who } = port(label);
+        const input = await hs("sync-input", { user: who.user, device: who.device, lowCounts });
+        note(`${label}:sync-start`);
+        const r = await p.receiveSync(input);
+        note(`${label}:sync-${r.ok ? "ok" : r.error.code}`);
+        if (r.ok) await hs("sync-done", { user: who.user, device: who.device });
+        return r.ok ? { ok: true, roomKeys: r.value.roomKeys?.length ?? null, possiblyProcessed: r.value.possiblyProcessedToDevice ?? null } : { ok: false, code: r.error.code };
+    },
+
+    /** Starts a sync and answers at once (its result: `pending(label)`). */
+    startSync(label, options) {
+        const entry = port(label);
+        entry.pending = this.sync(label, options).catch((e) => ({ ok: false, code: `threw: ${e}` }));
+        return null;
+    },
+
+    pending: (label) => port(label).pending,
+
+    /** Syncs in a loop until a sync fails (the hold lost): a writer busy when the steal comes. */
+    startSyncLoop(label) {
+        const entry = port(label);
+        entry.loop = (async () => {
+            for (let n = 1; ; n++) {
+                const r = await this.sync(label, { lowCounts: n % 2 === 0 }).catch((e) => ({ ok: false, code: `threw: ${e}` }));
+                if (!r.ok) return { syncs: n - 1, ended: r.code };
+            }
+        })();
+        return null;
+    },
+
+    loop: (label) => port(label).loop,
+
+    hold(kinds) {
+        holdKinds = new Set(kinds);
+        held = new Promise((resolve) => (heldRelease = resolve));
+        return null;
+    },
+
+    releaseHeld() {
+        holdKinds = new Set();
+        heldRelease();
+        return null;
+    },
+
+    async send(label, body, eventId, members) {
+        const { port: p, who } = port(label);
+        const enc = must(await p.encryptRoomEvent({ roomId: "!room:a.test", members, type: "m.room.message", content: { msgtype: "m.text", body } }), "encrypt");
+        return { type: "m.room.encrypted", event_id: eventId, sender: who.user, origin_server_ts: 1, room_id: "!room:a.test", content: enc.content };
+    },
+
+    async read(label, event) {
+        const r = await port(label).port.decryptRoomEvent({ roomId: "!room:a.test", event });
+        if (!r.ok) return { ok: false, code: r.error.code };
+        return { ok: true, kind: r.value.kind, body: r.value.content?.body ?? null, replayCheck: r.value.replayCheck ?? null };
+    },
+
+    async call(label, method) {
+        const r = await port(label).port[method]();
+        return r.ok ? { ok: true } : { ok: false, code: r.error.code };
+    },
+
+    ended: (label) => port(label).ended,
+
+    async close(label) {
+        const s = port(label);
+        const r = s.store ? await s.store.close() : await s.port.close();
+        return r.ok ? { ok: true } : { ok: false, code: r.error.code };
+    },
+
+    async destroyOwned(label) {
+        const r = await port(label).store.destroy();
+        return r.ok ? { ok: true } : { ok: false, code: r.error.code };
+    },
+
+    /** destroyStore from a tab that does not have the store. */
+    async destroyStore(label, who) {
+        return destroyStore(who.store, client(who, label));
+    },
+
+    /** The control's workers: what each wrote, from its own log. */
+    async workerWrites(label) {
+        const s = port(label);
+        return s.port.health().then(() => writes.filter((w) => w.label === label).length);
+    },
+
+    /** Waits (in the lock's own queue, no timer) until nobody holds the store, then lets it go. */
+    async waitFree(who) {
+        await navigator.locks.request(storeLockName(who.store), { mode: "exclusive" }, () => null);
+        return now();
+    },
+
+    async locks(who) {
+        const q = await navigator.locks.query();
+        const name = storeLockName(who.store);
+        return { held: q.held.filter((h) => h.name === name).map((h) => h.mode), pending: q.pending.filter((h) => h.name === name).map((h) => h.mode) };
+    },
+
+    async databases(who) {
+        return (await indexedDB.databases()).map((d) => d.name ?? "").filter((n) => n.startsWith(who.store));
+    },
+};
+
+window.ready = true;

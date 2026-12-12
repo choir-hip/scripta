@@ -6,7 +6,7 @@
 
 import assert from "node:assert/strict";
 import { describe } from "node:test";
-import { bounded, raceIdle, test } from "./support/bounded.ts";
+import { raceIdle, test } from "./support/bounded.ts";
 import { CoreError, type CoreSyncInput, type CoreToDevice, type CryptoCore } from "../src/core.ts";
 import { CryptoDriver, DEFAULT_LIMITS, HYBRID_ROOM_ALGORITHM, type DriverOptions } from "../src/driver.ts";
 import { err, ok, PORT_METHODS, UNACCEPTED_IDENTITY_POLICY, type HeldIdentity, type OwnIdentityNotReadyReason, type ClientToDeviceEvent, type CryptoError, type OpenParams, type PrekeyHealthReport, type Result, type RoomEncryptionSettings, type SyncInput, type SyncOutput } from "../src/port.ts";
@@ -18,27 +18,13 @@ import type { OutgoingRequest, TransportResponse } from "../src/transport.ts";
 import { settled } from "./support/clock.ts";
 import { decrypted, deferred, ScriptedCore, signingKeysBody } from "./support/scripted-core.ts";
 import { lifecycleRig, type Hold } from "./support/lifecycle-rig.ts";
+import { ruleOf } from "./support/rule.ts";
 
 type Make = (options: DriverOptions) => CryptoDriver;
 const real: Make = (o) => new CryptoDriver(o);
 
 /** Runs `check` on the real driver (must pass) and on each control (must fail with an assertion). */
-function rule(name: string, check: (make: Make) => Promise<void>, controls: Record<string, Make>): void {
-    describe(name, () => {
-        test("holds with the driver", () => check(real));
-        for (const [label, make] of Object.entries(controls)) {
-            test(`fails without it: ${label}`, async (t) => {
-                const failure = await bounded(check(make)).then(
-                    () => null,
-                    (e: unknown) => e,
-                );
-                assert.ok(failure instanceof assert.AssertionError, `the control was not caught by the check (${String(failure)})`);
-                // What the check caught, shown in the report so a reader can see it is the rule.
-                t.diagnostic(failure.message.split("\n")[0] ?? "");
-            });
-        }
-    });
-}
+const rule = ruleOf<Make>(real);
 
 const ALICE: OpenParams = { userId: "@alice:test", deviceId: "ALICE", storeName: null, passphrase: null };
 const ROOM = "!room:test";
