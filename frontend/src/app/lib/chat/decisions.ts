@@ -5,7 +5,7 @@
 
 import type { CryptoError, CryptoErrorCode } from "./cryptoPortTypes";
 import type { Failure } from "./matrix/result";
-import type { BackoffReason, SendFailure, SessionSignal, StopReason } from "./model";
+import type { BackoffReason, SendFailure, SessionSignal } from "./model";
 
 export type TransportAction =
     /** Wait (with backoff and jitter, or the server's `retryAfterMs`), then the same request again. */
@@ -19,20 +19,23 @@ export type TransportAction =
     /** A token refused even after renewal: backoff, and after three in a row ask for a sign-in. */
     | { readonly a: "token-rejected" }
     | { readonly a: "session"; readonly signal: SessionSignal }
-    | { readonly a: "stop"; readonly reason: StopReason };
+    | { readonly a: "stop"; readonly reason: "redirect" | "internal" };
 
-/** What the loop does with a failed `sync` or filter upload. `stopping`: the loop's own `stop()` aborted it. */
-export function transportAction(f: Failure, stopping: boolean): TransportAction {
+/**
+ * What the loop does with a failed `sync` or filter upload. An abort by the
+ * loop's own `stop()` never reaches here: the loop checks its generation
+ * first.
+ */
+export function transportAction(f: Failure): TransportAction {
     switch (f.code) {
         case "network":
         case "deadline":
         case "token-missing":
+        // Someone else's abortAll() (a hand-over in progress) while the loop still wants to sync: try again.
+        case "aborted":
             return { a: "backoff", reason: "network", afterMs: null, long: false };
         case "server-error":
             return { a: "backoff", reason: "server", afterMs: null, long: false };
-        case "aborted":
-            // Someone else's abortAll() (a hand-over in progress) while the loop still wants to sync: try again.
-            return stopping ? { a: "stop", reason: "stopped" } : { a: "backoff", reason: "network", afterMs: null, long: false };
         case "rate-limited":
             return { a: "backoff", reason: "rate-limited", afterMs: f.retryAfterMs, long: false };
         case "bad-response":

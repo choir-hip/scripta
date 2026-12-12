@@ -22,11 +22,13 @@ import {
     texts,
     USER,
     type Harness,
+    installPlaintextScan,
 } from "@/__tests__/support/chatHarness";
 import { assertFileInvariants } from "@/__tests__/support/matrixFakeHomeserver";
 import type { EventState } from "./model";
 
 afterAll(assertFileInvariants);
+installPlaintextScan();
 
 const states = (h: Harness, roomId = ROOM): EventState[] => (h.client.timeline(roomId)?.entries ?? []).map((e) => e.state);
 
@@ -101,10 +103,10 @@ describe("room keys arriving later", () => {
     it("takeEvents failing: logged; a stop of the module hands over", async () => {
         const h = await harness();
         await started(h);
-        h.port.errors.takeEvents = [portError("internal")];
+        h.port.errors.takeEvents = [portError({ code: "internal" })];
         await next(h, syncBody("s2", {}));
         expect(h.logs).toContainEqual({ event: "take-events-failed", code: "internal", count: null });
-        h.port.errors.takeEvents = [portError("module-stopped", { restartRealm: true })];
+        h.port.errors.takeEvents = [portError({ code: "module-stopped", restartRealm: true })];
         h.syncs.push(syncBody("s3", {}));
         await h.until(() => h.client.status().phase === "stopped", "stopped");
         expect(h.events.at(-1)).toMatchObject({ type: "session", signal: { kind: "crypto-unavailable", code: "module-stopped" } });
@@ -138,8 +140,8 @@ describe("what is shown", () => {
         const b = encrypted(h.port, { sender: USER, body: "b" });
         await started(h, initialRoom("s1", [a, b]));
         expect(states(h)).toEqual([
-            { s: "decrypted", content: { kind: "text", body: "a" }, senderKind: "human", trust: "identity-changed", shield: { color: "none", code: null, message: null }, caution: null, replacedLaterCopy: false },
-            { s: "decrypted", content: { kind: "text", body: "b" }, senderKind: "human", trust: "identity-changed", shield: { color: "none", code: null, message: null }, caution: "unverifiable", replacedLaterCopy: false },
+            { s: "decrypted", content: { kind: "text", body: "a" }, senderKind: "human", trust: "identity-changed", shield: { color: "red", code: "UnverifiedIdentity", message: "unverified (double)" }, caution: null },
+            { s: "decrypted", content: { kind: "text", body: "b" }, senderKind: "human", trust: "identity-changed", shield: { color: "red", code: "UnverifiedIdentity", message: "unverified (double)" }, caution: "unverifiable" },
         ]);
         await h.client.stop();
     });
@@ -154,15 +156,53 @@ describe("what is shown", () => {
         await h.client.stop();
     });
 
-    it("a replay with an earlier timestamp shows the message there and hides the copy seen first", async () => {
+    const RED = { color: "red", code: "UnverifiedIdentity", message: "unverified (double)" };
+
+    it("a server replay with an EARLIER timestamp swaps nothing: the first copy stays shown with its red shield; the copy is hidden", async () => {
         const h = await harness();
         const first = encrypted(h.port, { sender: USER, body: "once", ts: 5_000 });
         await started(h, initialRoom("s1", [first]));
+        expect(states(h)[0]).toMatchObject({ s: "decrypted", shield: RED, trust: "unverified" });
         await next(h, syncBody("s2", { join: { [ROOM]: joined({ timeline: [{ ...first, event_id: "$early:hs.example", origin_server_ts: 1_000 }] }) } }));
         expect(states(h)).toEqual([
+            { s: "decrypted", content: { kind: "text", body: "once" }, senderKind: "human", trust: "unverified", shield: RED, caution: null },
             { s: "replay-hidden" },
-            { s: "decrypted", content: { kind: "text", body: "once" }, senderKind: "human", trust: "unverified", shield: { color: "none", code: null, message: null }, caution: null, replacedLaterCopy: true },
         ]);
+        await h.client.stop();
+    });
+
+    it("control: a replay with a LATER timestamp is hidden the same way", async () => {
+        const h = await harness();
+        const first = encrypted(h.port, { sender: USER, body: "once", ts: 1_000 });
+        await started(h, initialRoom("s1", [first]));
+        await next(h, syncBody("s2", { join: { [ROOM]: joined({ timeline: [{ ...first, event_id: "$late:hs.example", origin_server_ts: 9_000 }] }) } }));
+        expect(states(h).map((x) => x.s)).toEqual(["decrypted", "replay-hidden"]);
+        expect(states(h)[0]).toMatchObject({ shield: RED });
+        await h.client.stop();
+    });
+
+    it("first copy not loaded (a gap replaced the window): the replayed copy shows, marked, with a shield never weaker and no human sender; the original coming back takes its place", async () => {
+        const h = await harness();
+        const first = encrypted(h.port, { sender: USER, body: "once", ts: 5_000 });
+        await started(h, initialRoom("s1", [first]));
+        const copy = { ...first, event_id: "$early:hs.example", origin_server_ts: 1_000 };
+        await next(h, syncBody("s2", { join: { [ROOM]: joined({ timeline: [copy], limited: true, prevBatch: "p5" }) } }));
+        expect(states(h)).toEqual([{ s: "decrypted", content: { kind: "agent-content", type: "m.room.message" }, senderKind: "unknown", trust: "unverified", shield: { color: "red", code: "unverified", message: null }, caution: "replayed-copy" }]);
+        expect(texts(h)).toEqual([null]);
+        // Paging back finds the original: it shows, and the copy is hidden.
+        h.hs.once("GET", `${roomPath(ROOM)}/messages`, () => ({ json: { chunk: [first], start: "p5", end: "p6" } }));
+        expect(await h.client.loadOlder(ROOM)).toEqual({ ok: true, added: 1 });
+        expect(states(h).map((x) => x.s)).toEqual(["decrypted", "replay-hidden"]);
+        expect(states(h)[0]).toMatchObject({ caution: null, shield: RED, senderKind: "human" });
+        await h.client.stop();
+    });
+
+    it("first copy not loaded and the copy is later: nothing to show it with, so hidden", async () => {
+        const h = await harness();
+        const first = encrypted(h.port, { sender: USER, body: "once", ts: 1_000 });
+        await started(h, initialRoom("s1", [first]));
+        await next(h, syncBody("s2", { join: { [ROOM]: joined({ timeline: [{ ...first, event_id: "$late:hs.example", origin_server_ts: 9_000 }], limited: true }) } }));
+        expect(states(h)).toEqual([{ s: "replay-hidden" }]);
         await h.client.stop();
     });
 
@@ -218,7 +258,7 @@ describe("what is shown", () => {
 describe("decryption errors", () => {
     it("storage full: shown as storage full (never as unreadable), retried after a sync is stored", async () => {
         const h = await harness();
-        h.port.errors.decryptRoomEvent = [portError("storage-failed")];
+        h.port.errors.decryptRoomEvent = [portError({ code: "storage-failed" })];
         h.syncs.push(initialRoom("s1", [encrypted(h.port, { sender: USER, body: "kept" })]));
         await h.client.start();
         await h.until(() => states(h)[0]?.s === "storage-full", "storage full");
@@ -232,13 +272,13 @@ describe("decryption errors", () => {
 
     it("an error of the module or the store hands over; any other is a quiet error on the event", async () => {
         const h = await harness();
-        h.port.errors.decryptRoomEvent = [portError("internal")];
+        h.port.errors.decryptRoomEvent = [portError({ code: "internal" })];
         await started(h, initialRoom("s1", [encrypted(h.port, { sender: USER, body: "x" })]));
         expect(states(h)).toEqual([{ s: "error" }]);
         expect(h.logs).toContainEqual({ event: "decrypt-failed", code: "internal", count: null });
 
         const h2 = await harness();
-        h2.port.errors.decryptRoomEvent = [portError("store-deleted")];
+        h2.port.errors.decryptRoomEvent = [portError({ code: "store-deleted" })];
         h2.syncs.push(initialRoom("s1", [encrypted(h2.port, { sender: USER, body: "x" })]));
         await h2.client.start();
         await h2.until(() => h2.client.status().phase === "stopped", "stopped");
@@ -299,7 +339,7 @@ describe("unread state, invites, rooms", () => {
 
     it("a room whose encryption the port could not take yet stays pending and is fed again next sync", async () => {
         const h = await harness();
-        h.port.errors.setRoomEncryption = [portError("storage-failed")];
+        h.port.errors.setRoomEncryption = [portError({ code: "storage-failed" })];
         await started(h);
         expect(h.client.room(ROOM)?.encryption).toEqual({ status: "pending" });
         expect(h.client.sendText(ROOM, "x")).toEqual({ ok: false, code: "room-encryption-pending" });
@@ -310,7 +350,7 @@ describe("unread state, invites, rooms", () => {
 
     it("setRoomEncryption failing with a stop of the module hands over before the position is stored", async () => {
         const h = await harness();
-        h.port.errors.setRoomEncryption = [portError("not-open")];
+        h.port.errors.setRoomEncryption = [portError({ code: "not-open" })];
         h.syncs.push(initialRoom());
         await h.client.start();
         await h.until(() => h.client.status().phase === "stopped", "stopped");

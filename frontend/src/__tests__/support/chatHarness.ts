@@ -1,15 +1,19 @@
-// The chat client against the fake homeserver (C1's test support) and the
-// port double, with a manual clock. No network, no real timers. `until`
-// waits for a condition while work is still happening and fails as soon as
+// The chat client against the fake homeserver (C1's test support), the port
+// double and, by default, the IndexedDB client store over the IndexedDB
+// double, with a manual clock. No network, no real timers. `until` waits for
+// a condition while work is still happening and fails by name as soon as
 // nothing is left to run (no new event, request or port call after a full
-// flush), instead of counting turns or waiting for a timeout.
+// flush), or when work never stops (a bound on rounds), instead of counting
+// turns or waiting for a timeout. `installPlaintextScan()` checks, after
+// every test, that no message text reached a request, a store or a log.
 
-import { expect } from "vitest";
+import { afterEach, expect } from "vitest";
 import { ChatClient, type ChatClientOptions } from "@/app/lib/chat/client";
 import type { ChatEvent, ChatLogEntry } from "@/app/lib/chat/model";
 import { MatrixSession } from "@/app/lib/chat/matrix/session";
-import { MemoryClientStore, type ClientStore } from "@/app/lib/chat/store";
+import { clientStoreName, IndexedDbClientStore, type ClientStore } from "@/app/lib/chat/store";
 import { HYBRID, PortDouble } from "./chatPortDouble";
+import { FakeIndexedDb } from "./fakeIndexedDb";
 import { BASE, FakeClock, FakeHomeserver, flush, LOGIN_TOKEN, USER, type Reply, type Seen } from "./matrixFakeHomeserver";
 
 export const C = "/_matrix/client";
@@ -28,12 +32,78 @@ export const nextId = () => `$e${++counter}:hs.example`;
 
 export type SyncScript = Reply | ((seen: Seen) => Reply | Promise<Reply>);
 
+/** A client store whose contents a test can read synchronously. */
+export interface InspectableStore extends ClientStore {
+    readonly meta: unknown;
+    readonly rooms: ReadonlyMap<string, unknown>;
+    readonly outbox: ReadonlyMap<string, unknown>;
+    dump(): string;
+}
+
+/** The IndexedDB client store over the IndexedDB double, readable by tests. */
+export class InspectableIdbStore extends IndexedDbClientStore implements InspectableStore {
+    constructor(
+        readonly idb: FakeIndexedDb = new FakeIndexedDb(),
+        userId: string = USER,
+    ) {
+        super(userId, idb.asFactory());
+        this.#name = clientStoreName(userId);
+    }
+    readonly #name: string;
+    #map(store: string): Map<string, unknown> {
+        return new Map(this.idb.databases.get(this.#name)?.stores.get(store) ?? []);
+    }
+    get meta(): unknown {
+        return this.#map("meta").get("meta") ?? null;
+    }
+    get rooms(): ReadonlyMap<string, unknown> {
+        return this.#map("rooms");
+    }
+    get outbox(): ReadonlyMap<string, unknown> {
+        return this.#map("outbox");
+    }
+    dump(): string {
+        return JSON.stringify({ meta: this.meta, rooms: [...this.rooms.values()], outbox: [...this.outbox.values()] });
+    }
+}
+
+const ROUND_LIMIT = 5_000;
+
+// ---------------------------------------------------------------- the plaintext scan
+
+const live: Harness[] = [];
+const typed: string[] = [];
+
+/**
+ * After each test of the file: no text of any message (decrypted bodies the
+ * port double knows, texts given to `sendText`) appears in any request body,
+ * any client store contents, or any log entry. Texts under 6 characters are
+ * not scanned (they occur by chance in ids and JSON).
+ */
+export function installPlaintextScan(): void {
+    afterEach(() => {
+        for (const h of live.splice(0)) {
+            const texts = new Set(typed);
+            for (const p of h.port.plaintexts()) {
+                const body = (JSON.parse(p) as { body?: unknown }).body;
+                if (typeof body === "string") texts.add(body);
+            }
+            const haystacks = [...h.hs.seen.map((x) => x.body ?? ""), h.store.dump(), JSON.stringify(h.logs)];
+            for (const t of texts) {
+                if (t.length < 6) continue;
+                for (const hay of haystacks) expect(hay.includes(t), `message text ${JSON.stringify(t)} leaked`).toBe(false);
+            }
+        }
+        typed.length = 0;
+    });
+}
+
 export interface Harness {
     readonly hs: FakeHomeserver;
     readonly clock: FakeClock;
     readonly session: MatrixSession;
     readonly port: PortDouble;
-    readonly store: MemoryClientStore;
+    readonly store: InspectableStore;
     readonly client: ChatClient;
     readonly events: ChatEvent[];
     readonly logs: ChatLogEntry[];
@@ -42,12 +112,14 @@ export interface Harness {
     /** Answers for the next room-send requests; with none left, the server accepts with a new event id. */
     readonly sends: SyncScript[];
     until(condition: () => boolean, what?: string): Promise<void>;
+    /** Runs everything that can run now (no clock advance), until nothing more happens. */
+    idle(): Promise<void>;
     /** Every sync request, as `{ since, filter, timeout }`. */
     syncRequests(): Array<{ since: string | null; filter: string | null; timeout: string | null }>;
     sendBodies(): string[];
 }
 
-export async function harness(options: { store?: ClientStore; port?: PortDouble; members?: () => Reply; tuning?: ChatClientOptions["tuning"]; client?: Partial<ChatClientOptions> } = {}): Promise<Harness> {
+export async function harness(options: { store?: InspectableStore; port?: PortDouble; members?: () => Reply | Promise<Reply>; tuning?: ChatClientOptions["tuning"]; client?: Partial<ChatClientOptions> } = {}): Promise<Harness> {
     const hs = new FakeHomeserver();
     const clock = new FakeClock();
     const session = new MatrixSession({
@@ -87,13 +159,18 @@ export async function harness(options: { store?: ClientStore; port?: PortDouble;
         return typeof next === "function" ? next(s) : next;
     });
     const port = options.port ?? new PortDouble();
-    const store = (options.store ?? new MemoryClientStore()) as MemoryClientStore;
+    const store = options.store ?? new InspectableIdbStore();
     const logs: ChatLogEntry[] = [];
     const client = new ChatClient({ session, crypto: port, store, clock, random: () => 0.5, log: (e) => logs.push(e), tuning: options.tuning, ...options.client });
+    const sendText = client.sendText.bind(client);
+    client.sendText = (roomId, text) => {
+        if (typeof text === "string") typed.push(text);
+        return sendText(roomId, text);
+    };
     const events: ChatEvent[] = [];
     client.subscribe((e) => events.push(e));
     const progress = () => events.length + hs.seen.length + port.calls.length + logs.length + clock.pending;
-    return {
+    const h: Harness = {
         hs,
         clock,
         session,
@@ -105,17 +182,28 @@ export async function harness(options: { store?: ClientStore; port?: PortDouble;
         syncs,
         sends,
         async until(condition, what = "the condition") {
-            for (;;) {
+            for (let round = 0; ; round += 1) {
                 if (condition()) return;
+                if (round >= ROUND_LIMIT) throw new Error(`still working after ${ROUND_LIMIT} rounds (a loop that never settles), and still not ${what}`);
                 const before = progress();
                 await flush();
                 if (!condition() && progress() === before) throw new Error(`nothing left to run, and still not ${what}`);
             }
         },
+        async idle() {
+            for (let round = 0; round < ROUND_LIMIT; round += 1) {
+                const before = progress();
+                await flush();
+                if (progress() === before) return;
+            }
+            throw new Error(`still working after ${ROUND_LIMIT} rounds (a loop that never settles)`);
+        },
         syncRequests: () =>
             hs.to(SYNC).map((s) => ({ since: s.query.get("since"), filter: s.query.get("filter"), timeout: s.query.get("timeout") })),
         sendBodies: () => hs.seen.filter((s) => s.method === "PUT").map((s) => s.body ?? ""),
     };
+    live.push(h);
+    return h;
 }
 
 // ---------------------------------------------------------------- events and sync bodies

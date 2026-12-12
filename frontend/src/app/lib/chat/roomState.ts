@@ -13,8 +13,10 @@ import { isCount, isDisplayText, isEventId, isEventType, isRoomId, isToken, isTx
 import type { InviteState, Membership } from "./model";
 
 export const LIMITS = {
-    /** Rooms kept (joined, invited and left together). */
+    /** Joined rooms kept. Left rooms are not kept: they go as they leave. */
     rooms: 2_000,
+    /** Invites kept, apart from the joined rooms' bound: an invite is never crowded out by joined rooms. */
+    invites: 500,
     /** Members kept per room: the crypto port's bound on one member list. */
     members: 10_000,
     /** Timeline events kept per room in the store (the sync window). */
@@ -106,8 +108,16 @@ export interface Reduced {
     readonly reset: Set<string>;
     /** Every `m.room.encryption` content in this response, in order, per room. */
     readonly encryption: ReadonlyArray<{ readonly roomId: string; readonly content: unknown }>;
-    /** Room-list entries skipped at a bound. */
-    readonly skipped: number;
+    /** Joined rooms not kept, at `LIMITS.rooms`. */
+    readonly skippedRooms: readonly string[];
+    /** Invites not kept, at `LIMITS.invites`. */
+    readonly skippedInvites: readonly string[];
+    /**
+     * Membership changes this response carried, per room (state and
+     * timeline member events): the recipients cache applies these, never a
+     * room's whole stored member list, which may be older than its own.
+     */
+    readonly memberChanges: ReadonlyMap<string, Readonly<Record<string, StoredMember>>>;
 }
 
 export const MEMBERSHIPS: readonly Membership[] = ["join", "invite", "leave", "ban", "knock"];
@@ -175,6 +185,8 @@ interface Draft {
     historyVisibility: string | null;
     members: Record<string, StoredMember>;
     memberCount: number;
+    /** Membership changes seen in this response (not stored). */
+    memberChanges: Record<string, StoredMember>;
     power: RoomRecord["power"];
     heroes: readonly string[];
     joinedCount: number | null;
@@ -189,7 +201,7 @@ interface Draft {
 }
 
 function draftOf(r: RoomRecord): Draft {
-    return { ...r, members: { ...r.members }, memberCount: Object.keys(r.members).length, window: [...r.window] };
+    return { ...r, members: { ...r.members }, memberCount: Object.keys(r.members).length, memberChanges: {}, window: [...r.window] };
 }
 
 function recordOf(d: Draft): RoomRecord {
@@ -226,13 +238,27 @@ export function reduceSync(input: ReduceInput, response: JsonObject): Reduced {
     const reset = new Set<string>();
     const encryption: Array<{ roomId: string; content: unknown }> = [];
     const seen = new Set<string>();
-    let skipped = 0;
+    const skippedRooms: string[] = [];
+    const skippedInvites: string[] = [];
+    const memberChanges = new Map<string, Record<string, StoredMember>>();
+    // The rooms counted against each bound. An initial sync replaces every room: only what it names counts.
+    const joinedRooms = new Set<string>();
+    const invites = new Set<string>();
+    if (!input.initial) for (const r of rooms.values()) (r.membership === "invite" ? invites : joinedRooms).add(r.roomId);
+    const forget = (roomId: string) => {
+        rooms.delete(roomId);
+        removed.add(roomId);
+        changed.delete(roomId);
+        invites.delete(roomId);
+        joinedRooms.delete(roomId);
+    };
 
     const roomsSection = objectAt(response, "rooms");
+    // Leaves first: a room that goes frees its place for a room this same response adds.
     const sections: Array<[Membership, string]> = [
+        ["leave", "leave"],
         ["join", "join"],
         ["invite", "invite"],
-        ["leave", "leave"],
     ];
     for (const [membership, key] of sections) {
         const section = roomsSection === null ? null : objectAt(roomsSection, key);
@@ -240,12 +266,26 @@ export function reduceSync(input: ReduceInput, response: JsonObject): Reduced {
         for (const roomId of Object.keys(section)) {
             const data = own(section, roomId);
             if (!isRoomId(roomId) || !isObject(data) || seen.has(roomId)) continue;
+            // A room named as joined or invited too (a malformed answer): the joined or invited entry wins.
+            if (membership === "leave" && [own(roomsSection as JsonObject, "join"), own(roomsSection as JsonObject, "invite")].some((x) => isObject(x) && isObject(own(x, roomId)))) continue;
+            seen.add(roomId);
             const before = rooms.get(roomId);
-            if (before === undefined && rooms.size >= LIMITS.rooms) {
-                skipped += 1;
+            if (membership === "leave") {
+                // Left, kicked, banned, or an invite rejected: the room goes now (its record, window and queue).
+                if (before !== undefined) forget(roomId);
                 continue;
             }
-            seen.add(roomId);
+            const isInvite = membership === "invite";
+            const counted = joinedRooms.has(roomId) || invites.has(roomId);
+            if (!counted && (isInvite ? invites.size >= LIMITS.invites : joinedRooms.size >= LIMITS.rooms)) {
+                // A room already counted always updates; another one past its bound is not kept, and the client says so.
+                (isInvite ? skippedInvites : skippedRooms).push(roomId);
+                if (before !== undefined) forget(roomId);
+                continue;
+            }
+            joinedRooms.delete(roomId);
+            invites.delete(roomId);
+            (isInvite ? invites : joinedRooms).add(roomId);
             const draft = draftOf(before ?? emptyRoom(roomId, membership));
             draft.membership = membership;
             if (membership === "invite") {
@@ -255,8 +295,12 @@ export function reduceSync(input: ReduceInput, response: JsonObject): Reduced {
                 const replaced = applyJoinedOrLeft(draft, data, input, encryption);
                 if (replaced) reset.add(roomId);
             }
+            if (Object.keys(draft.memberChanges).length > 0) memberChanges.set(roomId, draft.memberChanges);
             rooms.set(roomId, recordOf(draft));
             changed.add(roomId);
+            // Our own leave or ban in the joined section's state: gone as well.
+            const now = draft.membership as Membership; // applyState may have changed it
+            if (now === "leave" || now === "ban") forget(roomId);
         }
     }
 
@@ -270,7 +314,7 @@ export function reduceSync(input: ReduceInput, response: JsonObject): Reduced {
     }
 
     const { direct, directChanged } = readDirect(response, input.direct);
-    return { rooms, direct, directChanged, changed, removed, reset, encryption, skipped };
+    return { rooms, direct, directChanged, changed, removed, reset, encryption, skippedRooms, skippedInvites, memberChanges };
 }
 
 function applyInvite(d: Draft, data: JsonObject, ownUserId: string): void {
@@ -348,15 +392,18 @@ function applyJoinedOrLeft(d: Draft, data: JsonObject, input: ReduceInput, encry
 }
 
 /**
- * The window bounded to `LIMITS.window` events. When trimmed, it starts at
- * the first event that carries a pagination token (the start of a chunk),
- * so paging back from there leaves no gap.
+ * The window bounded to the newest `LIMITS.window` events, never fewer.
+ * Paging back must leave no gap, so the first event kept carries the
+ * nearest pagination token at or after the cut (paging back from a later
+ * chunk's token re-reads events already kept, which are skipped, and then
+ * the ones cut). With no such token, the first event carries none: older
+ * events are then out of reach, and the window is still kept.
  */
 export function trimWindow(window: StoredEvent[]): StoredEvent[] {
     if (window.length <= LIMITS.window) return window;
-    let start = window.length - LIMITS.window;
-    while (start < window.length && window[start].before === null) start += 1;
-    return window.slice(start);
+    const kept = window.slice(window.length - LIMITS.window);
+    const token = kept.find((e) => e.before !== null)?.before ?? null;
+    return kept[0].before === token ? kept : [{ ...kept[0], before: token }, ...kept.slice(1)];
 }
 
 function applyState(d: Draft, e: JsonObject, ownUserId: string, encryption: Array<{ roomId: string; content: unknown }>): void {
@@ -374,11 +421,13 @@ function applyState(d: Draft, e: JsonObject, ownUserId: string, encryption: Arra
             if (!isUserId(stateKey)) return;
             const membership = own(content, "membership");
             if (!isMembership(membership)) return;
+            const change = { m: membership, n: text(own(content, "displayname"), LIMITS.displayText) };
+            d.memberChanges[stateKey] = change;
             if (d.members[stateKey] === undefined) {
                 if (d.memberCount >= LIMITS.members) return;
                 d.memberCount += 1;
             }
-            d.members[stateKey] = { m: membership, n: text(own(content, "displayname"), LIMITS.displayText) };
+            d.members[stateKey] = change;
             if (stateKey === ownUserId && d.membership !== "invite") {
                 if (membership === "ban" || membership === "leave") d.membership = membership;
             }

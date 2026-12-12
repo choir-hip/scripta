@@ -9,15 +9,38 @@
 // refuses to render as prose. Every other type is `unsupported`. S6 replaces
 // the sender classifier and gives `agent-content` its renderer.
 
-import type { CryptoError, DecryptOutcome } from "./cryptoPortTypes";
+import type { CryptoError, DecryptOutcome, SenderTrust, Shield } from "./cryptoPortTypes";
 import { own, type JsonObject } from "./matrix/http";
 import type { ContentKind, EventState, SenderKind } from "./model";
 import { isObject } from "./roomState";
 
-/** Decides whether a sender's device is a human's or an agent's. S5: every member is human; S6 supplies its own. */
+/**
+ * Decides whether a sender's device is a human's or an agent's. S5: every
+ * known device is a human's; S6 supplies its own. A null device id (the port
+ * could not name the device) must never answer `human`: the client enforces
+ * it whatever the classifier says (fail closed).
+ */
 export type SenderClassifier = (userId: string, deviceId: string | null) => SenderKind;
 
-export const everyoneHuman: SenderClassifier = () => "human";
+export const humanWhenDeviceKnown: SenderClassifier = (_userId, deviceId) => (deviceId === null ? "unknown" : "human");
+
+/** A classifier with the fail-closed rule applied: no device, no human. */
+export function failClosed(classify: SenderClassifier): SenderClassifier {
+    return (userId, deviceId) => {
+        if (deviceId === null) return "unknown";
+        const kind = classify(userId, deviceId);
+        return kind === "human" || kind === "agent" ? kind : "unknown";
+    };
+}
+
+/**
+ * The shield for a trust level when the port gave none (a replayed copy):
+ * no warning only for `verified`; red for everything else, with the trust
+ * as its code. It is never weaker than the strict shield for that trust.
+ */
+export function shieldFor(trust: SenderTrust): Shield {
+    return trust === "verified" ? { color: "none", code: null, message: null } : { color: "red", code: trust, message: null };
+}
 
 /** The longest message body kept for display (the content bound of one event). */
 export const MAX_BODY = 65_536;
@@ -62,7 +85,6 @@ export function outcomeState(outcome: DecryptOutcome, classifySender: SenderClas
                 shield: outcome.shieldStrict,
                 // `not-recorded` cannot happen without a decrypt-only reader (none on the web): shown as recorded, and logged.
                 caution: outcome.replayCheck === "unverifiable" ? "unverifiable" : null,
-                replacedLaterCopy: false,
             };
         }
         case "replay":

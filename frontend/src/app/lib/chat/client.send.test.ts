@@ -22,11 +22,13 @@ import {
     syncBody,
     USER,
     type Harness,
+    installPlaintextScan,
+    InspectableIdbStore,
 } from "@/__tests__/support/chatHarness";
 import { assertFileInvariants, everyRequest } from "@/__tests__/support/matrixFakeHomeserver";
 import type { EncryptInput } from "./cryptoPortTypes";
 import type { EventState } from "./model";
-import { MemoryClientStore, type OutboxRecord } from "./store";
+import type { OutboxRecord } from "./store";
 import { MAX_TEXT_BYTES } from "./client";
 
 const SECRETS: string[] = [];
@@ -35,6 +37,8 @@ afterAll(() => {
     // No request any test in this file made carried a message's text.
     for (const r of everyRequest()) for (const s of SECRETS) expect(r.body ?? "").not.toContain(s);
 });
+// And after every test: no message text in any request, store or log (the harness's scan).
+installPlaintextScan();
 
 const secret = (s: string) => {
     SECRETS.push(s);
@@ -65,7 +69,8 @@ describe("refusals", () => {
             leave: { "!gone:hs.example": joined({ state: [encryptionEvent()] }) },
         }));
         expect(h.client.sendText("!nope:hs.example", "x")).toEqual({ ok: false, code: "unknown-room" });
-        expect(h.client.sendText("!gone:hs.example", "x")).toEqual({ ok: false, code: "not-joined" });
+        // A room we left is pruned with the sync that says so.
+        expect(h.client.sendText("!gone:hs.example", "x")).toEqual({ ok: false, code: "unknown-room" });
         expect(h.client.sendText(ROOM2, "x")).toEqual({ ok: false, code: "room-not-encrypted" });
         expect(h.client.sendText(ROOM, "  \n ")).toEqual({ ok: false, code: "empty" });
         expect(h.client.sendText(ROOM, 7 as unknown as string)).toEqual({ ok: false, code: "empty" });
@@ -203,7 +208,7 @@ describe("order and retries", () => {
         await send(h, "x");
         await h.until(() => (own(h)[0] as { phase?: string }).phase === "waiting", "waiting");
         h.clock.advance(599_999);
-        await h.until(() => true);
+        await h.idle();
         expect(sends(h)).toHaveLength(1);
         h.clock.advance(1);
         await h.until(() => own(h)[0]?.s === "sent", "sent");
@@ -280,24 +285,24 @@ describe("blocking errors from the port", () => {
     };
 
     it("identity needing acknowledgement names the users; own identity not ready gives its reason", async () => {
-        const a = await failing("prepareRoom", portError("identity-needs-acknowledgement", { users: [BOB] }));
+        const a = await failing("prepareRoom", portError({ code: "identity-needs-acknowledgement", users: [BOB] }));
         expect(a.failure).toEqual({ code: "identity-needs-acknowledgement", users: [BOB] });
         expect(sends(a.h)).toHaveLength(0);
         expect(a.h.client.retrySend(ROOM, a.key)).toBe(true);
         await a.h.until(() => own(a.h)[0]?.s === "sent", "sent after acknowledgement");
         await a.h.client.stop();
-        const b = await failing("encryptRoomEvent", portError("own-identity-not-ready", { reason: "not-cross-signed" }));
-        expect(b.failure).toEqual({ code: "own-identity-not-ready", reason: "not-cross-signed" });
+        const b = await failing("encryptRoomEvent", portError({ code: "own-identity-not-ready", reason: "device-not-verified" }));
+        expect(b.failure).toEqual({ code: "own-identity-not-ready", reason: "device-not-verified" });
         await b.h.client.stop();
     });
 
     it("devices that could not be reached; a refused transport; internal errors", async () => {
         for (const [error, expected] of [
-            [portError("room-key-not-shared"), { code: "could-not-reach-devices" }],
-            [portError("claims-did-not-settle"), { code: "could-not-reach-devices" }],
-            [portError("transport-failed", { retryable: false }), { code: "not-sent", retryable: false }],
-            [portError("internal"), { code: "internal" }],
-            [portError("invalid-argument", { argument: "content" }), { code: "internal" }],
+            [portError({ code: "room-key-not-shared" }), { code: "could-not-reach-devices" }],
+            [portError({ code: "claims-did-not-settle" }), { code: "could-not-reach-devices" }],
+            [portError({ code: "transport-failed", retryable: false, request: null }), { code: "not-sent", retryable: false }],
+            [portError({ code: "internal" }), { code: "internal" }],
+            [portError({ code: "invalid-argument", argument: "content" }), { code: "internal" }],
         ] as const) {
             const r = await failing("prepareRoom", error);
             expect(r.failure).toEqual(expected);
@@ -306,7 +311,7 @@ describe("blocking errors from the port", () => {
     });
 
     it("a room the port calls unsupported becomes unsupported", async () => {
-        const r = await failing("encryptRoomEvent", portError("room-unsupported", { algorithm: "m.megolm.v1.aes-sha2" }));
+        const r = await failing("encryptRoomEvent", portError({ code: "room-unsupported", algorithm: "m.megolm.v1.aes-sha2" }));
         expect(r.failure).toEqual({ code: "room-unsupported" });
         expect(r.h.client.room(ROOM)?.encryption.status).toBe("unsupported");
         expect(r.h.client.retrySend(ROOM, r.key)).toBe(true);
@@ -318,7 +323,7 @@ describe("blocking errors from the port", () => {
     it("a retryable transport failure inside the port is retried", async () => {
         const h = await harness();
         await started(h);
-        h.port.errors.prepareRoom = [portError("transport-failed", { retryable: true })];
+        h.port.errors.prepareRoom = [portError({ code: "transport-failed", retryable: true, request: null })];
         await send(h, "x");
         await h.until(() => (own(h)[0] as { phase?: string }).phase === "waiting", "waiting");
         h.clock.advance(1_000);
@@ -329,18 +334,18 @@ describe("blocking errors from the port", () => {
     it("the port not knowing the room's encryption: fed again once, then the message goes; twice fails", async () => {
         const h = await harness();
         await started(h);
-        h.port.errors.prepareRoom = [portError("room-not-encrypted")];
+        h.port.errors.prepareRoom = [portError({ code: "room-not-encrypted" })];
         await send(h, "x");
         await h.until(() => own(h)[0]?.s === "sent", "sent");
         expect(h.port.callsOf("setRoomEncryption")).toHaveLength(2);
-        h.port.errors.prepareRoom = [portError("room-not-encrypted"), portError("room-not-encrypted")];
+        h.port.errors.prepareRoom = [portError({ code: "room-not-encrypted" }), portError({ code: "room-not-encrypted" })];
         await send(h, "y");
         await h.until(() => own(h)[1]?.s === "failed", "failed");
         expect(own(h)[1]).toMatchObject({ failure: { code: "room-not-encrypted" } });
 
         // A failed message holds the ones after it until it is retried or discarded.
-        h.port.errors.prepareRoom = [portError("room-not-encrypted")];
-        h.port.errors.setRoomEncryption = [portError("storage-failed")];
+        h.port.errors.prepareRoom = [portError({ code: "room-not-encrypted" })];
+        h.port.errors.setRoomEncryption = [portError({ code: "storage-failed" })];
         const z = await send(h, "z");
         expect(own(h)[2]).toMatchObject({ s: "pending", phase: "queued" });
         expect(h.client.discardSend(ROOM, (h.client.timeline(ROOM)?.entries ?? []).filter((e) => e.key.startsWith("local:"))[1].key)).toBe(true);
@@ -353,7 +358,7 @@ describe("blocking errors from the port", () => {
     it("feeding the encryption again answering unsupported marks the room", async () => {
         const h = await harness();
         await started(h);
-        h.port.errors.prepareRoom = [portError("room-not-encrypted")];
+        h.port.errors.prepareRoom = [portError({ code: "room-not-encrypted" })];
         h.port.rooms.set(ROOM, "unsupported");
         await send(h, "x");
         await h.until(() => own(h)[0]?.s === "failed", "failed");
@@ -365,7 +370,7 @@ describe("blocking errors from the port", () => {
     it("the port's storage full pauses sending until a sync is stored", async () => {
         const h = await harness();
         await started(h);
-        h.port.errors.encryptRoomEvent = [portError("storage-failed")];
+        h.port.errors.encryptRoomEvent = [portError({ code: "storage-failed" })];
         await send(h, "x");
         await h.until(() => h.client.status().phase === "storage-full", "storage full");
         expect(own(h)[0]).toEqual({ s: "pending", phase: "waiting", text: "x" });
@@ -378,7 +383,7 @@ describe("blocking errors from the port", () => {
     it("a stop of the module while sending hands over and keeps the message waiting", async () => {
         const h = await harness();
         await started(h);
-        h.port.errors.prepareRoom = [portError("module-stopped", { restartRealm: true })];
+        h.port.errors.prepareRoom = [portError({ code: "module-stopped", restartRealm: true })];
         await send(h, "x");
         await h.until(() => h.client.status().phase === "stopped", "stopped");
         expect(h.events.at(-1)).toMatchObject({ type: "session", signal: { kind: "crypto-unavailable", code: "module-stopped" } });
@@ -397,7 +402,7 @@ describe("blocking errors from the port", () => {
 
 describe("the outbox", () => {
     it("a reload resends the stored ciphertext under the same transaction id, without encrypting again", async () => {
-        const store = new MemoryClientStore();
+        const store = new InspectableIdbStore();
         const h = await harness({ store });
         await started(h);
         h.sends.push(() => new Promise(() => undefined));
@@ -423,7 +428,7 @@ describe("the outbox", () => {
     });
 
     it("a stored message whose echo is already in the room is dropped on reload, never sent twice", async () => {
-        const store = new MemoryClientStore();
+        const store = new InspectableIdbStore();
         const h = await harness({ store });
         await started(h);
         h.sends.push(() => new Promise(() => undefined));
@@ -441,7 +446,7 @@ describe("the outbox", () => {
     });
 
     it("the echo of a stored message arriving later removes it from the queue", async () => {
-        const store = new MemoryClientStore();
+        const store = new InspectableIdbStore();
         const h = await harness({ store });
         await started(h);
         h.sends.push(() => new Promise(() => undefined));
@@ -462,7 +467,7 @@ describe("the outbox", () => {
     });
 
     it("a full disk when storing the ciphertext pauses the queue; a closed store hands over", async () => {
-        class Full extends MemoryClientStore {
+        class Full extends InspectableIdbStore {
             failures: Array<"quota" | "closed"> = [];
             override async putOutbox(r: OutboxRecord) {
                 const f = this.failures.shift();
@@ -498,7 +503,7 @@ describe("the outbox", () => {
             expect(h.store.outbox.size).toBe(0);
         }
         for (const hang of ["members", "put"] as const) {
-            const h = await harness(hang === "members" ? { members: () => new Promise(() => undefined) as never } : {});
+            const h = await harness(hang === "members" ? { members: () => new Promise(() => undefined) } : {});
             await started(h);
             if (hang === "put") h.sends.push(() => new Promise(() => undefined));
             await send(h, "x");

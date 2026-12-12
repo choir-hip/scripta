@@ -69,6 +69,8 @@ export interface ClientStore {
     deleteOutbox(txnId: string): Promise<StoreResult<null>>;
     /** Deletes everything (sign-out). */
     destroy(): Promise<StoreResult<null>>;
+    /** After `closed`: usable again (the same client's queues survive). After `deleted`: refused. */
+    reopen(): Promise<StoreResult<null>>;
 }
 
 export const DEFAULT_FILTER_LIMIT = 20;
@@ -191,9 +193,8 @@ export class MemoryClientStore implements ClientStore {
         return { ok: true, value: null };
     }
 
-    /** Everything stored, as JSON text: for tests that scan it. */
-    dump(): string {
-        return JSON.stringify({ meta: this.meta, rooms: [...this.rooms.values()], outbox: [...this.outbox.values()] });
+    async reopen(): Promise<StoreResult<null>> {
+        return this.destroyed ? { ok: false, code: "deleted" } : { ok: true, value: null };
     }
 }
 
@@ -213,19 +214,30 @@ function errorCode(error: unknown): StoreErrorCode {
 /**
  * The store in IndexedDB, database `clientStoreName(userId)`, object stores
  * `meta`, `rooms` (by room id) and `outbox` (by transaction id). Opened at
- * the first call. Another tab's upgrade or delete, or the browser, closing
- * the connection makes every later call answer `closed` (the session
- * package reopens).
+ * the first call. Another tab's upgrade, or the browser closing the
+ * connection, makes every later call answer `closed` until `reopen()`;
+ * another tab deleting the database (a version change naming no version:
+ * a sign-out there) makes every call answer `deleted`, for good.
  */
 export class IndexedDbClientStore implements ClientStore {
     readonly #name: string;
     readonly #factory: IDBFactory;
     #db: Promise<IDBDatabase | StoreErrorCode> | null = null;
-    #closed = false;
+    #state: "open" | "closed" | "deleted" = "open";
 
     constructor(userId: string, factory: IDBFactory) {
         this.#name = clientStoreName(userId);
         this.#factory = factory;
+    }
+
+    /** After `closed`: opens again at the next call. After `deleted`: refused. */
+    async reopen(): Promise<StoreResult<null>> {
+        if (this.#state === "deleted") return { ok: false, code: "deleted" };
+        const db = this.#db === null ? null : await this.#db;
+        if (db !== null && typeof db !== "string") db.close();
+        this.#db = null;
+        this.#state = "open";
+        return { ok: true, value: null };
     }
 
     #open(): Promise<IDBDatabase | StoreErrorCode> {
@@ -236,43 +248,60 @@ export class IndexedDbClientStore implements ClientStore {
             } catch {
                 return resolve("unavailable");
             }
+            let gaveUp = false;
+            const fail = () => {
+                // The next call tries again; a connection that opens after this is closed at once (never leaked).
+                gaveUp = true;
+                this.#db = null;
+                resolve("unavailable");
+            };
             request.onupgradeneeded = () => {
                 const db = request.result;
                 for (const name of [META, ROOMS, OUTBOX]) if (!db.objectStoreNames.contains(name)) db.createObjectStore(name);
             };
             request.onsuccess = () => {
                 const db = request.result;
-                db.onversionchange = () => {
-                    this.#closed = true;
+                if (gaveUp) {
+                    db.close();
+                    return;
+                }
+                db.onversionchange = (e: IDBVersionChangeEvent) => {
+                    if (this.#state !== "deleted") this.#state = e.newVersion === null ? "deleted" : "closed";
                     db.close();
                 };
                 db.onclose = () => {
-                    this.#closed = true;
+                    if (this.#state === "open") this.#state = "closed";
                 };
                 resolve(db);
             };
-            request.onerror = () => resolve("unavailable");
-            request.onblocked = () => resolve("unavailable");
+            request.onerror = fail;
+            request.onblocked = fail;
         });
         return this.#db;
     }
 
+    #refusal(): StoreResult<null> | null {
+        return this.#state === "open" ? null : { ok: false, code: this.#state };
+    }
+
     /** Runs `work` in one transaction; answers once it committed. */
     async #tx(mode: IDBTransactionMode, work: (tx: IDBTransaction) => void): Promise<StoreResult<null>> {
-        if (this.#closed) return { ok: false, code: "closed" };
+        const before = this.#refusal();
+        if (before !== null) return before;
         const db = await this.#open();
         if (typeof db === "string") return { ok: false, code: db };
-        if (this.#closed) return { ok: false, code: "closed" };
+        const after = this.#refusal();
+        if (after !== null) return after;
         return new Promise((resolve) => {
             let tx: IDBTransaction;
             try {
                 tx = db.transaction([META, ROOMS, OUTBOX], mode);
                 work(tx);
             } catch (e) {
-                return resolve({ ok: false, code: this.#closed ? "closed" : errorCode(e) });
+                return resolve(this.#refusal() ?? { ok: false, code: errorCode(e) });
             }
             tx.oncomplete = () => resolve({ ok: true, value: null });
-            tx.onabort = () => resolve({ ok: false, code: this.#closed ? "closed" : errorCode(tx.error) });
+            tx.onabort = () => resolve(this.#refusal() ?? { ok: false, code: errorCode(tx.error) });
         });
     }
 
@@ -322,7 +351,7 @@ export class IndexedDbClientStore implements ClientStore {
     async destroy(): Promise<StoreResult<null>> {
         const db = this.#db === null ? null : await this.#db;
         if (db !== null && typeof db !== "string") db.close();
-        this.#closed = true;
+        this.#state = "deleted";
         return new Promise((resolve) => {
             let request: IDBOpenDBRequest;
             try {

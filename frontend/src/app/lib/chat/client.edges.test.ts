@@ -21,6 +21,8 @@ import {
     syncBody,
     USER,
     type Harness,
+    installPlaintextScan,
+    InspectableIdbStore,
 } from "@/__tests__/support/chatHarness";
 import { assertFileInvariants, flush } from "@/__tests__/support/matrixFakeHomeserver";
 import { ChatClient } from "./client";
@@ -29,6 +31,7 @@ import { LIMITS } from "./roomState";
 import { MemoryClientStore, type OutboxRecord } from "./store";
 
 afterAll(assertFileInvariants);
+installPlaintextScan();
 
 const own = (h: Harness, roomId = ROOM): EventState[] => (h.client.timeline(roomId)?.entries ?? []).filter((e) => e.key.startsWith("local:")).map((e) => e.state);
 const sends = (h: Harness) => h.hs.seen.filter((s) => s.method === "PUT");
@@ -104,7 +107,7 @@ describe("defaults and the loop's rarer paths", () => {
             [ROOM2]: joined({ state: [memberEvent("@plain:hs.example", "join")] }),
         } }));
         expect(h.port.callsOf("decryptRoomEvent")).toHaveLength(1);
-        h.port.errors.receiveSync = [portError("sync-unprocessable")];
+        h.port.errors.receiveSync = [portError({ code: "sync-unprocessable" })];
         // The refused sync, then the initial sync of the start-over.
         h.syncs.push(syncBody("s2", {}), syncBody("s3", { join: { [ROOM]: joined({ state: [encryptionEvent(), memberEvent(BOB, "join")], timeline: [waiting] }), [ROOM2]: joined({ state: [memberEvent("@plain:hs.example", "join")] }) } }));
         await h.until(() => h.port.callsOf("decryptRoomEvent").length === 2, "tried again");
@@ -158,7 +161,7 @@ describe("the outbox and the queue", () => {
     });
 
     it("on load, stored messages go in their order; one already echoed in the stored room is deleted", async () => {
-        const store = new MemoryClientStore();
+        const store = new InspectableIdbStore();
         const h = await harness({ store });
         const echoed = encrypted(h.port, { sender: USER, body: "e", txnId: "t-echoed" });
         await started(h, initialRoom("s1", [echoed]));
@@ -197,7 +200,7 @@ describe("the outbox and the queue", () => {
     });
 
     it("stop() while the ciphertext is being stored, or while the encryption is fed again, applies nothing", async () => {
-        class Slow extends MemoryClientStore {
+        class Slow extends InspectableIdbStore {
             gate: Promise<void> | null = null;
             override async putOutbox(r: OutboxRecord) {
                 if (this.gate) await this.gate;
@@ -218,7 +221,7 @@ describe("the outbox and the queue", () => {
 
         const h2 = await harness();
         await started(h2);
-        h2.port.errors.prepareRoom = [portError("room-not-encrypted")];
+        h2.port.errors.prepareRoom = [portError({ code: "room-not-encrypted" })];
         const release = h2.port.hold("setRoomEncryption");
         h2.client.sendText(ROOM, "y");
         await h2.until(() => h2.port.callsOf("setRoomEncryption").length === 2, "fed again");

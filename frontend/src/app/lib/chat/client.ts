@@ -16,7 +16,7 @@
 // - No join, no mention, no media, presence or typing call exists here.
 
 import type { ChatCryptoPort, CryptoError, CryptoErrorCode, DecryptOutcome, SyncInput, SyncOutput } from "./cryptoPortTypes";
-import { decryptErrorAction, everyoneHuman, classify, outcomeState, type SenderClassifier } from "./eventKinds";
+import { classify, decryptErrorAction, failClosed, humanWhenDeviceKnown, outcomeState, shieldFor, type SenderClassifier } from "./eventKinds";
 import { isCryptoStop, sendErrorAction, sendTransportAction, syncErrorAction, transportAction, type SyncErrorAction } from "./decisions";
 import * as api from "./matrix/api";
 import { own, sleep, systemClock, type Clock, type JsonObject } from "./matrix/http";
@@ -38,8 +38,8 @@ import type {
     TimelineEntry,
     TimelineView,
 } from "./model";
-import { encryptionContent, isObject, LIMITS, readPage, recipients, reduceSync, type Reduced, type RoomRecord, type StoredEvent } from "./roomState";
-import { type ClientStore, type Meta, type OutboxRecord } from "./store";
+import { encryptionContent, isObject, LIMITS, readPage, recipients, reduceSync, type Reduced, type RoomRecord, type StoredEvent, type StoredMember } from "./roomState";
+import { emptyMeta, type ClientStore, type Meta, type OutboxRecord } from "./store";
 
 export interface ChatClientOptions {
     readonly session: MatrixSession;
@@ -49,7 +49,7 @@ export interface ChatClientOptions {
     /** A number in [0, 1): the backoff's jitter. */
     readonly random?: () => number;
     readonly log?: ChatLogger;
-    /** S6's seam: human or agent per sender device. S5: everyone is human. */
+    /** S6's seam: human or agent per sender device. S5: every known device is a human's. A null device is never human (enforced). */
     readonly classifySender?: SenderClassifier;
     /** S6's seam: the recipients of a room's messages, filtered (agent devices out of human room keys). S5: unchanged. */
     readonly filterRecipients?: (roomId: string, members: readonly string[]) => readonly string[];
@@ -69,6 +69,13 @@ export interface Tuning {
     readonly pageLimit: number;
     /** Older events kept in memory per room, beyond the stored window. */
     readonly olderMax: number;
+    /**
+     * The least wait after a sync that made no progress (the same
+     * `next_batch` as its `since`): a server answering at once with a fixed
+     * position would otherwise be asked again without pause. Doubles while
+     * it repeats, up to `pollTimeoutMs`.
+     */
+    readonly idleMinMs: number;
 }
 
 const DEFAULT_TUNING: Tuning = {
@@ -79,6 +86,7 @@ const DEFAULT_TUNING: Tuning = {
     sendRetries: 5,
     pageLimit: 20,
     olderMax: 1_000,
+    idleMinMs: 1_000,
 };
 
 /** The smaller timeline limit after an oversized sync (the transport README's remedy), tried once. */
@@ -155,6 +163,8 @@ interface Outgoing {
     echoed: boolean;
     /** The room's encryption was fed again once for this message. */
     refed: boolean;
+    /** Its ciphertext is in the client store's outbox (it survives a reload). */
+    stored: boolean;
 }
 
 export type SendRefusal = "not-running" | "unknown-room" | "not-joined" | "room-not-encrypted" | "room-encryption-pending" | "room-unsupported" | "empty" | "too-long" | "invalid-text" | "storage-full";
@@ -169,6 +179,9 @@ const IDLE: SyncStatus = {
     contentMayBeLost: false,
     heldUp: false,
     verificationMayNeedRestart: false,
+    roomsNotShown: 0,
+    invitesNotShown: 0,
+    unsentAtRisk: 0,
 };
 
 type Step = "continue" | "stop";
@@ -188,7 +201,7 @@ export class ChatClient {
     // Committed state: what the store holds.
     #rooms = new Map<string, RoomRecord>();
     #direct = new Map<string, string>();
-    #meta: Meta | null = null;
+    #meta: Meta = emptyMeta();
     #ownUserId = "";
 
     // Memory only (design H7): what decryption gave, per event id; older pages.
@@ -216,6 +229,20 @@ export class ChatClient {
     #focus: string | null = null;
     #decrypting = false;
     #decryptAgain = false;
+    #starting = false;
+    /** Syncs in a row that made no progress (the same position back). */
+    #idle = 0;
+    /** Rooms and invites the server named that are not kept (at the bounds), since the last initial sync. */
+    readonly #notShown = { rooms: new Set<string>(), invites: new Set<string>() };
+    /**
+     * Each room's members for recipients: fetched once per run (`/members`),
+     * then kept current from the membership changes of every sync. Dropped
+     * when the room's timeline had a gap or the room was replaced (an
+     * initial sync), so a change that the gap hid is never missed.
+     */
+    readonly #recipientCache = new Map<string, Record<string, StoredMember>>();
+    /** Changes seen while a room's `/members` is in flight (null: a gap: fetch again). */
+    readonly #membersFetching = new Map<string, Array<Readonly<Record<string, StoredMember>>> | null>();
 
     // The start-over ladder and its companions.
     #startOver = false;
@@ -239,7 +266,7 @@ export class ChatClient {
         this.#clock = options.clock ?? systemClock;
         this.#random = options.random ?? Math.random;
         this.#log = options.log ?? (() => undefined);
-        this.#classify = options.classifySender ?? everyoneHuman;
+        this.#classify = failClosed(options.classifySender ?? humanWhenDeviceKnown);
         this.#filterRecipients = options.filterRecipients ?? ((_roomId, members) => members);
         this.#t = { ...DEFAULT_TUNING, ...options.tuning };
     }
@@ -288,9 +315,20 @@ export class ChatClient {
      * of its own). Refused while running: one loop per client object.
      */
     async start(): Promise<StartResult> {
-        if (this.#running) return { ok: false, code: "already-running" };
+        if (this.#running || this.#starting) return { ok: false, code: "already-running" };
         const userId = this.#session.userId;
         if (userId === null) return { ok: false, code: "not-signed-in" };
+        // The previous loop (stopped by stop() or on its own) may still be in a
+        // port call: never two loops, never two syncs at the port at once.
+        this.#starting = true;
+        const before = this.#gen;
+        try {
+            await this.#settle();
+        } finally {
+            this.#starting = false;
+        }
+        // stop() while waiting: this start ends here.
+        if (this.#gen !== before) return { ok: true };
         this.#running = true;
         const gen = ++this.#gen;
         this.#abort = new AbortController();
@@ -312,13 +350,18 @@ export class ChatClient {
         this.#startOver = snap.meta.since === null;
         this.#rung = 0;
         this.#noFilter = false;
+        this.#shrunk = false;
         this.#held = null;
+        this.#idle = 0;
+        this.#recipientCache.clear();
+        this.#notShown.rooms.clear();
+        this.#notShown.invites.clear();
         this.#restoreOutbox(snap.outbox);
         this.#emit({ type: "rooms" });
         // A restored outbox goes after the first sync of this run, so that an
         // echo of a message sent before the reload is seen before any resend.
         this.#loop = this.#run(gen);
-        void this.#track(this.#decryptAll(gen));
+        this.#spawn(gen, this.#decryptAll(gen));
         return { ok: true };
     }
 
@@ -328,44 +371,67 @@ export class ChatClient {
      * Messages not sent stay queued (in memory) for the next `start()`.
      */
     async stop(): Promise<void> {
-        if (!this.#running) return;
-        this.#gen += 1;
-        this.#running = false;
-        this.#abort.abort();
-        this.#setStatus({ phase: "stopped", stopReason: "stopped", backoff: null });
+        if (this.#running || this.#starting) {
+            this.#gen += 1;
+            this.#running = false;
+            this.#abort.abort();
+            this.#setStatus({ phase: "stopped", stopReason: "stopped", backoff: null });
+        }
+        // Also after a stop the loop made itself: the caller can await the old work.
         await this.#settle();
     }
 
     /** Sign-out: stops, then deletes this library's store. (The crypto store is the session package's to destroy.) */
     async destroy(): Promise<{ ok: boolean }> {
         await this.stop();
+        // Queued text (memory only) goes with the account.
         this.#queues.clear();
         this.#sent.clear();
         this.#states.clear();
         this.#rooms.clear();
+        this.#older.clear();
+        this.#recipientCache.clear();
+        this.#updateUnsent();
         const r = await this.#store.destroy();
         return { ok: r.ok };
     }
 
+    /** Resolves when the loop and every step it started have settled (never rejects). */
     async #settle(): Promise<void> {
         await this.#loop;
-        while (this.#work.size > 0) await Promise.all([...this.#work]);
+        while (this.#work.size > 0) await Promise.allSettled([...this.#work]);
     }
 
+    /** Work `stop()` waits for. The returned promise is the caller's to handle. */
     #track<T>(p: Promise<T>): Promise<T> {
         this.#work.add(p);
-        void p.finally(() => this.#work.delete(p));
+        const done = () => void this.#work.delete(p);
+        p.then(done, done);
         return p;
     }
 
-    /** Stops on the loop's own account and tells the session package (or the UI) why. */
-    #halt(gen: number, signal: SessionSignal | null, reason: StopReason): void {
+    /**
+     * Work nobody awaits: tracked like `#track`, and a rejection (a bug: every
+     * step returns typed results) stops the loop with a typed signal instead
+     * of leaking an unhandled rejection.
+     */
+    #spawn(gen: number, p: Promise<unknown>): void {
+        this.#track(p).catch(() => this.#crashed(gen));
+    }
+
+    #crashed(gen: number): void {
+        this.#log({ event: "unexpected-exception", code: null, count: null });
+        if (gen === this.#gen && this.#running) this.#halt(gen, { kind: "sync-stopped", reason: "internal", code: "exception" }, "internal");
+    }
+
+    /** Stops on the loop's own account and tells the session package (or the UI) why: always with a typed signal. */
+    #halt(gen: number, signal: SessionSignal, reason: StopReason): void {
         // Every caller has just checked that `gen` is current.
         this.#gen = gen + 1;
         this.#running = false;
         this.#abort.abort();
         this.#setStatus({ phase: "stopped", stopReason: reason, backoff: null });
-        if (signal !== null) this.#emit({ type: "session", signal });
+        this.#emit({ type: "session", signal });
         this.#log({ event: "stopped", code: reason, count: null });
     }
 
@@ -376,7 +442,11 @@ export class ChatClient {
     // ------------------------------------------------------------ the loop
 
     async #run(gen: number): Promise<void> {
-        while (gen === this.#gen && (await this.#once(gen)) === "continue");
+        try {
+            while (gen === this.#gen && (await this.#once(gen)) === "continue");
+        } catch {
+            this.#crashed(gen);
+        }
     }
 
     /** One sync: fetch (or the held one), the crypto, the store, then the rest. */
@@ -389,7 +459,7 @@ export class ChatClient {
             ({ input, response } = this.#held);
             since = input.since;
         } else {
-            const meta = this.#meta as Meta;
+            const meta = this.#meta;
             since = this.#startOver ? null : meta.since;
             let filterId: string | null = null;
             if (!this.#noFilter) {
@@ -418,27 +488,27 @@ export class ChatClient {
 
         // 2. The room changes, with every m.room.encryption fed to the port.
         const reduced = reduceSync({ rooms: this.#rooms, direct: this.#direct, ownUserId: this.#ownUserId, initial: since === null }, response);
-        if (reduced.skipped > 0) this.#log({ event: "rooms-skipped", code: null, count: reduced.skipped });
+        if (reduced.skippedRooms.length + reduced.skippedInvites.length > 0) this.#log({ event: "rooms-skipped", code: null, count: reduced.skippedRooms.length + reduced.skippedInvites.length });
         const fedEncryption = await this.#feedEncryption(gen, reduced);
         if (fedEncryption === "stop") return "stop";
 
         // 3. The position and the room data in one transaction.
-        const meta: Meta = { ...(this.#meta as Meta), since: out.nextBatch, direct: [...reduced.direct] };
-        const put = [...reduced.changed].map((id) => reduced.rooms.get(id) as RoomRecord);
+        const meta: Meta = { ...this.#meta, since: out.nextBatch, direct: [...reduced.direct] };
+        const put = [...reduced.changed].flatMap((id) => reduced.rooms.get(id) ?? []);
         const committed = await this.#store.commit({ meta, put, remove: [...reduced.removed], replaceAll: since === null });
         if (gen !== this.#gen) return "stop";
         if (!committed.ok) {
             // Never an advanced position with missing rooms: start over from an initial sync.
             this.#log({ event: "commit-failed", code: committed.code, count: null });
             this.#startOver = true;
-            if (committed.code === "closed" || committed.code === "unavailable") {
+            if (committed.code === "closed" || committed.code === "unavailable" || committed.code === "deleted") {
                 this.#halt(gen, { kind: "client-store-unavailable", code: committed.code }, "client-store");
                 return "stop";
             }
             if (committed.code === "quota") this.#storageFull = true;
             return this.#backoff(gen, "storage", null, false);
         }
-        this.#applyCommitted(meta, reduced);
+        this.#applyCommitted(meta, reduced, since === null);
         this.#afterSuccess(since);
 
         if (out.followUpError !== null) {
@@ -468,6 +538,17 @@ export class ChatClient {
         await this.#decryptAll(gen);
         if (gen !== this.#gen) return "stop";
         for (const roomId of this.#queues.keys()) this.#pump(roomId, gen);
+
+        // 7. A sync that made no progress: never ask again at once.
+        if (since !== null && out.nextBatch === since) {
+            this.#idle += 1;
+            const ms = Math.min(this.#t.pollTimeoutMs, this.#t.idleMinMs * 2 ** Math.min(this.#idle - 1, 20));
+            this.#log({ event: "sync-no-progress", code: null, count: this.#idle });
+            await sleep(this.#clock, ms, this.#abort.signal);
+            if (gen !== this.#gen) return "stop";
+        } else {
+            this.#idle = 0;
+        }
         return "continue";
     }
 
@@ -495,10 +576,11 @@ export class ChatClient {
         }
         for (const { roomId, content } of feeds) {
             const checked = encryptionContent(content);
-            if (checked === null) continue;
+            // A room left in this same sync is not fed. (`reduced` is this step's own: nothing else changes it.)
+            const room = reduced.rooms.get(roomId);
+            if (checked === null || room === undefined) continue;
             const r = await this.#crypto.setRoomEncryption(roomId, checked);
             if (gen !== this.#gen) return "stop";
-            const room = reduced.rooms.get(roomId) as RoomRecord;
             if (!r.ok) {
                 this.#log({ event: "room-encryption-failed", code: r.error.code, count: null });
                 if (isCryptoStop(r.error.code)) {
@@ -517,19 +599,36 @@ export class ChatClient {
         return "ok";
     }
 
-    #applyCommitted(meta: Meta, reduced: Reduced): void {
+    #applyCommitted(meta: Meta, reduced: Reduced, initial: boolean): void {
+        const previous = this.#rooms;
         this.#meta = meta;
         this.#rooms = reduced.rooms;
         this.#direct = reduced.direct;
         for (const id of [...reduced.reset, ...reduced.removed]) {
+            const kept = new Set((this.#rooms.get(id)?.window ?? []).map((e) => e.eventId));
+            for (const e of this.#older.get(id)?.events ?? []) if (!kept.has(e.eventId)) this.#states.delete(e.eventId);
             this.#older.delete(id);
             this.#roomEpoch.set(id, (this.#roomEpoch.get(id) ?? 0) + 1);
+            // A gap may hide membership changes: the recipients are fetched again.
+            this.#recipientCache.delete(id);
+            if (this.#membersFetching.has(id)) this.#membersFetching.set(id, null);
+        }
+        for (const [id, changes] of reduced.memberChanges) {
+            const cached = this.#recipientCache.get(id);
+            if (cached !== undefined) Object.assign(cached, changes);
+            this.#membersFetching.get(id)?.push(changes);
+        }
+        this.#noteNotShown(reduced, initial);
+        // Decrypted content of events no longer loaded (trimmed, replaced by a gap, the room gone) leaves memory.
+        for (const id of [...reduced.changed, ...reduced.removed]) {
+            const loaded = new Set([...(this.#rooms.get(id)?.window ?? []), ...(this.#older.get(id)?.events ?? [])].map((e) => e.eventId));
+            for (const e of previous.get(id)?.window ?? []) if (!loaded.has(e.eventId)) this.#states.delete(e.eventId);
         }
         // Our own messages whose server copy came back: one entry, not two.
         const txns = new Set<string>();
         const ids = new Set<string>();
         for (const id of reduced.changed) {
-            for (const e of (this.#rooms.get(id) as RoomRecord).window) {
+            for (const e of this.#rooms.get(id)?.window ?? []) {
                 ids.add(e.eventId);
                 if (e.txnId !== null) txns.add(e.txnId);
             }
@@ -542,6 +641,24 @@ export class ChatClient {
         }
         this.#emit({ type: "rooms" });
         for (const id of reduced.changed) this.#emit({ type: "timeline", roomId: id });
+    }
+
+    /** Rooms and invites past the bounds: counted (distinct, bounded) until the next initial sync, and shown in the status. */
+    #noteNotShown(reduced: Reduced, initial: boolean): void {
+        if (initial) {
+            this.#notShown.rooms.clear();
+            this.#notShown.invites.clear();
+        }
+        for (const id of reduced.skippedRooms) if (this.#notShown.rooms.size < LIMITS.members) this.#notShown.rooms.add(id);
+        for (const id of reduced.skippedInvites) if (this.#notShown.invites.size < LIMITS.members) this.#notShown.invites.add(id);
+        // A room the server names again later, kept now, is no longer "not shown".
+        for (const id of this.#rooms.keys()) {
+            this.#notShown.rooms.delete(id);
+            this.#notShown.invites.delete(id);
+        }
+        const rooms = this.#notShown.rooms.size;
+        const invites = this.#notShown.invites.size;
+        if (rooms !== this.#status.roomsNotShown || invites !== this.#status.invitesNotShown) this.#setStatus({ roomsNotShown: rooms, invitesNotShown: invites });
     }
 
     #afterSuccess(since: string | null): void {
@@ -573,7 +690,10 @@ export class ChatClient {
             const arrived = new Set(out.roomKeys.map((k) => `${k.roomId}|${k.sessionId}`));
             for (const [roomId, room] of this.#rooms) {
                 for (const e of [...(this.#older.get(roomId)?.events ?? []), ...room.window]) {
-                    if (e.k === "encrypted" && arrived.has(`${roomId}|${e.sessionId}`) && this.#states.get(e.eventId)?.s === "undecryptable") this.#states.delete(e.eventId);
+                    if (e.k !== "encrypted" || !arrived.has(`${roomId}|${e.sessionId}`)) continue;
+                    // Only what waits for a key: a final verdict (another reason, an error) is not retried.
+                    const s = this.#states.get(e.eventId);
+                    if (s?.s === "undecryptable" && s.retry === "waiting") this.#states.delete(e.eventId);
                 }
             }
         }
@@ -591,7 +711,7 @@ export class ChatClient {
 
     async #onTransportFailure(gen: number, f: Failure): Promise<Step> {
         this.#log({ event: "sync-request-failed", code: f.code, count: null });
-        const action = transportAction(f, gen !== this.#gen);
+        const action = transportAction(f);
         switch (action.a) {
             case "backoff":
                 return this.#backoff(gen, action.reason, action.afterMs, action.long);
@@ -612,7 +732,7 @@ export class ChatClient {
             case "climb":
                 this.#rung += 1;
                 if (this.#rung > 2) {
-                    this.#halt(gen, null, "sync-refused");
+                    this.#halt(gen, { kind: "sync-stopped", reason: "sync-refused", code: f.code }, "sync-refused");
                     return "stop";
                 }
                 this.#startOver = true;
@@ -623,16 +743,16 @@ export class ChatClient {
                 return "continue";
             case "shrink": {
                 if (this.#shrunk || this.#noFilter) {
-                    this.#halt(gen, null, "sync-too-large");
+                    this.#halt(gen, { kind: "sync-stopped", reason: "sync-too-large", code: f.code }, "sync-too-large");
                     return "stop";
                 }
                 this.#shrunk = true;
                 this.#startOver = true;
-                this.#meta = { ...(this.#meta as Meta), filterId: null, filterLimit: SHRUNK_FILTER_LIMIT };
+                this.#meta = { ...this.#meta, filterId: null, filterLimit: SHRUNK_FILTER_LIMIT };
                 return "continue";
             }
             case "stop":
-                if (action.reason !== "stopped") this.#halt(gen, null, action.reason);
+                this.#halt(gen, { kind: "sync-stopped", reason: action.reason, code: f.code }, action.reason);
                 return "stop";
             /* v8 ignore next -- exhaustive: the compiler proves no other value reaches here */
             default: {
@@ -668,7 +788,7 @@ export class ChatClient {
             case "backoff":
                 return this.#backoff(gen, "crypto-retry", null, false);
             case "stop":
-                this.#halt(gen, null, "internal");
+                this.#halt(gen, { kind: "sync-stopped", reason: "internal", code: e.code }, "internal");
                 return "stop";
             /* v8 ignore next -- exhaustive: the compiler proves no other value reaches here */
             default: {
@@ -748,37 +868,64 @@ export class ChatClient {
         }
     }
 
+    /**
+     * Replays (README, "Replays"). Of the copies of one message (one room key
+     * and index), the copy first shown on this visit stays shown and every
+     * other copy is hidden, whatever its timestamp: a server cannot swap what
+     * a person sees, or the warning beside it, by replaying a ciphertext under
+     * a new id with an earlier time. Only when the first copy is not loaded
+     * (a reload that kept only the other copy) is a replayed copy shown, with
+     * its own caution and a shield derived from its trust (never weaker); if
+     * the first copy comes back later, it takes the place again.
+     */
     #decrypted(roomId: string, e: StoredEvent, outcome: DecryptOutcome): void {
         const state = outcomeState(outcome, this.#classify);
         if (!("replay" in state)) {
             this.#states.set(e.eventId, state);
             if (outcome.kind === "decrypted") {
                 if (outcome.replayCheck === "not-recorded") this.#log({ event: "not-recorded", code: null, count: null });
-                this.#firstCopy.set(`${outcome.sessionId}|${outcome.messageIndex}`, e.eventId);
+                const copyKey = `${outcome.sessionId}|${outcome.messageIndex}`;
+                const shown = this.#firstCopy.get(copyKey);
+                if (shown !== undefined && shown !== e.eventId && this.#isLoaded(roomId, shown)) {
+                    const other = this.#states.get(shown);
+                    if (other?.s === "decrypted" && other.caution === "replayed-copy") {
+                        // The original is back: the replayed copy shown in its place is hidden.
+                        this.#states.set(shown, { s: "replay-hidden" });
+                    } else {
+                        // Another copy already shows this message: this one is hidden.
+                        this.#states.set(e.eventId, { s: "replay-hidden" });
+                        return;
+                    }
+                }
+                this.#firstCopy.set(copyKey, e.eventId);
             }
             return;
         }
         const replay = state.replay;
         const copyKey = `${replay.sessionId}|${replay.messageIndex}`;
-        const other = this.#firstCopy.get(copyKey);
-        if (replay.earlierThanFirstSeen && replay.earlierCopy !== null) {
-            // This copy is the earliest: it shows the message, and the copy seen first is hidden.
-            const senderKind = this.#classify(e.sender, null);
-            this.#states.set(e.eventId, {
-                s: "decrypted",
-                content: classify(replay.earlierCopy.type, replay.earlierCopy.content, senderKind),
-                senderKind,
-                trust: replay.earlierCopy.trust,
-                shield: { color: "none", code: null, message: null },
-                caution: null,
-                replacedLaterCopy: true,
-            });
-            if (other !== undefined && other !== e.eventId) this.#states.set(other, { s: "replay-hidden" });
-            this.#firstCopy.set(copyKey, e.eventId);
-            this.#emit({ type: "timeline", roomId });
+        const shown = this.#firstCopy.get(copyKey);
+        if ((shown !== undefined && shown !== e.eventId && this.#isLoaded(roomId, shown)) || replay.earlierCopy === null) {
+            this.#states.set(e.eventId, { s: "replay-hidden" });
             return;
         }
-        this.#states.set(e.eventId, { s: "replay-hidden" });
+        // The first copy is not loaded: this copy shows, marked. The port names no device for it: never a person's message (fail closed).
+        const senderKind = this.#classify(e.sender, null);
+        this.#states.set(e.eventId, {
+            s: "decrypted",
+            content: classify(replay.earlierCopy.type, replay.earlierCopy.content, senderKind),
+            senderKind,
+            trust: replay.earlierCopy.trust,
+            shield: shieldFor(replay.earlierCopy.trust),
+            caution: "replayed-copy",
+        });
+        this.#firstCopy.set(copyKey, e.eventId);
+        this.#emit({ type: "timeline", roomId });
+    }
+
+    /** Whether an event is in the room's window or its older pages now. */
+    #isLoaded(roomId: string, eventId: string): boolean {
+        const r = this.#rooms.get(roomId);
+        return (r?.window.some((x) => x.eventId === eventId) ?? false) || (this.#older.get(roomId)?.events.some((x) => x.eventId === eventId) ?? false);
     }
 
     // ------------------------------------------------------------ reading
@@ -840,7 +987,7 @@ export class ChatClient {
         for (const m of [...(this.#sent.get(roomId) ?? []), ...(this.#queues.get(roomId) ?? [])]) {
             if (!m.echoed) entries.push({ key: m.key, eventId: m.eventId, txnId: m.txnId, sender: this.#ownUserId, ts: null, state: m.state });
         }
-        return { roomId, entries, hasOlder: this.#olderToken(roomId) !== null };
+        return { roomId, entries, hasOlder: this.#olderToken(r) !== null };
     }
 
     #stateOf(e: StoredEvent): EventState {
@@ -863,27 +1010,28 @@ export class ChatClient {
         }
     }
 
-    #olderToken(roomId: string): string | null {
-        const older = this.#older.get(roomId);
+    #olderToken(r: RoomRecord): string | null {
+        const older = this.#older.get(r.roomId);
         if (older !== undefined) return older.token;
-        const r = this.#rooms.get(roomId) as RoomRecord;
         return r.window.length > 0 ? r.window[0].before : r.emptyBefore;
     }
 
     /** Pages older events into memory (not stored), and decrypts them. */
     async loadOlder(roomId: string): Promise<{ ok: true; added: number } | { ok: false; code: "not-running" | "unknown-room" | "no-older" | "window-full" | "failed" }> {
         if (!this.#running) return { ok: false, code: "not-running" };
-        if (!this.#rooms.has(roomId)) return { ok: false, code: "unknown-room" };
-        const token = this.#olderToken(roomId);
+        const room = this.#rooms.get(roomId);
+        if (room === undefined) return { ok: false, code: "unknown-room" };
+        const token = this.#olderToken(room);
         if (token === null) return { ok: false, code: "no-older" };
         const current = this.#older.get(roomId)?.events ?? [];
         if (current.length >= this.#t.olderMax) return { ok: false, code: "window-full" };
         const gen = this.#gen;
         const epoch = this.#roomEpoch.get(roomId) ?? 0;
         const r = await this.#track(api.messages(this.#session, { roomId, from: token, dir: "b", limit: this.#t.pageLimit }, { signal: this.#abort.signal }));
-        if (gen !== this.#gen || epoch !== (this.#roomEpoch.get(roomId) ?? 0) || !this.#rooms.has(roomId)) return { ok: false, code: "failed" };
+        const now = this.#rooms.get(roomId);
+        if (gen !== this.#gen || epoch !== (this.#roomEpoch.get(roomId) ?? 0) || now === undefined) return { ok: false, code: "failed" };
         if (!r.ok) return { ok: false, code: "failed" };
-        const known = new Set([...current, ...(this.#rooms.get(roomId) as RoomRecord).window].map((e) => e.eventId));
+        const known = new Set([...current, ...now.window].map((e) => e.eventId));
         const page = readPage(r.value.chunk, r.value.end).filter((e) => !known.has(e.eventId));
         const token2 = r.value.chunk.length === 0 || r.value.end === null ? null : r.value.end;
         this.#older.set(roomId, { events: [...page, ...current], token: token2 });
@@ -921,8 +1069,9 @@ export class ChatClient {
         if (!text.isWellFormed()) return { ok: false, code: "invalid-text" };
         if (new TextEncoder().encode(text).length > MAX_TEXT_BYTES) return { ok: false, code: "too-long" };
         const txnId = api.newTxnId();
-        const m: Outgoing = { key: `local:${txnId}`, roomId, txnId, seq: ++this.#seq, text, content: null, state: { s: "pending", phase: "queued", text }, attempts: 0, eventId: null, echoed: false, refed: false };
+        const m: Outgoing = { key: `local:${txnId}`, roomId, txnId, seq: ++this.#seq, text, content: null, state: { s: "pending", phase: "queued", text }, attempts: 0, eventId: null, echoed: false, refed: false, stored: false };
         this.#queue(roomId).push(m);
+        this.#updateUnsent();
         this.#emit({ type: "send-state", roomId, key: m.key });
         this.#emit({ type: "timeline", roomId });
         this.#pump(roomId, this.#gen);
@@ -946,7 +1095,8 @@ export class ChatClient {
         const i = queue?.findIndex((x) => x.key === key) ?? -1;
         if (queue === undefined || i < 0 || queue[i].state.s !== "failed") return false;
         const [m] = queue.splice(i, 1);
-        void this.#track(this.#store.deleteOutbox(m.txnId));
+        this.#spawn(this.#gen, this.#store.deleteOutbox(m.txnId));
+        this.#updateUnsent();
         this.#emit({ type: "timeline", roomId });
         this.#pump(roomId, this.#gen);
         return true;
@@ -967,21 +1117,29 @@ export class ChatClient {
         const inMemory = new Set([...this.#queues.values()].flat().map((m) => m.txnId));
         for (const rec of [...records].sort((a, b) => a.seq - b.seq)) {
             if (echoed.has(rec.txnId)) {
-                void this.#track(this.#store.deleteOutbox(rec.txnId));
+                this.#spawn(this.#gen, this.#store.deleteOutbox(rec.txnId));
                 continue;
             }
             if (inMemory.has(rec.txnId)) continue;
             this.#seq = Math.max(this.#seq, rec.seq);
             // The text was not kept: the entry says "sending", without it.
-            this.#queue(rec.roomId).unshift({ key: `local:${rec.txnId}`, roomId: rec.roomId, txnId: rec.txnId, seq: rec.seq, text: null, content: rec.content, state: { s: "pending", phase: "queued", text: null }, attempts: 0, eventId: null, echoed: false, refed: false });
+            this.#queue(rec.roomId).unshift({ key: `local:${rec.txnId}`, roomId: rec.roomId, txnId: rec.txnId, seq: rec.seq, text: null, content: rec.content, state: { s: "pending", phase: "queued", text: null }, attempts: 0, eventId: null, echoed: false, refed: false, stored: true });
         }
         for (const q of this.#queues.values()) q.sort((a, b) => a.seq - b.seq);
+        this.#updateUnsent();
     }
 
     #setSendState(m: Outgoing, state: EventState): void {
         m.state = state;
         this.#emit({ type: "send-state", roomId: m.roomId, key: m.key });
         this.#emit({ type: "timeline", roomId: m.roomId });
+    }
+
+    /** The status's count of messages a reload would lose: queued, and not in the outbox (text, or ciphertext not stored yet). */
+    #updateUnsent(): void {
+        let n = 0;
+        for (const q of this.#queues.values()) for (const m of q) if (!m.stored) n += 1;
+        if (n !== this.#status.unsentAtRisk) this.#setStatus({ unsentAtRisk: n });
     }
 
     /**
@@ -992,14 +1150,15 @@ export class ChatClient {
     #echoed(m: Outgoing, queue: Outgoing[]): void {
         m.echoed = true;
         if (!(m.state.s === "pending" && m.state.phase === "sending")) queue.splice(queue.indexOf(m), 1);
-        void this.#track(this.#store.deleteOutbox(m.txnId));
+        this.#spawn(this.#gen, this.#store.deleteOutbox(m.txnId));
     }
 
     /** Sends a room's queue in order, one message at a time. A failed message blocks the ones after it. */
     #pump(roomId: string, gen: number): void {
         if (this.#pumping.has(roomId) || !this.#running || gen !== this.#gen) return;
         this.#pumping.add(roomId);
-        void this.#track(
+        this.#spawn(
+            gen,
             (async () => {
                 try {
                     for (;;) {
@@ -1014,57 +1173,101 @@ export class ChatClient {
         );
     }
 
+    /**
+     * The members a room's message is encrypted for: `/members` once per run
+     * (and again after a gap), kept current from each sync's membership
+     * changes, including those that arrive while the request is out.
+     */
+    async #roomMembers(roomId: string, gen: number): Promise<{ ok: true; members: Record<string, StoredMember> } | { ok: false; failure: Failure } | "stop"> {
+        for (;;) {
+            // The room went while the list was out: the caller re-reads the room and fails the message.
+            if (!this.#rooms.has(roomId)) return { ok: true, members: {} };
+            const cached = this.#recipientCache.get(roomId);
+            if (cached !== undefined) return { ok: true, members: cached };
+            const pending: Array<Readonly<Record<string, StoredMember>>> = [];
+            this.#membersFetching.set(roomId, pending);
+            const listed = await api.members(this.#session, { roomId }, { signal: this.#abort.signal });
+            const seen = this.#membersFetching.get(roomId);
+            this.#membersFetching.delete(roomId);
+            if (gen !== this.#gen) return "stop";
+            if (!listed.ok) return { ok: false, failure: listed };
+            // A gap while it was out: what it says may be older than a change the gap hid.
+            if (seen === null) continue;
+            const all: Record<string, StoredMember> = {};
+            for (const x of listed.value.members) all[x.userId] = { m: x.membership, n: null };
+            for (const changes of pending) Object.assign(all, changes);
+            this.#recipientCache.set(roomId, all);
+        }
+    }
+
     /** One step for the head of a queue. Returns whether the pump goes on. */
     async #sendOne(m: Outgoing, gen: number): Promise<boolean> {
-        const signal = this.#abort.signal;
-        if (m.content === null) {
+        let content = m.content;
+        if (content === null) {
             const room = this.#rooms.get(m.roomId);
-            if (room === undefined || room.encryption.status !== "hybrid") {
-                this.#fail(m, room?.encryption.status === "unsupported" ? { code: "room-unsupported" } : { code: "room-not-encrypted" });
+            if (room === undefined) {
+                this.#fail(m, { code: "room-gone" });
+                return true;
+            }
+            if (room.encryption.status === "pending") {
+                // The port has not taken the room's new settings yet: wait for the next sync, which pumps again.
+                this.#setSendState(m, { s: "pending", phase: "waiting", text: m.text });
+                return false;
+            }
+            if (room.encryption.status !== "hybrid") {
+                this.#fail(m, room.encryption.status === "unsupported" ? { code: "room-unsupported" } : { code: "room-not-encrypted" });
                 return true;
             }
             this.#setSendState(m, { s: "pending", phase: "encrypting", text: m.text });
-            const listed = await api.members(this.#session, { roomId: m.roomId }, { signal });
-            if (gen !== this.#gen) return false;
-            if (!listed.ok) return this.#sendFailed(m, listed, gen);
-            const all: Record<string, { m: "join" | "invite" | "leave" | "ban" | "knock"; n: null }> = {};
-            for (const x of listed.value.members) all[x.userId] = { m: x.membership, n: null };
-            const members = [...this.#filterRecipients(m.roomId, recipients(all, room.historyVisibility))];
+            const listed = await this.#roomMembers(m.roomId, gen);
+            if (listed === "stop") return false;
+            if (!listed.ok) return this.#sendFailed(m, listed.failure, gen);
+            // The room as it is now (a sync may have run meanwhile). Gone: the next turn fails the message (room-gone).
+            const now = this.#rooms.get(m.roomId);
+            if (now === undefined) return true;
+            const members = [...this.#filterRecipients(m.roomId, recipients(listed.members, now.historyVisibility))];
             const prepared = await this.#crypto.prepareRoom(m.roomId, members);
             if (gen !== this.#gen) return false;
             if (!prepared.ok) return this.#cryptoSendFailed(m, prepared.error, gen);
             const enc = await this.#crypto.encryptRoomEvent({ roomId: m.roomId, members, type: "m.room.message", content: { msgtype: "m.text", body: m.text as string, "m.mentions": {} } });
             if (gen !== this.#gen) return false;
             if (!enc.ok) return this.#cryptoSendFailed(m, enc.error, gen);
-            m.content = enc.value.content as JsonObject;
-            const kept = await this.#store.putOutbox({ txnId: m.txnId, roomId: m.roomId, seq: m.seq, content: m.content });
+            content = enc.value.content as JsonObject;
+            m.content = content;
+        }
+        if (!m.stored) {
+            // Before the request: a reload after it resends the same ciphertext under the same id.
+            const kept = await this.#store.putOutbox({ txnId: m.txnId, roomId: m.roomId, seq: m.seq, content });
             if (gen !== this.#gen) return false;
             if (!kept.ok) {
                 this.#log({ event: "outbox-write-failed", code: kept.code, count: null });
-                if (kept.code === "closed" || kept.code === "unavailable") {
+                if (kept.code === "closed" || kept.code === "unavailable" || kept.code === "deleted") {
                     this.#halt(gen, { kind: "client-store-unavailable", code: kept.code }, "client-store");
                     return false;
                 }
                 this.#pause(m);
                 return false;
             }
+            m.stored = true;
+            this.#updateUnsent();
         }
         this.#setSendState(m, { s: "pending", phase: "sending", text: m.text });
-        const sent = await api.sendEncrypted(this.#session, { roomId: m.roomId, txnId: m.txnId, content: m.content }, { signal });
+        const sent = await api.sendEncrypted(this.#session, { roomId: m.roomId, txnId: m.txnId, content }, { signal: this.#abort.signal });
         if (gen !== this.#gen) return false;
         if (!sent.ok) return this.#sendFailed(m, sent, gen);
         m.eventId = sent.value.eventId;
-        const q = this.#queues.get(m.roomId) as Outgoing[];
-        q.splice(q.indexOf(m), 1);
-        const echo = m.echoed || (this.#rooms.get(m.roomId) as RoomRecord).window.some((e) => e.eventId === m.eventId);
-        if (echo) {
+        const q = this.#queues.get(m.roomId);
+        if (q !== undefined && q.includes(m)) q.splice(q.indexOf(m), 1);
+        const room = this.#rooms.get(m.roomId);
+        // Sent; its room is gone (left, or forgotten by an initial sync): nothing to show it in. Done all the same.
+        if (room === undefined || m.echoed || room.window.some((e) => e.eventId === m.eventId)) {
             this.#emit({ type: "timeline", roomId: m.roomId });
         } else {
             // Shown as sent until the server's copy comes back in a sync.
             this.#sentList(m.roomId).push(m);
             this.#setSendState(m, { s: "sent", text: m.text });
         }
-        void this.#track(this.#store.deleteOutbox(m.txnId));
+        this.#spawn(gen, this.#store.deleteOutbox(m.txnId));
         return true;
     }
 
@@ -1101,13 +1304,13 @@ export class ChatClient {
                 this.#pause(m);
                 return false;
             case "refeed-encryption": {
-                const room = this.#rooms.get(m.roomId) as RoomRecord;
-                if (m.refed || room.encryption.content === null) {
-                    this.#fail(m, { code: "room-not-encrypted" });
+                const content = this.#rooms.get(m.roomId)?.encryption.content ?? null;
+                if (m.refed || content === null) {
+                    this.#fail(m, this.#rooms.has(m.roomId) ? { code: "room-not-encrypted" } : { code: "room-gone" });
                     return true;
                 }
                 m.refed = true;
-                const r = await this.#crypto.setRoomEncryption(m.roomId, room.encryption.content);
+                const r = await this.#crypto.setRoomEncryption(m.roomId, content);
                 if (gen !== this.#gen) return false;
                 if (!r.ok || r.value.status === "unsupported") {
                     if (r.ok) this.#markUnsupported(m.roomId);
@@ -1128,7 +1331,8 @@ export class ChatClient {
     }
 
     #markUnsupported(roomId: string): void {
-        const room = this.#rooms.get(roomId) as RoomRecord;
+        const room = this.#rooms.get(roomId);
+        if (room === undefined) return;
         this.#rooms.set(roomId, { ...room, encryption: { ...room.encryption, status: "unsupported" } });
         this.#emit({ type: "rooms" });
     }
