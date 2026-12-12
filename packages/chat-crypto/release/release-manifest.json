@@ -22,7 +22,7 @@
     "sources": {
       "packages/matrix-crypto": {
         "files": 53,
-        "sha256": "45a602db14db04d15e2b8a8123a2855f2184e7c8c1eca199085d7176614f6813"
+        "sha256": "637356c10d7ccbb3f6fe859512808808164f49a2e70d72d41d21ce2d1b0bc607"
       },
       "packages/pqolm": {
         "files": 14,
