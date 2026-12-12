@@ -6,6 +6,14 @@ import type { CryptoError } from "./port.ts";
 
 export const MAX_ID = 255;
 export const MAX_JSON = 1_048_576;
+/**
+ * A server's answer to one of the machine's requests. A key claim answer is
+ * about 1.9 KB per device and a key query about 1.35 KB per user (the
+ * hybrid keys are large), so a share to MAX_USERS one-device members takes
+ * a claim answer of about 19 MB; the bound leaves room for several devices
+ * each.
+ */
+export const MAX_RESPONSE = 64 * 1_048_576;
 export const MAX_USERS = 10_000;
 export const MAX_TO_DEVICE_EVENTS = 10_000;
 
@@ -106,7 +114,7 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
 }
 
 /** A JSON object (not an array or a class instance), serialised within the size bound; returns its JSON text. */
-export function jsonObject(value: unknown, argument: string): string {
+export function jsonObject(value: unknown, argument: string, max: number = MAX_JSON): string {
     if (!isPlainObject(value)) throw new InvalidArgument(argument, "must be a plain JSON object");
     let text: string;
     try {
@@ -114,7 +122,7 @@ export function jsonObject(value: unknown, argument: string): string {
     } catch {
         throw new InvalidArgument(argument, "is not serialisable as JSON");
     }
-    if (text.length > MAX_JSON) throw new InvalidArgument(argument, `is longer than ${MAX_JSON} as JSON`);
+    if (text.length > max) throw new InvalidArgument(argument, `is longer than ${max} as JSON`);
     // What does not survive JSON (undefined, functions, NaN) must not be silently changed.
     const back = JSON.parse(text) as unknown;
     if (!sameJson(value, back)) throw new InvalidArgument(argument, "holds values JSON cannot carry");

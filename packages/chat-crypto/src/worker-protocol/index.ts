@@ -343,7 +343,8 @@ export class CryptoWorkerClient implements CryptoPort {
     }
 
     private get timeoutMs(): number {
-        return this.options.callTimeoutMs ?? 180_000;
+        // Above the crypto side's own longest guard (a sync's, 300 s), so the core's guard decides first.
+        return this.options.callTimeoutMs ?? 360_000;
     }
 
     private arm(id: number, call: PendingCall): void {

@@ -58,10 +58,15 @@ const realClock: Clock = {
 };
 
 // Guards against a hung module, not performance budgets: a call past them
-// stops the module. Not yet measured on the release binding; run
-// test/measure/timeouts.ts (README, "Timeouts") and keep the guards well
-// above what it reports.
-export const DEFAULT_WASM_OPTIONS: WasmCoreOptions = { callTimeoutMs: 60_000, syncTimeoutMs: 120_000, openTimeoutMs: 20_000 };
+// stops the module, so they sit far above the slowest healthy call.
+// Measured on the release binding (test/measure/timeouts.ts, Node 22, an
+// Apple M1; README, "Timeouts"): the longest single call of a first share
+// to 1,000 members took 3.4 s; a sync's processing grows faster than its
+// to-device events (500: 0.33 s, 1,000: 3.3 s, 2,500: up to 16.5 s, 4,000:
+// 12.2 s, with about 30% between runs), and a sync past about 4,700 of
+// them is refused by size before it reaches the module. A phone may be
+// several times slower, hence 300 s for a sync.
+export const DEFAULT_WASM_OPTIONS: WasmCoreOptions = { callTimeoutMs: 60_000, syncTimeoutMs: 300_000, openTimeoutMs: 20_000 };
 
 interface Realm {
     stopped: string | null;
@@ -260,7 +265,7 @@ export class WasmCore implements CryptoCore {
         const type = types[kind];
         if (typeof type !== "number") return;
         v.text(id, "id");
-        v.jsonObject(JSON.parse(responseBody) as unknown, "response");
+        v.jsonObject(JSON.parse(responseBody) as unknown, "response", v.MAX_RESPONSE);
         await this.call("markRequestAsSent", () => this.m.markRequestAsSent(id, type, responseBody));
     }
 

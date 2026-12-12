@@ -306,12 +306,31 @@ replaces a stopped worker (which still holds the databases open).
 
 ## Timeouts
 
-- **The binding's calls** (`WasmCoreOptions`): 60 s for a call, 120 s for
+- **The binding's calls** (`WasmCoreOptions`): 60 s for a call, 300 s for
   a sync's processing, 20 s for opening the store. A call past its guard is
-  treated as a hung module (it stops). Not yet measured on the release
-  binding: `test/measure/timeouts.ts` times a 200-member share and a
-  500-event sync, and the guards must sit well above what it reports.
-- **The page's call timeout** (`CryptoWorkerClient`, default 180 s) counts
+  treated as a hung module (it stops), so the guards sit far above the
+  slowest healthy call. Measured on the release binding
+  (`test/measure/timeouts.ts`, Node 22 on an Apple M1; about 30% varies
+  between runs):
+
+  | Case | In all | Longest single binding call |
+  |---|---|---|
+  | A first share to 200 members (queries, claims, the share) | 0.96 s | 0.45 s |
+  | A first share to 1,000 members | 9.0 s | 3.4 s |
+  | A sync with 500 encrypted to-device events | 0.38 s | 0.33 s |
+  | … 1,000 events | 3.6 s | 3.3 s |
+  | … 2,500 events | 16.9 s | 16.5 s |
+  | … 4,000 events | 13.0 s | 12.2 s |
+
+  A sync's processing grows faster than its events. A sync past about
+  4,700 encrypted to-device events (16 MiB) is refused before it reaches
+  the module, so 4,000 is near the largest a module ever sees; 300 s
+  leaves room for a phone several times slower than the laptop. A server's
+  answer to one request may be up to 64 MiB (`MAX_RESPONSE`): a key claim
+  answer is about 1.9 KB per device, so a share to 1,000 members takes a
+  ~2 MB answer.
+- **The page's call timeout** (`CryptoWorkerClient`, default 360 s, above
+  the sync guard so the crypto side's own guard decides first) counts
   only the crypto side's own time: it is paused while any of the side's
   transport requests is with the client, and starts again in full when the
   last is answered. A slow network never stops a healthy worker; a worker
@@ -521,6 +540,7 @@ with esbuild and runs it where there is no `process`), after
 
 ```bash
 npm run verify -- chat-crypto     # from the repository root: verify.sh
+export HYBRID_BINDING_PKG=$(bash binding.sh)   # the binding's build in the shared build folder
 npm test                          # Node: rules and controls, WasmCore, the double (in place and over JSON), the protocol, the real binding, the probes
 npm run test:chrome               # build, then the test in headless Chrome
 node test/measure/timeouts.ts     # the binding's call times (not a test)
@@ -532,9 +552,10 @@ and patch-series hashes in its `BUILD-INFO` against the sources;
 `HYBRID_BINDING_PKG_ANY=1` skips that for a build from elsewhere), and that
 a consumer typechecks against `dist/`.
 
-The tests use the binding's release build in
-`../matrix-crypto/target/binding-pkg/release` (or `HYBRID_BINDING_PKG`),
-built by `npm run verify -- matrix-crypto`, and the in-memory homeserver
+The tests take the binding's release build from `HYBRID_BINDING_PKG`;
+`verify.sh` sets it to the one in the machine's shared build folder, which
+`bash binding.sh` prints (from `../matrix-crypto/lib.sh`), built by
+`npm run verify -- matrix-crypto`, and the in-memory homeserver
 shared with the binding's own tests (`../matrix-crypto/test-support/`). In
 CI, `matrix-crypto.yml` runs this package's `verify.sh` after building the
 binding. Not gating, like that workflow.

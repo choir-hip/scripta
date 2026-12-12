@@ -8,6 +8,7 @@ import { describe, test } from "node:test";
 import { CoreError } from "../src/core.ts";
 import type { SenderTrust } from "../src/port.ts";
 import type { HybridBinding } from "../src/wasm/binding.ts";
+import * as v from "../src/validate.ts";
 import { stopModule, WasmCore, type WasmCoreOptions } from "../src/wasm/core.ts";
 import { WasmCrypto } from "../src/wasm/index.ts";
 import { ManualClock, settled } from "./support/clock.ts";
@@ -53,6 +54,10 @@ function fakeBinding(): { b: HybridBinding; s: Script } {
         outgoingRequests: () => {
             s.calls.push("outgoingRequests");
             return s.outgoing();
+        },
+        markRequestAsSent: async (_id: string, _type: number, body: string) => {
+            s.calls.push(`markRequestAsSent:${body.length}`);
+            return true;
         },
         close: () => s.calls.push("close"),
     };
@@ -123,6 +128,19 @@ describe("arguments are checked before they cross", () => {
             s.calls.filter((c) => c !== "close"),
             [],
         );
+    });
+
+    // Measured on the release binding: a key claim answer is about 1.9 KB per device, so a share to 1,000 members takes ~2 MB.
+    test("a server's answer for a large room (3 MB) reaches the machine; the bound for answers is MAX_RESPONSE, not MAX_JSON", async () => {
+        const { b, s } = fakeBinding();
+        const core = await WasmCore.open(b, params, fast);
+        const big = JSON.stringify({ one_time_keys: { "@m:test": { D: { k: "x".repeat(3 * 1_048_576) } } } });
+        await core.markRequestAsSent("r1", "keys-claim", big);
+        assert.deepEqual(s.calls.filter((c) => c.startsWith("markRequestAsSent")), [`markRequestAsSent:${big.length}`]);
+        assert.ok(v.MAX_RESPONSE >= 32 * 1_048_576);
+        // The control: the argument bound would have refused it.
+        assert.throws(() => v.jsonObject(JSON.parse(big) as unknown, "response"), /longer than 1048576/);
+        assert.throws(() => v.jsonObject(JSON.parse(big) as unknown, "response", 1_048_576 * 2), /longer than/);
     });
 });
 
