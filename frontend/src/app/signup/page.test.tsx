@@ -84,4 +84,10 @@ describe("SignupPage", () => {
             screen.queryByRole("button", { name: "Continue with SSO" }),
         ).not.toBeInTheDocument();
     });
+
+    it("links to this server's own terms and privacy pages", () => {
+        render(<SignupPage />);
+        expect(screen.getByRole("link", { name: "Terms of Use" }).getAttribute("href")).toBe("/terms");
+        expect(screen.getByRole("link", { name: "Privacy Policy" }).getAttribute("href")).toBe("/privacy");
+    });
 });

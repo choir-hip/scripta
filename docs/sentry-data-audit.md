@@ -35,6 +35,41 @@ See [the outbound policy](observability.md#outbound-privacy-boundary) and
 [quota limits](observability.md#quota-protection-and-its-limits). Public DSNs
 remain susceptible to direct abuse; local budgets are not an ingest firewall.
 
+### The connection, not the payload
+
+The allowlist above governs the event JSON. The HTTP request that carries it
+has headers of its own, and Sentry sees the address it comes from.
+
+| Sender | How it reaches Sentry | Address Sentry sees | Headers Sentry receives |
+| --- | --- | --- | --- |
+| Web app in the browser, SaaS DSN (the default) | `POST /monitoring` on our origin; the route in [`sentryTunnel.ts`](../frontend/src/app/lib/sentryTunnel.ts) forwards it | Our server's | Only `content-type: application/x-sentry-envelope` and `user-agent: sentry-tunnel`, plus the HTTP client's own fixed defaults (`accept`, `accept-encoding`, `accept-language: *`, `sec-fetch-mode`, `cache-control`/`pragma`, `content-length`, `host`, `connection`) |
+| Web app in the browser, self-hosted or local DSN | Directly, from the browser | The visitor's | The browser's, for a cross-origin request: its user agent, `origin`, and `referer` cut to our origin (`strict-origin`); never our cookies, and the transport sets `credentials: "omit"` |
+| Word add-in | Directly, from the task pane | The user's device's | As the row above: its user agent and the add-in's origin; no cookie for our origin |
+| Next server and backend | Directly, from the server | Our server's | The SDK's own |
+
+The tunnel forwards only the envelope's bytes, and only for the DSN this build
+was configured with: an envelope naming another host, project or key is
+refused with 400, so it is not an open proxy. It accepts `POST` alone, the
+browser transport's content types, and up to 1 MB; it answers with Sentry's
+status and nothing else, and it answers 404 when reporting is disabled or the
+DSN is not Sentry's SaaS. No cookie, `authorization`, `x-forwarded-*`,
+`x-real-ip`, `forwarded`, `referer` or the visitor's user agent is copied
+([tests](../frontend/src/app/lib/sentryTunnel.test.ts) assert the whole
+outgoing header set). Sentry's own `tunnelRoute` build option is not used:
+it is a Next rewrite, which passes every browser header through, including
+the `__Host-mike-session` cookie chunks and the reverse proxy's
+`X-Forwarded-For`, and it took the org and project from the query string.
+[`sentryTunnel.config.test.ts`](../frontend/src/__tests__/sentryTunnel.config.test.ts)
+fails if it returns.
+
+From 2026-09-22 (4ad85e46) until this change, every install that left
+reporting on sent browser reports through that rewrite, so Sentry received
+signed-in users' session cookies, their address in `X-Forwarded-For`, their
+user agent and the page they were on. The event JSON was already minimized;
+the request headers were not. Staging sets `SENTRY_DISABLED=true`
+([`infra/node-a/staging.nix`](../infra/node-a/staging.nix)) and never
+reported.
+
 ## Historical audit: before the final transport boundary
 
 The remainder preserves the original findings for traceability. It describes
@@ -166,7 +201,11 @@ that no legal text, filename, customer name, or arbitrary secret can be sent.
 
 The receiving service sees the network source IP of the sender/proxy as part
 of accepting the connection. Browser events routed through Scripta's tunnel
-have a different network path from direct SDK submissions. Removing an IP
+have a different network path from direct SDK submissions. (Correction: at
+the time of this audit the tunnel was Sentry's `tunnelRoute` rewrite, which
+also forwarded the browser's cookies and `X-Forwarded-For`; this audit
+checked only the JSON. See
+[the connection, not the payload](#the-connection-not-the-payload).) Removing an IP
 field from JSON does not make the connection anonymous. In the earlier live
 verification, Sentry displayed geographic enrichment even though the
 outbound community error had no user object.

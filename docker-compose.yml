@@ -354,6 +354,18 @@ services:
       - SENTRY_DSN=${FRONTEND_SENTRY_DSN:-}
       - SENTRY_ENVIRONMENT=${SENTRY_ENVIRONMENT:-}
       - SENTRY_RELEASE=${SENTRY_RELEASE:-}
+      # Public pages, read at request time (docs/public-pages.md). Off unless set.
+      - PUBLIC_SITE_ENABLED=${PUBLIC_SITE_ENABLED:-false}
+      - PUBLIC_SITE_LEGAL_DRAFT=${PUBLIC_SITE_LEGAL_DRAFT:-true}
+      - PUBLIC_SITE_OPERATOR_NAME=${PUBLIC_SITE_OPERATOR_NAME:-}
+      - PUBLIC_SITE_CONTACT_EMAIL=${PUBLIC_SITE_CONTACT_EMAIL:-}
+      - PUBLIC_SITE_JURISDICTION=${PUBLIC_SITE_JURISDICTION:-}
+      - PUBLIC_SITE_POSTAL_ADDRESS=${PUBLIC_SITE_POSTAL_ADDRESS:-}
+      - PUBLIC_SITE_RETENTION=${PUBLIC_SITE_RETENTION:-}
+      - PUBLIC_SITE_URL=${PUBLIC_SITE_URL:-}
+      # The same value the auth service gets above, so the public pages say
+      # "accounts are given out by the operator" only when sign-up is closed.
+      - GOTRUE_DISABLE_SIGNUP=${GOTRUE_DISABLE_SIGNUP:-false}
     ports:
       # Dokploy's own dashboard occupies 3000 — set FRONTEND_PORT there.
       - "${FRONTEND_PORT:-3000}:3000"

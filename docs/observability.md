@@ -87,7 +87,10 @@ These are a dated account audit, not settings enforced by the repository.
 Recheck them in Sentry when changing the plan or deploying to another account.
 Preventing IP storage is a privacy control, not quota protection. Likewise,
 the Next.js `/monitoring` tunnel is not an authenticated abuse barrier; the
-public upstream DSN remains usable directly.
+public upstream DSN remains usable directly. The tunnel is our own route, not
+Sentry's `tunnelRoute` rewrite: it forwards only the envelope, with no visitor
+cookie or address, and only for the configured DSN (see
+[the data audit](sentry-data-audit.md#the-connection-not-the-payload)).
 
 For stronger protection, maintainers should:
 

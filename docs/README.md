@@ -39,6 +39,10 @@
 - [Deletion and retention policy](deletion-policy.md) — what deleting removes
   today, the privacy, ethics and retention rules that bear on it, the proposed
   hold-aware policy, and the questions for legal review
+- [Privacy inventory](privacy-inventory.md) — what personal data the app
+  collects, keeps and sends to other parties, with file references
+- [Public pages](public-pages.md) — the landing, privacy, terms, contact and
+  account deletion pages, their off-by-default setting and operator facts
 - [CourtListener integration](courtlistener.md) — live US case-law tools and
   optional bulk data
 - [Microsoft Word add-in](../word-addin/README.md) — concise setup and command

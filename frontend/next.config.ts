@@ -86,8 +86,10 @@ export default withSentryConfig(nextConfig, {
         deleteSourcemapsAfterUpload: true,
     },
     widenClientFileUpload: sourceMapUploadConfigured,
-    // Route browser events through this origin so ad blockers that block
-    // *.sentry.io do not hide client-side errors. Only applies to sentry.io
-    // DSNs; self-hosted or local DSNs post directly.
-    tunnelRoute: "/monitoring",
+    // No `tunnelRoute`: it is a rewrite that proxies the browser's request to
+    // Sentry with every header it carried (the session cookie, the client's
+    // address), to whichever org and project the query string names. Browser
+    // events reach Sentry through our own route instead
+    // (src/app/monitoring/route.ts, src/app/lib/sentryTunnel.ts);
+    // src/__tests__/sentryTunnel.config.test.ts keeps the rewrite out.
 });

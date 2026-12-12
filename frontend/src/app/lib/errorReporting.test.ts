@@ -207,6 +207,22 @@ describe("browserSentryOptions", () => {
         expect(options).not.toHaveProperty("replaysOnErrorSampleRate");
     });
 
+    it("reports through our own /monitoring route and never sends this origin's cookies", () => {
+        // The default DSN is Sentry SaaS: tunnelled through our route, which
+        // forwards only the envelope (sentryTunnel.ts), not a rewrite.
+        const options = browserSentryOptions({ nodeEnv: "test" });
+        expect(options.tunnel).toBe("/monitoring");
+        expect(options.transportOptions).toEqual({ fetchOptions: { credentials: "omit" } });
+        // A self-hosted DSN is posted to directly, still without credentials.
+        const selfHosted = browserSentryOptions({ dsn: "https://k@sentry.example.com/2" });
+        expect(selfHosted.tunnel).toBeUndefined();
+        expect(selfHosted.transportOptions).toEqual({ fetchOptions: { credentials: "omit" } });
+        // Disabled: no DSN, no tunnel.
+        const disabled = browserSentryOptions({ disabled: "true" });
+        expect(disabled.enabled).toBe(false);
+        expect(disabled.tunnel).toBeUndefined();
+    });
+
     it("reads the DSN, environment, release, and sample rate", () => {
         const options = browserSentryOptions({
             dsn: " https://k@o1.ingest.sentry.io/2 ",

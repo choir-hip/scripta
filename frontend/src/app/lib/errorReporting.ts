@@ -6,6 +6,7 @@
  */
 
 import * as Sentry from "@sentry/nextjs";
+import { browserTunnel } from "@/app/lib/sentryTunnel";
 import { privacyBoundaryIntegration } from "@/shared/lib/sentryPrivacy";
 import {
     MIKE_SENTRY_DSN,
@@ -329,6 +330,14 @@ export function browserSentryOptions(env: {
     return {
         dsn: dsn || undefined,
         enabled: dsn.length > 0,
+        // A Sentry SaaS DSN reports through our own /monitoring route, which
+        // forwards the envelope and nothing of the visitor's request
+        // (sentryTunnel.ts); a self-hosted DSN is posted to directly.
+        tunnel: browserTunnel(dsn),
+        // Never send this origin's cookies (the session) with a report, to
+        // our tunnel or anywhere else. The SDK's fetch omits `credentials`,
+        // which means same-origin cookies are sent.
+        transportOptions: { fetchOptions: { credentials: "omit" } },
         environment: env.environment?.trim() || "self-hosted",
         release: releaseName(env.release, env.gitSha),
         tracesSampleRate: parseSampleRate(env.tracesSampleRate, 0),
