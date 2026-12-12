@@ -54,7 +54,10 @@ export type CryptoError =
      * attempts): feeding it again will not help. Keep the old position and
      * start over with an initial sync (`since: null`), as after
      * `M_UNKNOWN_POS` (README, "Starting over"). What the abandoned sync had
-     * already collected is handed out with the initial sync's result.
+     * already collected is handed out with the initial sync's result, except
+     * when this answer came from the bound on what a sync not released may
+     * hold: those results were cleared, and their content may be lost
+     * uncounted (retry decrypting the timeline's pending events).
      */
     | { readonly code: "sync-unprocessable"; readonly message: string }
     /**
@@ -543,7 +546,9 @@ export const ABANDON_RESET_CONFIRMATION = "abandon-reset";
 
 export interface CrossSigningState {
     /**
-     * - "needs-bootstrap": no identity on the server; call `bootstrapCrossSigning` (first login);
+     * - "needs-bootstrap": no identity on the server; call `bootstrapCrossSigning` (first login). After a
+     *   first identity whose upload failed (or a first identity's reset abandoned), it reads so with
+     *   `hasMaster: true` and `ownIdentityVerified: true`: the keys are held, and the bootstrap uploads them;
      * - "verify-this-device": an identity exists that this device holds no keys of; verify it from another device.
      *   While a reset is pending it reads so too (the reset's identity is not the server's yet): a UI checks
      *   `resetPending` first, and offers to finish or abandon the reset, never a verification;
@@ -712,16 +717,23 @@ export interface CryptoPort {
 
     /**
      * Drops a pending reset without sending any of it (the person chose
-     * another way, such as verifying this device from another one). It
-     * reads our own keys from the server and gives them to the machine, so
-     * the machine lets go of the reset's identity and returns to the
-     * server's: the status then reads as for any device the identity has
-     * not verified (`verify-this-device`, `hasMaster: false`), and a
-     * verification from another device works. That read can fail
-     * (`transport-failed`); the reset then stays pending, and calling this
-     * again retries. Takes `ABANDON_RESET_CONFIRMATION` (the literal
-     * "abandon-reset"); anything else is `invalid-argument`. With no reset
-     * pending it changes nothing.
+     * another way, such as verifying this device from another one).
+     * Refused with `identity-reset-accepted` at stage "signatures", or when
+     * the server already holds the reset's identity: finish it instead
+     * (`resetCrossSigning`, at no cost). Otherwise it reads our own keys
+     * from the server and gives them to the machine, so the machine lets go
+     * of the reset's identity and returns to the server's; the record is
+     * cleared only once the machine no longer holds the reset's master key
+     * (else `identity-reset-pending`, the reset kept: try again or finish).
+     * The status then reads as for any device the identity has not
+     * verified (`verify-this-device`, `hasMaster: false`), and a
+     * verification from another device works. With no identity on the
+     * server (a first identity), the record is cleared and the keys kept:
+     * `needs-bootstrap` with `hasMaster: true`. The read can fail
+     * (`transport-failed`, or an answer that is not a JSON object); the
+     * reset then stays pending, and calling this again retries. Takes
+     * `ABANDON_RESET_CONFIRMATION` (the literal "abandon-reset"); anything
+     * else is `invalid-argument`. With no reset pending it changes nothing.
      */
     abandonIdentityReset(confirmation: typeof ABANDON_RESET_CONFIRMATION): Promise<Result<CrossSigningState>>;
 

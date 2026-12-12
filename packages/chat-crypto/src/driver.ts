@@ -1184,7 +1184,8 @@ export class CryptoDriver implements CryptoPort {
         try {
             await this.store.write(entries);
         } catch (e) {
-            // Kept for the same sync fed again; another (an initial one) carries what was fed instead, never lost.
+            // Kept for the same sync fed again; another (an initial one) carries what was fed instead (in this
+            // instance: a stop before the next feed, or the bound on what is held, can still lose it, counted or not).
             this.unsaved = { sync: stored, entries };
             this.partial = feed;
             this.failedSince = { since: input.since };
@@ -1821,6 +1822,10 @@ export class CryptoDriver implements CryptoPort {
         const users = [...this.queried];
         this.queried.clear();
         for (const user of users) {
+            // While a reset is pending, the machine's own identity is the reset's, which the server has not
+            // accepted: no change is reported (the snapshot stays the server's), so abandoning shows none either.
+            // Finishing reports the new identity at the next query of our keys.
+            if (user === core.userId && this.pendingStage !== null) continue;
             const state = await this.identityNow(core, user);
             const snapshot = JSON.stringify(state);
             const before = this.identitySnapshots.get(user);

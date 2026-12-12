@@ -2229,6 +2229,13 @@ describe("the quarantine while a reset is pending (one row per port method)", ()
         });
     }
 
+    test("a method with no row is refused (the allow-list is closed by default)", async () => {
+        const h = await pendingAt("signing-keys");
+        const quarantined = (h.d as unknown as { quarantined(m: string): CryptoError | null }).quarantined.bind(h.d);
+        assert.equal(quarantined("aMethodAddedLater")?.code, "identity-reset-pending");
+        assert.equal(quarantined("crossSigningStatus"), null);
+    });
+
     test("with no reset pending, nothing is quarantined; finishing the reset lifts it", async () => {
         const h = await pendingAt("signing-keys");
         failed(await h.d.startVerification("@alice:test", null), "identity-reset-pending");

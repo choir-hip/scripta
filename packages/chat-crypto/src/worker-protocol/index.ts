@@ -46,7 +46,7 @@
 import { err, PORT_METHODS, type CryptoError, type CryptoPort, type OpenInfo, type OpenParams, type PortMethod, type RESET_CONFIRMATION, type ABANDON_RESET_CONFIRMATION, type Result } from "../port.ts";
 import type { CryptoTransport, OutgoingRequest, TransportResponse } from "../transport.ts";
 
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 
 type V = typeof PROTOCOL_VERSION;
 

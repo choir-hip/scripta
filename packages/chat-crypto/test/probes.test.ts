@@ -42,6 +42,9 @@ async function users(net: Net, specs: [string, string][], settings: (user: strin
     return ps;
 }
 
+/** Bob's requests while his reset is pending (the quarantine probe): no signature, no identity upload, no room key; the cancel he chose to send. */
+const PENDING_REQUESTS: string[] = ["keys-query", "to-device:m.key.verification.cancel", "keys-upload"];
+
 const decryptedAs = (out: DecryptOutcome) => (out.kind === "decrypted" ? out.replayCheck : out.kind);
 
 describe("the replay records", () => {
@@ -459,6 +462,101 @@ describe("identity reset through interactive auth (the test homeserver enforces 
         must(await b2.port.confirmSas(flow));
         await until([b1, b2], "done on both", async () => (await phaseOf(b1)) === "done" && (await phaseOf(b2)) === "done");
         await trustedAfter(t, b1, b2);
+    });
+
+    // Seat A, round 5: while a reset was pending, a verification signed the other user with the unaccepted
+    // identity (a signature upload), and after abandoning, the other side saw a change.
+    test("the quarantine: a verification is refused, nothing is signed, the transport's requests while pending are listed, and after abandon nobody sees a change", async (t) => {
+        const net = new Net();
+        const [alice, bob] = (await users(net, [[ALICE, "A1"], [BOB, "B1"]])) as [Party, Party];
+        await settle([alice, bob], 2);
+        const bobsMaster = (must(await bob.port.identityState(BOB)) as { masterKey: string }).masterKey;
+        const alicesMaster = (must(await alice.port.identityState(ALICE)) as { masterKey: string }).masterKey;
+        net.hs.requireAuthForReset();
+        net.resetBackend = () => false;
+        const server = JSON.stringify(net.hs.state.master[BOB]);
+        const refused = await bob.port.resetCrossSigning(RESET_CONFIRMATION);
+        assert.equal(!refused.ok && refused.error.code, "transport-failed");
+        const from = net.sent.length;
+        // Bob may not verify Alice, nor take part in one she starts (cancelling it is allowed).
+        const started = await bob.port.startVerification(ALICE, "A1");
+        assert.equal(!started.ok && started.error.code, "identity-reset-pending");
+        const flow = must(await alice.port.startVerification(BOB, "B1")).flowId;
+        await until([alice, bob], "the request arrives", () => bob.verificationEvents().some((s) => s.flowId === flow));
+        const accepted = await bob.port.acceptVerification(flow);
+        assert.equal(!accepted.ok && accepted.error.code, "identity-reset-pending");
+        must(await bob.port.cancelVerification(flow));
+        // Ordinary activity: Alice sends, Bob reads; Bob's own send is refused.
+        const msg = await alice.send(ROOM, [ALICE, BOB], "while the reset is pending", "$pending-1");
+        await settle([alice, bob], 2);
+        assert.equal(await bob.body(ROOM, msg), "while the reset is pending");
+        const send = await bob.port.encryptRoomEvent({ roomId: ROOM, members: [ALICE, BOB], type: "m.room.message", content: { msgtype: "m.text", body: "no" } });
+        assert.equal(!send.ok && send.error.code, "identity-reset-pending");
+        must(await bob.port.flushRequests());
+        const requests = net.sent
+            .slice(from)
+            .filter((s) => s.user === BOB)
+            .map((s) => (s.request.kind === "to-device" ? `to-device:${s.request.eventType}` : s.request.kind));
+        t.diagnostic(JSON.stringify({ bobsRequestsWhilePending: requests }));
+        assert.deepEqual(requests, PENDING_REQUESTS, "every request the transport saw while the reset was pending");
+        // Abandoned: nothing of the reset went out, and neither side sees a change.
+        must(await bob.port.abandonIdentityReset(ABANDON_RESET_CONFIRMATION));
+        await settle([alice, bob], 3);
+        assert.equal(JSON.stringify(net.hs.state.master[BOB]), server, "the server keeps Bob's identity");
+        const changes = [...alice.events, ...bob.events].filter((e) => e.type === "identity-changed");
+        assert.deepEqual(changes, [], "no change warning on either side");
+        const aliceSeesBob = must(await alice.port.identityState(BOB));
+        assert.deepEqual([aliceSeesBob.kind, (aliceSeesBob as { masterKey?: string }).masterKey], ["pinned", bobsMaster], "Alice sees Bob's identity as it was, not changed");
+        const bobSeesBob = must(await bob.port.identityState(BOB));
+        assert.equal((bobSeesBob as { masterKey?: string }).masterKey, bobsMaster, "Bob is back on his identity");
+        const bobSeesAlice = must(await bob.port.identityState(ALICE));
+        assert.deepEqual([bobSeesAlice.kind, (bobSeesAlice as { masterKey?: string }).masterKey], ["pinned", alicesMaster], "Bob sees Alice's identity as it is, not verified with the reset's keys");
+    });
+
+    test("abandon at stage signatures is refused (identity-reset-accepted): the reset stays pending, and finishing costs no second interactive auth", async () => {
+        const { net, bob } = await resetSetUp();
+        net.fail({ match: (r) => r.kind === "signature-upload", times: 1, retryable: true });
+        const r = await bob.port.resetCrossSigning(RESET_CONFIRMATION);
+        assert.equal(!r.ok && r.error.code, "transport-failed");
+        const abandon = await bob.port.abandonIdentityReset(ABANDON_RESET_CONFIRMATION);
+        assert.equal(!abandon.ok && abandon.error.code, "identity-reset-accepted");
+        assert.equal(must(await bob.port.crossSigningStatus()).resetPending, "signatures");
+        assert.equal(must(await bob.port.resetCrossSigning(RESET_CONFIRMATION)).status, "ready");
+        assert.deepEqual(authLog(net), ["401 uia0", "approved uia0", "accepted uia0", "finished uia0"], "one interactive auth in all");
+    });
+
+    test("abandon given an own-keys answer naming a master key the machine rejects: identity-reset-pending, the reset kept, and finishing still works", async (t) => {
+        const net = new Net();
+        let forge = false;
+        const inner = net.transport(BOB, "B1");
+        // The server's answer with another master key put in (its self-signing key still signed by the real one).
+        const transport = {
+            send: async (r: Parameters<typeof inner.send>[0]) => {
+                const res = await inner.send(r);
+                if (!forge || r.kind !== "keys-query" || !res.ok) return res;
+                const body = JSON.parse(res.body) as { master_keys?: Record<string, unknown> };
+                if (!body.master_keys?.[BOB]) return res;
+                body.master_keys[BOB] = { user_id: BOB, usage: ["master"], keys: { "ed25519:Zm9yZ2VkLW1hc3Rlci1rZXk": "Zm9yZ2VkLW1hc3Rlci1rZXk" } };
+                return { ok: true as const, body: JSON.stringify(body) };
+            },
+        };
+        const bob = new Party(net, BOB, "B1", new WasmCrypto({ binding: b, transport, storage: memoryStorageFactory() }));
+        await bob.open();
+        assert.equal(must(await bob.port.bootstrapCrossSigning()).status, "ready");
+        await settle([bob], 1);
+        net.hs.requireAuthForReset();
+        net.resetBackend = () => false;
+        const refused = await bob.port.resetCrossSigning(RESET_CONFIRMATION);
+        assert.equal(!refused.ok && refused.error.code, "transport-failed");
+        forge = true;
+        const abandon = await bob.port.abandonIdentityReset(ABANDON_RESET_CONFIRMATION);
+        forge = false;
+        const state = must(await bob.port.crossSigningStatus());
+        t.diagnostic(JSON.stringify({ abandon: abandon.ok ? abandon.value : abandon.error, after: state }));
+        assert.equal(!abandon.ok && abandon.error.code, "identity-reset-pending", "the machine kept the reset's identity: not cleared");
+        assert.deepEqual([state.resetPending, state.hasMaster], ["signing-keys", true]);
+        net.resetBackend = (user, session) => net.hs.approveReset(user, session);
+        assert.equal(must(await bob.port.resetCrossSigning(RESET_CONFIRMATION)).status, "ready", "the reset finishes with its keys");
     });
 
     test("the backend allows three resets per user, then refuses", async () => {
