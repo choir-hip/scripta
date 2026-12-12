@@ -23,7 +23,22 @@ export function newHomeserverState() {
         keyChanges: [], // users whose keys changed, in order (a sync's device_lists.changed)
         seenChanges: {}, // user -> device -> how many of keyChanges its syncs have reported
         events: 0, // room messages sent, for their event ids
+        // Interactive auth for an identity reset (requireAuthForReset): null, or
+        // { sessions: id -> { user, approved, used }, next, resets: user -> n, log: [..] }.
+        auth: null,
     };
+}
+
+/** The most identity resets the app's backend approves per user (docs/matrix-identity.md: 3 a day). */
+export const RESETS_ALLOWED = 3;
+
+/** The homeserver's 401 asking for interactive auth: `body` carries the `session`. */
+export class AuthRequired extends Error {
+    constructor(session) {
+        super("interactive auth required");
+        this.status = 401;
+        this.body = { session, flows: [{ stages: ["org.example.app_approval"] }], params: {} };
+    }
 }
 
 const at = (object, ...keys) => keys.reduce((o, k) => (o[k] ??= {}), object);
@@ -127,6 +142,21 @@ export class Homeserver {
                 return { failures: {} };
             }
             case "signing-keys-upload": {
+                // Replacing an identity needs interactive auth when asked for (requireAuthForReset):
+                // a session the app's backend approved for this user, used once.
+                const auth = s.auth;
+                if (auth && s.master[user]) {
+                    const id = body.auth?.session;
+                    const known = typeof id === "string" ? auth.sessions[id] : undefined;
+                    if (!known || known.user !== user || !known.approved || known.used) {
+                        const session = `uia${auth.next++}`;
+                        auth.sessions[session] = { user, approved: false, used: false };
+                        auth.log.push(`401 ${session}${id === undefined ? "" : ` (offered ${id})`}`);
+                        throw new AuthRequired(session);
+                    }
+                    known.used = true;
+                    auth.log.push(`accepted ${id}`);
+                }
                 // A new identity replaces the old one (an identity reset).
                 s.master[user] = body.master_key;
                 s.selfSigning[user] = body.self_signing_key;
@@ -141,6 +171,36 @@ export class Homeserver {
                 return {};
         }
         throw new Error(`the fake homeserver has no answer for request kind ${kind}`);
+    }
+
+    /** From now on, an upload replacing an identity needs interactive auth (a 401 with a session, then that session approved). */
+    requireAuthForReset() {
+        this.state.auth ??= { sessions: {}, next: 0, resets: {}, log: [] };
+    }
+
+    /**
+     * What the app's backend does for POST /matrix/identity-reset { session }:
+     * approves the session for its user, at most RESETS_ALLOWED times per
+     * user. Returns whether it did.
+     */
+    approveReset(user, session) {
+        const auth = this.state.auth;
+        const known = auth?.sessions[session];
+        if (!known || known.user !== user || known.used) return false;
+        if ((auth.resets[user] ?? 0) >= RESETS_ALLOWED) {
+            auth.log.push(`refused ${session}`);
+            return false;
+        }
+        auth.resets[user] = (auth.resets[user] ?? 0) + 1;
+        known.approved = true;
+        auth.log.push(`approved ${session}`);
+        return true;
+    }
+
+    /** POST /matrix/identity-reset/finish { session }. */
+    finishReset(user, session) {
+        const known = this.state.auth?.sessions[session];
+        if (known?.user === user && known.used) this.state.auth.log.push(`finished ${session}`);
     }
 
     /** Records that a user's keys changed: every device's next sync lists them in device_lists.changed. */
