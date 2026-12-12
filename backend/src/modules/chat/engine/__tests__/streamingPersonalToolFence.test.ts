@@ -258,7 +258,8 @@ describe.each(AUDIENCES)("%s", (_label, audience) => {
   });
 });
 
-describe.each(AUDIENCES.slice(0, 3))("%s, in Python", (_label, audience) => {
+// The guest on local kernels can run Python too (the plain guest has no kernel).
+describe.each([...AUDIENCES.slice(0, 3), AUDIENCES[4]])("%s, in Python", (_label, audience) => {
   it("has no function for one, and a subagent inherits none", async () => {
     let result = "";
     streamChatWithTools.mockImplementationOnce(async (params: StreamChatCall) => {
