@@ -47,7 +47,9 @@ unchanged, so a native bridge that carries JSON carries the port:
 
 `test/fake-crypto.test.ts` runs the whole contract twice: on the port in
 place, and through a channel that carries every message as JSON text and
-fails the test on any value JSON would change.
+fails the test on any value JSON would change. `test/integration.test.ts`
+does the same with `WasmCrypto` on the real binding: every integration
+test, in place and behind `CryptoWorkerClient` over JSON.
 
 | Group | Methods |
 |---|---|
@@ -55,7 +57,7 @@ fails the test on any value JSON would change.
 | The sync pump's crypto half | `receiveSync`, `flushRequests` |
 | Rooms | `setRoomEncryption`, `roomSupport`, `prepareRoom`, `encryptRoomEvent`, `decryptRoomEvent` |
 | Devices and identities | `userDevices`, `identityState`, `acknowledgeIdentityChange`, `withdrawVerification` |
-| Cross-signing | `crossSigningStatus`, `bootstrapCrossSigning`, `resetCrossSigning` |
+| Cross-signing | `crossSigningStatus`, `bootstrapCrossSigning`, `resetCrossSigning(RESET_CONFIRMATION)` |
 | Verification | `startVerification`, `acceptVerification`, emoji: `startSas`, `acceptSas`, `confirmSas`, `rejectSas`; QR: `showQrCode`, `scanQrCode`, `confirmQrScanned`; `cancelVerification`, `verification`, `verifications` |
 | Prekeys | `prekeyHealth`, `retireAfterRestore` |
 | Events | `takeEvents` (pull; the client calls it after each sync or operation) |
@@ -88,89 +90,34 @@ that one the transport runs the homeserver's interactive auth
 
 and answers `{ ok: true, body }` only once step 3 is accepted (a failure at
 any step is `{ ok: false, … }`, and `resetCrossSigning` answers
-`transport-failed`).
+`transport-failed`). `test/probes.test.ts` runs exactly this against the
+test homeserver in its enforcing mode (`requireAuthForReset`): the
+sequence, a backend that refuses, a wrong session (401 again), and the
+backend's limit of three resets per user.
 
-### Syncs
+The caller passes `RESET_CONFIRMATION` (the literal `"reset-identity"`),
+once the person confirmed: a reset changes the identity every contact
+sees, and the backend allows three a day. Anything else is
+`invalid-argument`, and no keys are made.
 
-The client gives `receiveSync` each sync's to-device events, changed and
-left users, one-time key counts and unused fallback key types, with its
-`since` and `nextBatch`.
+**A reset that does not finish.** The new identity is made, and stored by
+the machine, before its upload goes out. The driver keeps the upload
+(sealed, in its storage) from before it is sent until the server accepted
+it. If it fails, or the process stops on the way:
 
-- **In order.** One sync at a time (`sync-in-flight`). The driver stores
-  the last `nextBatch` it released, and refuses a sync whose `since` is not
-  that position (`sync-out-of-order`, naming the `since` it expects): an
-  older sync or a skipped one. An initial sync (`since: null`) is always
-  accepted: a client starting over (its to-device events may repeat ones
-  already processed, which the machine refuses as duplicates).
-- **The position after the processing.** Only once the crypto processing
-  is stored does the result carry `nextBatch`; the client stores that
-  position then, never before. A failed sync answers `sync-failed`, and the
-  next call must be the same sync again.
-- **Crash-consistent.** Nothing is recorded as handed out until the result
-  is stored: the new position, the result itself and the to-device dedupe
-  window go in one storage write, and only then is the result returned.
-  So if the answer is lost (the worker was stopped, the tab closed), the
-  same sync fed again returns the same result from storage, with
-  `fromStore: true`, without the machine seeing it twice. If that write
-  fails, the sync answers `storage-failed`; the result is kept in memory,
-  and the same sync fed again gets it. The one window left open: a crash
-  between the machine's own store write and the driver's (the machine has
-  the to-device events, the driver has no result); the sync fed again is
-  processed again, and its to-device messages are refused by the machine
-  as already seen. Only the client-facing to-device events of that one
-  sync can be lost there; room keys and sessions are in the machine's
-  store.
-- The result carries the to-device events for the client, the room keys
-  that arrived, how many events could not be decrypted, what the request
-  loop sent, and a `followUpError` for anything after the store write that
-  failed (it never withholds the position).
-
-**To-device events handed out once.** The crypto crate can release a kept
-(decrypted) to-device event a second time after a restart. The binding
-gives no stable id for one (it hands over the decrypted event and the
-sender, not the Olm message), so the driver's id is a digest of sender,
-sender device, type and content, and a decrypted event whose id is in the
-window of the last 2,048 handed out is dropped. So two distinct decrypted
-events with identical content from the same device within the window are
-handed out once: the client must put a unique field (a request or
-transaction id) in every to-device event it sends. Plaintext events are
-never kept by the crate, so never merged.
-
-**Held messages.** A to-device message from a sender whose keys this device
-has not fetched yet is held by the machine (up to 60 seconds) while the
-sync's key query goes out, and released by a later sync. So the first room
-key from a new contact arrives one sync later than its message.
-
-### Reading
-
-**Trust.** Each decryption reports `trust`: `verified`, `unverified`,
-`identity-changed`, `unsigned-device`, `unknown-device` or
-`insecure-source`, with upstream's two shields beside it. Anything the
-binding adds later reads as `insecure-source`, the least trusted; a shield
-colour it adds later reads as red. A shield's `message` is upstream's
-English, for logs: clients use `color` and `code`. Trust is fixed per room
-key when that key is first used: a key first used before a verification
-still reads `unverified` after it, and one first used after reads
-`verified` (`packages/matrix-crypto/README.md`, "Reading a decrypted
-event"). The client must read `trust` before rendering.
-
-**Replays.** Each decryption also reports `replayCheck` (below, "The
-replay records"): `recorded` (first seen), `same` (this event again),
-`unverifiable` (past the per-session bound: show it, with a caution) or
-`not-recorded` (a decrypt-only process). Another event id carrying a
-`(session, message index)` already seen is a `replay` outcome instead,
-with `sessionId` and `messageIndex` (the client finds the other copy by
-them: it was given them when it decrypted it) and `earlierThanFirstSeen`.
-The client shows, of the copies, only the one with the earliest
-`origin_server_ts`; when that is the new one, `earlierCopy` holds its
-plaintext.
-
-**A device not verified.** The hybrid build sends room keys only to
-devices signed by their owner's identity, and sends only from such a
-device. `crossSigningStatus().thisDeviceTrusted` and
-`health().thisDeviceTrusted` say whether this device is one; until it is
-verified, it cannot send (`own-identity-not-ready`), and reading yields
-`missing-key` for every message sent after it appeared.
+- `crossSigningStatus` reads `reset-pending` (not `needs-bootstrap`), and
+  `bootstrapCrossSigning` answers `identity-reset-pending`, so a UI
+  following the status cannot loop into new keys;
+- the one recovery: `resetCrossSigning(RESET_CONFIRMATION)` again. It
+  sends the same identity (no new keys are made), after a reload too (the
+  Chrome test reloads between the two). Each attempt runs the transport's
+  interactive auth again, and so costs one of the backend's three resets a
+  day: after a refusal for that reason, the person waits;
+- the one window left: a stop between the machine storing the new
+  identity and the driver storing its upload (no `await` of the network
+  in between). Then the status reads `needs-bootstrap` with
+  `ownIdentityVerified: true`, and `resetCrossSigning` makes another
+  identity (and costs another reset).
 
 ### Identities and verification
 
@@ -212,16 +159,35 @@ contact then sees the identity changed and must acknowledge it.
 `open({ …, mode: "decrypt-only" })` is for a second process on the same
 store, such as a notification extension. It:
 
-- sends nothing (no request reaches the transport, whatever asks);
+- sends nothing (no request reaches the transport, whatever asks: the
+  request loop itself refuses, behind the methods' own refusal);
 - writes nothing to the driver's storage;
+- writes one value to the crypto store, at open: constructing the machine
+  rewrites the marker `x-hybrid-olm.prekeys` (the value `[1]`) in the
+  crypto store's `core` object store, in one readwrite transaction. The
+  patch series' `OlmMachine::with_store` writes it unconditionally (sdk
+  patches 0015 and 0016); the binding offers no machine without it, so the
+  driver cannot avoid it. It rewrites the same value, outside the prekeys'
+  generation check (that guards the account's prekeys, not this marker).
+  `test/chrome/page.mjs` instruments IndexedDB in the decrypt-only worker
+  and pins exactly this one write and no other. A fix inside the series is
+  about 3 lines (write the marker only when it is missing, a read
+  `with_store` already makes);
 - refuses `receiveSync`, `flushRequests`, every room, identity,
   cross-signing and verification call that would send or write, and
   `destroy`, with `read-only`;
 - decrypts with the keys already in the store, and reads the replay
   records without writing them: an event nobody recorded yet reads
   `replayCheck: "not-recorded"`; the main process records it when it
-  reads it;
+  reads it. So a notification can show a replayed message (a copy the
+  main process would have caught): show notifications as hints, and the
+  conversation from the main process;
 - refuses a store the main process never opened (`store-unavailable`).
+
+Because of that one write, a decrypt-only process must hold the same
+store lease as the owner for the duration of its open (the cross-tab and
+cross-process lease is S3.7e's in the browser, S7's natively): never open
+it while another process is constructing a machine on the store.
 
 The `DriverStorage` contract for two processes: a `write` applies all its
 entries or none; a `get` after a resolved `write` sees it, in any process
@@ -241,13 +207,15 @@ carried it and that event's `origin_server_ts`.
   session, one storage entry each (`replay:<room>␁<session>␁<bucket>`). An
   entry is `<index>:<digest>:<seconds>`: about 20 bytes, so a session's
   records grow with the messages received in it and a full session (10,000
-  messages) is 40 entries of about 5 KB. Sealed (below), add a third plus
-  about 70 bytes per bucket.
+  messages) is 40 entries of about 5 KB. Sealed (below), add about a third
+  plus about 70 bytes per bucket.
 - **No global bound, no eviction.** Nothing one sender does can push out
   another's records. Growth is proportional to messages decrypted: about
-  27 bytes each once sealed, so a million messages over years is about
-  27 MB. A sender rotating its session at every message costs about 100
-  bytes per message (one bucket each), and only grows the store.
+  26 bytes each once sealed, so a million messages over years is about
+  26 MB. A sender rotating its session at every message costs about 98
+  bytes per message (one bucket each): about 85 MB a day for one such
+  sender at 10 messages a second. Nothing prunes them (below); a valve is
+  the owner's decision (the caller's duties).
 - **Bounded per session by construction.** An honest sender rotates its
   session after at most 10,000 messages (upstream clamps the rotation to
   10,000; this driver clamps the rotation it shares with to 10,000 too,
@@ -294,15 +262,30 @@ a slow password hash, because the passphrase must be a random secret
 (below). Another passphrase finds nothing. A store in memory uses random
 keys of that instance.
 
-Opening is bounded: a database blocked by another connection, or an open
-that hangs, answers `store-unavailable` after 20 s (the crypto store) or
-10 s (the driver's database), and the module keeps running.
+Opening is bounded: an open that hangs answers `store-unavailable` after
+20 s (the crypto store) or 10 s (the driver's database), and the module
+keeps running.
+
+**Two tabs and `destroy()`.** Deleting a store from another tab (its
+`destroy()`), or the browser clearing the site's data, does not wait on
+the tab that has it open, and does not leave that tab running on nothing.
+The open tab gives way at once: the crypto store's connections close
+(upstream's store closes on a version change) and so do the driver's,
+which mark the store deleted. From then on every call of the open port
+answers `store-deleted`, each time, with no retry and no new worker; the
+machine is let go. `close()` is the way out; after it a store may be
+opened again, as a new device. The Chrome test deletes Bob's store from a
+second worker while his port has it open: the delete takes about 25 ms,
+and his port answers `store-deleted` to every call, twice over.
 
 `destroy(storeName)` closes the store if it is open and deletes its
 databases: the crypto store's two (`<storeName>::matrix-sdk-crypto` and
 `…-meta`) and the driver's. It is idempotent, and works after the module
 stopped: it never calls into a stopped module, and the worker client first
-replaces a stopped worker (which still holds the databases open).
+replaces a stopped worker (which still holds the databases open). A delete
+that does not finish within 10 s (an old connection elsewhere that does
+not give way) answers `store-unavailable`; IndexedDB keeps the delete
+queued, and `destroy()` again finishes it.
 
 ## Timeouts
 
@@ -374,6 +357,13 @@ control broke.
 | Syncs in order: an older or skipped sync refused | `syncGate` | "syncs in order…" (stored position ignored); probes P3 |
 | The position released only after the crypto processing; a failed sync fed again first | `syncFailed`, `syncGate` | "the sync position is released only after…" (released after a failure; failure not remembered) |
 | A sync fed again after its answer was lost gets the same events | `storedResult`, `releaseSync` | "a sync fed again after its answer was lost…" (no stored result); "a failed write of the sync's result…" |
+| A sync is fed in slices, lists and counts on the last | `sliceToDevice`, `feedSlice` | "a sync is fed to the machine in slices…" (one call); probes P11 |
+| A stop between slices resumes, nothing lost or handed out twice | `keepProgress`, `syncProgress` | "a worker killed between slices…" (progress not kept) |
+| An oversized or malformed event dropped and counted | `checkSync` | "a to-device event too large or not an event…" |
+| A slice that keeps failing fed event by event | `feedSlice` (isolation) | "a slice the machine keeps refusing…" (never isolated) |
+| A sync that fails even then is `sync-unprocessable` | `syncFailed` | "a sync that fails even event by event…" (the same code for both) |
+| An initial sync always accepted | `syncGate` | "an initial sync is always accepted…" (a failed sync blocks it) |
+| A sync matched by its contents, not only its position | `syncDigest` | "a sync at the same position with other contents…" (matched by position only) |
 | One key upload in flight, at the network too | `mayStartUpload`, `sendAndMark`; the protocol's transport deadline | "one key upload in flight" (uploads always allowed); `protocol.test.ts` "past the transport deadline…"; `channel.test.ts` P8 |
 | A failed request retried once, not once per source | `drainList`, `sendAndMark` | "a failed request is retried once…" (not merged by id) |
 | Only a JSON object is an answer | `isAnswer` | "a response body that is not a JSON object…" (any body accepted) |
@@ -393,12 +383,17 @@ control broke.
 | `unverifiable` honoured, never shown as recorded | `replayCheck` | "an index past the records' bound…" (verdict not honoured) |
 | A failed record write hands out nothing | `replayCheck` | "a failed replay-record write…" (failure swallowed); probes P9 |
 | Each decrypted to-device event handed out once | `dedupeToDevice` | "a kept to-device event is handed to the client once…" (no dedupe) |
-| Decrypt-only sends and writes nothing | `writable`, `sendAndMark` | "decrypt-only sends nothing and writes nothing" (mode not enforced) |
+| Decrypt-only sends nothing and writes nothing to the driver's storage | `writable`, `sendAndMark` | "decrypt-only sends nothing and writes nothing…" (mode not enforced); "decrypt-only: the transport is shut behind the methods too…" (`sendAndMark`'s guard removed); Chrome pins its one crypto-store write |
+| A key upload of our own waits for one in flight | `sendUploadWaiting` | "an operation's own key upload waits…" (no wait) |
+| The replay digest keyed by the passphrase | `ReplayGuard`, `driverKeys` | "the replay records' event-id digest is keyed…" |
+| A reset only with the confirmation literal | `resetCrossSigning` | "an identity reset makes a new identity…" (each wrong value refused, no keys made) |
+| A reset that did not finish is resumed, never restarted | `pendingReset`, `setUpIdentity` | "a reset whose upload failed is finished with the same keys…" (not stored); Chrome reload |
+| A store deleted under the port: `store-deleted`, every call | `storeDeleted` | "a store deleted under the instance…" (not latched); Chrome |
 | Prekey health read after every sync; retirement only when asked | `checkHealth`, `retirementAllowed` | "retirement only when health asks…" (always allowed; not read) |
 | An identity change a typed result naming the users | `shareFailure` | "a share stopped by an identity change…" (not typed) |
 | A verification request from an unknown device fed again | `refeedVerificationRequests` | integration "a request from a device not known yet…" (never arrives) |
 | A stopped module is dead until `recreate()` | `run`, `markDead` | "a stopped module is dead…" (not marked dead) |
-| A hung call stops the module at its deadline | `guard` in `src/wasm/core.ts` | `wasm-core.test.ts` "a hung call is stopped at its deadline" on a test clock (a deadline that never comes) |
+| A hung call stops the module at its deadline | `guard` in `src/wasm/core.ts` | `wasm-core.test.ts` "a hung call is stopped at its deadline" on a test clock (a deadline that never comes); a sync at the sync deadline, not the call's |
 | Network time does not count against a call | `CryptoWorkerClient.pauseTimers` | `protocol.test.ts` "network time does not count…" (timers run on); `channel.test.ts` P7 |
 | Arguments checked before anything crosses | `src/validate.ts`, `checkSync` | "arguments are checked…"; probes "odd arguments through every method" |
 | One machine per store in a realm | `open` | "one machine per store in a realm" |
@@ -432,7 +427,11 @@ declarations (`any`, casts through `unknown`, computed members, eval).
   reported, never upgrade an old message after a verification.
 - **One owner per store.** One tab (or process) opens a store in full
   mode; the cross-tab lock is S3.7e. A second process opens it
-  decrypt-only.
+  decrypt-only, holding the same lease while it opens (its machine
+  rewrites one marker, above).
+- **`store-deleted`** means the store is gone: close the port, and sign
+  in again as a new device. **`sync-unprocessable`** means start over
+  with an initial sync.
 - **The passphrase** is a per-device random secret (32 random bytes,
   encoded), made when the device first opens its store, kept on this
   device only (the browser's storage for it, the platform keychain) and
@@ -446,6 +445,46 @@ declarations (`any`, casts through `unknown`, computed members, eval).
 - Call `forbidTestDoubles()` at start-up, in every realm (page and
   workers): the switch is per realm. A production bundle also refuses
   through `process.env.NODE_ENV`, which bundlers inline.
+- **Storage full fails closed.** When the browser (or the device) refuses
+  the driver's writes, a sync answers `storage-failed` and so does every
+  decryption of a message not recorded yet (its replay record cannot be
+  written, so its plaintext is not handed out); messages already recorded
+  still read. Nothing is lost: once space returns, the same sync and the
+  same decryptions succeed. The UI must say that storage is full, not show
+  the messages as undecryptable.
+- **Replay records grow and are never pruned.** About 26 bytes per message
+  decrypted, sealed; about 98 bytes per message from a sender rotating its
+  session at every message (one bucket each): about 85 MB a day for one
+  such sender at 10 messages a second. Nothing prunes them but `destroy()`.
+  Whether to add a valve that stops recording past a size (failing open:
+  replays no longer caught) is an open decision for the owner; this
+  package has none.
+- **Notifications are hints.** A decrypt-only process reads replay records
+  but never writes them, so an event it decrypts first reads
+  `not-recorded`, and a replayed copy can show in a notification. Show the
+  conversation from the main process.
+- **`unverifiable` needs its own caution.** A message at index 10,000 or
+  later of a session (only a sender ignoring the rotation limit gets
+  there) is not recorded: replay protection is off for that sender's later
+  messages in that session, and a replayed copy of one will show as well
+  as the original. S5 shows these with a distinct caution, not the normal
+  rendering.
+- **Sealed storage's limits.** Sealing detects a changed value and a value
+  moved to another name (the name is the value's associated data), so
+  tampering reads as nothing stored for that name, never as another
+  value. It does not detect a deleted bucket or one rolled back to an
+  older copy: with local write access to the browser's storage, someone
+  could make a replay read as `recorded` again. Local write access is
+  outside what this package defends against; the threat model should say
+  so.
+- **QR scanning** in the web client needs a camera and a decoder that
+  returns the code's raw bytes (byte mode): a decoder that returns text
+  corrupts the payload (it is binary), and the scan fails or the codes do
+  not match.
+- **Decryption cost.** Each decryption rewrites its session's sealed
+  bucket (256 records): about 6.6 ms per message in Node. Rendering a
+  long history decrypts one message at a time: budget for it, or decrypt
+  ahead of the scroll.
 
 ## The worker protocol
 
@@ -547,10 +586,18 @@ node test/measure/timeouts.ts     # the binding's call times (not a test)
 ```
 
 `verify.sh` also checks the package's wording (no product name, no claim
-the audit has not cleared), that the binding build is not stale (the crate
-and patch-series hashes in its `BUILD-INFO` against the sources;
-`HYBRID_BINDING_PKG_ANY=1` skips that for a build from elsewhere), and that
-a consumer typechecks against `dist/`.
+the audit has not cleared), and that a consumer typechecks against
+`dist/` twice: with this package's TypeScript and strict settings, and
+with the web app's TypeScript version and `frontend/tsconfig.json` (the
+dev dependency `typescript-frontend` pins that version; the check fails,
+naming the version, when the web app moves).
+
+Every entry point (verify.sh, `npm test`'s binding tests, the Chrome test)
+first runs `bash binding.sh --check`: the build must exist and its
+`BUILD-INFO` crate and patch-series hashes must match this checkout's
+sources, or it fails naming the fix (`bash
+packages/matrix-crypto/wasm-binding/build.sh`).
+`HYBRID_BINDING_PKG_ANY=1` skips the hashes for a build from elsewhere.
 
 The tests take the binding's release build from `HYBRID_BINDING_PKG`;
 `verify.sh` sets it to the one in the machine's shared build folder, which
