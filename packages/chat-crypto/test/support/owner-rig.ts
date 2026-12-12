@@ -90,7 +90,7 @@ export class StoreModel {
 
     /** The journal's entries from `index` on, of one context (`A.w1`, or a page `A`). */
     since(index: number, ctx: string): string[] {
-        return this.journal.slice(index).filter((e) => e.startsWith(`${ctx}:`) && !e.endsWith(":gone"));
+        return this.journal.slice(index).filter((e) => e.startsWith(`${ctx}:`) && !e.endsWith(":gone") && !e.endsWith(":closing"));
     }
 }
 
@@ -100,7 +100,9 @@ const never = <T>() => new Promise<T>(() => undefined);
 
 /** The driver inside one worker. */
 export class Machine {
-    gates: { open?: Gate; close?: Gate; sync?: Gate; encrypt?: Gate; destroy?: Gate } = {};
+    gates: { open?: Gate; close?: Gate; sync?: Gate; encrypt?: Gate; destroy?: Gate; other?: Gate } = {};
+    /** What the next `close` answers after it ran (null: ok). */
+    failClose: CryptoError | null = null;
     failOpen: CryptoError | null = null;
     /** Whether the next encrypt sends a key share first (decided as the call arrives). */
     shareNext = true;
@@ -155,6 +157,11 @@ export class Machine {
                 this.open_ = null;
                 this.store.origin.note(`${this.w.id}:close-start`);
                 if (!(await this.step(this.gates.close))) return never();
+                if (this.failClose) {
+                    const f = this.failClose;
+                    this.failClose = null;
+                    return err(f);
+                }
                 this.store.drop(this.w.id);
                 this.store.origin.note(`${this.w.id}:close`);
                 return ok(null);
@@ -191,8 +198,12 @@ export class Machine {
                 this.store.write(this.w.id, "encrypt");
                 return ok({ content: { algorithm: "test", ciphertext: `from ${this.w.id}` } });
             }
-            default:
-                return this.open_ ? ok(null) : err(NOT_OPEN);
+            default: {
+                if (!this.open_) return err(NOT_OPEN);
+                if (!(await this.step(this.gates.other))) return never();
+                // What a decrypt, a room's keys or a verification code would carry.
+                return ok({ secret: `${method} from ${this.w.id}` });
+            }
         }
     }
 }
@@ -238,6 +249,7 @@ export class PageClient implements StoppableCryptoPort {
         const origin = this.rig.origin;
         const w = origin.context(`${this.page.id}.w${++this.rig.spawned[this.page.id]!}`);
         this.workers.push(w);
+        w.delayTeardown = this.rig.delayTeardown;
         // The worker's transport: a message to the page, which sends it, and the answer back.
         const bridge: CryptoTransport = {
             send: (request) =>
@@ -310,6 +322,8 @@ export class Rig {
     previousWriterWithinMs = 10_000;
     /** Called with each new worker's machine, before any call reaches it. */
     onSpawn: ((m: Machine) => void) | null = null;
+    /** Each new worker's realm is torn down only at `tearDown()` after it closes. */
+    delayTeardown = false;
     /** Sends a page holds back (key shares) until `releaseSends()`. */
     holdSends = false;
     private heldSends: Array<() => void> = [];

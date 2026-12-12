@@ -28,7 +28,7 @@
 //     serveCryptoPort(self, (transport) => withStoreLocks(new WasmCrypto({ binding, transport })));
 
 import { err, PORT_METHODS, type CryptoError, type CryptoPort, type OpenParams, type PortMethod, type Result } from "../port.ts";
-import { requestLock, type Grant, type LockManagerLike, type OwnershipClock } from "../ownership.ts";
+import { bound, requestLock, type Grant, type LockManagerLike, type OwnershipClock } from "../ownership.ts";
 
 export function storeWriterLockName(storeName: string): string {
     return `chat-crypto-store-writer:${storeName}`;
@@ -41,7 +41,7 @@ export function storeAliveLockName(storeName: string): string {
 export interface StoreLocksOptions {
     /** The worker's Web Locks and timers (default: the realm's own). */
     readonly env?: { readonly locks: LockManagerLike | null; readonly clock: OwnershipClock };
-    /** How long an open waits for the store's previous worker to be gone. Default 10 s; past it, `store-in-use`. */
+    /** How long an open waits for the store's previous worker to be gone. Default 10 s; past it, `store-in-use`. MIN_BOUND_MS to MAX_BOUND_MS (a RangeError otherwise). */
     readonly previousWriterWithinMs?: number;
     /** Stops this realm once the store is lost. Default: `self.close()` in a worker; elsewhere the port is closed and the locks let go. */
     readonly stop?: () => void;
@@ -52,6 +52,15 @@ export interface StoreLocksOptions {
 const LOST: CryptoError = { code: "not-open", message: "this worker lost the store to another context: nothing of this call was kept" };
 const BUSY: CryptoError = { code: "store-in-use", message: "the store's previous worker has not stopped (another tab's worker is still running on it)" };
 const NO_LOCKS: CryptoError = { code: "store-unavailable", message: "Web Locks are missing in this worker: a stored store is not opened without its lock" };
+const OTHER_STORE: CryptoError = { code: "already-open", message: "this worker has another store open: close it before deleting a different one" };
+
+/** The ports `withStoreLocks` made: `serveCryptoPort` serves a stored store in a worker only through one of these. */
+const LOCKED_PORTS = new WeakSet<object>();
+
+/** @internal Whether `port` came from `withStoreLocks`. */
+export function hasStoreLocks(port: unknown): boolean {
+    return typeof port === "object" && port !== null && LOCKED_PORTS.has(port);
+}
 
 interface Held {
     readonly name: string;
@@ -83,12 +92,13 @@ export class WorkerStoreLocks {
         const locks = options.env ? options.env.locks : (g.navigator?.locks ?? null);
         this.locks = locks && typeof locks.request === "function" ? locks : null;
         this.clock = options.env?.clock ?? { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (h) => clearTimeout(h as ReturnType<typeof setTimeout>) };
-        this.waitMs = options.previousWriterWithinMs ?? 10_000;
+        this.waitMs = bound("previousWriterWithinMs", options.previousWriterWithinMs ?? 10_000);
         this.onLost = options.onLost;
         this.stopRealm = options.stop ?? (g.WorkerGlobalScope !== undefined && typeof g.close === "function" ? () => g.close!() : null);
         const port = {} as Record<PortMethod, (...args: unknown[]) => Promise<Result<unknown>>>;
         for (const method of PORT_METHODS) port[method] = (...args: unknown[]) => this.call(method, args);
         this.port = port as unknown as CryptoPort;
+        LOCKED_PORTS.add(this.port);
     }
 
     /** True once this worker lost its store: it never serves another call. */
@@ -110,6 +120,11 @@ export class WorkerStoreLocks {
 
     /** On a loss, every call in flight answers `not-open` at once (no `ok` after the loss is posted). */
     protected failInFlight(): boolean {
+        return true;
+    }
+
+    /** A worker that has one store open deletes another only after closing it (never without that store's locks). */
+    protected refuseOtherStoreDestroy(): boolean {
         return true;
     }
 
@@ -251,7 +266,7 @@ export class WorkerStoreLocks {
             if (!this.lostStore) this.letGo();
             return r;
         }
-        if (this.held) return this.run(() => this.inner.destroy(storeName));
+        if (this.held) return this.refuseOtherStoreDestroy() ? err(OTHER_STORE) : this.run(() => this.inner.destroy(storeName));
         if (typeof storeName !== "string" || storeName === "") return this.run(() => this.inner.destroy(storeName));
         // A store this worker does not have: deleted under its locks, so never beside a live writer.
         const taken = await this.take(storeName, "full");

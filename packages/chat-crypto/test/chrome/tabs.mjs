@@ -17,7 +17,7 @@
 // Waits are on events: `waitEvent(prefix)` settles when this tab notes an
 // event, `waitAnnounced(label, kind)` when a worker announces one.
 import { CryptoWorkerClient } from "/dist/worker-protocol/index.js";
-import { destroyStore, openOwned, openReader, storeLockName, takeOverAndDestroy } from "/dist/index.js";
+import { destroyStore, openOwned, openReader, OWNERSHIP_PROTOCOL_VERSION, storeLockName, takeOverAndDestroy } from "/dist/index.js";
 
 const id = new URL(location.href).searchParams.get("id") ?? "?";
 const now = () => performance.timeOrigin + performance.now();
@@ -42,6 +42,22 @@ const eventOf = (prefix, since = 0) =>
         };
         if (!look()) watchers.add(look);
     });
+/**
+ * Every navigator.locks.query() this page made ({ start, end }): the owned
+ * port's confirm is one. A confirm whose query began before the page
+ * blocked answers from the lock manager's state before the block; one that
+ * began after the block sees the steal.
+ */
+const queries = [];
+{
+    const query = navigator.locks.query.bind(navigator.locks);
+    navigator.locks.query = () => {
+        const q = { start: now(), end: null };
+        queries.push(q);
+        return query().then((r) => ((q.end = now()), r));
+    };
+}
+
 /** Everything any instrumented worker of the origin announced. */
 const writes = [];
 new BroadcastChannel("chat-crypto-test-writes").onmessage = (e) => {
@@ -85,12 +101,30 @@ function transport(who, label) {
     };
 }
 
-/** A worker client on an instrumented worker labelled `label` (with the worker's locks unless `locks` is false); its open and terminate noted. */
-function client(who, label, guard = (t) => t, { locks = true, previous } = {}) {
+/**
+ * A worker client on an instrumented worker labelled `label` (with the
+ * worker's locks unless `locks` is false; `bare`: neither the locks nor the
+ * opt-out; `results`: the worker announces each `ok` it posts); its open and
+ * terminate noted.
+ */
+function client(who, label, guard = (t) => t, { locks = true, previous, bare = false, results = false } = {}) {
     const c = new CryptoWorkerClient({
         spawn: () => {
-            const q = `instrument=1&live=${encodeURIComponent(label)}${locks ? "&locks=1" : ""}${previous ? `&previous=${previous}` : ""}`;
+            const q = `instrument=1&live=${encodeURIComponent(label)}${locks ? "&locks=1" : bare ? "&bare=1" : ""}${previous ? `&previous=${previous}` : ""}${results ? "&results=1" : ""}`;
             const worker = new Worker(`/chrome/worker.mjs?${q}`, { type: "module" });
+            // When each encrypt or decrypt `ok` arrived from the worker (before the owned port's confirm): rawOk(label).
+            const methods = new Map();
+            const post = worker.postMessage.bind(worker);
+            worker.postMessage = (m, ...rest) => {
+                if (m?.t === "call") methods.set(m.id, m.method);
+                return post(m, ...rest);
+            };
+            const arrivals = rawOks.get(label) ?? [];
+            rawOks.set(label, arrivals);
+            worker.addEventListener("message", (e) => {
+                const method = e.data?.t === "result" && e.data.result?.ok ? methods.get(e.data.id) : null;
+                if (method === "encryptRoomEvent" || method === "decryptRoomEvent") arrivals.push(now());
+            });
             return {
                 endpoint: worker,
                 terminate: () => {
@@ -114,6 +148,13 @@ function client(who, label, guard = (t) => t, { locks = true, previous } = {}) {
     return c;
 }
 
+/** By client label: when each encrypt or decrypt `ok` arrived from its worker. */
+const rawOks = new Map();
+/** Every hand-over request this tab's owners were asked: { label, reason, at }. */
+const prompts = [];
+/** Every hand-over message seen on a watched channel: { data, at }. */
+const channelLog = [];
+
 /** Stores this tab has, by label: { store, port, who, ended }. */
 const stores = new Map();
 const params = (who, mode) => ({ userId: who.user, deviceId: who.device, storeName: who.store, passphrase: who.passphrase, ...(mode ? { mode } : {}) });
@@ -126,6 +167,8 @@ function keep(label, who, r) {
     r.store.ended.then((e) => {
         entry.ended = e;
         note(`${label}:ended:${e}`);
+        // Also on the test channel: a tab that navigates away cannot be asked afterwards.
+        new BroadcastChannel("chat-crypto-test-writes").postMessage({ label: `page-${id}`, kind: `ended:${label}:${e}`, at: now() });
     });
 }
 
@@ -146,12 +189,30 @@ window.tab = {
     writes: () => writes,
     now,
 
+    /**
+     * `handOver`: "never" (a prompt that never answers), "no", or
+     * { answer: true | false | null, afterMs } (answers after afterMs; null:
+     * never). Every request the owner's handOver sees is kept (`prompts`).
+     * `workerLocks: false` serves the worker without withStoreLocks (the
+     * opt-out): only the page side then refuses what the old page must not
+     * act on.
+     */
     async openOwned(label, who, options = {}) {
-        const handOver = options.handOver === "never" ? () => new Promise(() => {}) : options.handOver === "no" ? () => false : undefined;
+        const h = options.handOver;
+        const decide = h === "never" ? () => new Promise(() => {}) : h === "no" ? () => false : typeof h === "object" && h ? () => new Promise((resolve) => (h.answer === null ? undefined : setTimeout(() => resolve(h.answer), h.afterMs ?? 0))) : undefined;
+        const handOver = decide
+            ? (request) => {
+                  prompts.push({ label, reason: request.reason, at: now() });
+                  return decide(request);
+              }
+            : (request) => {
+                  prompts.push({ label, reason: request.reason, at: now() });
+                  return true;
+              };
         note(`${label}:openOwned-start`);
         const r = await openOwned({
             params: params(who),
-            newClient: (guard) => client(who, label, guard, { previous: options.previous }),
+            newClient: (guard) => client(who, label, guard, { previous: options.previous, locks: options.workerLocks !== false, results: options.workerLocks === false }),
             takeOver: options.takeOver,
             handOver,
             closeWithinMs: options.closeWithinMs,
@@ -175,6 +236,84 @@ window.tab = {
         const r = await c.open(params(who));
         if (r.ok) stores.set(label, { store: null, port: c, who, ended: null });
         return r.ok ? { status: "opened", identityKeys: r.value.identityKeys } : { status: "error", code: r.error.code };
+    },
+
+    prompts: () => prompts,
+    queries: () => queries,
+    rawOks: (label) => rawOks.get(label) ?? [],
+
+    /** A worker with neither withStoreLocks nor the opt-out: a stored store is refused, a memory one opens. */
+    async openBare(label, who) {
+        const c = client(who, label, undefined, { locks: false, bare: true });
+        const stored = await c.open(params(who));
+        const memory = await c.open({ userId: who.user, deviceId: who.device, storeName: null, passphrase: null });
+        c.terminate();
+        return { stored: stored.ok ? "ok" : stored.error.code, memory: memory.ok ? "ok" : memory.error.code };
+    },
+
+    /** Records every message on the store's hand-over channel. */
+    watchChannel(who) {
+        new BroadcastChannel(`chat-crypto-store-handover:${who.store}`).onmessage = (e) => {
+            channelLog.push({ data: e.data, at: now() });
+            for (const w of [...watchers]) w();
+        };
+        return null;
+    },
+
+    channelLog: () => channelLog,
+
+    /** Settles when a watched channel has carried a message of type `t` (with id `id`, if given), from entry `since` on. */
+    waitChannel(t, id, since = 0) {
+        return new Promise((resolve) => {
+            const look = () => {
+                const m = channelLog.slice(since).find((x) => x.data?.t === t && (id === undefined || id === null || x.data.id === id));
+                if (!m) return false;
+                watchers.delete(look);
+                resolve(m);
+                return true;
+            };
+            if (!look()) watchers.add(look);
+        });
+    },
+
+    /** Posts `message` on the store's hand-over channel, as a forger would. */
+    forge(who, message) {
+        const ch = new BroadcastChannel(`chat-crypto-store-handover:${who.store}`);
+        ch.postMessage(message);
+        ch.close();
+        return null;
+    },
+
+    /** Asks who owns the store (as a forger would) and answers the owner's tenure. */
+    async tenureOf(who) {
+        const ch = new BroadcastChannel(`chat-crypto-store-handover:${who.store}`);
+        const askId = `probe${Math.floor(Math.random() * 1e9)}`;
+        const tenure = new Promise((resolve) => {
+            ch.onmessage = (e) => {
+                if (e.data?.t === "here" && e.data.id === askId && e.data.role === "owner") resolve(e.data.tenure);
+            };
+        });
+        ch.postMessage({ v: OWNERSHIP_PROTOCOL_VERSION, t: "who", id: askId });
+        const t = await tenure;
+        ch.close();
+        return t;
+    },
+
+    /** Holds a request lock for `requestId` (never let go), as a forger that does not wait in the queue would. */
+    async holdRequestLock(who, requestId) {
+        await new Promise((granted) => {
+            navigator.locks.request(`chat-crypto-store-request:${who.store}:${requestId}`, { mode: "exclusive" }, () => {
+                granted();
+                return new Promise(() => {});
+            });
+        });
+        return null;
+    },
+
+    /** What the worker `label` reported to the test server by synchronous XHR (from its loss on). */
+    async observed(label) {
+        const r = await fetch("/hs/observed", { method: "POST", body: JSON.stringify({ label }) });
+        return r.json();
     },
 
     async setUp(label) {

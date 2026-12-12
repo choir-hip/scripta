@@ -19,7 +19,7 @@
 // `v`, OWNERSHIP_PROTOCOL_VERSION; anything else is ignored):
 //   requester -> all   { v, t: "who", id }                        who holds it?
 //   holder -> all      { v, t: "here", id, tenure, role }         a hold's tenure, "owner" or "reader"
-//   requester -> all   { v, t: "release", id, tenure }            asks the owner of that tenure to hand over
+//   requester -> all   { v, t: "release", id, tenure, reason }    asks the owner of that tenure to hand over ("use-here" or "sign-out")
 //   owner -> all       { v, t: "deciding", id, withinMs }         its answer comes within withinMs
 //   owner -> all       { v, t: "accepted", id, closeWithinMs }    it is closing (within closeWithinMs); the lock follows
 //   owner -> all       { v, t: "declined", id }                   it keeps the store
@@ -28,16 +28,22 @@
 // the owner hands over only while that context both holds it and waits in
 // the owner lock's queue (`navigator.locks.query()`'s `clientId`), so a
 // forged or stale request, or one whose requester died, closes nothing.
+// Ids and tenures are 1-64 characters of [A-Za-z0-9_-], so a request
+// lock's name (`...:<store>:<id>`) reads one way only. Every bound is at
+// most MAX_BOUND_MS, the most a message carries (a timer takes up to
+// 2^31 - 1 ms; past it, it fires at once).
 
 import { err, PORT_METHODS, type CryptoError, type CryptoPort, type OpenInfo, type OpenParams, type PortMethod, type Result } from "./port.ts";
 import type { CryptoTransport } from "./transport.ts";
 
-export const OWNERSHIP_PROTOCOL_VERSION = 2;
+export const OWNERSHIP_PROTOCOL_VERSION = 3;
 
 /** The smallest bound accepted: a bound of 0 would steal from every owner before it could answer. */
 export const MIN_BOUND_MS = 100;
 /** Added to the owner's close bound when a requester waits for the lock after `accepted`. */
 export const RELEASE_MARGIN_MS = 2_000;
+/** The largest bound accepted, and the largest a hand-over message carries (one hour: far below a timer's 2^31 - 1 ms). */
+export const MAX_BOUND_MS = 3_600_000;
 export const DEFAULT_CLOSE_WITHIN_MS = 10_000;
 export const DEFAULT_DECIDE_WITHIN_MS = 30_000;
 
@@ -49,6 +55,11 @@ export function storeLockName(storeName: string): string {
 /** The hand-over channel's name. */
 export function handOverChannelName(storeName: string): string {
     return `chat-crypto-store-handover:${storeName}`;
+}
+
+/** A lock held for a moment to read this context's `clientId` in `query()`. */
+export function probeLockName(storeName: string, id: string): string {
+    return `chat-crypto-store-probe:${storeName}:${id}`;
 }
 
 /** The lock a requester holds while its request `id` is open. */
@@ -164,10 +175,19 @@ export type AcquireResult =
     | { readonly status: "declined" }
     | { readonly status: "unsupported"; readonly missing: readonly MissingFeature[] };
 
+/** Why a requester asks: "Use here" in another tab, or a sign-out there (the owner should then sign out too). */
+export type HandOverReason = "use-here" | "sign-out";
+
+/** A hand-over request, as the owner's `handOver` sees it. */
+export interface HandOverRequest {
+    readonly id: string;
+    readonly reason: HandOverReason;
+}
+
 /** What the owner's side does with a hand-over request (`StoreLock.serveHandOver`). */
 export interface HandOverService {
     /** Whether to hand over (default: yes). A promise is bounded by `decideWithinMs` (past it: no). */
-    readonly decide?: (request: { readonly id: string }) => boolean | Promise<boolean>;
+    readonly decide?: (request: HandOverRequest) => boolean | Promise<boolean>;
     readonly decideWithinMs: number;
     /** The owner's bound on `stop`, sent to the requester with `accepted`. */
     readonly closeWithinMs: number;
@@ -205,6 +225,8 @@ export interface TakeOverOptions {
     readonly releaseWithinMs: number;
     /** The longest owner decision this side waits for after `deciding` (default DEFAULT_DECIDE_WITHIN_MS). */
     readonly decideWithinMs?: number;
+    /** Sent with the request (default "use-here"). */
+    readonly reason?: HandOverReason;
     readonly onLost?: (reason: HoldLoss) => void;
 }
 
@@ -216,7 +238,11 @@ export interface StoppableCryptoPort extends CryptoPort {
 /** Wraps the client's transport so nothing is sent once this context no longer owns the store. */
 export type TransportGuard = (transport: CryptoTransport) => CryptoTransport;
 
-/** Makes a client (and its worker), called only once the lock is held. Pass the guard's transport to it. */
+/**
+ * Makes a client (and its worker), called only once the lock is held. It
+ * MUST pass its transport through `guard` (the client is refused, and
+ * terminated, if it does not call it).
+ */
 export type ClientFactory = (guard: TransportGuard) => StoppableCryptoPort;
 
 /**
@@ -261,8 +287,8 @@ export interface OpenOwnedOptions {
     readonly newClient: ClientFactory;
     /** "Use here": ask the current owner to hand over (and steal past the bounds), instead of answering `held`. */
     readonly takeOver?: { readonly answerWithinMs: number; readonly releaseWithinMs: number; readonly decideWithinMs?: number };
-    /** Whether to hand over when another context asks (default: yes). */
-    readonly handOver?: (request: { readonly id: string }) => boolean | Promise<boolean>;
+    /** Whether to hand over when another context asks (default: yes). `reason` "sign-out": the other tab is signing out; sign out here too. */
+    readonly handOver?: (request: HandOverRequest) => boolean | Promise<boolean>;
     /** Bound on `handOver` (default 30 s; past it: no). */
     readonly decideWithinMs?: number;
     /** Bound on `close()` during a hand-over (default 10 s; past it the worker is terminated). */
@@ -281,12 +307,15 @@ export type DestroyStoreResult =
 
 const isObject = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x);
 const isText = (x: unknown): x is string => typeof x === "string" && x.length > 0 && x.length <= 256;
-const isMs = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x) && x >= 0 && x <= 3_600_000;
+/** A request id or a tenure: a safe alphabet, so lock names built from them are never ambiguous. */
+const isId = (x: unknown): x is string => typeof x === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(x);
+const isMs = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x) && x >= 0 && x <= MAX_BOUND_MS;
+const isReason = (x: unknown): x is HandOverReason => x === "use-here" || x === "sign-out";
 
 export type OwnershipMessage =
     | { readonly t: "who"; readonly id: string }
     | { readonly t: "here"; readonly id: string; readonly tenure: string; readonly role: HoldRole }
-    | { readonly t: "release"; readonly id: string; readonly tenure: string }
+    | { readonly t: "release"; readonly id: string; readonly tenure: string; readonly reason: HandOverReason }
     | { readonly t: "deciding"; readonly id: string; readonly withinMs: number }
     | { readonly t: "accepted"; readonly id: string; readonly closeWithinMs: number }
     | { readonly t: "declined"; readonly id: string }
@@ -299,15 +328,15 @@ export function parseOwnershipMessage(x: unknown): OwnershipMessage | null {
         case "who":
         case "declined":
         case "busy":
-            return isText(x.id) ? { t: x.t, id: x.id } : null;
+            return isId(x.id) ? { t: x.t, id: x.id } : null;
         case "here":
-            return isText(x.id) && isText(x.tenure) && (x.role === "owner" || x.role === "reader") ? { t: "here", id: x.id, tenure: x.tenure, role: x.role } : null;
+            return isId(x.id) && isId(x.tenure) && (x.role === "owner" || x.role === "reader") ? { t: "here", id: x.id, tenure: x.tenure, role: x.role } : null;
         case "release":
-            return isText(x.id) && isText(x.tenure) ? { t: "release", id: x.id, tenure: x.tenure } : null;
+            return isId(x.id) && isId(x.tenure) && isReason(x.reason) ? { t: "release", id: x.id, tenure: x.tenure, reason: x.reason } : null;
         case "deciding":
-            return isText(x.id) && isMs(x.withinMs) ? { t: "deciding", id: x.id, withinMs: x.withinMs } : null;
+            return isId(x.id) && isMs(x.withinMs) ? { t: "deciding", id: x.id, withinMs: x.withinMs } : null;
         case "accepted":
-            return isText(x.id) && isMs(x.closeWithinMs) ? { t: "accepted", id: x.id, closeWithinMs: x.closeWithinMs } : null;
+            return isId(x.id) && isMs(x.closeWithinMs) ? { t: "accepted", id: x.id, closeWithinMs: x.closeWithinMs } : null;
         default:
             return null;
     }
@@ -323,8 +352,11 @@ function post(channel: ChannelLike, m: OwnershipMessage): void {
 
 const isAbort = (e: unknown): boolean => isObject(e) && e.name === "AbortError";
 
-function bound(name: string, ms: unknown): number {
-    if (typeof ms !== "number" || !Number.isFinite(ms) || ms < MIN_BOUND_MS) throw new RangeError(`${name} must be a number of milliseconds, at least ${MIN_BOUND_MS}`);
+/** A bound given by the caller: MIN_BOUND_MS to MAX_BOUND_MS, or a RangeError. */
+export function bound(name: string, ms: unknown): number {
+    if (typeof ms !== "number" || !Number.isFinite(ms) || ms < MIN_BOUND_MS || ms > MAX_BOUND_MS) {
+        throw new RangeError(`${name} must be a number of milliseconds, from ${MIN_BOUND_MS} to ${MAX_BOUND_MS}`);
+    }
     return ms;
 }
 
@@ -446,13 +478,38 @@ class Hold implements StoreLock {
         }
     }
 
-    async confirm(): Promise<boolean> {
-        if (!this.held) return false;
-        if (this.clientId === null || !this.owner.confirmBeforeSending()) return this.held;
+    /** The next query, not yet started: every confirm asked before it starts shares it. */
+    private nextQuery: Promise<boolean> | null = null;
+    /** The query running. */
+    private runningQuery: Promise<boolean> | null = null;
+
+    confirm(): Promise<boolean> {
+        if (!this.held) return Promise.resolve(false);
+        if (!this.owner.confirmBeforeSending()) return Promise.resolve(this.held);
+        // This context's id could not be read when the lock came: nothing can be confirmed, so nothing is.
+        if (this.clientId === null) return Promise.resolve(this.owner.confirmWithoutClientId() && this.held);
+        if (this.nextQuery) return this.nextQuery;
+        // A query already running may have looked before the answer being confirmed came: the next one starts after it.
+        const after = this.runningQuery ?? Promise.resolve(true);
+        const next: Promise<boolean> = after.then(() => {
+            if (this.nextQuery === next) this.nextQuery = null;
+            const running = this.queryHeld();
+            this.runningQuery = running;
+            void running.then(() => {
+                if (this.runningQuery === running) this.runningQuery = null;
+            });
+            return running;
+        });
+        this.nextQuery = next;
+        return next;
+    }
+
+    private async queryHeld(): Promise<boolean> {
         try {
             const q = await this.owner.env.locks!.query();
             const name = storeLockName(this.storeName);
-            return this.held && (q.held ?? []).some((h) => h.name === name && h.mode === "exclusive" && h.clientId === this.clientId);
+            const mode = this.owner.lockMode(this.role);
+            return this.held && (q.held ?? []).some((h) => h.name === name && h.mode === mode && h.clientId === this.clientId);
         } catch {
             return false;
         }
@@ -492,8 +549,8 @@ class Hold implements StoreLock {
         let accepted = false;
         try {
             // A forged or stale request, or one whose requester died: nothing is closed for it.
-            if (!(await this.owner.requesterWaiting(this.storeName, m.id)) || !this.held) return;
-            const yes = await this.decide(service, m.id);
+            if (this.owner.checkRequesterFirst() && (!(await this.owner.requesterWaiting(this.storeName, m.id)) || !this.held)) return;
+            const yes = await this.decide(service, { id: m.id, reason: m.reason });
             if (!this.held) return;
             if (!yes) {
                 post(this.channel, { t: "declined", id: m.id });
@@ -525,10 +582,11 @@ class Hold implements StoreLock {
     }
 
     /** The owner's answer: at once, or `deciding` posted and the answer bounded. */
-    private async decide(service: HandOverService, id: string): Promise<boolean> {
+    private async decide(service: HandOverService, request: HandOverRequest): Promise<boolean> {
+        const id = request.id;
         let raw: boolean | Promise<boolean> | undefined;
         try {
-            raw = service.decide?.({ id });
+            raw = service.decide?.(request);
         } catch {
             return false;
         }
@@ -616,6 +674,11 @@ export class StoreOwnership {
         }
     }
 
+    /** The requester is checked before the owner's prompt runs or `deciding` is posted: a forged request reaches neither. */
+    checkRequesterFirst(): boolean {
+        return true;
+    }
+
     /** The store is closed first, the lock released after. */
     async handOverSteps(stop: () => Promise<void>, release: () => Promise<void>): Promise<void> {
         await stop();
@@ -630,6 +693,31 @@ export class StoreOwnership {
     /** After `accepted`, the requester waits at least the owner's close bound plus a margin. */
     waitForOwnersClose(closeWithinMs: number, releaseWithinMs: number): number {
         return Math.max(releaseWithinMs, closeWithinMs + RELEASE_MARGIN_MS);
+    }
+
+    /** A bound the owner sent is the requester's to cap: a close at its own `releaseWithinMs`, a decision at its own `decideWithinMs`. */
+    capReceivedBound(received: number, own: number): number {
+        return Math.min(received, own);
+    }
+
+    /** An owner that said `deciding` (or `accepted`) in this request is alive: past the requester's cap, `held`, never a steal. */
+    holdWhileDeciding(): boolean {
+        return true;
+    }
+
+    /** An owner whose `clientId` could not be read confirms nothing (fail closed). */
+    confirmWithoutClientId(): boolean {
+        return false;
+    }
+
+    /** Every `ok` that carries plaintext, ciphertext or key material is confirmed before the page sees it (not only ciphertext). */
+    confirmEveryResult(): boolean {
+        return true;
+    }
+
+    /** A client whose transport did not go through the guard is refused. */
+    requireGuard(): boolean {
+        return true;
     }
 
     /** After `deciding`, the requester waits for the decision (up to its own cap). */
@@ -683,14 +771,19 @@ export class StoreOwnership {
         return "unknown";
     }
 
-    /** This context's `clientId` as the lock manager shows it, for an exclusive hold just granted. */
-    private async ownClientId(storeName: string, role: HoldRole): Promise<string | null> {
-        if (role !== "owner") return null;
+    /** This context's `clientId` as the lock manager shows it: read from a probe lock whose name only this request uses. */
+    private async ownClientId(storeName: string): Promise<string | null> {
+        const locks = this.env.locks!;
+        const name = probeLockName(storeName, this.env.randomId());
+        const probe = requestLock(locks, name, { mode: "exclusive", ifAvailable: true });
         try {
-            const q = await this.env.locks!.query();
-            return (q.held ?? []).find((h) => h.name === storeLockName(storeName) && h.mode === "exclusive")?.clientId ?? null;
+            if (!(await probe.granted)) return null;
+            const q = await locks.query();
+            return (q.held ?? []).find((h) => h.name === name)?.clientId ?? null;
         } catch {
             return null;
+        } finally {
+            probe.letGo();
         }
     }
 
@@ -701,7 +794,7 @@ export class StoreOwnership {
             return null;
         }
         this.heldHere.add(storeName);
-        const clientId = await this.ownClientId(storeName, role);
+        const clientId = await this.ownClientId(storeName);
         this.heldHere.delete(storeName);
         return new Hold(storeName, role, this, grant, channel, clientId, onLost ?? (() => undefined));
     }
@@ -725,6 +818,8 @@ export class StoreOwnership {
         const answerMs = bound("answerWithinMs", options.answerWithinMs);
         const releaseMs = bound("releaseWithinMs", options.releaseWithinMs);
         const decideCap = bound("decideWithinMs", options.decideWithinMs ?? DEFAULT_DECIDE_WITHIN_MS);
+        const reason = options.reason ?? "use-here";
+        if (!isReason(reason)) throw new TypeError("reason must be \"use-here\" or \"sign-out\"");
         const first = await this.acquire(storeName, { onLost: options.onLost });
         if (first.status !== "held" || first.holder === "this-context") return first;
         const ready = this.setUp(storeName);
@@ -806,19 +901,24 @@ export class StoreOwnership {
         const owner = await ask(id);
         if (owner === "granted") return done(queued, "free");
         if (owner !== null) {
-            post(channel, { t: "release", id, tenure: owner.tenure });
+            post(channel, { t: "release", id, tenure: owner.tenure, reason });
             let answer = await until(() => answerNow() ?? (reply("deciding") ? "deciding" : null), answerMs);
             if (answer === "deciding" && this.waitForDecision()) {
-                const decideMs = Math.min(reply("deciding")!.withinMs, decideCap) + answerMs;
-                answer = await until(answerNow, decideMs);
+                const decideMs = this.capReceivedBound(reply("deciding")!.withinMs, decideCap) + answerMs;
+                answer = (await until(answerNow, decideMs)) ?? "deciding";
             }
             if (answer === "granted") return done(queued, "hand-over");
             if (answer === "declined" || answer === "busy") {
                 giveUp();
                 return finish(answer === "declined" ? { status: "declined" } : { status: "held", holder: "owner" });
             }
+            // Still deciding at this side's cap: the owner is alive and has not said yes. It keeps the store.
+            if (answer === "deciding" && this.holdWhileDeciding()) {
+                giveUp();
+                return finish({ status: "held", holder: "owner" });
+            }
             if (answer === "accepted") {
-                const waitMs = this.waitForOwnersClose(reply("accepted")!.closeWithinMs, releaseMs);
+                const waitMs = this.waitForOwnersClose(this.capReceivedBound(reply("accepted")!.closeWithinMs, releaseMs), releaseMs);
                 const got = await until(() => (grantedNow ? true : null), waitMs);
                 if (got || grantedNow) return done(queued, "hand-over");
                 if (!this.stealAfterAccepted()) {
@@ -847,20 +947,39 @@ export class StoreOwnership {
         return done(stolen, "steal");
     }
 
-    /** The port, refusing lifecycle calls, every call once the hold ended, and ciphertext not confirmed as the owner's. */
+    /**
+     * The port, refusing lifecycle calls, every call once the hold ended,
+     * and every `ok` (plaintext, ciphertext, key material, verification
+     * codes) the lock manager no longer shows as this context's: answered
+     * `not-open` instead.
+     */
     private guardedPort(client: () => CryptoPort, open: () => boolean, handingOver: () => boolean, confirm: () => Promise<boolean>): CryptoPort {
         const refuse = this.refuseAfterEnd();
+        const every = this.confirmEveryResult();
         const port = {} as Record<PortMethod, (...args: unknown[]) => Promise<Result<unknown>>>;
         for (const method of PORT_METHODS) {
             port[method] = async (...args: unknown[]) => {
                 if (refuse && LIFECYCLE.has(method)) return err({ code: "invalid-argument", message: `use the owned store's own ${method}()`, argument: "method" });
                 if (refuse && !open()) return err(handingOver() ? HANDING_OVER : ENDED_HERE);
                 const r = await (client()[method] as (...a: unknown[]) => Promise<Result<unknown>>).apply(client(), args);
-                if (r.ok && SENDS.has(method) && !(await confirm())) return err(ENDED_HERE);
+                const carries = every ? !UNCONFIRMED.has(method) : method === "encryptRoomEvent";
+                if (r.ok && carries && !(await confirm())) return err(ENDED_HERE);
                 return r;
             };
         }
         return port as unknown as CryptoPort;
+    }
+
+    /** `newClient(guard)`, refused (terminated, and null) when it did not pass its transport through the guard. */
+    private guardedClient(newClient: ClientFactory, guard: TransportGuard): StoppableCryptoPort | null {
+        let used = false;
+        const client = newClient((transport) => {
+            used = true;
+            return guard(transport);
+        });
+        if (used || !this.requireGuard()) return client;
+        client.terminate();
+        return null;
     }
 
     async openOwned(options: Omit<OpenOwnedOptions, "env">): Promise<OpenOwnedResult> {
@@ -868,6 +987,7 @@ export class StoreOwnership {
         if (options.takeOver) {
             bound("answerWithinMs", options.takeOver.answerWithinMs);
             bound("releaseWithinMs", options.takeOver.releaseWithinMs);
+            if (options.takeOver.decideWithinMs !== undefined) bound("decideWithinMs", options.takeOver.decideWithinMs);
         }
         return this.openHeld(options, "owner");
     }
@@ -920,7 +1040,12 @@ export class StoreOwnership {
         if (taken.status !== "acquired") return taken;
         lock = taken.lock;
         const held = lock;
-        client = options.newClient(guard);
+        client = this.guardedClient(options.newClient, guard);
+        if (!client) {
+            await held.release();
+            end("closed");
+            return { status: "open-failed", error: NO_GUARD };
+        }
         const opened = await client.open(params);
         if (!opened.ok || !held.held) {
             if (held.held) {
@@ -975,7 +1100,12 @@ export class StoreOwnership {
                         if (over || !held.held) return false;
                         if (stoppedClient) {
                             // The old worker was terminated: a new one, for the same store.
-                            client = options.newClient(guard);
+                            const fresh = this.guardedClient(options.newClient, guard);
+                            if (!fresh) {
+                                resumeFailed = true;
+                                return false;
+                            }
+                            client = fresh;
                             stoppedClient = false;
                         }
                         const again = await client!.open(params);
@@ -1042,7 +1172,7 @@ export class StoreOwnership {
 
     async takeOverAndDestroy(storeName: string, newClient: ClientFactory, takeOver: TakeOverOptions): Promise<DestroyStoreResult> {
         let client: StoppableCryptoPort | null = null;
-        const taken = await this.takeOver(storeName, { ...takeOver, onLost: () => client?.terminate() });
+        const taken = await this.takeOver(storeName, { ...takeOver, reason: "sign-out", onLost: () => client?.terminate() });
         return this.destroyUnder(storeName, taken, (g) => (client = newClient(g)));
     }
 
@@ -1060,8 +1190,9 @@ export class StoreOwnership {
 }
 
 const LIFECYCLE = new Set<string>(["open", "close", "destroy", "recreate"]);
-/** Methods whose `ok` carries what the caller sends (a room event's ciphertext). */
-const SENDS = new Set<string>(["encryptRoomEvent"]);
+/** The one method whose `ok` carries nothing of the store (the worker's health): every other `ok` is confirmed. */
+const UNCONFIRMED = new Set<string>(["health"]);
+const NO_GUARD: CryptoError = { code: "invalid-argument", message: "newClient must pass its transport through the guard it is given", argument: "newClient" };
 const ENDED_HERE: CryptoError = { code: "not-open", message: "this context no longer has the store (another context owns it now)" };
 const HANDING_OVER: CryptoError = { code: "not-open", message: "a hand-over to another context is in progress: wait for the store's end, it may still stay here" };
 

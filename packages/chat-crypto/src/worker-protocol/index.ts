@@ -42,9 +42,18 @@
 // `CryptoWorkerClient.recreate()` after `module-stopped` with
 // `restartRealm: true` terminates the worker, starts a new one and opens
 // the same store with the parameters of the last successful `open`.
+//
+// In a browser worker (a `WorkerGlobalScope`), a stored store is served only
+// through `withStoreLocks` (README, "The owner lock"): `open` of a store with
+// a `storeName`, and `destroy` of one, answer `store-unavailable` unless the
+// served port came from it, or the host opts out by name
+// (`storesWithoutLocks: true`: tests, and hosts where one realm owns the
+// store). A memory store (no `storeName`) has nothing to share and is served
+// either way.
 
 import { err, PORT_METHODS, type CryptoError, type CryptoPort, type OpenInfo, type OpenParams, type PortMethod, type Result } from "../port.ts";
 import type { CryptoTransport, OutgoingRequest, TransportResponse } from "../transport.ts";
+import { hasStoreLocks } from "./store-locks.ts";
 
 export const PROTOCOL_VERSION = 6;
 
@@ -104,6 +113,32 @@ export interface ServeOptions {
     /** How long a "transport" message may wait before the client is asked to abort it. Default 120 s. */
     readonly transportTimeoutMs?: number;
     readonly clock?: Clock;
+    /**
+     * The opt-out: serve stored stores in a browser worker without
+     * `withStoreLocks`. Only for tests and hosts where nothing else can open
+     * the store (no other tab, window or worker of the origin): two workers on
+     * one store corrupt it.
+     */
+    readonly storesWithoutLocks?: true;
+}
+
+const NO_STORE_LOCKS: CryptoError = {
+    code: "store-unavailable",
+    message: "this worker serves a stored store only through withStoreLocks (or with storesWithoutLocks: true where nothing else can open it)",
+};
+
+/** A browser worker's realm (dedicated, shared or service). */
+function inBrowserWorker(): boolean {
+    return typeof (globalThis as { WorkerGlobalScope?: unknown }).WorkerGlobalScope !== "undefined";
+}
+
+/** A call that opens or deletes a stored store (one with a name). */
+function touchesStoredStore(method: string, args: readonly unknown[]): boolean {
+    if (method === "open") {
+        const name = isObject(args[0]) ? args[0].storeName : undefined;
+        return typeof name === "string" && name !== "";
+    }
+    return method === "destroy" && typeof args[0] === "string" && args[0] !== "";
 }
 
 /**
@@ -138,6 +173,7 @@ export function serveCryptoPort(endpoint: Endpoint, makePort: (transport: Crypto
         },
     };
     const port = makePort(transport);
+    const needsLocks = options.storesWithoutLocks !== true && inBrowserWorker() && !hasStoreLocks(port);
     const reply = (id: number, result: Result<unknown>) => {
         if (post({ v: PROTOCOL_VERSION, t: "result", id, result })) return;
         post({ v: PROTOCOL_VERSION, t: "result", id, result: err({ code: "internal", message: "the result could not be sent over the channel" }) });
@@ -168,6 +204,10 @@ export function serveCryptoPort(endpoint: Endpoint, makePort: (transport: Crypto
             return;
         }
         const method = m.method as PortMethod;
+        if (needsLocks && touchesStoredStore(method, m.args)) {
+            reply(id, err(NO_STORE_LOCKS));
+            return;
+        }
         const fn = port[method] as (...args: unknown[]) => Promise<Result<unknown>>;
         Promise.resolve()
             .then(() => fn.apply(port, m.args as unknown[]))

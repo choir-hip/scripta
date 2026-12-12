@@ -23,15 +23,47 @@
 // writer and alive locks; &previous=<ms> sets previousWriterWithinMs), and
 // the worker announces { kind: "machine-open" } when the store's machine is
 // about to be made (both locks held), and { kind: "lost", failed } at a
-// loss (`failed`: the calls in flight it answered not-open). Nothing can
-// be announced after the loss: Chrome drops a BroadcastChannel post made
-// after self.close().
+// loss (`failed`: the calls in flight it answered not-open). Chrome drops
+// a BroadcastChannel post made after self.close(), so from the loss on
+// the worker reports to the test server instead, by synchronous XHR
+// (POST /hs/observe, which nothing in the realm's closing can drop): the
+// loss itself, and every readwrite transaction made, committed or aborted
+// and every `ok` result posted after it. /hs/observed gives them back.
+//
+// With &results=1, every `ok` result the worker posts is announced
+// ({ kind: "result-ok", method }): how the test shows the page refused an
+// `ok` its worker did send.
 const writes = [];
 const driverConnections = [];
 const search = new URL(self.location.href).searchParams;
 const live = search.get("live");
 const announce = live ? new BroadcastChannel("chat-crypto-test-writes") : null;
 const say = (m) => announce?.postMessage({ label: live, at: performance.timeOrigin + performance.now(), ...m });
+/** Set at the loss: from then on, what the realm does is reported by synchronous XHR. */
+let lostAt = null;
+const observe = (m) => {
+    const x = new XMLHttpRequest();
+    x.open("POST", "/hs/observe", false);
+    x.send(JSON.stringify({ label: live, at: performance.timeOrigin + performance.now(), ...m }));
+};
+const record = (m) => {
+    say(m);
+    if (lostAt !== null) observe({ ...m, afterLoss: true });
+};
+// Which method each call is (results carry only the call's id).
+const methods = new Map();
+self.addEventListener("message", (e) => {
+    if (e.data?.t === "call") methods.set(e.data.id, e.data.method);
+});
+const postResult = self.postMessage.bind(self);
+self.postMessage = (m, ...rest) => {
+    if (m?.t === "result" && m.result?.ok) {
+        const method = methods.get(m.id) ?? null;
+        if (lostAt !== null) observe({ kind: "ok-after-loss", method, afterLoss: true });
+        if (search.get("results") === "1") say({ kind: "result-ok", method });
+    }
+    return postResult(m, ...rest);
+};
 let txCount = 0;
 if (search.get("instrument") === "1") {
     const open = IDBFactory.prototype.open;
@@ -48,9 +80,9 @@ if (search.get("instrument") === "1") {
             const db = this.name;
             const names = [].concat(stores).map(String);
             const n = ++txCount;
-            say({ kind: "tx", n, db, stores: names });
-            t.addEventListener("complete", () => say({ kind: "commit", n, db, stores: names }));
-            t.addEventListener("abort", () => say({ kind: "abort", n, db, stores: names }));
+            record({ kind: "tx", n, db, stores: names });
+            t.addEventListener("complete", () => record({ kind: "commit", n, db, stores: names }));
+            t.addEventListener("abort", () => record({ kind: "abort", n, db, stores: names }));
         }
         return t;
     };
@@ -110,9 +142,17 @@ if (search.get("locks") === "1") {
         };
         return withStoreLocks(inner, {
             previousWriterWithinMs: previous ? Number(previous) : undefined,
-            onLost: ({ failed }) => say({ kind: "lost", failed }),
+            onLost: ({ failed }) => {
+                lostAt = performance.timeOrigin + performance.now();
+                say({ kind: "lost", failed });
+                observe({ kind: "lost", failed });
+            },
         });
     });
-} else {
+} else if (search.get("bare") === "1") {
+    // Neither the locks nor the opt-out: a stored store is refused.
     serveCryptoPort(self, (transport) => new WasmCrypto({ binding, transport }));
+} else {
+    // The suite's own workers: one store per test, opened by one worker at a time (or two on purpose, to test the driver alone).
+    serveCryptoPort(self, (transport) => new WasmCrypto({ binding, transport }), { storesWithoutLocks: true });
 }

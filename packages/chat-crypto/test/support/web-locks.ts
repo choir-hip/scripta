@@ -370,12 +370,29 @@ export class Context {
         for (const fn of this.deaths.splice(0)) fn();
     }
 
+    /**
+     * Set before `close()`: the realm is torn down only at `tearDown()`, as
+     * Chrome may take a while to end a closed worker. Meanwhile no task of
+     * it runs, but the platform still counts it alive: its locks stay held.
+     */
+    delayTeardown = false;
+    private teardownDue = false;
+
     /** A worker's `self.close()`: what it posts in the current task still goes out; no task of it runs after. */
     close(): void {
         if (this.closing || !this.alive) return;
         this.closing = true;
         this.waiting.length = 0;
-        setImmediate(() => this.kill());
+        this.origin.note(`${this.id}:closing`);
+        if (this.delayTeardown) this.teardownDue = true;
+        else setImmediate(() => this.kill());
+    }
+
+    /** Ends a closed realm whose teardown was delayed. */
+    tearDown(): void {
+        if (!this.teardownDue) throw new Error(`${this.id} has no delayed teardown`);
+        this.teardownDue = false;
+        this.kill();
     }
 
     /** Calls `fn` (outside this context) when it dies. */

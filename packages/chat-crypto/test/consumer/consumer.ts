@@ -28,6 +28,27 @@ export function owned(spawn: () => SpawnedCryptoSide): Promise<OpenOwnedResult> 
     });
 }
 export const ends: OwnershipEnd[] = ["closed", "destroyed", "handed-over", "hand-over-failed", "stolen", "context-ending", "failed"];
+// What the web client shows for each end: exhaustive, so a new end fails to compile here until the UI handles it.
+export function endMessage(end: OwnershipEnd): string {
+    switch (end) {
+        case "closed":
+        case "destroyed":
+            return "";
+        case "handed-over":
+        case "stolen":
+            return "Chat is open in another tab.";
+        case "hand-over-failed":
+            return "Chat could not move to the other tab. Open it here?";
+        case "context-ending":
+            return "";
+        case "failed":
+            return "Chat stopped in this tab. Reload to continue.";
+        default: {
+            const unhandled: never = end;
+            return unhandled;
+        }
+    }
+}
 export function served(port: CryptoPort): CryptoPort {
     return withStoreLocks(port, { previousWriterWithinMs: 10_000 });
 }

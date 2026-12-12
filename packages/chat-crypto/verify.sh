@@ -32,8 +32,15 @@ echo "== the checked-in release (release/) matches its manifest and this checkou
 # No build: every file's sha256 and size against release-manifest.json, and
 # the manifest's recorded inputs (sources, lockfiles, pins, patch series,
 # the build container's Dockerfile) recomputed from this checkout. A stale
-# release says how to regenerate it.
-node "$here/../matrix-crypto/wasm-binding/release-manifest.mjs" check "$here/release"
+# release says how to regenerate it. A failure here is reported again at
+# the end, and fails the script there: the other checks still run, so a
+# stale release (expected between a source change and its regeneration)
+# hides none of them.
+release_stale=0
+if ! node "$here/../matrix-crypto/wasm-binding/release-manifest.mjs" check "$here/release"; then
+	release_stale=1
+	echo "!! the checked-in release is stale or does not match its manifest: the other checks run; this fails at the end"
+fi
 
 echo "== wording"
 # Identifiers and text stay free of the product's name and of any claim the
@@ -73,5 +80,9 @@ if [ "${CHAT_CRYPTO_SKIP_BROWSER:-}" = "1" ]; then
 else
 	echo "== test in headless Chrome"
 	node test/chrome/run.mjs "$pkg"
+fi
+if [ "$release_stale" = "1" ]; then
+	echo "✗ every other check passed, but the checked-in release (release/) is stale or does not match its manifest (see the release check above for how to regenerate it)" >&2
+	exit 1
 fi
 echo "✓ packages/chat-crypto"

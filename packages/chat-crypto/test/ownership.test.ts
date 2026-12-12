@@ -15,10 +15,11 @@ import { raceIdle, test } from "./support/bounded.ts";
 import { ruleOf } from "./support/rule.ts";
 import { ManualClock } from "./support/clock.ts";
 import { Origin, type Context } from "./support/web-locks.ts";
-import { gate, Machine, params, Rig, StoreModel, type PageClient, type WorkerWrap } from "./support/owner-rig.ts";
+import { gate, Machine, PageClient, params, Rig, StoreModel, type WorkerWrap } from "./support/owner-rig.ts";
 import {
     DEFAULT_CLOSE_WITHIN_MS,
     handOverChannelName,
+    MAX_BOUND_MS,
     MIN_BOUND_MS,
     OWNERSHIP_PROTOCOL_VERSION,
     ownershipSupport,
@@ -32,6 +33,7 @@ import {
     type OpenOwnedResult,
     type OwnedStore,
     type OwnershipEnv,
+    type TransportGuard,
 } from "../src/ownership.ts";
 import { storeAliveLockName, storeWriterLockName, WorkerStoreLocks, withStoreLocks } from "../src/worker-protocol/store-locks.ts";
 import * as main from "../src/index.ts";
@@ -154,7 +156,56 @@ describe("the owner lock: names, messages and the public entry", () => {
         assert.equal(requestLockName(STORE, "r1"), `chat-crypto-store-request:${STORE}:r1`);
         assert.equal(storeWriterLockName(STORE), `chat-crypto-store-writer:${STORE}`);
         assert.equal(storeAliveLockName(STORE), `chat-crypto-store-alive:${STORE}`);
-        assert.equal(OWNERSHIP_PROTOCOL_VERSION, 2);
+        assert.equal(OWNERSHIP_PROTOCOL_VERSION, 3);
+    });
+
+    test("the entries' runtime exports, in full (a new or missing export fails here until it is meant)", () => {
+        assert.deepEqual(Object.keys(main).sort(), [
+            "BUCKET",
+            "CoreError",
+            "CryptoDriver",
+            "DEDUPE_WINDOW",
+            "DEFAULT_CLOSE_WITHIN_MS",
+            "DEFAULT_DECIDE_WITHIN_MS",
+            "DEFAULT_LIMITS",
+            "HOLD_MS",
+            "HYBRID_ROOM_ALGORITHM",
+            "IndexedDbDriverStorage",
+            "MAX_BOUND_MS",
+            "MAX_DROP_DETAILS",
+            "MAX_INDEX",
+            "MIN_BOUND_MS",
+            "MemoryDriverStorage",
+            "OWNERSHIP_PROTOCOL_VERSION",
+            "PORT_METHODS",
+            "RELEASE_MARGIN_MS",
+            "ReplayGuard",
+            "SealedDriverStorage",
+            "StorageFailure",
+            "StorageUnavailable",
+            "StoreDeleted",
+            "UNACCEPTED_IDENTITY_POLICY",
+            "browserOwnershipEnv",
+            "deleteDatabase",
+            "destroyStore",
+            "driverDatabaseName",
+            "driverKeys",
+            "err",
+            "forbidTestDoubles",
+            "indexedDbStorageFactory",
+            "memoryStorageFactory",
+            "ok",
+            "openOwned",
+            "openReader",
+            "ownershipSupport",
+            "storeLockName",
+            "takeOverAndDestroy",
+            "testDoublesForbidden",
+        ]);
+        assert.deepEqual(Object.keys(workerEntry).sort(), ["CryptoWorkerClient", "PROTOCOL_VERSION", "isOutgoingRequest", "isResult", "serveCryptoPort", "storeAliveLockName", "storeWriterLockName", "withStoreLocks"]);
+        assert.equal(main.DEFAULT_CLOSE_WITHIN_MS, 10_000);
+        assert.equal(main.DEFAULT_DECIDE_WITHIN_MS, 30_000);
+        assert.equal(main.MAX_BOUND_MS, 3_600_000);
     });
 
     test("the main entry exports what a client needs, and not the rules or the message parser", () => {
@@ -179,6 +230,15 @@ describe("the owner lock: names, messages and the public entry", () => {
             { v, t: "who" },
             { v, t: "here", id: "x", tenure: "t", role: "admin" },
             { v, t: "release", id: "x" },
+            { v, t: "release", id: "x", tenure: "t" },
+            { v, t: "release", id: "x", tenure: "t", reason: "because" },
+            { v, t: "who", id: "a:b" },
+            { v, t: "who", id: "a b" },
+            { v, t: "who", id: "x".repeat(65) },
+            { v, t: "here", id: "x", tenure: "t:1", role: "owner" },
+            { v: 2, t: "release", id: "x", tenure: "t" },
+            { v, t: "accepted", id: "x", closeWithinMs: MAX_BOUND_MS + 1 },
+            { v, t: "deciding", id: "x", withinMs: 2 ** 31 },
             { v, t: "nope", id: "x" },
             { v, t: "who", id: "x".repeat(300) },
             { v, t: "accepted", id: "x" },
@@ -187,7 +247,9 @@ describe("the owner lock: names, messages and the public entry", () => {
         ]) {
             assert.equal(parseOwnershipMessage(bad), null, JSON.stringify(bad));
         }
-        assert.deepEqual(parseOwnershipMessage({ v, t: "release", id: "a", tenure: "b" }), { t: "release", id: "a", tenure: "b" });
+        assert.deepEqual(parseOwnershipMessage({ v, t: "release", id: "a", tenure: "b", reason: "use-here" }), { t: "release", id: "a", tenure: "b", reason: "use-here" });
+        assert.deepEqual(parseOwnershipMessage({ v, t: "release", id: "A_z-9", tenure: "b", reason: "sign-out" }), { t: "release", id: "A_z-9", tenure: "b", reason: "sign-out" });
+        assert.deepEqual(parseOwnershipMessage({ v, t: "accepted", id: "a", closeWithinMs: MAX_BOUND_MS }), { t: "accepted", id: "a", closeWithinMs: MAX_BOUND_MS });
         assert.deepEqual(parseOwnershipMessage({ v, t: "accepted", id: "a", closeWithinMs: 5 }), { t: "accepted", id: "a", closeWithinMs: 5 });
         assert.deepEqual(parseOwnershipMessage({ v, t: "busy", id: "a" }), { t: "busy", id: "a" });
     });
@@ -877,29 +939,43 @@ rule(
 );
 
 rule(
-    "an owner whose close outlasts the requester's bounds is not stolen from: the requester waits its close bound plus the margin",
+    "an owner that accepted is waited for: the requester waits the owner's close bound, capped at its own releaseWithinMs, plus the margin; exactly",
     async (make) => {
-        const w = world(make);
-        const a = w.tab("A");
-        const b = w.tab("B");
-        const sa = opened(await a.open({ closeWithinMs: 20_000 }), "A");
-        a.machine.gates.close = gate();
-        // The requester's own bounds are short; the owner's close is longer.
-        const taking = b.open({ takeOver: { answerWithinMs: ANSWER, releaseWithinMs: ANSWER } });
-        await w.waitFor(() => w.origin.journal.includes("A.w1:close-start"));
-        const acc = parseOwnershipMessage(posted(w, "accepted")[0]!.data);
-        assert.deepEqual(acc && acc.t === "accepted" && acc.closeWithinMs, 20_000, "accepted carries the close bound");
-        await w.advance(20_000 - 1);
-        assert.ok(!(await settledNow(taking)).done, "the requester still waits");
-        assert.deepEqual(w.origin.holders(storeLockName(STORE)).map((h) => h.ctx), ["A"], "nothing was stolen");
-        a.machine.gates.close.open();
-        const r = await taking;
-        assert.equal(r.status === "opened" && r.via, "hand-over");
-        assert.equal(await sa.ended, "handed-over");
-        assert.deepEqual(w.store.violations, []);
+        // (close, the requester's release, how long it waits): a close under its release bound, and one over it (capped).
+        for (const [close, release, waits] of [
+            [4_000, 5_000, 6_000],
+            [20_000, 5_000, 7_000],
+            [MAX_BOUND_MS, 5_000, 7_000],
+        ] as const) {
+            const w = world(make);
+            const a = w.tab("A");
+            const b = w.tab("B");
+            const sa = opened(await a.open({ closeWithinMs: close }), "A");
+            a.machine.gates.close = gate();
+            const taking = b.open({ takeOver: { answerWithinMs: ANSWER, releaseWithinMs: release } });
+            await w.waitFor(() => w.origin.journal.includes("A.w1:close-start"));
+            const acc = parseOwnershipMessage(posted(w, "accepted")[0]!.data);
+            assert.deepEqual(acc && acc.t === "accepted" && acc.closeWithinMs, close, "accepted carries the close bound");
+            // The owner's page is busy: it neither terminates nor releases while the requester waits.
+            a.page.block();
+            await w.advance(waits - 1);
+            assert.ok(!(await settledNow(taking)).done, `close ${close}: the requester still waits at ${waits - 1} ms`);
+            await w.advance(1);
+            const r = await settledNow(taking);
+            assert.ok(r.done, `close ${close}: the requester answered at ${waits} ms`);
+            assert.deepEqual(r.done && r.value, { status: "held", holder: "owner" }, "an owner that accepted is never stolen from");
+            assert.deepEqual(w.origin.holders(storeLockName(STORE)).map((h) => h.ctx), ["A"], "nothing was stolen");
+            a.page.unblock();
+            a.machine.gates.close.open();
+            await w.quiet();
+            void sa;
+            assert.deepEqual(w.store.violations, []);
+        }
     },
     {
+        "a steal after an accepted hand-over": control((o) => set(o, "stealAfterAccepted", () => true)),
         "the requester ignores the owner's close bound": control((o) => set(o, "waitForOwnersClose", (_close: number, release: number) => release)),
+        "the owner's bound not capped (a forged hour stalls the requester)": control((o) => set(o, "capReceivedBound", (received: number) => received)),
     },
 );
 
@@ -1014,11 +1090,20 @@ rule(
 );
 
 rule(
-    "a forged release (any context waiting in the queue, a made-up request id) closes nothing",
+    "a forged release (any context waiting in the queue, a made-up request id) closes nothing, and never reaches the owner's prompt",
     async (make) => {
         const w = world(make);
         const a = w.tab("A");
-        const sa = opened(await a.open(), "A");
+        let prompts = 0;
+        const sa = opened(
+            await a.open({
+                handOver: () => {
+                    prompts++;
+                    return new Promise<boolean>((r) => r(true));
+                },
+            }),
+            "A",
+        );
         // An unrelated context waits in the owner lock's queue.
         const y = w.origin.context("Y");
         void y.locks.request(storeLockName(STORE), { mode: "exclusive" }, () => null);
@@ -1035,16 +1120,19 @@ rule(
         });
         ch.postMessage({ v: OWNERSHIP_PROTOCOL_VERSION, t: "who", id: "x1" });
         await w.waitFor(() => tenure !== "");
-        z.postMessage({ v: OWNERSHIP_PROTOCOL_VERSION, t: "release", id: "nobody", tenure });
+        z.postMessage({ v: OWNERSHIP_PROTOCOL_VERSION, t: "release", id: "nobody", tenure, reason: "use-here" });
         await w.quiet();
         assert.ok(!a.client.calls.includes("close"), "a release under an id with no request lock closes nothing");
-        ch.postMessage({ v: OWNERSHIP_PROTOCOL_VERSION, t: "release", id: "forged", tenure });
+        ch.postMessage({ v: OWNERSHIP_PROTOCOL_VERSION, t: "release", id: "forged", tenure, reason: "use-here" });
         await w.quiet();
         assert.ok(!a.client.calls.includes("close"), "A never closed");
         assert.equal(code(await sa.port.flushRequests()), "ok");
         assert.deepEqual(posted(w, "accepted"), []);
+        assert.equal(prompts, 0, "the owner's prompt never ran for a forged request");
+        assert.deepEqual(posted(w, "deciding"), [], "no `deciding` for a forged request");
     },
     {
+        "the requester checked only after the prompt": control((o) => set(o, "checkRequesterFirst", () => false)),
         "any waiting context counts as the requester": control((o) =>
             set(o, "requesterWaiting", async (storeName: string, id: string) => {
                 const q = await o.env.locks!.query();
@@ -1128,29 +1216,6 @@ rule(
     { "destroy without the lock": control((o) => set(o, "lockBeforeOpen", () => false)) },
 );
 
-rule(
-    "an owner that accepted is never stolen from: past max(releaseWithinMs, its close bound + the margin) the requester gives up with `held`",
-    async (make) => {
-        const w = world(make);
-        const a = w.tab("A");
-        const b = w.tab("B");
-        opened(await a.open({ closeWithinMs: 6_000 }), "A");
-        a.machine.gates.close = gate();
-        // The close answers nothing, and A's page is blocked, so it never terminates or releases: the requester waits 6 s + the 2 s margin, not its own 1 s.
-        const taking = b.open({ takeOver: { answerWithinMs: ANSWER, releaseWithinMs: 1_000 } });
-        await w.waitFor(() => w.origin.journal.includes("A.w1:close-start"));
-        a.page.block();
-        await w.advance(6_000 + 2_000 - 1);
-        assert.ok(!(await settledNow(taking)).done, "the requester still waits");
-        await w.advance(1);
-        assert.deepEqual(await taking, { status: "held", holder: "owner" }, "an accepted owner is never stolen from");
-    },
-    {
-        "a steal after an accepted hand-over": control((o) => set(o, "stealAfterAccepted", () => true)),
-        "the requester ignores the owner's close bound": control((o) => set(o, "waitForOwnersClose", (_close: number, release: number) => release)),
-    },
-);
-
 describe("hand-over bounds, exactly", () => {
     for (const closeWithinMs of [3_000, undefined]) {
         const bound = closeWithinMs ?? 10_000; // the default, as documented
@@ -1160,8 +1225,8 @@ describe("hand-over bounds, exactly", () => {
             const b = w.tab("B");
             const sa = opened(await a.open(closeWithinMs === undefined ? {} : { closeWithinMs }), "A");
             a.machine.gates.close = gate(); // never opened
-            // The requester's own bound is short: only the owner's close bound and the margin keep it waiting.
-            const taking = b.open({ takeOver: { answerWithinMs: ANSWER, releaseWithinMs: ANSWER } });
+            // The requester waits the owner's close bound (capped at its own releaseWithinMs) plus the margin.
+            const taking = b.open({ takeOver: { answerWithinMs: ANSWER, releaseWithinMs: bound } });
             await w.waitFor(() => w.origin.journal.includes("A.w1:close-start"));
             await w.advance(bound - 1);
             assert.ok(!a.client.terminated, "not before the bound");
@@ -1312,6 +1377,465 @@ describe("sign-out from a tab that does not own the store", () => {
         assert.deepEqual(await x.own.takeOverAndDestroy(STORE, x.newClient, TAKE_OVER), { status: "declined" });
         assert.ok(w.store.exists);
         assert.deepEqual(x.clients, []);
+    });
+});
+
+rule(
+    "an owner still deciding at the requester's own cap keeps the store: `held` at exactly min(its bound, the cap) + answerWithinMs, never a steal",
+    async (make) => {
+        const w = world(make);
+        const a = w.tab("A");
+        const b = w.tab("B");
+        let yes!: (v: boolean) => void;
+        const sa = opened(await a.open({ handOver: () => new Promise<boolean>((r) => (yes = r)), decideWithinMs: 60_000 }), "A");
+        const taking = b.open({ takeOver: { ...TAKE_OVER, decideWithinMs: 5_000 } });
+        await w.waitFor(() => posted(w, "deciding").length === 1);
+        await w.quiet();
+        await w.advance(5_000 + ANSWER - 1);
+        assert.ok(!(await settledNow(taking)).done, "the requester still waits just before its cap");
+        await w.advance(1);
+        const r = await settledNow(taking);
+        assert.ok(r.done, "the requester answers at its cap");
+        assert.deepEqual(r.done && r.value, { status: "held", holder: "owner" }, "an owner still deciding is never stolen from");
+        await w.advance(RELEASE + ANSWER);
+        assert.ok(!w.origin.journal.some((e) => e.startsWith(`steal ${storeLockName(STORE)} `)), "nothing was stolen");
+        assert.deepEqual(w.origin.holders(storeLockName(STORE)).map((h) => h.ctx), ["A"]);
+        // The owner's late yes finds no requester waiting: nothing closes.
+        yes(true);
+        await w.quiet();
+        assert.ok(!a.client.calls.includes("close"), "a yes after the requester left closes nothing");
+        assert.equal(code(await sa.port.flushRequests()), "ok");
+        assert.deepEqual(posted(w, "accepted"), []);
+    },
+    {
+        "a steal from an owner still deciding": control((o) => set(o, "holdWhileDeciding", () => false)),
+        "the owner's decision bound not capped by the requester's": control((o) => set(o, "capReceivedBound", (received: number) => received)),
+    },
+);
+
+describe("bounds above what the protocol carries", () => {
+    test("every bound over MAX_BOUND_MS (and 2^31 ms, which a timer runs at once) is a RangeError; MAX_BOUND_MS itself is accepted", async () => {
+        const w = world();
+        const a = w.tab("A");
+        const b = w.tab("B");
+        opened(await a.open(), "A");
+        for (const bad of [MAX_BOUND_MS + 1, 4_000_000, 2 ** 31]) {
+            await assert.rejects(b.open({ takeOver: { answerWithinMs: bad, releaseWithinMs: RELEASE } }), RangeError, `answerWithinMs ${bad}`);
+            await assert.rejects(b.open({ takeOver: { answerWithinMs: ANSWER, releaseWithinMs: bad } }), RangeError, `releaseWithinMs ${bad}`);
+            await assert.rejects(b.open({ takeOver: { ...TAKE_OVER, decideWithinMs: bad } }), RangeError, `takeOver.decideWithinMs ${bad}`);
+            await assert.rejects(b.open({ closeWithinMs: bad }), RangeError, `closeWithinMs ${bad}`);
+            await assert.rejects(b.open({ decideWithinMs: bad }), RangeError, `decideWithinMs ${bad}`);
+            await assert.rejects(b.own.takeOverAndDestroy(STORE, b.newClient, { answerWithinMs: bad, releaseWithinMs: RELEASE }), RangeError, `takeOverAndDestroy ${bad}`);
+            assert.throws(() => withStoreLocks(a.machine.port, { env: { locks: a.page.locks, clock: a.page.env.clock }, previousWriterWithinMs: bad }), RangeError, `previousWriterWithinMs ${bad}`);
+        }
+        assert.throws(() => withStoreLocks(a.machine.port, { env: { locks: a.page.locks, clock: a.page.env.clock }, previousWriterWithinMs: 0 }), RangeError, "previousWriterWithinMs 0");
+        assert.deepEqual(b.clients, [], "no client was made");
+        withStoreLocks(a.machine.port, { env: { locks: a.page.locks, clock: a.page.env.clock }, previousWriterWithinMs: MAX_BOUND_MS });
+        assert.deepEqual(await b.open({ closeWithinMs: MAX_BOUND_MS, decideWithinMs: MAX_BOUND_MS }), { status: "held", holder: "owner" });
+    });
+
+    test("the double's clock runs a delay of 2^31 ms or more as a browser does (a signed 32-bit wrap: at once)", async () => {
+        const clock = new ManualClock();
+        const fired: number[] = [];
+        for (const ms of [2 ** 31, 4_000_000_000, 2 ** 31 - 1]) clock.setTimeout(() => fired.push(ms), ms);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.deepEqual(fired, [2 ** 31, 4_000_000_000], "the wrapped delays fired at once; 2^31 - 1 ms still waits");
+    });
+});
+
+describe("serveCryptoPort in a browser worker serves a stored store only through withStoreLocks", () => {
+    /** A worker realm for the duration of `fn` (Node has no WorkerGlobalScope). */
+    const inWorker = async (fn: () => Promise<void>) => {
+        const g = globalThis as { WorkerGlobalScope?: unknown };
+        g.WorkerGlobalScope = class WorkerGlobalScope {};
+        try {
+            await fn();
+        } finally {
+            delete g.WorkerGlobalScope;
+        }
+    };
+    const served = (wrapLocks: boolean, options: Parameters<typeof workerEntry.serveCryptoPort>[2] = {}) => {
+        const clock = new ManualClock();
+        const origin = new Origin(clock);
+        const store = new StoreModel(origin, STORE);
+        const ctx = origin.context("W");
+        const machine = new Machine(store, ctx, { send: async () => ({ ok: true, body: "{}" }) });
+        const client = new workerEntry.CryptoWorkerClient({
+            spawn: () => {
+                const { port1, port2 } = new MessageChannel();
+                const side = workerEntry.serveCryptoPort(
+                    port1 as unknown as workerEntry.Endpoint,
+                    () => (wrapLocks ? withStoreLocks(machine.port, { env: { locks: ctx.locks, clock: ctx.env.clock }, stop: () => ctx.close() }) : machine.port),
+                    options,
+                );
+                return {
+                    endpoint: port2 as unknown as workerEntry.Endpoint,
+                    terminate() {
+                        side.close();
+                        port1.close();
+                        port2.close();
+                    },
+                };
+            },
+            transport: { send: async () => ({ ok: true, body: "{}" }) },
+        });
+        return { client, store };
+    };
+
+    test("a bare port: `open` and `destroy` of a stored store answer `store-unavailable`; nothing is made; a memory store opens", async () => {
+        await inWorker(async () => {
+            const { client, store } = served(false);
+            try {
+                const r = await client.open(params(STORE, "W"));
+                assert.equal(code(r), "store-unavailable");
+                assert.match(!r.ok ? r.error.message : "", /withStoreLocks/);
+                assert.equal(code(await client.destroy(STORE)), "store-unavailable");
+                assert.equal(store.machines.size, 0, "no machine was made");
+                assert.ok(store.exists, "nothing was deleted");
+                assert.equal(code(await client.open({ userId: "@u:test", deviceId: "W", storeName: null, passphrase: null })), "ok", "a memory store has nothing to share");
+            } finally {
+                client.terminate();
+            }
+        });
+    });
+
+    test("the same port through withStoreLocks, or with the named opt-out, opens it; outside a worker nothing is required", async () => {
+        for (const [label, wrap, options, worker] of [
+            ["withStoreLocks", true, {}, true],
+            ["storesWithoutLocks", false, { storesWithoutLocks: true as const }, true],
+            ["not a worker", false, {}, false],
+        ] as const) {
+            const run = async () => {
+                const { client, store } = served(wrap, options);
+                try {
+                    assert.equal(code(await client.open(params(STORE, "W"))), "ok", label);
+                    assert.equal(store.machines.size, 1, label);
+                } finally {
+                    client.terminate();
+                }
+            };
+            if (worker) await inWorker(run);
+            else await run();
+        }
+    });
+});
+
+describe("results the old page must not act on", () => {
+    rule(
+        "every `ok` carrying plaintext or key material that comes back after the loss is answered `not-open`: decrypts, room keys, verification codes",
+        async (make) => {
+            const w = world(make, (inner) => inner);
+            const a = w.tab("A");
+            const b = w.tab("B");
+            const sa = opened(await a.open(), "A");
+            w.origin.stealNotice = (ctx) => (ctx === "A" ? "hold" : "deliver");
+            w.origin.policy = (e) => (e.to === "A" ? "drop" : "deliver");
+            a.machine.gates.other = gate();
+            const calls = {
+                decryptRoomEvent: sa.port.decryptRoomEvent({} as never),
+                prepareRoom: sa.port.prepareRoom("!r:test", []),
+                showQrCode: sa.port.showQrCode("v" as never),
+                startSas: sa.port.startSas("v" as never),
+                takeEvents: sa.port.takeEvents(),
+            };
+            await w.waitFor(() => w.store.since(0, "A.w1").filter((e) => e.startsWith("A.w1:> ") && !e.endsWith("open")).length === 5);
+            const taking = b.open({ takeOver: TAKE_OVER });
+            await w.quiet();
+            await w.advance(ANSWER);
+            await w.advance(ANSWER);
+            opened(await taking, "B");
+            assert.equal(sa.status(), "owned", "A has not heard of the steal");
+            a.machine.gates.other.open();
+            for (const [method, p] of Object.entries(calls)) assert.equal(code(await p), "not-open", `${method}: its ok was not handed to the stale page`);
+            assert.ok(a.client.answers.filter((x) => x.endsWith(" ok")).length >= 5, "the worker did answer ok: the page refused them");
+            assert.equal(code(await sa.port.health()), "ok", "health carries nothing of the store");
+        },
+        {
+            "only ciphertext confirmed": control((o) => set(o, "confirmEveryResult", () => false)),
+            "nothing confirmed": control((o) => set(o, "confirmBeforeSending", () => false)),
+        },
+    );
+
+    test("the guard's refusal is final: not retryable, and nothing reaches the server", async () => {
+        const w = world(real, (inner) => inner);
+        const a = w.tab("A");
+        const b = w.tab("B");
+        let guard!: TransportGuard;
+        opened(
+            await a.own.openOwned({
+                params: params(STORE, "A"),
+                newClient: (g) => {
+                    guard = g;
+                    return a.newClient(g);
+                },
+            }),
+            "A",
+        );
+        w.origin.stealNotice = (ctx) => (ctx === "A" ? "hold" : "deliver");
+        w.origin.policy = (e) => (e.to === "A" ? "drop" : "deliver");
+        const taking = b.open({ takeOver: TAKE_OVER });
+        await w.quiet();
+        await w.advance(ANSWER);
+        await w.advance(ANSWER);
+        opened(await taking, "B");
+        const sends = w.store.sends.length;
+        const r = await guard(w.rig.transport(a.page)).send({ kind: "to-device", eventType: "m.room_key", body: "{}" } as never);
+        assert.equal(r.ok, false);
+        assert.equal(!r.ok && r.retryable, false, "a refusal the client must not retry");
+        assert.equal(w.store.sends.length, sends, "nothing was sent");
+    });
+
+    rule(
+        "a client whose transport did not go through the guard is refused: `open-failed`, terminated, and the lock let go",
+        async (make) => {
+            const w = world(make);
+            const a = w.tab("A");
+            const made: PageClient[] = [];
+            const unguarded = (_guard: unknown) => {
+                const c = new PageClient(w.rig, a.page, w.rig.transport(a.page));
+                made.push(c);
+                return c;
+            };
+            const r = await a.own.openOwned({ params: params(STORE, "A"), newClient: unguarded });
+            assert.equal(r.status, "open-failed", JSON.stringify(r));
+            assert.equal(r.status === "open-failed" && r.error.code, "invalid-argument");
+            assert.ok(made[0]!.terminated, "the client was terminated");
+            assert.equal(w.store.machines.size, 0, "the store was never opened");
+            assert.deepEqual(w.origin.holders(storeLockName(STORE)), [], "the lock was let go");
+        },
+        { "any client accepted": control((o) => set(o, "requireGuard", () => false)) },
+    );
+
+    rule(
+        "an owner whose `clientId` could not be read confirms nothing: no `ok` and no send leaves it",
+        async (make) => {
+            const w = world(make);
+            const a = w.tab("A");
+            const query = a.page.locks.query.bind(a.page.locks);
+            // This platform's query() shows no clientId.
+            (a.page.locks as { query: typeof query }).query = async () => {
+                const q = await query();
+                const strip = (l: readonly { name?: string; mode?: string }[] | undefined) => (l ?? []).map(({ name, mode }) => ({ name, mode }));
+                return { held: strip(q.held), pending: strip(q.pending) };
+            };
+            const sa = opened(await a.open(), "A");
+            assert.equal(code(await sa.port.flushRequests()), "not-open");
+            const sends = w.store.sends.length;
+            assert.notEqual(code(await sa.port.encryptRoomEvent({} as never)), "ok");
+            assert.equal(w.store.sends.length, sends, "no key share left");
+        },
+        { "an unknown clientId counts as still the owner": control((o) => set(o, "confirmWithoutClientId", () => true)) },
+    );
+
+    test("query() throwing is never \"still the owner\"", async () => {
+        const w = world();
+        const a = w.tab("A");
+        const sa = opened(await a.open(), "A");
+        assert.equal(code(await sa.port.flushRequests()), "ok");
+        (a.page.locks as unknown as { query: () => Promise<never> }).query = async () => {
+            throw new Error("the lock manager failed");
+        };
+        const sends = w.store.sends.length;
+        assert.equal(code(await sa.port.flushRequests()), "not-open");
+        assert.notEqual(code(await sa.port.encryptRoomEvent({} as never)), "ok");
+        assert.equal(w.store.sends.length, sends);
+    });
+});
+
+describe("the worker side, more", () => {
+    workerRule(
+        "a stolen worker whose realm takes a while to end keeps its alive lock until it is gone: the new owner opens only after",
+        async (wrap) => {
+            const w = world(real, wrap);
+            w.rig.delayTeardown = true;
+            const a = w.tab("A");
+            const c = w.tab("C");
+            opened(await a.open(), "A");
+            const old = a.client.worker;
+            a.page.block();
+            const taking = c.open({ takeOver: TAKE_OVER });
+            await w.quiet();
+            await w.advance(ANSWER);
+            await w.waitFor(() => old.closing);
+            await w.quiet();
+            assert.ok(!w.store.machines.has("C.w1"), "C has not opened while A's realm still exists");
+            assert.ok(old.alive, "A's worker realm is still being torn down");
+            old.tearDown();
+            opened(await taking, "C");
+            assert.ok(w.journalAt("A.w1:gone") < w.journalAt("C.w1:open full"));
+            assert.deepEqual(w.store.violations, []);
+        },
+        {
+            "the alive lock let go at the loss": workerControl("stopOnLoss", function (this: { held: { alive: { letGo(): void } } | null; stopRealm: () => void }) {
+                this.held?.alive.letGo();
+                this.stopRealm();
+            }),
+            "both locks let go at the loss": workerControl("stopOnLoss", function (this: { held: { writer: { letGo(): void }; alive: { letGo(): void } } | null; stopRealm: () => void }) {
+                this.held?.writer.letGo();
+                this.held?.alive.letGo();
+                this.stopRealm();
+            }),
+        },
+    );
+
+    workerRule(
+        "a reader's worker stops by itself when an owner's worker steals (its page blocked)",
+        async (wrap) => {
+            const w = world(real, wrap);
+            const r = w.tab("R");
+            const a = w.tab("A");
+            const sr = opened(await r.read(), "R");
+            void sr;
+            r.page.block();
+            const taking = a.open({ takeOver: TAKE_OVER });
+            await w.quiet();
+            await w.advance(ANSWER);
+            await w.advance(RELEASE);
+            await w.advance(ANSWER);
+            const ra = await taking;
+            opened(ra, "A");
+            assert.ok(!r.client.worker.alive, "the reader's worker stopped by itself");
+            assert.ok(w.journalAt("R.w1:gone") < w.journalAt("A.w1:open full"));
+            assert.deepEqual(w.store.violations, []);
+        },
+        { "the worker not stopped on loss": workerControl("stopOnLoss", () => undefined) },
+    );
+
+    test("the platform failing the worker's writer lock: the worker stops, fails its calls in flight, and writes nothing more", async () => {
+        const w = world();
+        const a = w.tab("A");
+        const sa = opened(await a.open(), "A");
+        a.machine.gates.sync = gate();
+        const syncing = sa.port.receiveSync(null as never);
+        await w.waitFor(() => w.origin.journal.includes("A.w1:> receiveSync"));
+        const at = w.origin.journal.length;
+        w.origin.failHeld("A.w1", storeWriterLockName(STORE));
+        await w.waitFor(() => !a.client.workers[0]!.alive);
+        a.machine.gates.sync.open();
+        assert.notEqual(code(await syncing), "ok");
+        assert.deepEqual(w.store.since(at, "A.w1"), [], "no machine call after the failure");
+        assert.ok(a.client.answers.includes("A.w1 receiveSync not-open"), "the call in flight was failed by the worker");
+    });
+
+    test("a failed close keeps both locks (the machine may still be there)", async () => {
+        const w = world();
+        const a = w.tab("A");
+        const sa = opened(await a.open(), "A");
+        void sa;
+        a.machine.failClose = { code: "storage-failed", message: "x" };
+        assert.equal(code(await a.client.close()), "storage-failed");
+        assert.deepEqual(w.origin.holders(storeWriterLockName(STORE)).map((h) => h.ctx), ["A.w1"]);
+        assert.deepEqual(w.origin.holders(storeAliveLockName(STORE)).map((h) => h.ctx), ["A.w1"]);
+    });
+
+    test("a worker with one store open refuses to delete another (it would do so without that store's locks)", async () => {
+        const clock = new ManualClock();
+        const origin = new Origin(clock);
+        const store = new StoreModel(origin, STORE);
+        const other = "chat:other";
+        const ctx = origin.context("W");
+        const machine = new Machine(store, ctx, { send: async () => ({ ok: true, body: "{}" }) });
+        const destroyed: string[] = [];
+        const inner = { ...machine.port, destroy: async (name: string) => (destroyed.push(name), { ok: true as const, value: null }) } as CryptoPort;
+        // Another worker owns the other store.
+        const x = origin.context("X");
+        const xm = new Machine(new StoreModel(origin, other), x, { send: async () => ({ ok: true, body: "{}" }) });
+        const xp = withStoreLocks(xm.port, { env: { locks: x.locks, clock: x.env.clock }, stop: () => x.close() });
+        assert.equal(code(await xp.open(params(other, "X"))), "ok");
+        const port = withStoreLocks(inner, { env: { locks: ctx.locks, clock: ctx.env.clock }, stop: () => ctx.close() });
+        assert.equal(code(await port.open(params(STORE, "W"))), "ok");
+        assert.equal(code(await port.destroy(other)), "already-open");
+        assert.deepEqual(destroyed, [], "nothing deleted");
+        assert.ok(x.alive);
+        assert.equal(code(await xp.flushRequests()), "ok", "the other store's owner is untouched");
+    });
+});
+
+describe("the hand-over's other answers", () => {
+    test("a hand-over callback that throws declines", async () => {
+        const w = world();
+        const a = w.tab("A");
+        const sa = opened(
+            await a.open({
+                handOver: () => {
+                    throw new Error("the prompt failed");
+                },
+            }),
+            "A",
+        );
+        assert.deepEqual(await w.tab("B").open({ takeOver: TAKE_OVER }), { status: "declined" });
+        assert.equal(code(await sa.port.flushRequests()), "ok");
+    });
+
+    test("a holder serving no hand-over (a bare hold) answers `declined` at once", async () => {
+        const w = world();
+        const a = w.tab("A");
+        const held = await a.own.acquire(STORE);
+        assert.equal(held.status, "acquired");
+        const r = await settledNow(w.tab("B").open({ takeOver: TAKE_OVER }));
+        assert.deepEqual(r, { done: true, value: { status: "declined" } }, "answered without the clock moving");
+    });
+
+    test("the request says why: \"use-here\" from openOwned, \"sign-out\" from takeOverAndDestroy; the owner's handOver sees it", async () => {
+        const w = world();
+        const a = w.tab("A");
+        const seen: string[] = [];
+        opened(await a.open({ handOver: (r) => (seen.push(r.reason), false) }), "A");
+        assert.deepEqual(await w.tab("B").open({ takeOver: TAKE_OVER }), { status: "declined" });
+        assert.deepEqual(await w.tab("X").own.takeOverAndDestroy(STORE, w.tab("Y").newClient, TAKE_OVER), { status: "declined" });
+        assert.deepEqual(seen, ["use-here", "sign-out"]);
+        assert.deepEqual(
+            posted(w, "release").map((e) => (parseOwnershipMessage(e.data) as { reason: string }).reason),
+            ["use-here", "sign-out"],
+        );
+    });
+
+    test("resuming after a timed-out close reuses nothing of the terminated client; after a clean close, the same worker opens again (none leaked)", async () => {
+        for (const timedOut of [true, false]) {
+            const w = world();
+            const a = w.tab("A");
+            const b = w.tab("B");
+            const sa = opened(await a.open({ closeWithinMs: 2_000 }), "A");
+            if (timedOut) a.machine.gates.close = gate();
+            else a.machine.gates.close = gate();
+            void b.open({ takeOver: { answerWithinMs: ANSWER, releaseWithinMs: ANSWER } });
+            await w.waitFor(() => w.origin.journal.includes("A.w1:close-start"));
+            b.page.kill();
+            if (timedOut) await w.advance(2_000);
+            else a.machine.gates.close.open();
+            await w.quiet();
+            assert.equal(code(await sa.port.flushRequests()), "ok", `timed out ${timedOut}: A works again`);
+            const live = a.clients.flatMap((c) => c.workers).filter((x) => x.alive);
+            assert.equal(live.length, 1, `timed out ${timedOut}: one live worker: ${a.clients.flatMap((c) => c.workers).map((x) => `${x.id} ${x.alive}`).join(", ")}`);
+            if (timedOut) {
+                assert.equal(a.clients.length, 2, "a new client");
+                const old = a.clients[0]!;
+                assert.ok(old.terminated);
+                const before = old.calls.length;
+                await sa.port.flushRequests();
+                assert.equal(old.calls.length, before, "the terminated client gets no call");
+            } else {
+                assert.equal(a.clients.length, 1, "the cleanly closed worker opened again: no new one");
+                assert.deepEqual(a.client.calls.filter((m) => m === "open").length, 2);
+            }
+        }
+    });
+});
+
+describe("browserOwnershipEnv", () => {
+    test("Web Locks without query() count as missing", () => {
+        const g = globalThis as { navigator?: unknown };
+        const had = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+        try {
+            Object.defineProperty(globalThis, "navigator", { value: { locks: { request: () => Promise.resolve() } }, configurable: true });
+            assert.equal(main.browserOwnershipEnv().locks, null);
+            Object.defineProperty(globalThis, "navigator", { value: { locks: { request: () => Promise.resolve(), query: () => Promise.resolve({}) } }, configurable: true });
+            assert.notEqual(main.browserOwnershipEnv().locks, null);
+        } finally {
+            if (had) Object.defineProperty(globalThis, "navigator", had);
+            else delete g.navigator;
+        }
     });
 });
 

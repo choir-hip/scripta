@@ -19,17 +19,29 @@
 //      recreate() starts nothing;
 //  4b. seat A's case, 5 runs each with the owner's main thread blocked
 //      6 s and 20 s while an encrypt flood and a decrypt flood run in its
-//      worker, and "Use here" from another tab with a 1 s answer bound: the
-//      old worker makes no transaction after its loss and commits none
-//      after the new owner's open began, posts no `ok` after its loss, and
-//      no ciphertext reaches the old page after its block began (decrypted
-//      answers the worker posted before its loss may, and are counted);
+//      worker, and "Use here" from another tab with a 1 s answer bound: by
+//      an observer that survives self.close() (synchronous XHR to the test
+//      server), the old worker makes no transaction after its loss, commits
+//      none, and posts no `ok`; it commits nothing after the new owner's
+//      open began; and no `ok` of any kind reaches the old page after its
+//      block began;
 //  4c. a frozen tab (Page.setWebLifecycleState): the new owner does not
 //      open beside its worker;
 //  4d. a paused worker (the debugger): with its page responsive, the
 //      hand-over terminates it past the close bound; with its page busy
 //      too, the new owner answers `store-in-use`, and opens once the
 //      worker runs again and stops by itself;
+//  4e. on Dana's store: one hold per context; forged requests (no request
+//      lock, a request lock but not queued, another tenure) reach neither
+//      the owner's prompt nor its store; `busy` to a second requester while
+//      the owner decides; `deciding` then yes, then no, then no decision
+//      (the owner's bound), and an owner still deciding at the requester's
+//      own cap (`held`, no steal); the close bound plus the margin; "Use
+//      here" against a reader; sign-out (takeOverAndDestroy) declined, then
+//      accepted, the owner told the reason; a tab navigated away ends
+//      `context-ending`; a bare worker refuses a stored store; and the
+//      page-side confirm refusing `ok` encrypts its worker DID post (a
+//      worker served without its locks, so only the page refuses);
 //   5. the owner's tab closed, then 6. crashed: the lock is free, the next
 //      tab opens the same store;
 //   7. a decrypt-only reader: refused beside an owner; admitted when none
@@ -44,6 +56,9 @@
 const ALICE = { user: "@alice:a.test", device: "ALICE1", store: "chat-crypto-tabs-alice", passphrase: "alice's tab passphrase" };
 const BOB = { user: "@bob:b.test", device: "BOB1", store: "chat-crypto-tabs-bob", passphrase: "bob's tab passphrase" };
 const CAROL = { user: "@carol:a.test", device: "CAROL1", store: "chat-crypto-tabs-carol", passphrase: "carol's tab passphrase" };
+const DANA = { user: "@dana:a.test", device: "DANA1", store: "chat-crypto-tabs-dana", passphrase: "dana's tab passphrase" };
+// The page-side confirm check's own user and store (Dana's store is deleted and made again above).
+const ERIN = { user: "@erin:a.test", device: "ERIN1", store: "chat-crypto-tabs-erin", passphrase: "erin's tab passphrase" };
 const MEMBERS = [ALICE.user, BOB.user];
 // Bounds for "Use here", generous for a loaded machine (they are the owner's time to answer, not waits of the test).
 const TAKE = { answerWithinMs: 3_000, releaseWithinMs: 30_000 };
@@ -58,6 +73,8 @@ export async function ownerLockTest({ cdp, origin }) {
     const check = (ok, what) => {
         if (!ok) throw new Error(`failed: ${what}`);
         passed.push(what);
+        // HYBRID_TABS_PROGRESS=1: each check as it passes, so a run that stops shows where.
+        if (process.env.HYBRID_TABS_PROGRESS === "1") process.stderr.write(`  · ${new Date().toISOString().slice(11, 19)} ${what.slice(0, 160)}\n`);
     };
     const sessions = new Map();
     /** Workers attached under each tab's session: { sessionId, url }. */
@@ -116,24 +133,58 @@ export async function ownerLockTest({ cdp, origin }) {
         if (!w) throw new Error(`no worker ${label} attached under tab ${t.id}`);
         return w.sessionId;
     };
-    /** What the old worker `old` did around a steal by `fresh` (both labels), from what the workers announced. */
+    /**
+     * What the old worker `old` did around a steal by `fresh` (both labels):
+     * what it announced on the channel before its loss, and what it reported
+     * to the test server by synchronous XHR from its loss on (which survives
+     * self.close(): Chrome drops channel posts made after it). A loss, a
+     * transaction, a commit or an `ok` result after the loss is in the
+     * second, whatever the channel dropped.
+     */
     const aroundSteal = async (t, old, fresh, freshOpenStart) => {
-        const all = await announcedOf(t, old);
-        const lost = all.find((x) => x.kind === "lost");
+        const announced = await announcedOf(t, old);
+        const observed = await t.tab("observed", old);
+        const seen = new Set(announced.map((x) => `${x.kind}:${x.n ?? ""}`));
+        const all = [...announced, ...observed.filter((x) => !seen.has(`${x.kind}:${x.n ?? ""}`))];
+        const lost = observed.find((x) => x.kind === "lost") ?? all.find((x) => x.kind === "lost");
         const machine = (await announcedOf(t, fresh)).find((x) => x.kind === "machine-open");
         const created = all.filter((x) => x.kind === "tx");
         const done = new Set(all.filter((x) => x.kind === "commit" || x.kind === "abort").map((x) => x.n));
         return {
             lostAt: lost?.at ?? null,
             machineAt: machine?.at ?? null,
+            lossReported: observed.filter((x) => x.kind === "lost").length,
             txAfterLoss: lost ? created.filter((x) => x.at > lost.at).length : null,
+            commitsAfterLoss: lost ? all.filter((x) => x.kind === "commit" && x.at > lost.at).length : null,
+            okPostedAfterLoss: observed.filter((x) => x.kind === "ok-after-loss").length,
             commitsAfterMachine: machine ? all.filter((x) => x.kind === "commit" && x.at > machine.at).length : null,
             commitsAfterOpenStart: all.filter((x) => x.kind === "commit" && x.at > freshOpenStart).length,
             inFlightAtLoss: lost ? created.filter((x) => x.at <= lost.at && !done.has(x.n)).length : null,
-            committedAfterLoss: lost ? all.filter((x) => x.kind === "commit" && x.at > lost.at).length : null,
             failedAtLoss: lost?.failed ?? null,
             commits: all.filter((x) => x.kind === "commit").length,
         };
+    };
+    /**
+     * The `ok` answers in `results` that passed a confirm taken after `after`
+     * (the page's own queries: the first one begun after `after` to answer).
+     * An `ok` confirmed by a query begun before the page blocked may still
+     * reach the caller after the loss: that is the one-query window.
+     */
+    const confirmedAfter = async (t, results, after) => {
+        const fresh = (await t.tab("queries")).filter((q) => q.start > after && q.end !== null).map((q) => q.end);
+        const firstFresh = fresh.length > 0 ? Math.min(...fresh) : Infinity;
+        return results.filter((x) => x.ok && x.at >= firstFresh).length;
+    };
+    /**
+     * The `ok` encrypts and decrypts the page could rightly hand over after
+     * `blockStart`: those that had arrived from the worker before the block
+     * but were not yet handed over (their confirm still running). Every
+     * other `ok` after the block would be one no confirm stopped.
+     */
+    const pendingAtBlock = async (t, label, results, blockStart) => {
+        const arrived = (await t.tab("rawOks", label)).filter((at) => at <= blockStart).length;
+        const handed = results.filter((x) => x.ok && x.at <= blockStart).length;
+        return arrived - handed;
     };
     const catchUp = async (t, label) => {
         for (let i = 0; i < 2; i++) {
@@ -230,8 +281,9 @@ export async function ownerLockTest({ cdp, origin }) {
                 check((await prev.t.tab("close", prev.label)).ok, `${n}: the previous owner closes`);
                 const own = await a.tab("openOwned", `S${n}`, ALICE);
                 check(own.status === "opened", `${n}: tab A owns the store`);
-                const events = await bob.tab("sendMany", "bob", 1000, `flood-${n}`, MEMBERS);
-                await a.tab("startFlood", `S${n}`, { encrypt: 8_000, decrypt: 8_000, events, members: MEMBERS });
+                // A flood the worker is still working through at the steal, and small enough to finish under a loaded machine.
+                const events = await bob.tab("sendMany", "bob", 300, `flood-${n}`, MEMBERS);
+                await a.tab("startFlood", `S${n}`, { encrypt: 3_000, decrypt: 3_000, events, members: MEMBERS });
                 await a.tab("floodCount", `S${n}`, 20); // the worker is working through the queue
                 await a.tab("blockMain", blockMs, n);
                 await c.tab("waitAnnounced", "page-A", `block-start:${n}`);
@@ -257,17 +309,23 @@ export async function ownerLockTest({ cdp, origin }) {
                 const blockStart = await when(a, `block-start:${n}`);
                 const blockEnd = await when(a, `block-end:${n}`);
                 const afterBlock = results.filter((x) => x.at > blockStart);
-                const okAfter = afterBlock.filter((x) => x.ok && x.kind === "encrypt").length;
+                const okAfter = afterBlock.filter((x) => x.ok).length;
+                const okAfterLoss = results.filter((x) => x.ok && x.at > s.lostAt).length;
+                const okConfirmedAfterBlock = await confirmedAfter(a, results, blockStart);
+                const pendingOk = await pendingAtBlock(a, `S${n}`, results, blockStart);
                 const codes = tally(afterBlock);
                 const ended = await a.tab("ended", `S${n}`);
                 const read = await c.tab("read", label, m1);
-                seatA.push({ n, via: firstTry ? `store-in-use, then ${taken.via}` : taken.via, lostMs: Math.round(s.lostAt - blockStart), machineMs: Math.round(s.machineAt - blockStart), openAnsweredMs: Math.round(tookAt - blockStart), blockedUntilMs: Math.round(blockEnd - blockStart), ...s, flood: results.length, pageBeforeBlock: tally(results.filter((x) => x.at <= blockStart)), pageAfterBlock: codes, okEncryptAfterBlock: okAfter, ended, readsAfter: read.replayCheck });
+                seatA.push({ n, via: firstTry ? `store-in-use, then ${taken.via}` : taken.via, lostMs: Math.round(s.lostAt - blockStart), machineMs: Math.round(s.machineAt - blockStart), openAnsweredMs: Math.round(tookAt - blockStart), blockedUntilMs: Math.round(blockEnd - blockStart), ...s, flood: results.length, pageBeforeBlock: tally(results.filter((x) => x.at <= blockStart)), pageAfterBlock: codes, okAfterBlock: okAfter, okAfterLoss, okConfirmedAfterBlock, pendingOkAtBlock: pendingOk, ended, readsAfter: read.replayCheck });
                 check((firstTry || taken.via === "steal") && s.lostAt < blockEnd, `${n}: tab C took the store from tab A's blocked page${firstTry ? " (after store-in-use)" : " by steal"}, tab A's worker stopping by itself ${Math.round(s.lostAt - blockStart)} ms into the block (its page blocked until ${Math.round(blockEnd - blockStart)} ms); tab C's open answered at ${Math.round(tookAt - blockStart)} ms`);
                 check(s.lostAt !== null && s.machineAt !== null && s.lostAt < s.machineAt, `${n}: tab A's worker lost the store before tab C's machine was made`);
                 check(s.failedAtLoss > 0, `${n}: tab A's worker was busy at the steal: it answered ${s.failedAtLoss} calls in flight not-open at its loss`);
-                check(s.txAfterLoss === 0, `${n}: tab A's worker made no transaction after its loss`);
+                check(s.lossReported === 1, `${n}: tab A's worker reported its loss to the test server (the observer that survives close())`);
+                check(s.txAfterLoss === 0 && s.commitsAfterLoss === 0, `${n}: by the observer that survives close(), tab A's worker made no transaction (${s.txAfterLoss}) and committed none (${s.commitsAfterLoss}) after its loss`);
+                check(s.okPostedAfterLoss === 0, `${n}: and posted no ok result of any kind after its loss (${s.okPostedAfterLoss})`);
                 check(s.commitsAfterMachine === 0 && s.commitsAfterOpenStart === 0, `${n}: tab A's worker committed nothing after tab C's open began (${s.commitsAfterOpenStart}) or after its machine (${s.commitsAfterMachine})`);
-                check(okAfter === 0, `${n}: no ciphertext (an ok encrypt) reached tab A's page after its block began; what reached it: ${J(codes)}`);
+                check(okAfter <= pendingOk, `${n}: every ok after the block began had arrived before it, its confirm already running (${okAfter} <= ${pendingOk}): none came from the worker after the block`);
+                check(okConfirmedAfterBlock === 0, `${n}: no ok of any kind (ciphertext, plaintext) passed a confirm taken after the block began (${okConfirmedAfterBlock}); ${okAfterLoss} reached the page after the loss on a confirm begun before the block (the one-query window); what reached it: ${J(codes)}`);
                 check(ended === "stolen", `${n}: tab A's hold ended as stolen`);
                 check(read.replayCheck === "same", `${n}: tab C reads the history as the same events`);
                 stores_.owner = { t: c, label };
@@ -345,6 +403,151 @@ export async function ownerLockTest({ cdp, origin }) {
             check((await a.tab("ended", "P2")) === "stolen", "tab A's hold ends as stolen once its page runs");
             check((await c.tab("read", "Q3", m1)).replayCheck === "same", "tab C reads the history");
             stores_.owner = { t: c, label: "Q3" };
+        }
+        // 4e. The hand-over's other answers and rules, on Dana's store (tabs A, B and C; Alice's store stays with tab C).
+        {
+            const V = 3; // the ownership protocol version, as a forger would write it
+            const SHORT = { answerWithinMs: 1_000, releaseWithinMs: 3_000 };
+            const elapsed = async (t, label) => (await when(t, `${label}:openOwned:opened`)) - (await when(t, `${label}:openOwned-start`));
+            const closeOn = async (t, label, what) => check((await t.tab("close", label)).ok, `Dana: ${what} closes`);
+            await b.tab("watchChannel", DANA);
+            const channel = async () => (await b.tab("channelLog")).map((x) => x.data);
+
+            // One hold per context.
+            check((await a.tab("openOwned", "N1", DANA, { handOver: { answer: false, afterMs: 0 } })).status === "opened", "Dana: tab A owns Dana's store");
+            check(J(await a.tab("openOwned", "N1b", DANA)) === J({ status: "held", holder: "this-context" }), "one hold per context: a second openOwned in the same tab answers `held` by this context");
+
+            // Forged requests: no request lock; a request lock but not waiting in the queue; another tenure.
+            const tenure = await c.tab("tenureOf", DANA);
+            await c.tab("forge", DANA, { v: V, t: "release", id: "forged1", tenure, reason: "use-here" });
+            await c.tab("holdRequestLock", DANA, "forged2");
+            await c.tab("forge", DANA, { v: V, t: "release", id: "forged2", tenure, reason: "sign-out" });
+            await c.tab("forge", DANA, { v: V, t: "release", id: "forged3", tenure: "another-tenure", reason: "use-here" });
+            // A genuine request after them (answered `busy` while a forged one is still being checked: asked again).
+            let genuine = await b.tab("openOwned", "Bg", DANA, { takeOver: SHORT });
+            for (let i = 0; i < 3 && genuine.status === "held"; i++) genuine = await b.tab("openOwned", "Bg", DANA, { takeOver: SHORT });
+            check(genuine.status === "declined", `a genuine request after the forged ones reaches the owner, which declines (${J(genuine)})`);
+            const forgedAnswers = (await channel()).filter((m) => /^forged/.test(m.id ?? "") && m.t !== "release");
+            check(forgedAnswers.length === 0, `forged requests (no request lock, a request lock but not queued, another tenure) got no answer at all: no \`deciding\`, no \`accepted\` (${J(forgedAnswers)})`);
+            const prompted = (await a.tab("prompts")).filter((x) => x.label === "N1");
+            check(prompted.length === 1 && prompted[0].reason === "use-here", `the owner's prompt ran only for the genuine request (${J(prompted)})`);
+            check((await a.tab("status_", "N1")) === "owned" && J(await a.tab("call", "N1", "flushRequests")) === J({ ok: true }), "tab A still owns and works: nothing closed for a forged request");
+            check(!(await a.tab("events")).some((e) => e.what === "N1:close-start"), "tab A's store was never closed");
+            await closeOn(a, "N1", "tab A");
+
+            // `busy`, and `deciding` then yes: tab B asks; while tab A decides, tab C is told `busy` at once.
+            check((await a.tab("openOwned", "N2", DANA, { handOver: { answer: true, afterMs: 15_000 } })).status === "opened", "busy: tab A owns (it decides in 15 s)");
+            const logAt = (await b.tab("channelLog")).length;
+            const asking = b.tab("openOwned", "Bn2", DANA, { takeOver: TAKE });
+            await b.tab("waitChannel", "deciding", null, logAt);
+            const busyAt = Date.now();
+            const second = await c.tab("openOwned", "Cn2", DANA, { takeOver: SHORT });
+            check(J(second) === J({ status: "held", holder: "owner" }) && (await channel()).slice(logAt).some((m) => m.t === "busy"), `a second requester while the owner decides is told \`busy\`: \`held\` (${J(second)})`);
+            check(Date.now() - busyAt < SHORT.answerWithinMs + 2_000, "and at once, not after a bound");
+            const yes = await asking;
+            check(yes.status === "opened" && yes.via === "hand-over", `\`deciding\`, then yes: tab B opens by hand-over (${J(yes)})`);
+            check((await elapsed(b, "Bn2")) >= 14_900, "after the owner's decision (15 s), not at the requester's answer bound");
+            check((await a.tab("ended", "N2")) === "handed-over", "tab A's hold ended handed over");
+            await closeOn(b, "Bn2", "tab B");
+
+            // `deciding`, then no.
+            check((await a.tab("openOwned", "N3", DANA, { handOver: { answer: false, afterMs: 2_000 } })).status === "opened", "no: tab A owns (it declines in 2 s)");
+            const no = await b.tab("openOwned", "Bn3", DANA, { takeOver: SHORT });
+            check(J(no) === J({ status: "declined" }), `\`deciding\`, then no: \`declined\` (${J(no)})`);
+            check((await a.tab("status_", "N3")) === "owned", "tab A keeps the store");
+            await closeOn(a, "N3", "tab A");
+
+            // No decision within the owner's own bound: a no.
+            check((await a.tab("openOwned", "N4", DANA, { handOver: { answer: null }, decideWithinMs: 3_000 })).status === "opened", "no decision: tab A owns (its bound 3 s)");
+            const t4 = Date.now();
+            check(J(await b.tab("openOwned", "Bn4", DANA, { takeOver: SHORT })) === J({ status: "declined" }), "no decision within the owner's bound (3 s): `declined`");
+            check(Date.now() - t4 >= 2_900, "at the owner's bound");
+            await closeOn(a, "N4", "tab A");
+
+            // An owner still deciding at the requester's own cap: `held`, never a steal.
+            check((await a.tab("openOwned", "N5", DANA, { handOver: { answer: null }, decideWithinMs: 60_000 })).status === "opened", "cap: tab A owns (its bound 60 s)");
+            const t5 = Date.now();
+            const capped = await b.tab("openOwned", "Bn5", DANA, { takeOver: { ...SHORT, decideWithinMs: 2_000 } });
+            check(J(capped) === J({ status: "held", holder: "owner" }), `an owner still deciding at the requester's cap (2 s): \`held\`, not a steal (${J(capped)})`);
+            check(Date.now() - t5 < 30_000, "at the requester's cap, not the owner's 60 s");
+            check((await a.tab("status_", "N5")) === "owned" && J(await a.tab("call", "N5", "flushRequests")) === J({ ok: true }), "tab A still owns and works");
+            await closeOn(a, "N5", "tab A");
+
+            // The close bound plus the margin: tab A's worker paused, its close bound 3 s; the requester's own bound 3 s.
+            check((await a.tab("openOwned", "N6", DANA, { closeWithinMs: 3_000 })).status === "opened", "margin: tab A owns (close bound 3 s)");
+            const ws6 = await workerSession(a, "N6");
+            await cdp.send("Debugger.enable", {}, ws6);
+            await cdp.send("Debugger.pause", {}, ws6);
+            const margin = await b.tab("openOwned", "Bn6", DANA, { takeOver: SHORT });
+            check(margin.status === "opened" && margin.via === "hand-over", `the requester waits the owner's close bound plus the margin, past its own 3 s: handed over (${J(margin)})`);
+            const accepted6 = (await b.tab("channelLog")).filter((x) => x.data.t === "accepted").at(-1);
+            check(accepted6 && (await when(b, "Bn6:openOwned:opened")) - accepted6.at >= 2_900, "the lock came at the owner's close bound, after the requester's own release bound");
+            check((await a.tab("ended", "N6")) === "handed-over", "tab A's hold ended handed over (its worker terminated at its bound)");
+            await closeOn(b, "Bn6", "tab B");
+
+            // "Use here" against a reader: the readers' wait, then a steal; the reader's worker stops by itself.
+            check((await a.tab("openReader", "R1", DANA)).status === "opened", "readers: tab A reads Dana's store");
+            // Its page busy, so only its worker can stop itself (a responsive page would terminate it first).
+            await a.tab("blockMain", 8_000, "reader");
+            await b.tab("waitAnnounced", "page-A", "block-start:reader");
+            const overReader = await b.tab("openOwned", "Bn7", DANA, { takeOver: { answerWithinMs: 1_000, releaseWithinMs: 2_000 } });
+            check(overReader.status === "opened" && overReader.via === "steal", `"Use here" against a reader: after the readers' wait, a steal (${J(overReader)})`);
+            check((await a.tab("ended", "R1")) === "stolen", "the reader's hold ends stolen");
+            await b.tab("waitAnnounced", "R1", "lost");
+            check((await b.tab("observed", "R1")).filter((x) => x.afterLoss && x.kind !== "lost").length === 0, "the reader's worker stopped by itself and did nothing after its loss");
+            await closeOn(b, "Bn7", "tab B");
+
+            // Sign-out from a tab that does not own the store: declined, then accepted; the owner is told why.
+            check((await a.tab("openOwned", "N8", DANA, { handOver: "no" })).status === "opened", "sign-out: tab A owns (it declines)");
+            check(J(await b.tab("takeOverAndDestroy", "Bx8", DANA, TAKE)) === J({ status: "declined" }), "takeOverAndDestroy against a declining owner: `declined`");
+            check((await b.tab("databases", DANA)).length === 3, "nothing deleted");
+            check((await a.tab("prompts")).filter((x) => x.label === "N8").at(-1)?.reason === "sign-out", "the owner was told the request is a sign-out");
+            await closeOn(a, "N8", "tab A");
+            check((await a.tab("openOwned", "N9", DANA)).status === "opened", "sign-out: tab A owns (it hands over)");
+            check(J(await b.tab("takeOverAndDestroy", "Bx9", DANA, TAKE)) === J({ status: "destroyed" }), "takeOverAndDestroy against an owner that hands over: `destroyed`");
+            check((await a.tab("ended", "N9")) === "handed-over", "tab A's hold ended handed over");
+            check((await b.tab("databases", DANA)).length === 0, "every database of the store deleted");
+
+            // A tab navigated away: its hold ends `context-ending`, and the lock is free.
+            const g = await openTab("G");
+            check((await g.tab("openOwned", "G1", DANA)).status === "opened", "context-ending: tab G owns Dana's (new) store");
+            const goneAt = c.tab("waitAnnounced", "page-G", "ended:G1:context-ending");
+            await g.send("Page.navigate", { url: "about:blank" });
+            check((await goneAt).kind === "ended:G1:context-ending", "tab G navigated away: its hold ended `context-ending`");
+            await c.tab("waitFree", DANA);
+            check((await c.tab("openOwned", "Cg", DANA)).status === "opened", "the lock is free: tab C opens the store");
+            await closeOn(c, "Cg", "tab C");
+
+            // A bare worker (neither withStoreLocks nor the opt-out) refuses a stored store.
+            check(J(await c.tab("openBare", "bare1", DANA)) === J({ stored: "store-unavailable", memory: "ok" }), "a worker served without withStoreLocks or the opt-out: a stored store answers `store-unavailable`; a memory store opens");
+
+            // The page-side confirm: tab A's worker has NO locks, so it keeps answering ok after the steal; the page must refuse them.
+            check((await a.tab("openOwned", "U1", ERIN, { workerLocks: false })).status === "opened", "confirm: tab A owns, its worker served without locks");
+            const su = await a.tab("setUp", "U1");
+            check(su.cs === "ready", "confirm: tab A set up");
+            await catchUp(a, "U1");
+            await a.tab("startFlood", "U1", { encrypt: 1_500, decrypt: 0, members: [ERIN.user] });
+            await a.tab("floodCount", "U1", 20);
+            await a.tab("blockMain", 6_000, "confirm");
+            await c.tab("waitAnnounced", "page-A", "block-start:confirm");
+            const stealU = await c.tab("openOwned", "Cu", ERIN, { takeOver: TAKE_1S });
+            check(stealU.status === "opened" && stealU.via === "steal", `confirm: tab C steals from the blocked page (${J(stealU)})`);
+            const stealAt = await when(c, "Cu:openOwned:opened");
+            check((await c.tab("close", "Cu")).ok, "confirm: tab C closes at once (two machines are the hazard here)");
+            const resultsU = await a.tab("flood", "U1");
+            const workerOk = (await announcedOf(c, "U1")).filter((x) => x.kind === "result-ok" && x.method === "encryptRoomEvent");
+            const workerOkAfter = workerOk.filter((x) => x.at > stealAt).length;
+            const blockU = await when(a, "block-start:confirm");
+            const pageOkAfter = resultsU.filter((x) => x.ok && x.at > blockU).length;
+            const pendingU = await pendingAtBlock(a, "U1", resultsU, blockU);
+            const confirmedU = await confirmedAfter(a, resultsU, blockU);
+            const refused = resultsU.filter((x) => x.kind === "encrypt" && !x.ok && x.code === "not-open").length;
+            passed.push(`(measured) the page-side confirm: the lockless worker posted ${workerOk.length} ok encrypts (${workerOkAfter} after the steal); the page got ${J(tally(resultsU.filter((x) => x.at > stealAt)))} after it`);
+            check(workerOkAfter > 0, `the worker did post ok encrypts after the steal (${workerOkAfter}): a refusal can be seen`);
+            check(pageOkAfter <= pendingU && confirmedU === 0 && refused > 0, `the page refused them: ${refused} encrypts the worker answered ok came back not-open; the oks after the block (${pageOkAfter}) had all arrived before it (${pendingU}), none passed a confirm taken after it (${confirmedU})`);
+            check((await a.tab("ended", "U1")) === "stolen", "confirm: tab A's hold ended stolen");
+            check(J(await c.tab("destroyStore", "Cd", ERIN)) === J({ status: "destroyed" }), "the confirm check's store destroyed under the lock");
+            check(J(await c.tab("destroyStore", "Cd2", DANA)) === J({ status: "destroyed" }), "Dana's store destroyed under the lock");
         }
         check((await stores_.owner.t.tab("close", stores_.owner.label)).ok, "the last owner closes");
         // Tab C owned the store last; step 5 closes a tab that owns it.

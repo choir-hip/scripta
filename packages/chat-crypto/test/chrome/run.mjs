@@ -65,13 +65,21 @@ const TYPES = { ".html": "text/html", ".mjs": "text/javascript", ".js": "text/ja
  * The owner-lock test's homeserver: one for every tab (tabs.mjs), here.
  * POST /hs/answer answers a request; /hs/sync-input gives a device's next
  * sync (the same one again until /hs/sync-done says it succeeded, as a
- * server delivers a sync again from the same position).
+ * server delivers a sync again from the same position). /hs/observe keeps
+ * what a worker reports by synchronous XHR, /hs/observed gives it back.
  */
 function tabsHomeserver() {
     const hs = new Homeserver();
     const tokens = {};
     const pending = {};
+    /** What workers reported by synchronous XHR (worker.mjs, from their loss on). */
+    const observed = [];
     return (path, q) => {
+        if (path === "observe") {
+            observed.push(q);
+            return null;
+        }
+        if (path === "observed") return observed.filter((x) => x.label === q.label);
         const key = `${q.user}|${q.device}`;
         if (path === "answer") return hs.answer(q.kind, q.user, q.device, q.body, q.eventType);
         if (path === "sync-done") {

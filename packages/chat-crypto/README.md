@@ -352,6 +352,11 @@ Chrome test measures none (below).
 | `chat-crypto-store-writer:<store>` | the worker, at `open`, before the machine is made | full open: exclusive, taken by **steal**; decrypt-only: shared, waited for (bounded) | any other worker's store open. Losing it (stolen) is how a stale worker learns it lost the store |
 | `chat-crypto-store-alive:<store>` | the worker, right after the writer lock | the writer lock's mode, waited for (bounded) | a new machine while the previous worker still runs. Never stolen; let go only at a clean close or with the worker's realm |
 | `chat-crypto-store-request:<store>:<id>` | a requester, while its "Use here" is open | exclusive | nothing: the owner checks it (below) |
+| `chat-crypto-store-probe:<store>:<id>` | a page, for a moment after it gets the owner lock | exclusive | nothing: its `clientId` in `query()` is how the page learns its own, for the confirm below |
+
+Request ids and tenures are 1 to 64 characters of `[A-Za-z0-9_-]` (the
+parser drops anything else), so a request lock's name, whose id comes
+last, reads one way only.
 
 The names carry the store's name only: never the passphrase, never a
 product name. The hand-over channel is `chat-crypto-store-handover:<store>`.
@@ -420,10 +425,28 @@ And in the worker:
 serveCryptoPort(self, (transport) => withStoreLocks(new WasmCrypto({ binding, transport })));
 ```
 
+**The worker locks are required.** In a browser worker (a
+`WorkerGlobalScope`), `serveCryptoPort` answers `open` of a stored store
+(one with a `storeName`) and `destroy` of one `store-unavailable` unless
+the port it serves came from `withStoreLocks`. The named opt-out,
+`serveCryptoPort(self, makePort, { storesWithoutLocks: true })`, is for
+tests and for hosts where nothing else can open the store. Memory stores
+(`storeName: null`) are exempt: nothing else can see them. Outside a
+browser worker (Node, a native bridge) nothing is required. No wire type
+or error code changed, so `PROTOCOL_VERSION` stays 6. The Chrome suite's
+own workers (`test/chrome/worker.mjs`) open stored stores in real workers,
+and some run two workers on one store to test the driver alone, so they
+needed the opt-out (the owner-lock tabs use the wrapper).
+
 `newClient` is called only once the lock is held, and again (a new
 worker) if a failed hand-over must reopen the store after its worker was
-terminated. Pass the `guard` it receives to the client's transport: it
-sends nothing once this context no longer owns the store.
+terminated. It **must** pass its transport through the `guard` it
+receives: `openOwned` checks that `newClient` called it, and otherwise
+terminates the client, lets the lock go and answers `open-failed`
+(`invalid-argument`). A factory that calls the guard but then hands the
+client another transport is not detected. The guarded transport sends
+nothing once this context no longer owns the store, and its refusal is
+not retryable.
 
 `r.store.port` is the port to use. It refuses `open`, `close`, `destroy`
 and `recreate` (`invalid-argument`): use the store's own `close()`,
@@ -442,7 +465,10 @@ platform object injectable. The rules themselves (`StoreOwnership`,
 
 ### Hand-over ("Use here")
 
-Messages carry `v` (`OWNERSHIP_PROTOCOL_VERSION`, 2). The requester takes
+Messages carry `v` (`OWNERSHIP_PROTOCOL_VERSION`, 3). A `release` also
+carries `reason`: `"use-here"` (from `openOwned`'s `takeOver`) or
+`"sign-out"` (from `takeOverAndDestroy`). The owner's `handOver` sees it as
+`{ id, reason }`. The requester takes
 its request lock (`chat-crypto-store-request:<store>:<id>`), joins the
 owner lock's queue (so the lock comes straight to it when let go), asks on
 the channel who holds the store, and asks that holder, by its tenure (a
@@ -458,16 +484,21 @@ random id per hold), to hand over:
 3. **The decision.** `handOver` (default yes). A synchronous answer goes
    back at once. A promise makes the owner post `deciding` (with its bound,
    `decideWithinMs`, 30 s by default) at once: the requester then waits for
-   the decision up to that bound (capped by its own `decideWithinMs`) plus
-   `answerWithinMs`, and never steals from an owner that is deciding. No
-   answer within the owner's bound is a no: `declined`.
+   the decision up to that bound (capped by its own `decideWithinMs`,
+   default `DEFAULT_DECIDE_WITHIN_MS`) plus `answerWithinMs`. An owner
+   still deciding at that cap is alive and has not said yes: the answer is
+   `held`, never a steal. No answer within the owner's bound is a no:
+   `declined`. The first check (step 1) comes before the prompt, so a
+   forged request never makes the owner prompt or post `deciding`.
 4. **Accepted.** The owner checks the requester still waits, posts
    `accepted` with its close bound (`closeWithinMs`, 10 s by default), and
    refuses every port call (`not-open`, saying a hand-over is in progress;
-   `status()` is `handing-over`). The requester waits for the lock at
-   least that bound plus `RELEASE_MARGIN_MS` (2 s), whatever its own
-   `releaseWithinMs`: a short requester bound can no longer turn a slow
-   close into a steal.
+   `status()` is `handing-over`). The requester waits for the lock
+   `max(releaseWithinMs, min(closeWithinMs, releaseWithinMs) + RELEASE_MARGIN_MS)`:
+   the owner's close bound plus 2 s, capped at the requester's own
+   `releaseWithinMs` plus 2 s, so a forged `accepted` carrying an hour
+   cannot stall it. Past that wait the answer is `held`: an owner that
+   accepted is never stolen from.
 5. **Close, then release.** The owner closes the store, bounded by
    `closeWithinMs`; past it the worker is terminated (one whose close does
    not answer cannot be trusted to have stopped writing). The calls in
@@ -483,10 +514,29 @@ random id per hold), to hand over:
 7. Otherwise it lets the lock go, then terminates its worker. The lock
    goes to the head of the queue, which opens from the store.
 
-All bounds must be at least `MIN_BOUND_MS` (100 ms) and finite, or
-`openOwned` throws a `RangeError`: a bound of 0 would steal from every
-owner before it could answer (browsers fire a 0 ms timer on the next
-turn).
+Every bound (`answerWithinMs`, `releaseWithinMs`, `decideWithinMs`,
+`closeWithinMs`, and the worker's `previousWriterWithinMs`) must be from
+`MIN_BOUND_MS` (100 ms) to `MAX_BOUND_MS` (3 600 000 ms, one hour), or a
+`RangeError` is thrown. A bound of 0 would steal from every owner before it
+could answer: browsers fire a 0 ms timer on the next turn. One hour is the
+most a message carries (the parser drops more). A larger bound would have
+the owner's `accepted` dropped and the requester steal while the owner
+closes. A browser timer also takes its delay as a signed 32-bit integer,
+so 2^31 ms or more fires at once. The test double's clock wraps the same
+way.
+
+**Protocol versions.** A change to these messages bumps
+`OWNERSHIP_PROTOCOL_VERSION`. A page ignores messages of another version,
+so between pages of mixed versions "Use here" gets no answer and falls
+back to a steal. The **worker** lock names (`chat-crypto-store-writer:`,
+`chat-crypto-store-alive:`) never change with it: they are what keeps a
+new worker from opening beside an old one across mixed builds.
+
+**Forged replies.** Any script of the origin can post on the channel. A
+forged `here`, `deciding`, `declined`, `busy` or `accepted` for a
+requester's id can make a "Use here" answer `held` or `declined`, or wait
+out its bounds. It cannot make an owner close (step 1), and a script that
+can post there could take the lock itself, so this is minor.
 
 ### Steal
 
@@ -494,9 +544,10 @@ A holder that does not answer within `answerWithinMs` loses the owner lock
 to `navigator.locks.request(name, { steal: true })`. Before stealing for
 an unanswered request, the requester asks again who holds the store: an
 owner that handed over to someone else meanwhile could not answer, and
-the new owner is not stolen from (`held`). An owner that answered
-`accepted` is never stolen from: past the wait in step 4 the answer is
-`held`. Readers do not hand over: an owner's "Use here" gives them
+the new owner is not stolen from (`held`). Only an owner that did not
+answer the release at all is stolen from. One that answered `deciding` or
+`accepted` in this request is not: past its wait (step 3 or 4) the answer
+is `held`. Readers do not hand over: an owner's "Use here" gives them
 `releaseWithinMs`, then steals.
 
 On a steal the old page, when its code runs, sees its lock request reject
@@ -520,31 +571,44 @@ and WebKit not run):
 - **No write by a stale worker after its loss.** Its loss is its own task;
   from then on it refuses every call, and it calls `self.close()`, so no
   later task runs. In Chrome, across 10 runs of seat A's case (page blocked
-  6 s and 20 s, 40 000 calls queued in the worker), the old worker made 0
-  transactions after its loss and committed 0 after the new owner's open
-  began; 0 of its transactions were in flight at the loss.
-- **No send material from a stale page.** A call in flight at the loss is
-  answered `not-open` by the worker itself. An `encryptRoomEvent` answered
-  `ok` before the loss but read by the page after it is answered `not-open`
-  by the page: before handing ciphertext to the caller, the owned port
-  confirms in `navigator.locks.query()` that this context still holds the
-  owner lock. The client's transport, through `guard`, sends nothing
-  (key-share requests, uploads) unless the same check passes. In Chrome no
-  `ok` encrypt reached the old page after its block began in any run.
+  6 s and 20 s, 6 000 calls queued in the worker), an observer that
+  survives `self.close()` (synchronous XHR from the worker to the test
+  server) saw the old worker make 0 transactions, 0 commits and post 0 `ok`
+  results after its loss, and commit 0 after the new owner's open began.
+- **No result the old page must not act on.** A call in flight at the
+  loss is answered `not-open` by the worker itself. Every `ok` the owned
+  port returns, except `health`, is confirmed first: decrypted plaintext,
+  ciphertext, `prepareRoom`'s outcome, verification codes and exported or
+  derived material. The page checks in `navigator.locks.query()` that this
+  context still holds the owner lock, in its own mode, under the
+  `clientId` it learned at acquire. If not, the answer is `not-open`. If
+  `query()` throws, or the `clientId` could not be read, nothing is
+  confirmed (fail closed). Confirms waiting together share one `query()`,
+  always one started after their answers came. The client's transport,
+  through `guard`, sends nothing (key-share requests, uploads) unless the
+  same check passes. In Chrome, no `ok` of any kind reached the old page
+  after its worker's loss in any run, and the page refused `ok` encrypts
+  that a lockless worker did post (step 4e).
 
 Not guaranteed:
 
-- Answers that are not send material, computed before the loss and read by
-  the page after it (decrypted events: the Chrome runs show 2 547 to
-  13 353 such `ok` decrypts reaching the old page after the steal). They
-  are correct plaintexts of the store as it was; the page should drop them
+- A request already on the network at the loss. The guard confirms before
+  it sends; a request that passed it (seat A saw a key upload pass the
+  guard) can reach the server after the loss. The server's own rules (one
+  upload per key, to-device ids) bound what that does.
+- An answer that passed its confirm just before the loss can reach the
+  caller after it (the window is one `query()`). Stop acting on answers
   once `ended` settles.
 - What the old worker wrote BEFORE its loss is kept: the steal is a steal
   of the store, not a rollback. IndexedDB orders a transaction the old
   worker made before the new worker's on the same object stores.
 - A worker that never runs again (frozen for good) keeps the store: every
   new owner answers `store-in-use` until the tab is closed or discarded
-  (which ends its realm and lets the alive lock go).
+  (which ends its realm and lets the alive lock go). The requester's steal
+  of the owner lock has already happened by then, so a frozen tab that
+  wakes ends `stolen`, although the failed takeover (`open-failed`) left
+  nobody owning the store. The UI must not read `stolen` as "another tab
+  has it now" (see the duties below).
 - A tab that ignores the lock (a bug, an old build).
 
 ### What the generation check still backstops
@@ -580,9 +644,18 @@ An owner deletes its store with `r.store.destroy()`, under its lock.
 `destroyStore(storeName, newClient)` from a context that does not have the
 store takes the lock if it is free and deletes (its worker takes the
 worker locks too, so never beside a live writer); held, it answers `held`
-and deletes nothing. `takeOverAndDestroy(storeName, { newClient, takeOver })`
-is sign-out from a tab that does not own the store: "Use here" (a steal
-if the owner does not answer), then the delete under the lock.
+and deletes nothing. A worker that has one store open refuses to delete
+another (`already-open`): it would do so without that store's locks.
+`takeOverAndDestroy(storeName, { newClient, takeOver })` is sign-out from
+a tab that does not own the store: "Use here" with `reason: "sign-out"`
+(a steal if the owner does not answer), then the delete under the lock.
+
+**When the owner declines a sign-out.** An owner that answers no keeps
+the store, and `takeOverAndDestroy` answers `declined`. The contract:
+sign-out is also broadcast by the app (its own channel), and **the owner
+tab destroys its own store on that broadcast** (`r.store.destroy()`). Its
+`handOver` sees `reason: "sign-out"` and should answer yes, or start that
+destroy itself. A tab that keeps a signed-out store is a bug.
 
 ### Unsupported
 
@@ -616,10 +689,14 @@ discarded tab's realm ends, which lets its locks go; untested).
   (a second open is a bug). `held` by `unknown`: the lock manager could
   not be read; offer to try again.
 - `declined`: say that the other tab kept the chat.
-- `open-failed`: the lock was released again. With `store-in-use`, the
-  previous owner's worker has not stopped (a frozen or paused tab): say
-  so and offer to try again. Otherwise handle `r.error` as an open's
-  error ("Opening").
+- `open-failed`: the lock was released again. With `store-in-use`, a
+  frozen or stuck tab still has the store's worker: say "Chat is still
+  running in another tab: switch to it or close it, then try again", and
+  offer to try again. Do not say another tab took the chat: nobody owns
+  it now. The stuck tab, once it runs again, ends `stolen`, though no tab
+  may have opened the store since. Its notice should offer to open it here
+  rather than claim another tab has it. Otherwise handle `r.error` as an
+  open's error ("Opening").
 - While `status()` is `handing-over`, calls answer `not-open` for now:
   wait for `ended`; it may still settle with the store kept (the requester
   went away), and `status()` goes back to `owned`.
@@ -629,7 +706,51 @@ discarded tab's realm ends, which lets its locks go; untested).
   port. `hand-over-failed`: nobody has the store; offer to open it here.
 - `handOver`: answer `false` to keep the store. A promise is bounded by
   `decideWithinMs`; the requester waits for it.
-- Sign-out from a tab that does not own the store: `takeOverAndDestroy`.
+- Sign-out from a tab that does not own the store: `takeOverAndDestroy`,
+  and the app's sign-out broadcast, on which the owner tab destroys its
+  own store (above). `handOver` with `reason: "sign-out"`: answer yes.
+- Handle every `OwnershipEnd` (the consumer fixture's exhaustive `switch`,
+  `test/consumer/consumer.ts`, is the pattern).
+
+**What the web app must change** (it cannot be done in this package):
+
+- Its crypto worker (`frontend/src/app/lib/chat/crypto.worker.ts`) serves
+  `withStoreLocks(new WasmCrypto({ binding, transport }))`, imported from
+  the worker-protocol entry. Once this release is copied in, the bare port
+  it serves today answers `store-unavailable` to a stored store.
+- Its session module imports `openOwned` (and the rest above) from the
+  main entry. The web app's architecture rule
+  (`frontend/src/__tests__/architecture.test.ts`, rule 4) lets only the
+  worker entry import the vendored release at run time. It must be widened
+  to admit the session module's import of the main entry.
+
+**The device secret** (design C.1; decided here). The secret stays off the
+page, with no protocol change. The page opens with `passphrase: null`, and
+the worker fills it in before the driver sees the call. The web app's
+worker wraps the driver's port *inside* `withStoreLocks`, so this runs
+under the store's worker locks:
+
+```js
+serveCryptoPort(self, (transport) => withStoreLocks(withDeviceSecret(new WasmCrypto({ binding, transport }))));
+```
+
+`withDeviceSecret` is the web app's (a few lines in its worker module, not
+this package's), and does the following:
+
+- `open(params)` with a `storeName`: read the secret from IndexedDB
+  `<storeName>::device-secret`. If there is none and the store is new,
+  generate 32 bytes with `crypto.getRandomValues`, encode them as unpadded
+  base64url, and write them first. Then call the inner `open` with
+  `{ ...params, passphrase: secret }`. If the read fails, open nothing.
+  Never make a second secret for an existing store
+  (`wrong-passphrase`).
+- `destroy(storeName)`: delete that database after the inner `destroy`
+  succeeds.
+- Pass every other method through.
+
+The secret never crosses the worker boundary: the protocol carries the
+page's `null`. Inside `withStoreLocks`, a second tab's worker cannot race
+the first secret's write.
 
 **Without the lock** (the Chrome test's control, two tabs opening one
 store directly, with no worker locks either): both machines open
@@ -1272,8 +1393,16 @@ its name; the file limit is an hour, for a loaded machine.
 | A hand-over closes the store, then releases the lock | `handOverSteps` | "a hand-over: the owner stops its calls, closes, and only then releases…" (released first; the old port not refused); "a hand-over during a sync…" (released first); Chrome 2, 3 |
 | The owner's answer is followed | `handOverAgreed` | "a declined hand-over…" (answer ignored) |
 | A deciding owner is waited for, never stolen from; its decision is bounded | `waitForDecision`, `boundDecision` | "an owner still deciding is not stolen from…" (no wait; unbounded) |
-| The requester waits at least the owner's close bound plus a margin | `waitForOwnersClose` | "an owner whose close outlasts the requester's bounds is not stolen from…" (the close bound ignored) |
-| An owner that accepted is never stolen from | `stealAfterAccepted` | "an owner that accepted is never stolen from…" (a steal after accepted) |
+| The requester waits the owner's close bound, capped at its own `releaseWithinMs`, plus a margin; exactly | `waitForOwnersClose`, `capReceivedBound` | "an owner that accepted is waited for…" (the close bound ignored; not capped); Chrome 4e (margin) |
+| An owner that accepted is never stolen from | `stealAfterAccepted` | "an owner that accepted is waited for…" (a steal after accepted) |
+| An owner still deciding at the requester's cap: `held`, never a steal; exactly | `holdWhileDeciding`, `capReceivedBound` | "an owner still deciding at the requester's own cap…" (a steal; the bound not capped); Chrome 4e |
+| A forged request never reaches the owner's prompt | `checkRequesterFirst` | "a forged release…" (checked only after the prompt); Chrome 4e |
+| Every bound from `MIN_BOUND_MS` to `MAX_BOUND_MS`; carried bounds and ids checked | `bound`, `parseOwnershipMessage` | "every bound over MAX_BOUND_MS…", "a malformed or foreign message is ignored" (mutations: no maximum; ids of any text) |
+| Every `ok` but `health` confirmed before the page sees it; nothing confirmed without a `clientId` or with a failing `query()` | `confirmEveryResult`, `confirmWithoutClientId`, `Hold.confirm` | "every `ok` carrying plaintext or key material…" (only ciphertext; nothing confirmed); "an owner whose `clientId` could not be read…"; "query() throwing…"; Chrome 4b, 4e |
+| A client whose transport skipped the guard is refused; the guard's refusal is final | `requireGuard` | "a client whose transport did not go through the guard…" (any client accepted); "the guard's refusal is final…" |
+| A browser worker serves a stored store only through `withStoreLocks` (or the named opt-out) | `serveCryptoPort` | "serveCryptoPort in a browser worker…" (mutations: no check; port not marked; opt-out ignored); Chrome 4e (a bare worker) |
+| The alive lock goes only with the realm, even when its teardown is slow | `WorkerStoreLocks.stopOnLoss` | "a stolen worker whose realm takes a while to end…" (alive lock let go at the loss; both let go) |
+| A worker deletes another store only after closing its own | `refuseOtherStoreDestroy` | "a worker with one store open refuses to delete another…" |
 | One request served at a time, the others answered `busy`; then the next is served | `busyWhileHandingOver`, `resetAfterHandOver` | "two requesters racing…" (no busy answer); "after one hand-over request is served, the owner serves the next" (never reset) |
 | A stale WORKER stops by itself at the steal: no call after, its calls in flight answered `not-open`, the new machine only once it is gone | `WorkerStoreLocks.writerOptions`, `failInFlight`, `stopOnLoss` | "a busy page with a live worker (seat A's case): the old worker stops by itself…" (no worker lock; calls in flight not failed; not stopped; the writer lock waited for, not stolen); Chrome 4, 4b ×10 |
 | A worker that cannot stop keeps the store: the new open answers `store-in-use` | `WorkerStoreLocks.waitForPreviousWorker` | "an old worker that cannot stop (hung, or frozen with its tab)…" (no wait); Chrome 4c, 4d |
