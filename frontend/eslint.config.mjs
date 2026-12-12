@@ -16,6 +16,9 @@ const eslintConfig = defineConfig([
     "public/phonon-tts/**",
     // Copied from node_modules by scripts/copy-voice-web.mjs.
     "public/voice-web/ort/**",
+    // Copied from packages/chat-crypto/release by scripts/copy-chat-crypto.mjs:
+    // generated code, checked by its hashes, not by our lint rules.
+    "src/vendor/chat-crypto/**",
   ]),
 ]);
 

@@ -1,5 +1,6 @@
 # BuildKit per-Dockerfile ignore (context is the repo root — see Dockerfile).
-# Keep the context lean: the build reads frontend/ and packages/contracts only,
+# Keep the context lean: the build reads frontend/ and three folders of packages/
+# (contracts, brand, chat-crypto/release; see Dockerfile),
 # so the other applications are excluded outright.
 **/node_modules
 **/.next
@@ -16,3 +17,7 @@ e2e
 **/.env
 **/.env.*
 **/*.log
+# Generated on the host by frontend/scripts/copy-chat-crypto.mjs; the image
+# makes its own copy from packages/chat-crypto/release, checked by hash.
+frontend/src/vendor/chat-crypto
+frontend/public/licences/chat-crypto

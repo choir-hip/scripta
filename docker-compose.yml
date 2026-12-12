@@ -366,6 +366,8 @@ services:
       # The same value the auth service gets above, so the public pages say
       # "accounts are given out by the operator" only when sign-up is closed.
       - GOTRUE_DISABLE_SIGNUP=${GOTRUE_DISABLE_SIGNUP:-false}
+      # The chat client, read at request time (docs/chat-client.md). Off unless set.
+      - CHAT_CLIENT_ENABLED=${CHAT_CLIENT_ENABLED:-false}
     ports:
       # Dokploy's own dashboard occupies 3000 — set FRONTEND_PORT there.
       - "${FRONTEND_PORT:-3000}:3000"

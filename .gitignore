@@ -22,6 +22,10 @@ coverage
 frontend/public/phonon-tts/
 # ONNX Runtime Web for voice mode's listening worker (frontend/scripts/copy-voice-web.mjs)
 frontend/public/voice-web/ort/
+# The browser crypto release and its notices, copied and hash-checked from
+# packages/chat-crypto/release at build time (frontend/scripts/copy-chat-crypto.mjs)
+frontend/src/vendor/chat-crypto/
+frontend/public/licences/chat-crypto/
 
 # Playwright artifacts and the bootstrapped e2e session (contains auth tokens)
 test-results/
