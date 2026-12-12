@@ -14,6 +14,7 @@ interface HomeserverLike {
     unusedFallbacks(user: string, device: string): string[];
     takeInbox(user: string, device: string): Record<string, unknown>[];
     deliver(user: string, device: string, event: Record<string, unknown>): void;
+    approveReset(user: string, session: string): boolean;
 }
 
 /** The homeserver's 401 (AuthRequired in homeserver.mjs). */

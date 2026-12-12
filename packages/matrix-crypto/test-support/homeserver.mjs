@@ -23,9 +23,10 @@ export function newHomeserverState() {
         keyChanges: [], // users whose keys changed, in order (a sync's device_lists.changed)
         seenChanges: {}, // user -> device -> how many of keyChanges its syncs have reported
         events: 0, // room messages sent, for their event ids
-        // Interactive auth for an identity reset (requireAuthForReset): null, or
-        // { sessions: id -> { user, approved, used }, next, resets: user -> n, log: [..] }.
-        auth: null,
+        // Interactive auth for an upload that replaces an identity, as on a real homeserver (the default):
+        // { sessions: id -> { user, approved, used }, next, resets: user -> n, log: [..] }, or null once
+        // allowReplacingWithoutAuth() opted out.
+        auth: { sessions: {}, next: 0, resets: {}, log: [] },
     };
 }
 
@@ -142,10 +143,11 @@ export class Homeserver {
                 return { failures: {} };
             }
             case "signing-keys-upload": {
-                // Replacing an identity needs interactive auth when asked for (requireAuthForReset):
-                // a session the app's backend approved for this user, used once.
+                // Replacing an identity needs interactive auth (unless opted out): a session the app's
+                // backend approved for this user, used once. The same keys again are not a replacement.
                 const auth = s.auth;
-                if (auth && s.master[user]) {
+                const replacing = s.master[user] !== undefined && JSON.stringify(s.master[user].keys) !== JSON.stringify(body.master_key?.keys);
+                if (auth && replacing) {
                     const id = body.auth?.session;
                     const known = typeof id === "string" ? auth.sessions[id] : undefined;
                     if (!known || known.user !== user || !known.approved || known.used) {
@@ -173,9 +175,9 @@ export class Homeserver {
         throw new Error(`the fake homeserver has no answer for request kind ${kind}`);
     }
 
-    /** From now on, an upload replacing an identity needs interactive auth (a 401 with a session, then that session approved). */
-    requireAuthForReset() {
-        this.state.auth ??= { sessions: {}, next: 0, resets: {}, log: [] };
+    /** Opt-out, for a test that needs it: from now on an upload replacing an identity goes through without interactive auth. */
+    allowReplacingWithoutAuth() {
+        this.state.auth = null;
     }
 
     /**

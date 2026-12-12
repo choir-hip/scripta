@@ -180,12 +180,25 @@ for (const via of ["in place", "over JSON"] as const) describe(`the contract (${
         await until([alice, bob], "done", async () => must(await alice.port.verification(flow)).phase === "done");
         assert.equal(must(await alice.port.identityState(BOB)).kind, "verified");
 
-        // Bob's identity replaced on the server (an identity reset elsewhere).
-        net.hs.answer("signing-keys-upload", BOB, "BOB2", {
+        // Bob's identity replaced on the server (an identity reset elsewhere): the homeserver asks for
+        // interactive auth, the app's backend approves it, and the upload is sent again with the session.
+        const replacement = {
             master_key: { user_id: BOB, usage: ["master"], keys: { "ed25519:NEW": "NEW" } },
             self_signing_key: { user_id: BOB, usage: ["self_signing"], keys: { "ed25519:NEWSSK": "NEWSSK" } },
             user_signing_key: { user_id: BOB, usage: ["user_signing"], keys: { "ed25519:NEWUSK": "NEWUSK" } },
-        });
+        };
+        const challenge = (() => {
+            try {
+                net.hs.answer("signing-keys-upload", BOB, "BOB2", replacement);
+            } catch (e) {
+                return e as { status?: number; body?: { session?: string } };
+            }
+            return null;
+        })();
+        assert.equal(challenge?.status, 401, "replacing an identity needs interactive auth");
+        const session = challenge?.body?.session as string;
+        assert.ok(net.hs.approveReset(BOB, session));
+        net.hs.answer("signing-keys-upload", BOB, "BOB2", { ...replacement, auth: { session } });
         await settle([alice], 2);
         const state = must(await alice.port.identityState(BOB));
         assert.deepEqual([state.kind, state.kind === "changed" && state.was], ["changed", "verified"]);

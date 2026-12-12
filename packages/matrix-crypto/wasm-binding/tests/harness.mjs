@@ -3,7 +3,7 @@
 // packages/chat-crypto's tests). Plain ES module with no Node imports: the
 // Node suite (binding.test.mjs) and the browser page (browser.html) both use
 // it; the page is served the shared module under /test-support/.
-import { Homeserver, newHomeserverState } from "../../test-support/homeserver.mjs";
+import { AuthRequired, Homeserver, newHomeserverState } from "../../test-support/homeserver.mjs";
 
 export { Homeserver, newHomeserverState };
 
@@ -50,7 +50,14 @@ export class Client {
         const { RequestType } = this.b;
         const b = await this.m.bootstrapCrossSigning(true);
         if (b.uploadKeysRequest) await this.send(b.uploadKeysRequest);
-        this.hs.answer("signing-keys-upload", this.user, this.device, JSON.parse(b.uploadSigningKeysRequest.body));
+        const body = JSON.parse(b.uploadSigningKeysRequest.body);
+        try {
+            this.hs.answer("signing-keys-upload", this.user, this.device, body);
+        } catch (e) {
+            // Replacing an identity (a reset): the app's backend approves the session, then the upload is sent with it.
+            if (!(e instanceof AuthRequired) || !this.hs.approveReset(this.user, e.body.session)) throw e;
+            this.hs.answer("signing-keys-upload", this.user, this.device, { ...body, auth: { session: e.body.session } });
+        }
         this.hs.handle(RequestType, this.user, this.device, b.uploadSignaturesRequest);
     }
 

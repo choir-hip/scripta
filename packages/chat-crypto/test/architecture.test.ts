@@ -39,9 +39,22 @@ const FORBIDDEN: [string, RegExp][] = [
     ["QR login", /\b(QrCodeData|QrCodeIntent|QrCodeMode|loginWithQrCode|newMsc4388|Rendezvous\w*|QrLogin\w*)\b/],
     ["forwarded room keys and key requests", /\b(forwardedRoomKey|ForwardedRoomKey|requestRoomKey|queryKeysForSession)\b/],
     ["callbacks into JavaScript", /\bregister\w*Callback\b/],
-    // The binding's flag makes a new identity inside the live machine (docs/staged-identity-reset.md): only `false` is passed.
-    ["an identity reset in the live machine", /\bm\.bootstrapCrossSigning\(\s*(?!false\s*\))/],
 ];
+
+/**
+ * The binding's bootstrap flag makes a new identity inside the live machine
+ * (docs/staged-identity-reset.md). In src/wasm/ (the only code that reaches
+ * the binding), `bootstrapCrossSigning` may appear only as WasmCore's own
+ * method and the one exact call (with its label) with the literal `false`:
+ * any other reference (another argument, `.call`, `?.`, parentheses, an
+ * alias) is reported.
+ */
+const BOOTSTRAP_ALLOWED = [/async bootstrapCrossSigning\(\): Promise<CoreBootstrap>/g, /this\.call\("bootstrapCrossSigning", \(\) => this\.m\.bootstrapCrossSigning\(false\)\)/g];
+function bootstrapReferences(text: string): number {
+    let c = code(text);
+    for (const re of BOOTSTRAP_ALLOWED) c = c.replace(re, "");
+    return (c.match(/bootstrapCrossSigning/g) ?? []).length;
+}
 
 function violations(text: string): string[] {
     const c = code(text);
@@ -129,6 +142,27 @@ describe("only src/wasm/ touches the binding, and only its permitted calls", () 
         for (const f of all) assert.deepEqual(violations(readFileSync(f, "utf8")), [], relative(src, f));
     });
 
+    test("the binding's bootstrap is reached only by the exact call with false", () => {
+        const wasm = all.filter((f) => relative(src, f).startsWith("wasm/") && relative(src, f) !== "wasm/binding.ts");
+        for (const f of wasm) assert.equal(bootstrapReferences(readFileSync(f, "utf8")), 0, relative(src, f));
+        assert.match(code(readFileSync(join(src, "wasm/core.ts"), "utf8")), /this\.m\.bootstrapCrossSigning\(false\)/, "the one call is there");
+    });
+
+    test("the control: every other form of reaching the binding's bootstrap is reported", () => {
+        for (const slip of [
+            "this.m.bootstrapCrossSigning(true);",
+            "this.m.bootstrapCrossSigning.call(this.m, true);",
+            "(this.m).bootstrapCrossSigning(true);",
+            "this.m?.bootstrapCrossSigning(true);",
+            "const f = this.m.bootstrapCrossSigning; f(true);",
+            "this.m.bootstrapCrossSigning(reset);",
+            "this.m.bootstrapCrossSigning();",
+            "this.m[\"bootstrapCrossSigning\"](true);",
+        ]) assert.ok(bootstrapReferences(slip) > 0, slip);
+        const allowed = 'async bootstrapCrossSigning(): Promise<CoreBootstrap> { return this.call("bootstrapCrossSigning", () => this.m.bootstrapCrossSigning(false)); } // m.bootstrapCrossSigning(true) in a comment';
+        assert.equal(bootstrapReferences(allowed), 0);
+    });
+
     test("force: true appears once, behind the driver's decision", () => {
         const hits = all.flatMap((f) => (code(readFileSync(f, "utf8")).match(/force:\s*true/g) ?? []).map(() => relative(src, f)));
         assert.deepEqual(hits, ["wasm/core.ts"]);
@@ -155,10 +189,8 @@ describe("only src/wasm/ touches the binding, and only its permitted calls", () 
             "b.QrCodeData.fromBytes(bytes);",
             "this.m.requestRoomKey(event, room);",
             "this.m.registerRoomKeyUpdatedCallback(f);",
-            "this.m.bootstrapCrossSigning(true);",
         ].join("\n");
         assert.deepEqual(violations(sample), FORBIDDEN.map(([name]) => name));
-        assert.deepEqual(violations("this.m.bootstrapCrossSigning(false);"), []);
         assert.deepEqual(violations(`// m.encryptRoomEvent( is named here\n/* setRoomSettings */`), []);
     });
 });

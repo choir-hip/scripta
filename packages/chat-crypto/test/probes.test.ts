@@ -379,6 +379,35 @@ describe("a first identity the server has not accepted (its upload failed), on t
         assert.deepEqual([state.status, state.heldIdentity, state.hasMaster], ["verify-this-device", "none", false], "C1 moved to C2's identity, holding none of its keys");
     });
 
+    test("(i) C2's identity appears after C1's bootstrap read the server and before its upload: the homeserver demands interactive auth, the transport reports it as a failure, nothing is replaced", async (t) => {
+        const { net, c1 } = await carolUnaccepted();
+        const c2 = party(net, CAROL, "C2");
+        await c2.open();
+        let c1Queries = 0;
+        let c2Status: string | null = null;
+        // C1's bootstrap: its first own-keys query is given to the machine, its second is the read of the
+        // server. That read's answer is computed (no identity), then C2 bootstraps before C1 sees it.
+        net.answerGate = async (r, user, device) => {
+            if (user !== CAROL || device !== "C1" || r.kind !== "keys-query" || ++c1Queries !== 2) return;
+            c2Status = must(await c2.port.bootstrapCrossSigning()).status;
+        };
+        const boot = await c1.port.bootstrapCrossSigning();
+        net.answerGate = null;
+        const c2s = JSON.stringify(net.hs.state.master[CAROL]);
+        const refused = net.sent.filter((s) => s.user === CAROL && s.device === "C1" && s.request.kind === "signing-keys-upload").map((s) => s.ok);
+        const before = must(await c1.port.crossSigningStatus());
+        await c1.catchUp();
+        const after = must(await c1.port.crossSigningStatus());
+        t.diagnostic(JSON.stringify({ c2Status, bootstrap: boot.ok ? boot.value.status : `${boot.error.code}/${(boot.error as { request?: string }).request}`, c1Uploads: refused, before: `${before.status}/${before.heldIdentity}`, afterSync: `${after.status}/${after.heldIdentity}` }));
+        assert.equal(c2Status, "ready");
+        assert.deepEqual([!boot.ok && boot.error.code, !boot.ok && (boot.error as { request?: string }).request], ["transport-failed", "signing-keys-upload"]);
+        assert.equal((boot as { error: { retryable: boolean } }).error.retryable, false, "the 401 is not retryable");
+        assert.equal(refused.at(-1), false, "the replacing upload was refused");
+        assert.equal(JSON.stringify(net.hs.state.master[CAROL]), c2s, "the server still holds C2's identity");
+        assert.equal(before.heldIdentity, "unaccepted", "never accepted");
+        assert.deepEqual([after.status, after.heldIdentity], ["verify-this-device", "none"], "the next sync's check moves C1 to C2's identity");
+    });
+
     test("(f) the upload delivered, its answer lost, and the server then demanding interactive auth: the next bootstrap reads the server and uploads nothing", async (t) => {
         const { net, alice, c1 } = await carolUnaccepted(true);
         const tried = carolsMasters(net);

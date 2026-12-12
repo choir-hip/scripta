@@ -2046,7 +2046,7 @@ export class CryptoDriver implements CryptoPort {
         if (!res.ok) throw new TransportFailure("failed", res.retryable, "keys-query");
         if (!this.isAnswer(res.body)) throw new TransportFailure("not-an-answer", true, "keys-query");
         const master = (JSON.parse(res.body) as { master_keys?: Record<string, unknown> }).master_keys?.[core.userId];
-        if (!v.isPlainObject(master)) return null;
+        // Anything but an object whose first key is a string reads as no identity (masterOfUpload).
         return masterOfUpload(JSON.stringify({ master_key: master }));
     }
 

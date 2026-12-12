@@ -10,7 +10,7 @@ import { CoreError, type CoreSyncInput, type CoreToDevice, type CryptoCore } fro
 import { CryptoDriver, DEFAULT_LIMITS, HYBRID_ROOM_ALGORITHM, type DriverOptions } from "../src/driver.ts";
 import { err, ok, PORT_METHODS, UNACCEPTED_IDENTITY_POLICY, type ClientToDeviceEvent, type CryptoError, type OpenParams, type PrekeyHealthReport, type Result, type RoomEncryptionSettings, type SyncInput, type SyncOutput } from "../src/port.ts";
 import { BUCKET, MAX_INDEX, ReplayGuard } from "../src/replay.ts";
-import { driverKeys } from "../src/sealed-storage.ts";
+import { driverKeys, keyedDigest, SealedDriverStorage } from "../src/sealed-storage.ts";
 import { digest } from "../src/validate.ts";
 import { memoryStorageFactory, MemoryDriverStorage, StorageUnavailable, StoreDeleted } from "../src/storage.ts";
 import type { OutgoingRequest, TransportResponse } from "../src/transport.ts";
@@ -1923,6 +1923,46 @@ const EXPECTED_UNACCEPTED_POLICY: Record<string, "allowed" | "refused"> = {
 };
 
 const ALICE_STORE = () => ({ ...ALICE, storeName: `own-${machines++}`, passphrase: "p" });
+
+test("the driver's replay records use the store's own digest key: one event, two passphrases, two digests, each the keyed digest of its store", async () => {
+    const digests: string[] = [];
+    for (const passphrase of ["p-one", "p-two"]) {
+        const params = { ...ALICE, storeName: `replay-key-${machines++}`, passphrase };
+        const storage = memoryStorageFactory();
+        const h = await setup(real, { params, storage });
+        h.core.decrypt = () => decrypted("S", 3);
+        must(await h.d.decryptRoomEvent(roomEvent("$same")));
+        const keys = await driverKeys(passphrase);
+        const bucket = await new SealedDriverStorage(await storage.open(params.storeName), keys).get(`replay:${ROOM}\u0001S\u00010`);
+        const stored = typeof bucket === "string" ? (bucket.split(":")[1] ?? "") : "";
+        assert.ok(stored.length > 0, "the record was written");
+        assert.equal(stored, await keyedDigest(keys.digests, "$same", stored.length), "the digest under this store's key");
+        digests.push(stored);
+    }
+    assert.notEqual(digests[0], digests[1]);
+});
+
+test("the own-keys answer is untrusted: one that is not a JSON object fails the read (nothing uploaded); a master key that is not an object reads as none", async () => {
+    for (const body of ["[]", "null", "not json", "\"text\""]) {
+        const { h } = await unaccepted();
+        let queries = 0;
+        // The bootstrap's own read of the server is its second own-keys query.
+        h.respond = (r) => (r.kind === "keys-query" && ++queries === 2 ? { ok: true, body } : serverAnswer(h.core, r));
+        const e = failed(await h.d.bootstrapCrossSigning(), "transport-failed");
+        assert.equal((e as { request: string | null }).request, "keys-query", body);
+        assert.deepEqual(signingUploadsOf(h), ["NEW-1"], `${body}: nothing uploaded on an answer that is not one`);
+    }
+    for (const master of ["text", 7, ["k"], null, { keys: { "ed25519:X": 7 } }]) {
+        const { h } = await unaccepted();
+        let queries = 0;
+        h.respond = (r) => {
+            if (r.kind === "signing-keys-upload") return { ok: true, body: "{}" };
+            return r.kind === "keys-query" && ++queries === 2 ? { ok: true, body: JSON.stringify({ master_keys: { "@alice:test": master } }) } : serverAnswer(h.core, r);
+        };
+        must(await h.d.bootstrapCrossSigning());
+        assert.deepEqual(signingUploadsOf(h), ["NEW-1", "NEW-1"], `${JSON.stringify(master)}: read as no identity, the same keys sent`);
+    }
+});
 
 /** A first identity (NEW-1) whose upload the server refused: the machine holds keys the server never saw. */
 async function unaccepted(make: Make = real, params: OpenParams = ALICE_STORE(), storage = memoryStorageFactory(), core?: ScriptedCore) {

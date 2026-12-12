@@ -18,10 +18,11 @@ why it cannot be fixed from the driver, and what a sound design needs.
 
 ## The six failure modes
 
-Each was observed, not reasoned about: the first four with the real
-binding against the test homeserver (`test/probes.test.ts` up to commit
-cc4ef9e4; those probes were removed with the reset), the fifth by review of the allowed
-methods, the sixth in earlier rounds.
+The first four were observed with the real binding against the test
+homeserver (`test/probes.test.ts` up to commit cc4ef9e4; those probes were
+removed with the reset). The fifth was established by review of the
+allowed methods and a scripted model of the machine, not observed on the
+binding. The sixth was observed in earlier rounds.
 
 1. **Room keys from trusted senders lost.** With a reset pending (the
    backend refused its upload), room keys from a verified contact and from
@@ -51,10 +52,11 @@ methods, the sixth in earlier rounds.
 4. **Signatures with keys the server never held.** In the same state, SAS
    with another user completed and uploaded a signature made with a
    user-signing key the server never held.
-5. **Allowed reads killed the reset.** Methods the pending policy allowed
-   make own-keys queries on their own, and the machine's processing of the
-   answer (which shows the old identity) undid a reset at its
-   signing-keys stage: `decryptRoomEvent` of a message from our own other
+5. **Allowed reads killed the reset** (review and a scripted model, not
+   the binding). Methods the pending policy allowed can make own-keys
+   queries on their own, and the machine's processing of the answer
+   (which shows the old identity) would undo a reset at its signing-keys
+   stage: `decryptRoomEvent` of a message from our own other
    device, and `receiveSync`'s re-feed of a verification request.
 6. **The machine drops or moves on its own.** The machine discards a
    reset's private keys when it processes an own-keys answer that shows
@@ -150,6 +152,33 @@ or refused upload costs nothing but the staged record, which is deleted.
 
 These are binding changes, which this package does not make (the patch
 series and binding crate are out of its scope).
+
+## Open questions
+
+- **Can the library adopt keys made elsewhere?** Whether the crypto
+  library at the pinned upstream commit can take externally generated
+  cross-signing private keys into a machine at all, and only after it has
+  learned the matching public identity from the server, is not known. Its
+  secret import path is for keys whose public half is already the
+  server's; whether it can be used, or must be extended, needs reading the
+  pinned source.
+- **Lines inside upstream.** If adoption needs code inside upstream files,
+  it counts against the series' 2,000-line containment limit, of which
+  1,693 lines are used (`packages/matrix-crypto/README.md`). Whether the
+  generator and the import can live in the glue crate or the binding's own
+  wrapper instead decides whether the limit holds.
+- **The staged keys at rest.** A generator separate from the live machine
+  has no store of its own. Between generation and adoption the private
+  keys must survive a reload, sealed so that JavaScript carries them
+  without reading them. Under which key, kept where, without the
+  machine's store (or with it, without giving the live machine the keys
+  early), is open.
+- **A crash between acceptance and adoption.** The server holds the new
+  identity and the device lost the staged keys: no device holds the
+  private keys, so the person is where they started and needs another
+  reset (one of the backend's three a day). Whether the staged handle can
+  be made durable enough that this needs a loss of storage, not just a
+  stop, and how the client tells the person, is open.
 
 ## Until then
 
