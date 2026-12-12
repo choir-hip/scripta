@@ -14,8 +14,8 @@
 //   npm run build && node test/chrome/run.mjs [binding package dir]
 //
 // Chrome: $CHROME, else Google Chrome or Chromium where they usually are.
-// The binding: the argument, else $HYBRID_BINDING_PKG (verify.sh passes
-// it; binding.sh prints the shared build's folder). Exits non-zero on any failure.
+// The binding: the argument, else $HYBRID_BINDING_PKG, else the shared
+// build folder's (binding.sh), checked to be built from this checkout. Exits non-zero on any failure.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
@@ -24,8 +24,16 @@ import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
-const pkg = process.argv[2] ?? process.env.HYBRID_BINDING_PKG;
-if (!pkg) throw new Error("pass the binding's built package as the argument, or set HYBRID_BINDING_PKG (bash binding.sh prints it)");
+// The same check as verify.sh and the Node tests (binding.sh --check): a missing build, or one from other sources, stops here.
+const checked = spawnSync("bash", [fileURLToPath(new URL("../../binding.sh", import.meta.url)), "--check"], {
+    encoding: "utf8",
+    env: process.argv[2] ? { ...process.env, HYBRID_BINDING_PKG: process.argv[2] } : process.env,
+});
+if (checked.status !== 0) {
+    console.error(checked.stderr.trim());
+    process.exit(1);
+}
+const pkg = checked.stdout.trim();
 const dist = fileURLToPath(new URL("../../dist/", import.meta.url));
 const TIMEOUT_MS = Number(process.env.HYBRID_BROWSER_TIMEOUT_MS ?? 600_000);
 
@@ -115,12 +123,16 @@ function launch(profile, extra) {
     return { chrome, url };
 }
 
+/** The current page's log, printed if the whole test times out. */
+let currentLog = [];
+
 async function main() {
     const server = await serve();
     const origin = `http://127.0.0.1:${server.address().port}`;
     const profile = mkdtempSync(join(tmpdir(), "chat-crypto-chrome-"));
     let { chrome, url } = launch(profile, []);
     const timer = setTimeout(() => {
+        for (const line of currentLog) console.log(line);
         console.error(`✗ the browser test did not finish within ${TIMEOUT_MS / 1000} s`);
         chrome.kill("SIGKILL");
         process.exit(1);
@@ -143,6 +155,7 @@ async function main() {
         // What each page logs (some cases panic on purpose, and the panic
         // hook logs at length): printed only for a page that fails.
         let pageLog = [];
+        currentLog = pageLog;
         cdp.on((msg) => {
             if (msg.sessionId !== sessionId) return;
             if (msg.method === "Page.loadEventFired") loaded();
@@ -158,6 +171,7 @@ async function main() {
 
         const load = async (action) => {
             pageLog = [];
+            currentLog = pageLog;
             const done = new Promise((resolve) => (loaded = resolve));
             await action();
             await done;

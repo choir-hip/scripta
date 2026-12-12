@@ -3,16 +3,27 @@
 // homeserver, with a sync loop and the events it collected.
 
 import assert from "node:assert/strict";
-import { pathToFileURL } from "node:url";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { CryptoEvent, CryptoPort, DecryptOutcome, Result, SyncOutput, VerificationState } from "../../src/port.ts";
 import type { HybridBinding } from "../../src/wasm/binding.ts";
 import { roomEvent, type Net } from "./net.ts";
 
-/** The built binding: $HYBRID_BINDING_PKG, which verify.sh sets (binding.sh prints the shared build's folder). */
+let checkedDir: string | null = null;
+
+/**
+ * The built binding, checked by `binding.sh --check` (the same check as
+ * verify.sh): $HYBRID_BINDING_PKG, else the shared build folder's, and
+ * built from this checkout's binding sources. A missing or foreign build
+ * fails here, naming the fix, rather than testing other sources.
+ */
 export function bindingDir(): string {
-    const dir = process.env.HYBRID_BINDING_PKG;
-    if (!dir) throw new Error("set HYBRID_BINDING_PKG to the binding's built package: HYBRID_BINDING_PKG=$(bash binding.sh) npm test (verify.sh does)");
-    return dir;
+    if (checkedDir) return checkedDir;
+    const script = fileURLToPath(new URL("../../binding.sh", import.meta.url));
+    const r = spawnSync("bash", [script, "--check"], { encoding: "utf8" });
+    if (r.status !== 0) throw new Error(r.stderr.trim() || "binding.sh --check failed");
+    checkedDir = r.stdout.trim();
+    return checkedDir;
 }
 
 export async function loadBinding(): Promise<HybridBinding> {

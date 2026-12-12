@@ -19,52 +19,27 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$here"
 
-pkg="$(bash "$here/binding.sh")"
-if [ ! -f "$pkg/node.mjs" ] || [ ! -f "$pkg/index.mjs" ]; then
-	echo "✗ the binding's build is missing ($pkg): run \`npm run verify -- matrix-crypto\` first" >&2
-	exit 1
-fi
+# The binding's build, checked to be built from this checkout's sources
+# (binding.sh --check: the crate's and the patch series' hashes in its
+# BUILD-INFO; HYBRID_BINDING_PKG_ANY=1 skips that for a build from
+# elsewhere). The Node and Chrome tests run the same check.
+echo "== the binding build matches the binding's sources"
+pkg="$(bash "$here/binding.sh" --check)"
 export HYBRID_BINDING_PKG="$pkg"
 
 echo "== wording"
 # Identifiers and text stay free of the product's name and of any claim the
 # audit has not cleared (the same guard as packages/matrix-crypto/verify.sh).
-brand=$(sed -n 's/^ *"name": *"\([^"]*\)".*/\1/p' "$here/../brand/brand.json")
+# The brand's name, slug, URL scheme and former names, as brand.json has them now.
+names=$(node -e 'const b = require(process.argv[1]); console.log([b.name, b.slug, b.urlScheme, ...(b.formerNames ?? [])].filter(Boolean).map((n) => n.replace(/[^A-Za-z0-9-]/g, ".")).join("|"))' "$here/../brand/brand.json")
 files=$(git ls-files --cached --others --exclude-standard . | grep -v '^package-lock.json$')
+# The fixed words are split here so this file, which is scanned too, does
+# not name them itself.
+forbidden="${names:+$names|}mi""ke|ch""oir|post-quan""tum|quan""tum"
 # shellcheck disable=SC2086
-# The words are split here so this file, which is scanned too, does not
-# name them itself.
-forbidden="${brand:-mi""ke}|mi""ke|ch""oir|post-quan""tum|quan""tum"
 if grep -n -i -w -E "$forbidden" $files; then
 	echo "✗ the package names the product or makes a claim it must not (lines above)" >&2
 	exit 1
-fi
-
-echo "== the binding build matches the binding's sources"
-# BUILD-INFO records a hash of the binding crate's sources; a build older
-# than the sources would test something else than what is checked in.
-binding="$here/../matrix-crypto/wasm-binding"
-if [ -z "${HYBRID_BINDING_PKG_ANY:-}" ]; then
-	built=$(sed -n 's/^binding crate \([0-9a-f]*\) .*/\1/p' "$pkg/BUILD-INFO")
-	now=$(cat "$binding/Cargo.toml" "$binding/Cargo.lock" "$binding"/src/*.rs "$binding/build.sh" \
-		"$binding/package.json" "$binding/package-lock.json" "$binding/package-json.mjs" "$binding/NOTICE" | shasum -a 256 | cut -d' ' -f1)
-	if [ "$built" != "$now" ]; then
-		echo "✗ the binding build ($pkg) is stale: built from crate $built, the sources are $now; rebuild it (npm run verify -- matrix-crypto)" >&2
-		exit 1
-	fi
-	for series in sdk wasm; do
-		case $series in
-		sdk) built=$(sed -n 's/^matrix-rust-sdk .* series \([0-9a-f]*\)$/\1/p' "$pkg/BUILD-INFO") ;;
-		wasm) built=$(sed -n 's/^matrix-sdk-crypto-wasm .* series \([0-9a-f]*\)$/\1/p' "$pkg/BUILD-INFO") ;;
-		esac
-		now=$(bash -c 'source "$1/lib.sh" && series_hash "$2"' _ "$here/../matrix-crypto" "$series")
-		if [ -z "$built" ] || [ "$built" != "$now" ]; then
-			echo "✗ the binding build ($pkg) is stale: the $series patch series changed since it was built; rebuild it" >&2
-			exit 1
-		fi
-	done
-else
-	echo "!! HYBRID_BINDING_PKG_ANY=1: the build's freshness is not checked"
 fi
 
 if [ ! -d node_modules ]; then npm ci --no-audit --no-fund; fi
