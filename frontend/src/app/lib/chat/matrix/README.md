@@ -87,26 +87,38 @@ What the sync loop (C2) and the session package (C3) do with each code:
 
 | Code | Retryable | What happened | What the caller does |
 |---|---|---|---|
-| `network` | yes | No answer, or the body was cut off | Retry with backoff (1 s doubling to 60 s, jitter) |
+| `network` | yes | No answer, or the body was cut off; also a redirect without CORS headers (below) | Retry with backoff (1 s doubling to 60 s, jitter) |
 | `server-error` | yes | 5xx (or a status outside 2xx–5xx) | Retry with backoff |
 | `rate-limited` | yes | 429 or `M_LIMIT_EXCEEDED` that the layer did not wait out (over 30 s, past the deadline, or a third time) | Wait `retryAfterMs` (when given; bounded to a day), then retry |
 | `aborted` | yes | The caller's signal, `abortAll()`, or a hand-over | Nothing unless the caller still wants it |
 | `deadline` | yes | The layer's 120 s deadline passed (renewal and waits included) | Retry; the sync loop counts it like `network` |
-| `token-rejected` | yes | A renewed token was refused too | Retry later; repeated: sign in again (new session object, same device id) |
+| `token-rejected` | yes | A renewed token was refused too; or a hard 401 for a token replaced meanwhile, twice (below) | Retry later; repeated: sign in again (new session object, same device id) |
 | `token-missing` | yes | 401 `M_MISSING_TOKEN`: the token never reached the server (a proxy dropped the header) | Retry with backoff; never end the session or destroy anything |
 | `renewal-failed` | as the renewal's failure | Refreshing or signing in again failed; `status`/`errcode` are the renewal's (for example a bridge 401 or 403 for the app session, a 5xx) | Retryable: retry with backoff. Not retryable: stop; the app session may need a sign-in (C.3) |
-| `logged-out` | no | The server ended this device (401 `M_UNKNOWN_TOKEN` without `soft_logout`, on a request or on `/refresh`), or `logout()` ran | The session is over. Destroy the store (`destroy()`) **before** any new session uses this device id (see the hazards) |
-| `session-mismatch` | no | The bridge or the server named another homeserver, user or device than this session's | Stop; do not sign in again with this device id; report |
+| `logged-out` | no | The server ended this device (401 `M_UNKNOWN_TOKEN` without `soft_logout` for the current token, on a request or on `/refresh`), or `logout()` ran. Every request and `start()` pending at that moment answers it too | The session is over. Destroy the store (`destroy()`) **before** any new session uses this device id (see the hazards) |
+| `session-mismatch` | no | The bridge or the server named another homeserver, user or device than this session's. It ends the session (every later call answers it) | Stop; do not sign in again with this device id; report |
 | `interactive-auth-required` | no | A 401 carrying `flows`/`session`, on any endpoint | Never completed. For `signing-keys-upload` this is the port's `transport-failed` |
-| `since-refused` | no | A 400 on a sync that carried a `since` | Start over with an initial sync (`since: null`) |
+| `since-refused` | no | A 400 `M_UNKNOWN` or `M_UNKNOWN_POS` on a sync that carried a `since` (any other 400 stays `refused`) | Start over with an initial sync (`since: null`), re-querying device keys (below) |
 | `response-too-large` | no | The body passed the endpoint's bound | See "An oversized sync" |
 | `bad-response` | no | A success that is not a JSON object, or lacks a required field | Treat as a server fault: retry later with a long backoff; log |
 | `forbidden`, `not-found`, `refused` | no | 403, 404, other 4xx | Refused for good; show the fixed text for the action |
-| `redirect` | no | A 3xx or opaque redirect (fetch runs with `redirect: "manual"`; nothing is followed) | A misconfigured server; stop and log |
+| `redirect` | no | A 3xx or opaque redirect that the platform lets the layer see (fetch runs with `redirect: "manual"`; nothing is followed). In a browser that is only a redirect whose answer carries CORS headers (below) | A misconfigured server; stop and log |
 | `invalid-argument` | no | An argument failed validation; nothing was sent | A bug in the caller |
 | `invalid-homeserver`, `bridge-failed` | no / by status | The bridge's answer or failure (`bridge-failed` is retryable on no status, 429 and 5xx) | As `renewal-failed` |
 | `not-signed-in` | no | No sign-in yet (no homeserver address before it), or after the tokens were forgotten | `start()` first |
 | `unencrypted-refused` | no | The port's `room-message` kind | Nothing to do; the port reports `transport-failed` |
+
+**Redirects in a browser.** Nothing is ever followed, but what the layer
+sees depends on the answer. In Chromium (review seat, real Synapse behind a
+redirecting proxy) a 3xx without `Access-Control-Allow-Origin` fails the
+fetch, so it is `network` (retryable); only a 3xx that carries CORS headers
+comes back as an opaque redirect, `redirect`. The consequence for the sync
+loop: a misconfigured proxy that redirects looks like a network failure and
+is retried with backoff against the original URL, never the redirect's
+target. That is bounded: each try is one request under the 120 s deadline,
+the backoff is capped at 60 s, and the loop shows its "cannot reach the
+server" state after its usual run of consecutive `network` failures while
+it keeps retrying at the cap. It never turns into a loop of fast requests.
 
 **The sync loop's starting over.** Real servers do not send `M_UNKNOWN_POS`.
 Synapse answers a malformed `since` with 400 `M_UNKNOWN` (here
@@ -115,6 +127,34 @@ bogus `since` with 200 and a full initial sync, which this layer cannot tell
 from an incremental answer. The loop's own rules (the crypto driver's
 position, the client store's `since`) must hold when a server silently
 starts over.
+
+- **Device lists after starting over.** An initial sync (after
+  `since-refused`, a silent initial answer, or an oversized sync) carries no
+  `device_lists.changed` for the gap since the last position: a contact who
+  added or removed a device meanwhile is not reported. So after every start
+  over the loop must mark every tracked user's keys for re-query. The crypto
+  port's README (on `main` and on `fix/chat-crypto-followup`) names **no
+  method** for this: the binding's `updateTrackedUsers` (inside
+  `CryptoCore`) adds users and is not on the port, and there is no
+  "mark all tracked users outdated". **Open, for the crypto builder:** a
+  port method for it (matrix-sdk-crypto has
+  `mark_all_tracked_users_as_dirty`). Until then the loop lists the members
+  of every encrypted room it knows in the initial sync's
+  `deviceLists.changed` when it hands that sync to `receiveSync`; the
+  machine marks a tracked user listed there as outdated and queries it
+  again on the next flush.
+- **Which 400 means "start over".** Only `M_UNKNOWN` (observed: Synapse,
+  malformed `since`) and `M_UNKNOWN_POS` (the position code) are
+  `since-refused`: for those, the same request without `since` is the
+  remedy. Any other 400 on a sync stays `refused`. **Open:** whether
+  Synapse answers a valid `since` with a bad `filter` by 400 `M_UNKNOWN` too
+  (it would read as `since-refused`). Not checked on the real server. The
+  loop is safe either way: after `since-refused` it makes **one** initial
+  sync with the same filter; if that is refused too (`refused`, or any
+  non-retryable failure), the position was not the fault: it makes one
+  more initial sync without its filter (the filter is then suspect; log
+  it), and if that is refused as well it stops and reports. It never
+  alternates between the two forever.
 
 **An oversized sync.** A sync answer over 64 MiB is `response-too-large`,
 not retryable: the same request would fail the same way. The loop must not
@@ -136,9 +176,10 @@ await session.logout();                            // at sign-out; then destroy 
   posts it to `/login`, with this device's id once it has one (so the keys
   and the store still match). Concurrent `start()` calls share one sign-in;
   a signed-in session answers at once. A login answer naming another user
-  or device is refused (`session-mismatch`) and the device it made is
-  signed out (one bounded try). A caller's abort stops that caller waiting;
-  `abortAll()` stops the sign-in.
+  or device is refused (`session-mismatch`, which ends the session) and the
+  device it made is signed out (one try under its own 120 s deadline). A
+  caller's abort stops that caller waiting; `abortAll()` stops the sign-in,
+  and a `start()` after it begins a new one.
 - **Renewal.** A 401 `M_UNKNOWN_TOKEN` with `soft_logout: true` renews the
   token once for all requests that used it, then repeats each request once,
   with the same URL and body (so the same transaction id). Renewal is
@@ -146,18 +187,49 @@ await session.logout();                            // at sign-out; then destroy 
   when `/refresh` answers 403 (Synapse: expired or spent) or 401 with
   `soft_logout`, it signs in again through the bridge **as this device**.
   `/refresh` answering 401 without `soft_logout` (Synapse: unknown token,
-  the device was removed) ends the session (`logged-out`). Without refresh
-  tokens, an expired token signs in again directly. The harness's homes
+  the device was removed) ends the session (`logged-out`). A refresh token
+  the server called dead is dropped and never sent again. Without refresh
+  tokens, an expired token signs in again directly.
+- **A hard 401 ends the session only for the current token.** For a token
+  replaced while the request was out (a request that waited out a rate
+  limit, say), the request is repeated once with the current token, and a
+  second such answer is `token-rejected`. Synapse 1.167 never answers so
+  (an old access token stays valid after a refresh, until it expires as a
+  soft logout); a server that revokes old tokens at a refresh would. Known
+  limit on such a server: a hard 401 that arrives while the refresh that
+  revoked the token is still unanswered cannot be told from a removed
+  device, and ends the session.
+- **The end.** Ending the session (`logged-out`, `logout()`,
+  `session-mismatch`) is one transition: the tokens are forgotten, every
+  renewal, bridge call, `/refresh` and request in flight is aborted, and
+  every pending caller answers the end's code (a caller's own abort still
+  answers `aborted`). Each step of a renewal or sign-in re-checks the end
+  after each of its awaits, before it sends anything or stores a token: no
+  `/login` is ever sent after the end (Synapse would re-create a removed
+  device under its id, with no keys). A `/login` already sent is the one
+  exception to the abort: it is read to its end under its own deadline,
+  since aborting it cannot unsend it and its answer is the only way to sign
+  out the device it made or brought back; its token is never stored and is
+  signed out at once. The test "the awaits of session.ts" lists every await
+  with what the end does there. The harness's homes
   issue refresh tokens and expire access tokens after 15 minutes
   (`refreshable_access_token_lifetime: 15m`, `infra/matrix-local/config/`).
-- **Sign-out.** `logout()` aborts every request in flight, allows no further
-  sign-in (a refresh is still allowed, for the sign-out request), posts
-  `/logout`, and forgets the tokens whatever the answer. On a failure the
-  device is left for removal through the bridge (`DELETE /matrix/devices/:id`).
-- **Single use.** After `logout()` or a `logged-out` answer the object
-  answers `logged-out` to everything. Make a new one for a new session.
+- **Sign-out.** `logout()` ends the session at any time, signed in or not
+  (the session package may call it while chat is still loading), then
+  posts `/logout` with the token the session held, refreshing an expired
+  one for that request alone (the answer is stored nowhere). Not signed in
+  yet: it answers `ok` and a sign-in in flight stops (one whose `/login`
+  completes anyway is signed out). A hard 401 to the `/logout` means the
+  device is gone already: `ok`. On a failure (never retryable: the object is
+  spent) the device is left for removal through the bridge
+  (`DELETE /matrix/devices/:id`).
+- **Single use.** After the end the object answers the end's code
+  (`logged-out` or `session-mismatch`) to everything and sends nothing.
+  Make a new one for a new session.
 - **Hand-over.** `abortAll()` aborts everything in flight; the session stays
-  usable, and a later request renews on its own.
+  usable, a later request renews on its own and a later `start()` signs in
+  anew. A `/login` answered after it stores nothing; its token is signed out
+  unless it is for this session's own known device.
 - **Deadline.** 120 s per call (the crypto transport's deadline), waits and
   renewal included; never longer. An aborted request is answered only once
   `fetch` has let go of it.

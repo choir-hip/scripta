@@ -1,6 +1,7 @@
 // @vitest-environment node
 // Tests that wait on something that could hang read it with `outcome()`,
 // so a regression fails at once instead of at the test timeout.
+import { readFileSync } from "node:fs";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import {
     assertFileInvariants,
@@ -100,10 +101,16 @@ describe("signing in", () => {
         const s = setup({ deviceId: "KEPT" });
         s.hs.once("POST", LOGIN, () => ({ json: { user_id: USER, device_id: "OTHER", access_token: "access-new-SECRET" } }));
         s.hs.once("POST", LOGOUT, HANG);
-        const pending = s.session.start();
-        expect(await outcome(pending)).toBe(PENDING);
-        s.clock.advance(120_000);
-        expect(await outcome(pending)).toMatchObject({ ok: false, code: "session-mismatch" });
+        // The mismatch ends the session: the caller answers at once, the sign-out goes on.
+        expect(await outcome(s.session.start())).toMatchObject({ ok: false, code: "session-mismatch" });
+        expect(s.hs.to(LOGOUT)[0].aborted).toBe(false);
+        s.clock.advance(119_999);
+        await flush();
+        expect(s.hs.to(LOGOUT)[0].aborted).toBe(false);
+        s.clock.advance(1);
+        await flush();
+        expect(s.hs.to(LOGOUT)[0].aborted).toBe(true);
+        expect(s.clock.pending).toBe(0);
     });
 
     it.each([
@@ -238,7 +245,6 @@ describe("signing in", () => {
         const s = setup();
         expect(await s.session.request({ name: "versions" }, null)).toMatchObject({ ok: false, code: "not-signed-in", retryable: false });
         expect(await s.session.request({ name: "devices" }, null)).toMatchObject({ ok: false, code: "not-signed-in" });
-        expect(await s.session.logout()).toMatchObject({ ok: false, code: "not-signed-in" });
         expect(s.hs.seen).toHaveLength(0);
     });
 
@@ -357,8 +363,11 @@ describe("renewing the access token (Synapse's answers)", () => {
 
     it("answers token-rejected (retryable) when the renewed token is refused too, without renewing again", async () => {
         const { hs, session } = await started();
-        hs.on("GET", DEVICES, () => ({ status: 401, json: { errcode: "M_UNKNOWN_TOKEN", soft_logout: true } }));
-        const r = await session.request({ name: "devices" }, null);
+        // Two soft logouts, then a server error: a request that renewed again
+        // would end on that error instead of looping (and fail here by name).
+        let calls = 0;
+        hs.on("GET", DEVICES, () => (++calls <= 2 ? { status: 401, json: { errcode: "M_UNKNOWN_TOKEN", soft_logout: true } } : { status: 500, json: {} }));
+        const r = await outcome(session.request({ name: "devices" }, null));
         expect(r).toMatchObject({ ok: false, code: "token-rejected", retryable: true, status: 401, errcode: "M_UNKNOWN_TOKEN" });
         expect(hs.to(REFRESH)).toHaveLength(1);
         expect(hs.to(DEVICES)).toHaveLength(2);
@@ -646,6 +655,31 @@ describe("signing out", () => {
         expect(hs.to(LOGIN)).toHaveLength(1);
     });
 
+    it("with an aborted signal: ends the session, sends nothing, answers aborted (not retryable)", async () => {
+        const { hs, session } = await started();
+        const before = hs.seen.length;
+        expect(await session.logout(AbortSignal.abort())).toMatchObject({ ok: false, code: "aborted", retryable: false });
+        expect(hs.seen).toHaveLength(before);
+        expect(session.signedIn).toBe(false);
+        expect(await session.start()).toMatchObject({ ok: false, code: "logged-out" });
+    });
+
+    it("answers the failure of the /logout made with a refreshed token", async () => {
+        const { hs, session } = await started();
+        hs.expireTokens();
+        hs.once("POST", LOGOUT, () => ({ status: 401, json: { errcode: "M_UNKNOWN_TOKEN", soft_logout: true } }));
+        hs.once("POST", LOGOUT, () => ({ status: 503, json: {} }));
+        expect(await session.logout()).toMatchObject({ ok: false, code: "server-error", retryable: false, status: 503 });
+        expect(hs.to(LOGOUT).map((r) => r.headers.authorization)).toEqual(["Bearer access-1-SECRET", "Bearer access-2-SECRET"]);
+    });
+
+    it("answers ok when /logout finds the device gone already (hard 401)", async () => {
+        const { hs, session } = await started();
+        hs.once("POST", LOGOUT, () => ({ status: 401, json: { errcode: "M_UNKNOWN_TOKEN" } }));
+        expect(await session.logout()).toEqual({ ok: true, value: null });
+        expect(hs.to(REFRESH)).toHaveLength(0);
+    });
+
     it("forgets the tokens even when /logout fails", async () => {
         const { hs, session } = await started();
         hs.on("POST", LOGOUT, () => ({ status: 503, json: {} }));
@@ -653,17 +687,17 @@ describe("signing out", () => {
         expect(session.signedIn).toBe(false);
     });
 
-    it("aborts every other request in flight first", async () => {
+    it("aborts every other request in flight first; they answer logged-out", async () => {
         const { hs, session } = await started();
         hs.once("GET", DEVICES, HANG);
         const other = session.request({ name: "devices" }, null);
         await flush();
         expect((await session.logout()).ok).toBe(true);
-        expect(await outcome(other)).toMatchObject({ ok: false, code: "aborted" });
+        expect(await outcome(other)).toMatchObject({ ok: false, code: "logged-out", retryable: false });
         expect(hs.to(DEVICES)[0].aborted).toBe(true);
     });
 
-    it("is not reported aborted when a renewal was in flight: it renews on its own", async () => {
+    it("is not reported aborted when a renewal was in flight: it signs out on its own", async () => {
         const { hs, session, clock } = await started();
         // The aborted renewal takes a while to let go, so the sign-out's own 401 arrives first.
         hs.abortLatency = { clock, ms: 10_000 };
@@ -673,7 +707,7 @@ describe("signing out", () => {
         await flush();
         expect(await outcome(session.logout())).toEqual({ ok: true, value: null });
         clock.advance(10_000);
-        expect(await outcome(other)).toMatchObject({ code: "aborted" });
+        expect(await outcome(other)).toMatchObject({ code: "logged-out" });
     });
 
     it("may refresh an expired token to sign out, but never signs in again", async () => {
@@ -684,7 +718,9 @@ describe("signing out", () => {
         const b = await started();
         b.hs.expireTokens();
         b.hs.expireRefreshTokens();
-        expect(await b.session.logout()).toMatchObject({ ok: false, code: "logged-out" });
+        // The refresh token is dead too: the sign-out fails, not retryable (the object is spent).
+        expect(await b.session.logout()).toMatchObject({ ok: false, code: "token-rejected", retryable: false });
+        expect(b.session.signedIn).toBe(false);
         expect(b.bridgeCalls).toHaveLength(1);
         expect(b.hs.to(LOGIN)).toHaveLength(1);
         expect(b.hs.to(LOGOUT)).toHaveLength(1);
@@ -714,7 +750,7 @@ describe("signing out", () => {
         expect(hs.to(LOGIN)).toHaveLength(1);
     });
 
-    it("an in-flight sign-in aborted by the sign-out yields no token, even when its answer arrives", async () => {
+    it("an in-flight sign-in aborted by the sign-out yields no token, even when its answer arrives: that token is signed out", async () => {
         const hs = new FakeHomeserver();
         hs.issueRefreshTokens = false;
         const deaf: typeof hs.fetch = (input, init) => hs.fetch(input, { ...init, signal: undefined });
@@ -731,10 +767,459 @@ describe("signing out", () => {
         const before = session.request({ name: "devices" }, null);
         await flush();
         expect(await outcome(session.logout())).toMatchObject({ ok: true });
-        expect(await outcome(before)).toMatchObject({ ok: false, code: "aborted" });
+        expect(await outcome(before)).toMatchObject({ ok: false, code: "logged-out" });
         release();
         await flush();
         expect(session.signedIn).toBe(false);
+        expect(hs.to(LOGOUT).map((r) => r.headers.authorization)).toEqual(["Bearer access-1-SECRET", "Bearer access-2-SECRET"]);
+    });
+});
+
+function gate() {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    return { held, release };
+}
+
+type Hold = "the bridge" | "/login" | "/refresh" | "a rate-limit wait" | "the request itself";
+const HOLDS: Hold[] = ["the bridge", "/login", "/refresh", "a rate-limit wait", "the request itself"];
+
+/**
+ * A signed-in session with one request held at `hold` during its renewal or
+ * its own exchange. The bridge here ignores its signal (only `release` lets
+ * it answer), as a page forwarding across `postMessage` might; the held
+ * /login and /refresh answer with a fresh access token, `late`.
+ */
+async function holding(hold: Hold) {
+    const g = gate();
+    let bridgeCalls = 0;
+    const bridge: MatrixBridge = {
+        session: async () => {
+            bridgeCalls += 1;
+            if (bridgeCalls > 1 && hold === "the bridge") await g.held;
+            return { homeserver_base_url: BASE, user_id: USER, login_token: LOGIN_TOKEN };
+        },
+    };
+    const s = setup({ bridge });
+    expect((await s.session.start()).ok).toBe(true);
+    const { hs, clock } = s;
+    let late: string | null = null;
+    if (hold === "the bridge" || hold === "/login") {
+        hs.expireTokens();
+        hs.expireRefreshTokens();
+    }
+    if (hold === "/refresh") hs.expireTokens();
+    if (hold === "/login") {
+        hs.once("POST", LOGIN, async (r) => {
+            await g.held;
+            late = hs.issue();
+            return { json: { user_id: USER, device_id: JSON.parse(r.body!).device_id, access_token: late, refresh_token: "refresh-late" } };
+        });
+    }
+    if (hold === "/refresh") {
+        hs.once("POST", REFRESH, async () => {
+            await g.held;
+            late = hs.issue();
+            return { json: { access_token: late, refresh_token: "refresh-late" } };
+        });
+    }
+    if (hold === "a rate-limit wait") hs.once("GET", DEVICES, () => ({ status: 429, json: { errcode: "M_LIMIT_EXCEEDED", retry_after_ms: 5_000 } }));
+    if (hold === "the request itself") {
+        hs.once("GET", DEVICES, async () => {
+            await g.held;
+            return { json: { devices: [] } };
+        });
+    }
+    const held = s.session.request({ name: "devices" }, null);
+    await flush();
+    expect(await outcome(held)).toBe(PENDING);
+    // The hold was reached.
+    const reached: Record<Hold, () => boolean> = {
+        "the bridge": () => bridgeCalls === 2 && hs.to(LOGIN).length === 1,
+        "/login": () => hs.to(LOGIN).length === 2,
+        "/refresh": () => hs.to(REFRESH).length === 1,
+        "a rate-limit wait": () => hs.to(DEVICES).length === 1,
+        "the request itself": () => hs.to(DEVICES).length === 1,
+    };
+    expect(reached[hold]()).toBe(true);
+    const release = () => (hold === "a rate-limit wait" ? clock.advance(5_000) : g.release());
+    return { ...s, held, release, late: () => late, bridgeCalls: () => bridgeCalls };
+}
+
+const ENDERS = {
+    "another request finds the device removed (hard 401)": async (s: Awaited<ReturnType<typeof holding>>) => {
+        s.hs.once("GET", DEVICES, () => ({ status: 401, json: { errcode: "M_UNKNOWN_TOKEN" } }));
+        expect(await outcome(s.session.request({ name: "devices" }, null))).toMatchObject({ ok: false, code: "logged-out", retryable: false });
+    },
+    "logout() runs": async (s: Awaited<ReturnType<typeof holding>>) => {
+        expect(await outcome(s.session.logout())).not.toBe(PENDING);
+    },
+};
+
+describe("the end of the session (one transition: nothing is sent or stored after it)", () => {
+    describe.each(HOLDS)("while a request is held at %s", (hold) => {
+        it.each(Object.keys(ENDERS) as Array<keyof typeof ENDERS>)("and %s: no /login after the end, no token kept, every waiter answers logged-out", async (ender) => {
+            const s = await holding(hold);
+            const mark = s.hs.seen.length;
+            await ENDERS[ender](s);
+            // The held request answers at once, without waiting for the release.
+            expect(await outcome(s.held)).toMatchObject({ ok: false, code: "logged-out", retryable: false });
+            expect(s.session.signedIn).toBe(false);
+            s.release();
+            await flush();
+            const after = s.hs.seen.slice(mark);
+            expect(after.filter((r) => r.path === LOGIN)).toHaveLength(0);
+            expect(after.filter((r) => r.path === REFRESH && r.body?.includes("refresh-late"))).toHaveLength(0);
+            expect(s.session.signedIn).toBe(false);
+            const late = s.late();
+            if (hold === "/login") {
+                // The /login was read to its end: the device it brought back is signed out again.
+                expect(late).not.toBeNull();
+                expect(after.filter((r) => r.path === LOGOUT).map((r) => r.headers.authorization)).toContain(`Bearer ${late}`);
+                expect(after.filter((r) => r.path !== LOGOUT && r.headers.authorization === `Bearer ${late}`)).toHaveLength(0);
+            } else {
+                expect(after.filter((r) => late !== null && r.headers.authorization === `Bearer ${late}`)).toHaveLength(0);
+            }
+            if (hold === "the bridge") expect(s.bridgeCalls()).toBe(2);
+            if (hold === "a rate-limit wait" || hold === "the request itself") expect(s.hs.to(DEVICES).filter((r) => !r.aborted).length).toBeLessThanOrEqual(2);
+            const before = s.hs.seen.length;
+            expect(await s.session.request({ name: "devices" }, null)).toMatchObject({ ok: false, code: "logged-out" });
+            expect(await s.session.start()).toMatchObject({ ok: false, code: "logged-out" });
+            expect(s.hs.seen).toHaveLength(before);
+        });
+
+        it("control: without an end, the held request completes and the session goes on", async () => {
+            const s = await holding(hold);
+            s.release();
+            expect(await outcome(s.held)).toMatchObject({ ok: true });
+            expect(s.session.signedIn).toBe(true);
+            if (hold === "/login") expect(JSON.parse(s.hs.to(LOGIN)[1].body!).device_id).toBe(DEVICE);
+            if (hold === "/login" || hold === "/refresh") expect(s.hs.to(DEVICES).at(-1)!.headers.authorization).toBe(`Bearer ${s.late()}`);
+        });
+    });
+
+    it("takes no token from a /refresh answer read just before the end, whatever the gap the end lands in", async () => {
+        // The end lands N microtasks after fetch answers /refresh, for each N:
+        // some land after the body was read and before the renewal goes on.
+        const seen = new Set<string>();
+        for (let n = 0; n < 60; n += 1) {
+            const hs = new FakeHomeserver();
+            hs.on("POST", LOGOUT, () => ({ json: {} }));
+            hs.on("GET", DEVICES, () => ({ json: { devices: [] } }));
+            const ref: { session?: MatrixSession } = {};
+            const fetch: typeof hs.fetch = async (input, init) => {
+                const response = await hs.fetch(input, init);
+                // The renewal's /refresh only (the sign-out may refresh too).
+                if (!input.endsWith("/refresh") || hs.to(REFRESH).length > 1) return response;
+                // A body read in microtasks only, so the sweep below can place the end in every gap.
+                const bytes = new TextEncoder().encode(await response.text());
+                let read = false;
+                const reader = {
+                    read: async () => (read ? { done: true, value: undefined } : ((read = true), { done: false, value: bytes })),
+                    cancel: async () => undefined,
+                };
+                let left = n;
+                const tick = () => (left-- > 0 ? queueMicrotask(tick) : void ref.session!.logout());
+                queueMicrotask(tick);
+                return { status: response.status, type: "basic", redirected: false, headers: response.headers, body: { getReader: () => reader, cancel: async () => undefined } } as unknown as Response;
+            };
+            const session = new MatrixSession({ bridge: bridgeOf().bridge, fetch, clock: new FakeClock() });
+            ref.session = session;
+            expect((await session.start()).ok).toBe(true);
+            hs.expireTokens();
+            const r = await outcome(session.request({ name: "devices" }, null));
+            await flush();
+            expect(session.signedIn).toBe(false);
+            // Either answer is right, by where the end landed; a token taken after it is not.
+            if (r === PENDING || !r.ok) expect(r).toMatchObject({ ok: false, code: "logged-out" });
+            seen.add(hs.to(DEVICES).length === 1 ? "ended before the token was used" : "ended after");
+        }
+        // The sweep covers both sides of the window.
+        expect(seen.size).toBe(2);
+    });
+
+    it("a caller that aborts as the session ends answers aborted, its own abort", async () => {
+        const s = await holding("/refresh");
+        const controller = new AbortController();
+        const mine = s.session.request({ name: "devices" }, null, controller.signal);
+        await flush();
+        void s.session.logout();
+        controller.abort();
+        expect(await outcome(mine)).toMatchObject({ ok: false, code: "aborted" });
+        expect(await outcome(s.held)).toMatchObject({ ok: false, code: "logged-out" });
+    });
+
+    it("sends nothing again when the session ends just as a rate-limit wait is over", async () => {
+        const { hs, session, clock } = await started();
+        hs.once("GET", DEVICES, () => ({ status: 429, json: { errcode: "M_LIMIT_EXCEEDED", retry_after_ms: 1_000 } }));
+        const held = session.request({ name: "devices" }, null);
+        await flush();
+        // Due at the same moment as the wait's own timer, and run after it.
+        clock.setTimeout(() => void session.logout(), 1_000);
+        clock.advance(1_000);
+        expect(await outcome(held)).toMatchObject({ ok: false, code: "logged-out" });
+        expect(hs.to(DEVICES)).toHaveLength(1);
+    });
+
+    it("a bridge answer that names another homeserver ends the session: session-mismatch to every later call", async () => {
+        let answer: Partial<BridgeSession> = {};
+        const s = setup({ bridge: bridgeOf(() => answer).bridge });
+        s.hs.issueRefreshTokens = false;
+        expect((await s.session.start()).ok).toBe(true);
+        answer = { homeserver_base_url: "https://other.example" };
+        s.hs.expireTokens();
+        expect(await s.session.request({ name: "devices" }, null)).toMatchObject({ ok: false, code: "session-mismatch" });
+        expect(s.session.signedIn).toBe(false);
+        expect(await s.session.start()).toMatchObject({ ok: false, code: "session-mismatch" });
+        // The first end's code stays.
+        expect((await s.session.logout()).ok).toBe(true);
+        expect(await s.session.request({ name: "devices" }, null)).toMatchObject({ ok: false, code: "session-mismatch" });
+    });
+});
+
+/**
+ * Every await in session.ts, and what happens there when the session ends
+ * (by a hard 401, `logout()` or a mismatch) while it is pending. The test
+ * below fails when session.ts gains an await that is not in this table.
+ */
+const AWAITS: Record<string, string> = {
+    "start-login": "the sign-in's #login answers the end's code (it re-checks after each of its own awaits); start() has already answered",
+    "start-wait": "start() stops waiting at once (the lifetime aborts) and answers the end's code; a caller's own abort answers aborted",
+    "request-exchange": "the exchange is aborted; the request answers the end's code (no token is read from it)",
+    "request-renewal": "the race's `stopped` side settles at once: the request answers the end's code without waiting for the renewal",
+    "logout-run": "logout() itself ended the session before this await; a second end changes nothing",
+    run: "the work is aborted; #settled turns its failure into the end's code (a caller's own abort stays aborted)",
+    work: "as `run`: the work's signal aborts and its failure settles as the end",
+    "limited-exchange": "aborted (for /login: read to its end, see `login`)",
+    "limited-sleep": "the wait stops at once; and a wait that is over as the end comes sends nothing again (checked after the wait)",
+    "signout-logout": "runs after the end on purpose, under the caller's signal and its own deadline",
+    "signout-refresh": "after the end on purpose; the refreshed token is used for the /logout only and stored nowhere",
+    "signout-logout-again": "after the end on purpose, with the token refreshed for it",
+    "renew-now": "the renewal answers the end's code; its callers have already answered",
+    refresh: "aborted; an answer that arrives anyway is not taken (#ended checked before anything is stored)",
+    "renew-login": "the sign-in answers the end's code; nothing was stored",
+    bridge: "re-checked after the bridge answers: no /login is sent (the bridge may ignore its signal)",
+    login: "a sent /login is read to its end under its own deadline; its token is never stored and is signed out again (`discard`)",
+    discard: "runs after the end on purpose: it signs out the token of a /login that completed",
+    "discard-exchange": "under its own deadline (the lifetime is over by then); its answer is ignored",
+};
+
+describe("the awaits of session.ts", () => {
+    it("each is named in the table of what the end does there", () => {
+        const source = readFileSync(new URL("./session.ts", import.meta.url), "utf8");
+        const found = source
+            .split("\n")
+            .filter((line) => !/^\s*(\*|\/\/|\/\*)/.test(line) && /\bawait\b/.test(line.split("//")[0]))
+            .map((line) => /\/\/ await:([a-z-]+)$/.exec(line.trimEnd())?.[1] ?? `unnamed: ${line.trim()}`);
+        expect(found.sort()).toEqual(Object.keys(AWAITS).sort());
+    });
+});
+
+describe("logout() at any time", () => {
+    it("before any sign-in: ends the session and sends nothing", async () => {
+        const s = setup();
+        expect(await s.session.logout()).toEqual({ ok: true, value: null });
+        expect(await s.session.start()).toMatchObject({ ok: false, code: "logged-out" });
+        expect(s.bridgeCalls).toHaveLength(0);
+        expect(s.hs.seen).toHaveLength(0);
+    });
+
+    it.each(["the bridge", "/login"] as const)("during the first start(), held at %s: the sign-in stops and keeps nothing", async (at) => {
+        const g = gate();
+        const s = setup({
+            bridge: {
+                session: async () => {
+                    if (at === "the bridge") await g.held;
+                    return { homeserver_base_url: BASE, user_id: USER, login_token: LOGIN_TOKEN };
+                },
+            },
+        });
+        let late: string | null = null;
+        if (at === "/login") {
+            s.hs.once("POST", LOGIN, async () => {
+                await g.held;
+                late = s.hs.issue();
+                return { json: { user_id: USER, device_id: DEVICE, access_token: late } };
+            });
+        }
+        const starting = s.session.start();
+        await flush();
+        expect(await outcome(starting)).toBe(PENDING);
+        expect(s.hs.to(LOGIN)).toHaveLength(at === "/login" ? 1 : 0);
+        expect(await outcome(s.session.logout())).toEqual({ ok: true, value: null });
+        expect(await outcome(starting)).toMatchObject({ ok: false, code: "logged-out", retryable: false });
+        g.release();
+        await flush();
+        expect(s.session.signedIn).toBe(false);
+        expect(s.session.deviceId).toBeNull();
+        if (at === "the bridge") expect(s.hs.seen).toHaveLength(0);
+        // A /login that completed anyway is signed out: the device it made does not stay.
+        else expect(s.hs.to(LOGOUT).map((r) => r.headers.authorization)).toEqual([`Bearer ${late}`]);
+    });
+
+    it("control: without logout(), that first start() signs in", async () => {
+        const g = gate();
+        const s = setup();
+        s.hs.once("POST", LOGIN, async () => {
+            await g.held;
+            return { json: { user_id: USER, device_id: DEVICE, access_token: s.hs.issue() } };
+        });
+        const starting = s.session.start();
+        await flush();
+        g.release();
+        expect(await outcome(starting)).toMatchObject({ ok: true });
+    });
+});
+
+describe("abortAll() and the sign-in in flight", () => {
+    it("a start() after abortAll() begins a new sign-in instead of sharing the aborted one", async () => {
+        const g = gate();
+        let calls = 0;
+        const s = setup({
+            bridge: {
+                session: async () => {
+                    calls += 1;
+                    if (calls === 1) await g.held;
+                    return { homeserver_base_url: BASE, user_id: USER, login_token: LOGIN_TOKEN };
+                },
+            },
+        });
+        const first = s.session.start();
+        await flush();
+        s.session.abortAll();
+        expect(await outcome(first)).toMatchObject({ ok: false, code: "aborted" });
+        expect(await outcome(s.session.start())).toMatchObject({ ok: true });
+        expect(calls).toBe(2);
+        g.release();
+        await flush();
+        // The aborted sign-in, released late, sends nothing.
+        expect(s.hs.to(LOGIN)).toHaveLength(1);
+    });
+
+    it.each([
+        ["a new device (no id yet): signed out, not left behind", null, DEVICE, true],
+        ["this session's own device: dropped, the device kept", "KEPT", "KEPT", false],
+        ["another device than this session's: signed out", "KEPT", "OTHER", true],
+    ])("a /login answered after abortAll() stores nothing; %s", async (_, deviceId, answered, signedOut) => {
+        const g = gate();
+        const s = setup({ deviceId });
+        s.hs.once("POST", LOGIN, async () => {
+            await g.held;
+            return { json: { user_id: USER, device_id: answered, access_token: "access-late-SECRET" } };
+        });
+        const first = s.session.start();
+        await flush();
+        s.session.abortAll();
+        expect(await outcome(first)).toMatchObject({ ok: false, code: "aborted" });
+        g.release();
+        await flush();
+        expect(s.session.signedIn).toBe(false);
+        expect(s.session.deviceId).toBe(deviceId);
+        expect(s.hs.to(LOGOUT).map((r) => r.headers.authorization)).toEqual(signedOut ? ["Bearer access-late-SECRET"] : []);
+        // The session goes on: a later start signs in.
+        expect(await outcome(s.session.start())).toMatchObject({ ok: true });
+    });
+});
+
+describe("a hard 401 for a token already replaced (another server: revokes old tokens on refresh)", () => {
+    /** A request waits out a rate limit holding access-1 while another renews to access-2, revoking access-1. */
+    async function staleWait() {
+        const s = await started();
+        s.hs.revokeOnRefresh = true;
+        s.hs.once("GET", DEVICES, () => ({ status: 429, json: { errcode: "M_LIMIT_EXCEEDED", retry_after_ms: 1_000 } }));
+        const waiting = s.session.request({ name: "devices" }, null);
+        await flush();
+        s.hs.once("GET", DEVICES, () => ({ status: 401, json: { errcode: "M_UNKNOWN_TOKEN", soft_logout: true } }));
+        expect(await outcome(s.session.request({ name: "devices" }, null))).toMatchObject({ ok: true });
+        expect(s.hs.revoked.has("access-1-SECRET")).toBe(true);
+        return { ...s, waiting };
+    }
+
+    it("repeats the request once with the current token instead of ending the session", async () => {
+        const s = await staleWait();
+        s.clock.advance(1_000);
+        expect(await outcome(s.waiting)).toMatchObject({ ok: true });
+        expect(s.hs.to(DEVICES).slice(-2).map((r) => r.headers.authorization)).toEqual(["Bearer access-1-SECRET", "Bearer access-2-SECRET"]);
+        expect(s.session.signedIn).toBe(true);
+    });
+
+    it("ends the session when the current token gets a hard 401 too", async () => {
+        const s = await staleWait();
+        s.hs.unknownToken = "hard";
+        s.hs.expireTokens();
+        s.clock.advance(1_000);
+        expect(await outcome(s.waiting)).toMatchObject({ ok: false, code: "logged-out" });
+        expect(s.session.signedIn).toBe(false);
+    });
+
+    it("answers token-rejected (retryable) when the repeat's token is replaced again before it answers", async () => {
+        const s = await staleWait();
+        const g = gate();
+        let holdNext = true;
+        s.hs.on("GET", DEVICES, async () => {
+            if (!holdNext) return { json: { devices: [] } };
+            holdNext = false;
+            await g.held;
+            return { status: 401, json: { errcode: "M_UNKNOWN_TOKEN" } };
+        });
+        s.clock.advance(1_000);
+        await flush();
+        // The repeat (with access-2) is held; another request renews to access-3.
+        s.hs.once("GET", DEVICES, () => ({ status: 401, json: { errcode: "M_UNKNOWN_TOKEN", soft_logout: true } }));
+        expect(await outcome(s.session.request({ name: "devices" }, null))).toMatchObject({ ok: true });
+        g.release();
+        expect(await outcome(s.waiting)).toMatchObject({ ok: false, code: "token-rejected", retryable: true });
+        expect(s.session.signedIn).toBe(true);
+    });
+});
+
+describe("credentials with whitespace are refused, each kind", () => {
+    it.each([
+        ["a space in the login answer's access token", { access_token: "a b" }],
+        ["a tab in the login answer's access token", { access_token: "a\tb" }],
+        ["a space in the login answer's refresh token", { access_token: "a", refresh_token: "r b" }],
+    ])("%s", async (_, extra) => {
+        const s = setup();
+        s.hs.once("POST", LOGIN, () => ({ json: { user_id: USER, device_id: DEVICE, ...extra } }));
+        expect(await s.session.start()).toMatchObject({ ok: false, code: "bad-response" });
+        expect(s.session.signedIn).toBe(false);
+    });
+
+    it.each([
+        ["a space in the refresh answer's access token", { access_token: "a b" }],
+        ["a space in the refresh answer's refresh token", { access_token: "a", refresh_token: "r b" }],
+    ])("%s", async (_, json) => {
+        const { hs, session } = await started();
+        hs.expireTokens();
+        hs.once("POST", REFRESH, () => ({ json }));
+        expect(await session.request({ name: "devices" }, null)).toMatchObject({ ok: false, code: "renewal-failed", status: 200 });
+    });
+
+    it.each([" ", "\t", "\n"])("the bridge's login token with %j", async (ws) => {
+        const s = setup({ bridge: bridgeOf(() => ({ login_token: `jwt${ws}part` })).bridge });
+        expect(await s.session.start()).toMatchObject({ ok: false, code: "bridge-failed" });
+        expect(s.hs.seen).toHaveLength(0);
+    });
+});
+
+describe("a dead refresh token", () => {
+    it("is dropped after a 403 and never sent again, even when the sign-in after it fails", async () => {
+        let fail = false;
+        const s = setup({
+            bridge: {
+                session: async () => {
+                    if (fail) throw { status: 503 };
+                    return { homeserver_base_url: BASE, user_id: USER, login_token: LOGIN_TOKEN };
+                },
+            },
+        });
+        expect((await s.session.start()).ok).toBe(true);
+        fail = true;
+        s.hs.expireTokens();
+        s.hs.expireRefreshTokens();
+        expect(await s.session.request({ name: "devices" }, null)).toMatchObject({ code: "renewal-failed" });
+        expect(await s.session.request({ name: "devices" }, null)).toMatchObject({ code: "renewal-failed" });
+        expect(s.hs.to(REFRESH)).toHaveLength(1);
     });
 });
 

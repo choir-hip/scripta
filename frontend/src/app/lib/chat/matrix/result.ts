@@ -13,11 +13,11 @@ export type FailureCode =
     | "invalid-homeserver"
     /** The bridge could not give a login token (its HTTP status, if any, is `status`). */
     | "bridge-failed"
-    /** The bridge or the homeserver named another homeserver, user or device than this session's. */
+    /** The bridge or the homeserver named another homeserver, user or device than this session's. Ends the session. */
     | "session-mismatch"
-    /** No session: `start()` has not succeeded, or the session was ended. */
+    /** No session yet: `start()` has not succeeded. (After the end, calls answer the end's code.) */
     | "not-signed-in"
-    /** The homeserver signed this device out (a hard logout): the device is gone; never re-login over it. */
+    /** The homeserver signed this device out (a hard logout for the current token), or `logout()` ended the session: never re-login over the device. */
     | "logged-out"
     /** The access token was refused and renewing it did not fix that. */
     | "token-rejected"

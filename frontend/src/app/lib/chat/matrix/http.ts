@@ -193,6 +193,8 @@ export async function exchange(input: ExchangeInput): Promise<Exchange> {
         });
     } catch {
         // The thrown error is never read: a browser's message can quote the URL.
+        // A redirect whose answer has no CORS headers lands here too: the
+        // browser fails the fetch (nothing followed), so it reads as `network`.
         return fail(failure(input.signal.aborted ? "aborted" : "network", true));
     }
     const status = response.status;

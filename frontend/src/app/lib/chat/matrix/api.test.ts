@@ -112,17 +112,27 @@ describe("sync", () => {
         }
     });
 
-    it("a 400 on a sync with a since is since-refused (Synapse's answer to a malformed since)", async () => {
-        const { session } = await setup(["GET", `${C}/v3/sync`, () => ({ status: 400, json: { errcode: "M_UNKNOWN", error: "Invalid stream token" } })]);
+    it.each(["M_UNKNOWN", "M_UNKNOWN_POS"] as const)("a 400 %s on a sync with a since is since-refused (M_UNKNOWN: Synapse's answer to a malformed since)", async (errcode) => {
+        const { session } = await setup(["GET", `${C}/v3/sync`, () => ({ status: 400, json: { errcode, error: "Invalid stream token" } })]);
         expect(await api.sync(session, { since: "bogus", filterId: null, timeoutMs: 0 })).toEqual({
             ok: false,
             code: "since-refused",
             retryable: false,
             status: 400,
-            errcode: "M_UNKNOWN",
+            errcode,
             retryAfterMs: null,
             argument: null,
         });
+    });
+
+    it.each([
+        ["M_BAD_JSON", { errcode: "M_BAD_JSON" }],
+        ["M_INVALID_PARAM", { errcode: "M_INVALID_PARAM" }],
+        ["an unknown errcode", { errcode: "M_SOMETHING" }],
+        ["no errcode", {}],
+    ])("a 400 with %s on a sync with a since stays refused: starting over may not fix it (the filter, say)", async (_, json) => {
+        const { session } = await setup(["GET", `${C}/v3/sync`, () => ({ status: 400, json })]);
+        expect(await api.sync(session, { since: "s", filterId: "f", timeoutMs: 0 })).toMatchObject({ ok: false, code: "refused", status: 400 });
     });
 
     it("a 400 on an initial sync stays refused; other failures of a sync with a since are unchanged", async () => {

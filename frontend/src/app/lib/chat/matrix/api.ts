@@ -6,7 +6,7 @@
 
 import type { Endpoint } from "./endpoints";
 import { own, type JsonObject } from "./http";
-import { failure, invalid, ok, type Failure, type Result } from "./result";
+import { failure, invalid, ok, type Failure, type KnownErrcode, type Result } from "./result";
 import type { Answer, MatrixSession } from "./session";
 import { isCount, isDeviceId, isDisplayText, isEventId, isEventType, isRoomId, isToken, isTxnId, isUserId, MAX_ID } from "./validate";
 
@@ -98,11 +98,17 @@ export interface SyncArgs {
  * `next_batch` is checked here.
  *
  * A 400 on a sync that carried a `since` is `since-refused` (start over
- * with an initial sync): real servers do not send `M_UNKNOWN_POS` (Synapse
- * answers a malformed `since` with 400 `M_UNKNOWN`), and some answer an
- * unknown `since` with 200 and a full initial sync (Tuwunel), which this
- * call cannot tell from an incremental one.
+ * with an initial sync) only under an errcode for which that is the remedy:
+ * `M_UNKNOWN` (Synapse's answer to a malformed `since`) and `M_UNKNOWN_POS`
+ * (the position code, which the servers in use do not send). Any other 400
+ * stays `refused`: it may be about another parameter (the filter), which
+ * starting over would not fix. Some servers answer an unknown `since` with
+ * 200 and a full initial sync (Tuwunel), which this call cannot tell from an
+ * incremental one.
  */
+/** The 400 errcodes that name the `since` position (the remedy: an initial sync). */
+const SINCE_ERRCODES: ReadonlySet<KnownErrcode | null> = new Set(["M_UNKNOWN", "M_UNKNOWN_POS"]);
+
 export function sync(session: MatrixSession, args: SyncArgs, options?: CallOptions): Promise<Result<{ nextBatch: string; response: JsonObject }>> {
     if (args.since !== null && !isToken(args.since)) return Promise.resolve(invalid("since"));
     if (args.filterId !== null && !isToken(args.filterId)) return Promise.resolve(invalid("filterId"));
@@ -115,7 +121,7 @@ export function sync(session: MatrixSession, args: SyncArgs, options?: CallOptio
         const nextBatch = own(json, "next_batch");
         return isToken(nextBatch) ? { nextBatch, response: json } : null;
     }).then((r) =>
-        !r.ok && args.since !== null && r.status === 400 && r.code === "refused"
+        !r.ok && args.since !== null && r.status === 400 && r.code === "refused" && SINCE_ERRCODES.has(r.errcode)
             ? failure("since-refused", false, { status: r.status, errcode: r.errcode })
             : r,
     );

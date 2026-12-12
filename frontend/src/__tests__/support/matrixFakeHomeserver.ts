@@ -86,6 +86,15 @@ export class FakeHomeserver {
      */
     deadRefresh: "synapse" | "soft-logout" = "synapse";
     /**
+     * Another server's behaviour, not Synapse 1.167's: a refresh revokes
+     * every access token issued before it, and a revoked token answers a
+     * hard 401 (no soft logout). Synapse keeps the old token valid until it
+     * expires, as a soft logout.
+     */
+    revokeOnRefresh = false;
+    /** Access tokens revoked (answered 401 without soft logout). */
+    readonly revoked = new Set<string>();
+    /**
      * When set, an aborted fetch rejects only after this many ms of the
      * clock (a network that takes time to let go of a request).
      */
@@ -115,6 +124,10 @@ export class FakeHomeserver {
                 return { status: 401, json: { errcode: "M_UNKNOWN_TOKEN", error: "refresh token does not exist" } };
             }
             this.spentRefreshTokens.add(refresh_token);
+            if (this.revokeOnRefresh) {
+                for (const t of this.valid) this.revoked.add(t);
+                this.valid.clear();
+            }
             const next = `refresh-${this.#issued + 1}`;
             this.refreshTokens.add(next);
             return { json: { access_token: this.issue(), refresh_token: next, expires_in_ms: 900_000 } };
@@ -192,11 +205,10 @@ export class FakeHomeserver {
         const scripted = this.#once.get(key)?.shift();
         let handler = scripted ?? this.#always.get(key);
         const auth = headers.authorization;
-        if (scripted === undefined && auth !== undefined && !this.valid.has(auth.replace(/^Bearer /, ""))) {
-            handler = () => ({
-                status: 401,
-                json: { errcode: "M_UNKNOWN_TOKEN", error: "Access token has expired", soft_logout: this.unknownToken === "soft" },
-            });
+        const token = auth?.replace(/^Bearer /, "");
+        if (scripted === undefined && token !== undefined && !this.valid.has(token)) {
+            const soft = !this.revoked.has(token) && this.unknownToken === "soft";
+            handler = () => ({ status: 401, json: { errcode: "M_UNKNOWN_TOKEN", error: "Access token has expired", soft_logout: soft } });
         }
         handler ??= () => ({ status: 404, json: { errcode: "M_UNRECOGNIZED", error: "Unrecognized request" } });
         const reply = await new Promise<Reply>((resolve, reject) => {
