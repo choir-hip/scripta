@@ -47,6 +47,14 @@ export class WasmCrypto extends CryptoDriver {
                           await deleteDatabase(`${name}::matrix-sdk-crypto`, timeouts.openTimeoutMs);
                           await deleteDatabase(`${name}::matrix-sdk-crypto-meta`, timeouts.openTimeoutMs);
                       },
+            // Read from the database list (where the realm has it): the store's main database by upstream's name.
+            coreStoreExists:
+                typeof indexedDB === "undefined" || typeof indexedDB.databases !== "function"
+                    ? undefined
+                    : async (name) => {
+                          const all = await indexedDB.databases();
+                          return all.some((d) => d.name === `${name}::matrix-sdk-crypto`);
+                      },
             transport: options.transport,
             storage,
             // A stopped module stays stopped in its realm: re-creation is a new worker.

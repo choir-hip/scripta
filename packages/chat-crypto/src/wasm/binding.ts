@@ -8,8 +8,8 @@
 // getRoomSettings, Migration, PickledInboundGroupSession, the key import,
 // export and backup calls, secrets bundles, dehydrated devices, history
 // bundles, QR login (QrCodeData, QrCodeIntent, Rendezvous) and the
-// register*Callback calls (README, "What WasmCrypto never
-// calls"; test/architecture.test.ts checks the source).
+// register*Callback calls (README, "What the port does not offer, and
+// why"; test/architecture.test.ts checks the source).
 
 export interface BindingUserId {
     toString(): string;

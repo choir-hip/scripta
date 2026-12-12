@@ -32,6 +32,7 @@ export type CoreErrorCode =
     | "unknown-verification"
     /** The store could not be opened in time (blocked by another connection, or hung); the module is fine. */
     | "store-unavailable"
+    | "store-incomplete"
     | "failed";
 
 export class CoreError extends Error {
@@ -143,6 +144,14 @@ export interface CryptoCore {
     healthy(): boolean;
     /** Why it stopped, or null. */
     stopReason(): string | null;
+    /**
+     * The method of this core whose own call stopped the module (a trap in
+     * it, or its guard), or null: not stopped, stopped by another machine's
+     * call or a panic found later, or not known. Optional: a core without
+     * it gives the driver no attribution, and the driver then never counts
+     * a stop against the events in flight as a trap (README, "Large syncs").
+     */
+    stoppedIn?(): string | null;
     close(): Promise<void>;
 
     receiveSyncChanges(input: CoreSyncInput): Promise<readonly CoreToDevice[]>;

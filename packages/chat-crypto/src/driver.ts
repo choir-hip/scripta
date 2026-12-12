@@ -87,7 +87,7 @@ import {
 import { MAX_INDEX, ReplayGuard, type ReplayVerdict } from "./replay.ts";
 import { driverKeys, SealedDriverStorage } from "./sealed-storage.ts";
 import { StorageFailure, StorageUnavailable, StoreDeleted, type DriverStorage, type DriverStorageFactory } from "./storage.ts";
-import type { CryptoTransport, OutgoingRequest, TransportResponse } from "./transport.ts";
+import type { CryptoTransport, OutgoingRequest, RequestKind, TransportResponse } from "./transport.ts";
 import * as v from "./validate.ts";
 
 /** The hybrid room algorithm's name, as `m.room.encryption` carries it. */
@@ -116,10 +116,20 @@ export interface DriverLimits {
     /** The machine's refusals of a sync (from one `since`) after which the refused step's events are fed one at a time. */
     readonly isolateAfterFailures: number;
     /**
-     * Stops of the module with an event in flight after which it is fed
-     * alone (in a slice), or dropped as `trapped` (alone).
+     * Stops attributed to the sync call an event was in flight in (a trap
+     * in it, or its guard) after which it is fed alone (from a slice of any
+     * size), or dropped as `trapped` (alone): two and two, four in all.
+     */
+    readonly trapsPerEvent: number;
+    /**
+     * Stops of any cause with an event in flight (the page's timeout, a
+     * reload, another call's trap) after which it is fed alone, or dropped
+     * as `trapped` (alone): a hang the module's guard cannot see still ends.
      */
     readonly stopsPerEvent: number;
+    /** Events, and JSON bytes, held from fed steps of a sync not released yet; past either, `sync-unprocessable`. */
+    readonly maxHeldEvents: number;
+    readonly maxHeldBytes: number;
 }
 
 export const DEFAULT_LIMITS: DriverLimits = {
@@ -133,7 +143,10 @@ export const DEFAULT_LIMITS: DriverLimits = {
     sliceBytes: 4 * v.MAX_JSON,
     maxEventBytes: v.MAX_JSON,
     isolateAfterFailures: 3,
-    stopsPerEvent: 2,
+    trapsPerEvent: 2,
+    stopsPerEvent: 8,
+    maxHeldEvents: 50_000,
+    maxHeldBytes: 64 * v.MAX_JSON,
 };
 
 export interface DriverOptions {
@@ -141,6 +154,13 @@ export interface DriverOptions {
     readonly core: CoreFactory;
     /** Deletes a crypto store (for `destroy()`); none for a core whose stores live only in memory. */
     readonly destroyCoreStore?: CoreStoreDestroyer;
+    /**
+     * Whether a crypto store of that name exists, read before it is opened
+     * (null: cannot tell). A full open of an existing crypto store whose
+     * driver storage was never written (a destroy that did not finish) is
+     * refused with `store-incomplete`.
+     */
+    readonly coreStoreExists?: (storeName: string) => Promise<boolean | null>;
     readonly transport: CryptoTransport;
     readonly storage: DriverStorageFactory;
     /**
@@ -168,6 +188,7 @@ const POSITION_KEY = "sync:position";
 const LAST_SYNC_KEY = "sync:last";
 const OPENED_KEY = "store:opened";
 const PROGRESS_KEY = "sync:progress";
+const ISOLATION_KEY = "sync:isolation";
 const RESET_PENDING_KEY = "identity:reset-pending";
 
 /** A reset's uploads, kept until the server accepted them, with what it set out to replace. */
@@ -236,7 +257,8 @@ interface SyncChunk {
  * chunks (`chunkKey(i)`), and how the feed stands. Not tied to one
  * response: a re-fetch for the same `since` (another `nextBatch`, more
  * events) or a start over skips every event fed, and hands out what each
- * gave once (README, "Large syncs").
+ * gave once (README, "Large syncs"). Written before every step, so kept
+ * small: what changes rarely is in `SyncIsolation`.
  */
 interface SyncProgress {
     /** The `since` the refusals are counted for. */
@@ -245,17 +267,29 @@ interface SyncProgress {
     readonly attempts: number;
     /** Chunks stored. */
     readonly chunks: number;
-    /** Event keys fed one at a time. */
-    readonly isolate: readonly string[];
-    /** Event key → stops of the module while it was in flight. */
-    readonly stops: Readonly<Record<string, number>>;
+    /** Events the chunks settle, and the chunks' JSON size: bounded (`maxHeldEvents`, `maxHeldBytes`). */
+    readonly heldEvents: number;
+    readonly heldBytes: number;
     /** The keys being fed, written before the machine sees them: found after a stop, their outcome is unknown. */
     readonly inFlight: readonly string[] | null;
+    /** Written after the stop: the core said this machine's sync call stopped the module (a trap, or its guard). */
+    readonly inFlightTrap: boolean;
+}
+
+/** Which events are fed alone, and the stops counted against each; written only when it changes. */
+interface SyncIsolation {
+    /** Event keys fed one at a time. */
+    readonly isolate: readonly string[];
+    /** Event key → stops of the module while it was in flight, whatever their cause. */
+    readonly stops: Readonly<Record<string, number>>;
+    /** Event key → stops attributed to the sync call it was in flight in (`CryptoCore.stoppedIn`). */
+    readonly traps: Readonly<Record<string, number>>;
 }
 
 /** The progress with its chunks, as held in memory (`stored` of them written). */
 interface FeedState {
     readonly progress: SyncProgress;
+    readonly isolation: SyncIsolation;
     readonly chunks: readonly SyncChunk[];
     readonly stored: number;
 }
@@ -270,6 +304,10 @@ export interface Dropped {
 /** The pseudo key of a feed of the device lists and counts alone. */
 const LISTS = "#lists";
 const chunkKey = (i: number) => `sync:chunk:${i}`;
+const emptyIsolation = (): SyncIsolation => ({ isolate: [], stops: {}, traps: {} });
+const emptyProgress = (since: string | null): SyncProgress => ({ since, attempts: 0, chunks: 0, heldEvents: 0, heldBytes: 0, inFlight: null, inFlightTrap: false });
+/** Past the bound of what a sync not released may hold. */
+class HeldTooMuch extends Error {}
 
 const emptyPart = (): SyncPart => ({ candidates: [], roomKeys: [], undecryptable: 0, possiblyProcessed: 0, refused: 0, trapped: 0, details: [], verificationRequests: [], flows: [] });
 
@@ -488,6 +526,7 @@ export class CryptoDriver implements CryptoPort {
         if (e instanceof StorageUnavailable || (e instanceof CoreError && e.code === "store-unavailable")) {
             return { code: "store-unavailable", message: "the store is not available now (an open that did not finish in time, or a connection closed by another tab's upgrade or by the browser): recreate() or open it again" };
         }
+        if (e instanceof CoreError && e.code === "store-incomplete") return { code: "store-incomplete", message: e.message };
         if (e instanceof CoreError && e.code === "module-stopped") {
             this.markDead(e.message);
             return this.stoppedError();
@@ -560,8 +599,13 @@ export class CryptoDriver implements CryptoPort {
             const raw = await this.options.storage.open(checked.storeName);
             const keys = await driverKeys(checked.passphrase);
             this.storage = new GuardedStorage(checked.passphrase === null ? raw : new SealedDriverStorage(raw, keys), raw);
-            if (mode === "decrypt-only" && (await this.storage.get(OPENED_KEY)) !== true) {
+            const opened = (await this.storage.get(OPENED_KEY)) === true;
+            if (mode === "decrypt-only" && !opened) {
                 throw new StorageUnavailable("the main process has not opened this store yet");
+            }
+            // A crypto store without the driver's storage: a destroy() that deleted the driver's database first and stopped.
+            if (mode === "full" && !opened && checked.storeName !== null && (await this.storeIncomplete(checked.storeName))) {
+                throw new CoreError("store-incomplete", "the crypto store exists without its driver storage (a destroy() that did not finish): destroy() it again");
             }
             this.replay = new ReplayGuard(this.storage, keys.digests, { readOnly: mode === "decrypt-only" });
             const core = await this.options.core(checked);
@@ -581,6 +625,11 @@ export class CryptoDriver implements CryptoPort {
             this.mode = null;
             return err(error);
         }
+    }
+
+    /** Whether the crypto store exists while the driver's storage has never been written for it. */
+    protected async storeIncomplete(storeName: string): Promise<boolean> {
+        return (await this.options.coreStoreExists?.(storeName)) === true;
     }
 
     /** Forgets the instance (and its in-memory state); never calls the module once it is dead. */
@@ -762,71 +811,111 @@ export class CryptoDriver implements CryptoPort {
      * - a step in flight at a stop is fed again first, and what comes back
      *   undecryptable from it is counted as possibly processed (its first
      *   processing may have been stored by the machine and not reported);
-     * - an event in flight at two stops in a slice is fed alone from then
-     *   on; alone at two stops, it is dropped (`trapped`);
+     *   an event in flight that a re-fetch leaves out is counted so too;
+     * - an event in flight at `trapsPerEvent` stops the core attributes to
+     *   this sync call (or `stopsPerEvent` of any cause) is fed alone from
+     *   then on; alone at as many again, it is dropped (`trapped`);
      * - a refusal by the machine counts toward the sync's attempts; at
      *   `isolateAfterFailures`, the refused step's events are fed alone,
      *   and one refused alone is dropped (`refused`); the lists refused
-     *   alone after that answer `sync-unprocessable`.
+     *   alone after that answer `sync-unprocessable`;
+     * - past `maxHeldEvents` or `maxHeldBytes` held for a sync not released,
+     *   the held results are cleared and the sync is `sync-unprocessable`.
      */
     protected async feedSync(core: CryptoCore, input: SyncInput, digest: string, dropped: Dropped, state: FeedState): Promise<Result<SyncOutput>> {
         const limit = this.limits.isolateAfterFailures;
         let chunks = [...state.chunks];
         let stored = state.stored;
         let attempts = state.progress.attempts;
-        const isolate = new Set(state.progress.isolate);
-        const stops: Record<string, number> = { ...state.progress.stops };
+        let heldEvents = state.progress.heldEvents ?? 0;
+        let heldBytes = state.progress.heldBytes ?? 0;
+        const isolate = new Set(state.isolation.isolate);
+        const stops: Record<string, number> = { ...state.isolation.stops };
+        const traps: Record<string, number> = { ...state.isolation.traps };
+        let isolationChanged = false;
+        const over = (k: string) => (traps[k] ?? 0) >= this.limits.trapsPerEvent || (stops[k] ?? 0) >= this.limits.stopsPerEvent;
         const unknown = new Set<string>();
         const inFlight = state.progress.inFlight;
         if (inFlight) {
-            for (const k of inFlight) stops[k] = (stops[k] ?? 0) + 1;
-            if (inFlight.length === 1) isolate.add(inFlight[0] as string);
-            else
-                for (const k of inFlight) {
-                    if ((stops[k] ?? 0) >= this.limits.stopsPerEvent) {
-                        isolate.add(k);
-                        stops[k] = 0;
-                    }
+            const trap = state.progress.inFlightTrap === true;
+            for (const k of inFlight) {
+                stops[k] = (stops[k] ?? 0) + 1;
+                if (trap) traps[k] = (traps[k] ?? 0) + 1;
+                if (k !== LISTS && !isolate.has(k) && over(k)) {
+                    // From a slice (of any size, one event too) to alone: counted again from zero.
+                    isolate.add(k);
+                    stops[k] = 0;
+                    traps[k] = 0;
                 }
-            for (const k of inFlight) unknown.add(k);
+                unknown.add(k);
+            }
+            isolationChanged = true;
         }
+        const isolation = (): SyncIsolation => ({ isolate: [...isolate], stops: { ...stops }, traps: { ...traps } });
+        let current: SyncProgress = { ...state.progress, since: input.since, heldEvents, heldBytes, inFlight: null, inFlightTrap: false };
         const save = async (keys: readonly string[] | null, add: readonly SyncChunk[]): Promise<void> => {
             chunks = [...chunks, ...add];
-            const progress: SyncProgress = { since: input.since, attempts, chunks: chunks.length, isolate: [...isolate], stops: { ...stops }, inFlight: keys };
+            for (const c of add) {
+                heldEvents += c.fed.length;
+                heldBytes += JSON.stringify(c).length;
+            }
+            if (heldEvents > this.limits.maxHeldEvents || heldBytes > this.limits.maxHeldBytes) throw new HeldTooMuch();
+            const progress: SyncProgress = { since: input.since, attempts, chunks: chunks.length, heldEvents, heldBytes, inFlight: keys, inFlightTrap: false };
+            current = progress;
             // In memory, nothing is in flight unless the machine is being fed (a failed write does not make a stop).
-            this.partial = { progress: { ...progress, inFlight: null }, chunks, stored };
-            await this.keepProgress(progress, chunks, stored);
+            this.partial = { progress: { ...progress, inFlight: null }, isolation: isolation(), chunks, stored };
+            await this.keepProgress(progress, chunks, stored, isolationChanged ? isolation() : null);
             stored = chunks.length;
-            this.partial = { progress: { ...progress, inFlight: null }, chunks, stored };
+            isolationChanged = false;
+            this.partial = { progress: { ...progress, inFlight: null }, isolation: isolation(), chunks, stored };
+        };
+        const tooMuch = async (): Promise<Result<SyncOutput>> => {
+            await this.clearHeld(chunks.length).catch(() => undefined);
+            return this.syncFailed(input, { code: "internal", message: "more held for this sync than the bound" }, true);
         };
 
         const fed = new Set(chunks.flatMap((c) => c.fed));
         const keys = await eventKeys(input.toDevice);
+        const present = new Set(keys);
         const pending = input.toDevice.map((event, i) => ({ key: keys[i] as string, event })).filter((x) => !fed.has(x.key));
-        // An event alone in flight at two stops stops the module: dropped, so that the sync goes on.
-        const trapped = pending.filter((x) => isolate.has(x.key) && (stops[x.key] ?? 0) >= this.limits.stopsPerEvent);
         let carry: SyncChunk[] = [];
+        // In flight at a stop and left out of this response (a re-fetch): their outcome is unknown, and they are not fed again.
+        const omitted = [...unknown].filter((k) => k !== LISTS && !present.has(k) && !fed.has(k));
+        if (omitted.length > 0) {
+            const part = emptyPart();
+            part.possiblyProcessed = omitted.length;
+            carry.push({ fed: omitted, part });
+        }
+        // An event alone in flight at its limit of stops stops the module: dropped, so that the sync goes on.
+        const trapped = pending.filter((x) => isolate.has(x.key) && over(x.key));
         if (trapped.length > 0) {
             const part = emptyPart();
             part.trapped = trapped.length;
             for (const x of trapped) if (part.details.length < MAX_DROP_DETAILS) part.details.push(dropDetail(x.event, "trapped"));
-            carry = [{ fed: trapped.map((x) => x.key), part }];
+            carry.push({ fed: trapped.map((x) => x.key), part });
         }
-        if ((stops[LISTS] ?? 0) >= this.limits.stopsPerEvent) {
-            // The lists alone stopped the module twice: only a start over leaves them.
+        if (over(LISTS)) {
+            // The lists alone stopped the module at their limit: only a start over leaves them.
             await save(null, carry).catch(() => undefined);
             return this.syncFailed(input, { code: "internal", message: "the device lists stopped the module" }, true);
         }
+        if (heldEvents > this.limits.maxHeldEvents || heldBytes > this.limits.maxHeldBytes) return tooMuch();
         const live = pending.filter((x) => !trapped.includes(x));
-        // What was in flight at a stop goes first, as it was.
-        const ordered = [...live.filter((x) => unknown.has(x.key)), ...live.filter((x) => !unknown.has(x.key))];
+        const ordered = this.feedOrder(live, unknown);
         type Item = (typeof ordered)[number];
         const steps: { items: Item[]; alone: boolean; unknown: boolean; lists: boolean }[] = [];
         let run: Item[] = [];
         const flush = () => {
             if (run.length === 0) return;
-            for (const unk of [true, false]) {
-                const group = run.filter((x) => unknown.has(x.key) === unk);
+            // Consecutive runs of in-flight and new events, in the order given: never one slice of both.
+            const groups: Item[][] = [];
+            for (const x of run) {
+                const last = groups.at(-1);
+                if (last && unknown.has((last[0] as Item).key) === unknown.has(x.key)) last.push(x);
+                else groups.push([x]);
+            }
+            for (const group of groups) {
+                const unk = unknown.has((group[0] as Item).key);
                 const slices = sliceToDevice(
                     group.map((x) => x.event),
                     this.limits.sliceEvents,
@@ -857,6 +946,7 @@ export class CryptoDriver implements CryptoPort {
             try {
                 await save(stepKeys, carry);
             } catch (e) {
+                if (e instanceof HeldTooMuch) return tooMuch();
                 return this.syncFailed(input, this.failure(e));
             }
             carry = [];
@@ -870,7 +960,13 @@ export class CryptoDriver implements CryptoPort {
                 );
             } catch (e) {
                 // A stop: the step stays in flight in storage, for the feed after recreate() to find.
-                if ((e instanceof CoreError && e.code === "module-stopped") || !core.healthy()) return this.syncFailed(input, this.failure(e));
+                if ((e instanceof CoreError && e.code === "module-stopped") || !core.healthy()) {
+                    // Attributed to this call by the core: recorded (best effort; the driver's storage is not the module's).
+                    if (core.stoppedIn?.() === "receiveSyncChanges") {
+                        await this.keepProgress({ ...current, inFlight: stepKeys, inFlightTrap: true }, chunks, stored, null).catch(() => undefined);
+                    }
+                    return this.syncFailed(input, this.failure(e));
+                }
                 const error = this.failure(e);
                 if (step.alone && step.items.length === 1 && !step.lists) {
                     // Refused on its own: dropped and counted; the sync goes on.
@@ -882,8 +978,15 @@ export class CryptoDriver implements CryptoPort {
                     continue;
                 }
                 attempts += 1;
-                if (attempts >= limit) for (const x of step.items) isolate.add(x.key);
-                await save(null, []).catch(() => undefined);
+                if (attempts >= limit) {
+                    for (const x of step.items) isolate.add(x.key);
+                    isolationChanged = true;
+                }
+                try {
+                    await save(null, []);
+                } catch (s) {
+                    if (s instanceof HeldTooMuch) return tooMuch();
+                }
                 return this.syncFailed(input, error, step.lists && step.items.length === 0 && attempts > limit);
             }
             carry = [{ fed: step.items.map((x) => x.key), part: await this.collect(emptyPart(), got, step.unknown) }];
@@ -897,7 +1000,12 @@ export class CryptoDriver implements CryptoPort {
         this.unsaved = null;
         if (input.oneTimeKeyCounts) this.lastCounts = { ...input.oneTimeKeyCounts };
         const { output, window } = await this.afterSync(core, input, whole, dropped);
-        return this.releaseSync(input, digest, output, window, { progress: { since: input.since, attempts: 0, chunks: chunks.length, isolate: [], stops: {}, inFlight: null }, chunks, stored });
+        return this.releaseSync(input, digest, output, window, { progress: { ...current, attempts: 0, chunks: chunks.length, inFlight: null, inFlightTrap: false }, isolation: emptyIsolation(), chunks, stored });
+    }
+
+    /** What was in flight at a stop goes first, as it was: its outcome is settled before anything new is fed. */
+    protected feedOrder<T extends { readonly key: string }>(items: readonly T[], unknown: ReadonlySet<string>): T[] {
+        return [...items.filter((x) => unknown.has(x.key)), ...items.filter((x) => !unknown.has(x.key))];
     }
 
     /**
@@ -925,24 +1033,38 @@ export class CryptoDriver implements CryptoPort {
             if (p) {
                 const chunks: SyncChunk[] = [];
                 for (let i = 0; i < p.chunks; i++) chunks.push(((await this.store.get(chunkKey(i))) as SyncChunk | undefined) ?? { fed: [], part: emptyPart() });
-                s = { progress: p, chunks, stored: p.chunks };
+                const isolation = ((await this.store.get(ISOLATION_KEY)) as SyncIsolation | null | undefined) ?? emptyIsolation();
+                s = { progress: p, isolation, chunks, stored: p.chunks };
             } else {
-                s = { progress: { since, attempts: 0, chunks: 0, isolate: [], stops: {}, inFlight: null }, chunks: [], stored: 0 };
+                s = { progress: emptyProgress(since), isolation: emptyIsolation(), chunks: [], stored: 0 };
             }
         }
         // Another position (a start over): what was fed stays fed (a server delivers the same events again); the refusals, and the lists' stops, start over.
         if (s.progress.since !== since) {
-            const { [LISTS]: _lists, ...stops } = s.progress.stops;
-            s = { ...s, progress: { ...s.progress, since, attempts: 0, stops } };
+            const { [LISTS]: _s, ...stops } = s.isolation.stops;
+            const { [LISTS]: _t, ...traps } = s.isolation.traps;
+            s = { ...s, progress: { ...s.progress, since, attempts: 0 }, isolation: { ...s.isolation, stops, traps } };
         }
         return s;
     }
 
-    /** Stores the progress and the chunks not stored yet, in one write. */
-    protected async keepProgress(progress: SyncProgress, chunks: readonly SyncChunk[], stored: number): Promise<void> {
+    /** Stores the progress, the chunks not stored yet and (when it changed) the isolation, in one write. */
+    protected async keepProgress(progress: SyncProgress, chunks: readonly SyncChunk[], stored: number, isolation: SyncIsolation | null): Promise<void> {
         const entries: [string, unknown][] = [];
         for (let i = stored; i < chunks.length; i++) entries.push([chunkKey(i), chunks[i]]);
         entries.push([PROGRESS_KEY, progress]);
+        if (isolation) entries.push([ISOLATION_KEY, isolation]);
+        await this.store.write(entries);
+    }
+
+    /** Clears what is held for a sync not released: its chunks, progress and isolation. */
+    protected async clearHeld(chunks: number): Promise<void> {
+        this.partial = null;
+        const entries: [string, unknown][] = [
+            [PROGRESS_KEY, null],
+            [ISOLATION_KEY, null],
+        ];
+        for (let i = 0; i < chunks; i++) entries.push([chunkKey(i), undefined]);
         await this.store.write(entries);
     }
 
@@ -974,6 +1096,7 @@ export class CryptoDriver implements CryptoPort {
             [LAST_SYNC_KEY, stored],
             [DEDUPE_KEY, window],
             [PROGRESS_KEY, null],
+            [ISOLATION_KEY, null],
         ];
         for (let i = 0; i < feed.chunks.length; i++) entries.push([chunkKey(i), undefined]);
         try {
@@ -1239,7 +1362,7 @@ export class CryptoDriver implements CryptoPort {
     /** Sends a request an operation needs; its failure is the operation's. */
     protected async sendRequired(r: OutgoingRequest): Promise<void> {
         const res = await this.sendAndMark(r);
-        if (!res.ok) throw new TransportFailure(res.message, res.retryable);
+        if (!res.ok) throw new TransportFailure(res.message, res.retryable, r.kind);
     }
 
     /**
@@ -1370,7 +1493,7 @@ export class CryptoDriver implements CryptoPort {
             for (const r of requests) await this.sendRequired(r);
             return ok({ claimRounds, sharedWith: requests.length });
         } catch (e) {
-            if (e instanceof TransportFailure) return err({ code: "transport-failed", message: e.message, retryable: e.retryable });
+            if (e instanceof TransportFailure) return err({ code: "transport-failed", message: e.message, retryable: e.retryable, request: e.request });
             if (e instanceof ClaimsUnsettled) return err({ code: "claims-did-not-settle", message: e.message });
             throw e;
         }
@@ -1381,7 +1504,7 @@ export class CryptoDriver implements CryptoPort {
         await core.updateTrackedUsers(members);
         const flushed = await this.flush();
         if (flushed.failedKinds.includes("keys-query")) {
-            return { code: "transport-failed", message: "the members' key query could not be sent", retryable: true };
+            return { code: "transport-failed", message: "the members' key query could not be sent", retryable: true, request: "keys-query" };
         }
         return null;
     }
@@ -1559,7 +1682,8 @@ export class CryptoDriver implements CryptoPort {
     protected async identityNow(core: CryptoCore, user: string): Promise<IdentityState> {
         const id = await core.identity(user);
         if (!id) return { kind: "unknown", userId: user };
-        if (id.own) return { kind: "own", userId: user, masterKey: id.masterKey, verified: id.verified };
+        // A pending reset's identity is the machine's, not yet the server's: never reported as verified.
+        if (id.own) return { kind: "own", userId: user, masterKey: id.masterKey, verified: id.verified && !(this.storage && (await this.pendingReset())) };
         const stored = await this.store.get(acceptedKey(user));
         const accepted = typeof stored === "string" ? stored : null;
         if (id.verificationViolation || id.needsApproval) {
@@ -1625,7 +1749,10 @@ export class CryptoDriver implements CryptoPort {
         const own = await core.identity(core.userId);
         const device = (await core.devices(core.userId)).find((d) => d.deviceId === core.deviceId);
         const allKeys = cs.hasMaster && cs.hasSelfSigning && cs.hasUserSigning;
-        const ownIdentityVerified = Boolean(own?.verified);
+        const pending = this.storage ? await this.pendingReset() : null;
+        // While a reset is pending, the machine holds its identity as ours and verified; the server has not
+        // accepted it (or this device has not signed it), so it is reported as not verified.
+        const ownIdentityVerified = Boolean(own?.verified) && !pending;
         const thisDeviceSigned = Boolean(device?.signedByOwner);
         let status: CrossSigningState["status"];
         if (!own) status = "needs-bootstrap";
@@ -1633,7 +1760,6 @@ export class CryptoDriver implements CryptoPort {
         else if (!allKeys) status = "waiting-for-secrets";
         else if (!thisDeviceSigned) status = "needs-bootstrap";
         else status = "ready";
-        const pending = this.storage ? await this.pendingReset() : null;
         return {
             status,
             resetPending: pending ? pending.stage : null,
@@ -1670,12 +1796,32 @@ export class CryptoDriver implements CryptoPort {
         return this.run(true, async (core) => {
             if (confirmation !== ABANDON_RESET_CONFIRMATION) throw new v.InvalidArgument("confirmation", `must be "${ABANDON_RESET_CONFIRMATION}" (the person chose not to finish the reset)`);
             this.writable();
-            // Nothing is sent: the uploads kept are forgotten, and the identity on the server stays as it is.
-            await this.store.write([[RESET_PENDING_KEY, null]]);
+            if (await this.pendingReset()) {
+                try {
+                    await this.returnToServerIdentity(core);
+                } catch (e) {
+                    if (e instanceof TransportFailure) return err({ code: "transport-failed", message: e.message, retryable: e.retryable, request: e.request });
+                    throw e;
+                }
+                // Nothing of the reset is sent; the uploads kept are forgotten.
+                await this.store.write([[RESET_PENDING_KEY, null]]);
+            }
             const state = await this.crossSigningNow(core);
             this.crossSigningSnapshot = JSON.stringify(state);
             return ok(state);
         });
+    }
+
+    /**
+     * After an abandoned reset: the machine holds the reset's identity as
+     * ours, which the server never accepted. Our own keys, read from the
+     * server and given to the machine, bring it back to the server's
+     * identity (it lets go of the reset's keys), so status, identity and
+     * bootstrap agree, and a verification from another device works.
+     */
+    protected async returnToServerIdentity(core: CryptoCore): Promise<void> {
+        await this.sendRequired(await core.queryKeysForUsers([core.userId]));
+        await this.flush();
     }
 
     /**
@@ -1707,7 +1853,7 @@ export class CryptoDriver implements CryptoPort {
                 const cs = await core.crossSigningStatus();
                 const current = await core.identity(core.userId);
                 if (!reset && current && !cs.hasMaster) {
-                    return err({ code: "identity-exists", message: "an identity exists and this device holds none of its keys: verify this device from another one, or reset the identity" });
+                    return err({ code: "identity-exists", message: "the identity on the server is not one this device holds the keys of: verify this device from another one, or reset the identity" });
                 }
                 await this.flush();
                 const b = await core.bootstrapCrossSigning(reset);
@@ -1730,7 +1876,7 @@ export class CryptoDriver implements CryptoPort {
             await this.flush();
             if (reset) await this.store.write([[RESET_PENDING_KEY, null]]);
         } catch (e) {
-            if (e instanceof TransportFailure) return err({ code: "transport-failed", message: e.message, retryable: e.retryable });
+            if (e instanceof TransportFailure) return err({ code: "transport-failed", message: e.message, retryable: e.retryable, request: e.request });
             throw e;
         }
         const state = await this.crossSigningNow(core);
@@ -1767,8 +1913,8 @@ export class CryptoDriver implements CryptoPort {
         } catch (e) {
             res = { ok: false, retryable: true, message: e instanceof Error ? e.message : String(e) };
         }
-        if (!res.ok) throw new TransportFailure(res.message, res.retryable);
-        if (!this.isAnswer(res.body)) throw new TransportFailure("the server's answer to the key query is not a JSON object", true);
+        if (!res.ok) throw new TransportFailure(res.message, res.retryable, "keys-query");
+        if (!this.isAnswer(res.body)) throw new TransportFailure("the server's answer to the key query is not a JSON object", true, "keys-query");
         const master = (JSON.parse(res.body) as { master_keys?: Record<string, unknown> }).master_keys?.[core.userId];
         if (!v.isPlainObject(master)) return null;
         return masterOfUpload(JSON.stringify({ master_key: master }));
@@ -1800,9 +1946,9 @@ export class CryptoDriver implements CryptoPort {
         } catch (e) {
             res = { ok: false, retryable: true, message: e instanceof Error ? e.message : String(e) };
         }
-        if (!res.ok) throw new TransportFailure(res.message, res.retryable);
+        if (!res.ok) throw new TransportFailure(res.message, res.retryable, "signing-keys-upload");
         // The same check as every other answer: only a JSON object is one.
-        if (!this.isAnswer(res.body)) throw new TransportFailure("the server's answer to the identity upload is not a JSON object", true);
+        if (!this.isAnswer(res.body)) throw new TransportFailure("the server's answer to the identity upload is not a JSON object", true, "signing-keys-upload");
     }
 
     /** A key upload an operation needs: waits for one in flight to get its answer instead of sending a second. */
@@ -1920,7 +2066,7 @@ export class CryptoDriver implements CryptoPort {
                 for (const r of await step(core, before.otherUserId, flow)) await this.sendRequired(r);
                 await this.flush();
             } catch (e) {
-                if (e instanceof TransportFailure) return err({ code: "transport-failed", message: e.message, retryable: e.retryable });
+                if (e instanceof TransportFailure) return err({ code: "transport-failed", message: e.message, retryable: e.retryable, request: e.request });
                 if (e instanceof StepRefused) return err({ code: "verification-step-refused", message: e.message, phase: before.phase });
                 throw e;
             }
@@ -1948,7 +2094,7 @@ export class CryptoDriver implements CryptoPort {
             try {
                 await this.sendRequired(request);
             } catch (e) {
-                if (e instanceof TransportFailure) return err({ code: "transport-failed", message: e.message, retryable: e.retryable });
+                if (e instanceof TransportFailure) return err({ code: "transport-failed", message: e.message, retryable: e.retryable, request: e.request });
                 throw e;
             }
             await this.pollVerifications(core);
@@ -2096,9 +2242,11 @@ export class CryptoDriver implements CryptoPort {
 
 class TransportFailure extends Error {
     readonly retryable: boolean;
-    constructor(message: string, retryable: boolean) {
+    readonly request: RequestKind | null;
+    constructor(message: string, retryable: boolean, request: RequestKind | null) {
         super(message);
         this.retryable = retryable;
+        this.request = request;
     }
 }
 

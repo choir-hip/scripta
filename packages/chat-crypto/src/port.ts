@@ -17,6 +17,8 @@
 // dehydrated devices, QR login, forwarded room keys, libolm migration and
 // attachment encryption.
 
+import type { RequestKind } from "./transport.ts";
+
 /** A typed success or a typed failure. Methods of the port never reject. */
 export type Result<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: CryptoError };
 
@@ -55,8 +57,15 @@ export type CryptoError =
      * already collected is handed out with the initial sync's result.
      */
     | { readonly code: "sync-unprocessable"; readonly message: string }
-    /** The client's transport could not deliver a request the operation needed. */
-    | { readonly code: "transport-failed"; readonly message: string; readonly retryable: boolean }
+    /**
+     * The client's transport could not deliver a request the operation
+     * needed. `request` is that request's kind (null when not one request):
+     * for `resetCrossSigning`, `"signing-keys-upload"` means the identity
+     * upload and its interactive auth failed (the transport knows the step
+     * and keeps the reason: README, "Identity reset"); any other kind is the
+     * network, and retrying costs no reset.
+     */
+    | { readonly code: "transport-failed"; readonly message: string; readonly retryable: boolean; readonly request: RequestKind | null }
     /** The room has no stored encryption settings yet: feed its `m.room.encryption` state with `setRoomEncryption`. */
     | { readonly code: "room-not-encrypted"; readonly message: string }
     /** The room's encryption names another algorithm: this build does not send into it. */
@@ -113,6 +122,14 @@ export type CryptoError =
      * reopens it.
      */
     | { readonly code: "store-unavailable"; readonly message: string }
+    /**
+     * `open` found a crypto store whose driver storage is missing (a
+     * `destroy()` that deleted the driver's database and then failed): its
+     * replay records, sync position and accepted identities are gone, so
+     * it is not opened. Call `destroy()` again to finish, then open a new
+     * store (README, "Two tabs and `destroy()`").
+     */
+    | { readonly code: "store-incomplete"; readonly message: string }
     /** Opened in decrypt-only mode: this call would send or write, so it is refused. */
     | { readonly code: "read-only"; readonly message: string }
     /** The two sides of the worker protocol speak different versions. */
@@ -467,7 +484,12 @@ export type IdentityState =
           readonly previousMasterKey: string | null;
           readonly was: "pinned" | "verified";
       }
-    /** Our own identity: verified here (we hold its keys, or verified it from another device) or not. */
+    /**
+     * Our own identity: verified here (we hold its keys, or verified it from
+     * another device) or not. While a reset is pending (`resetPending`), the
+     * machine holds the reset's identity as ours, which the server has not
+     * accepted yet: it reads `verified: false` until the reset finishes.
+     */
     | { readonly kind: "own"; readonly userId: string; readonly masterKey: string; readonly verified: boolean };
 
 export interface AcknowledgeOutcome {
@@ -520,6 +542,7 @@ export interface CrossSigningState {
     readonly hasMaster: boolean;
     readonly hasSelfSigning: boolean;
     readonly hasUserSigning: boolean;
+    /** False while a reset is pending: its identity is not the server's yet. */
     readonly ownIdentityVerified: boolean;
     readonly thisDeviceSigned: boolean;
     /**
@@ -666,10 +689,17 @@ export interface CryptoPort {
     resetCrossSigning(confirmation: typeof RESET_CONFIRMATION): Promise<Result<CrossSigningState>>;
 
     /**
-     * Drops a pending reset without sending anything (the person chose
-     * another way, such as verifying this device from another one). Takes
-     * `ABANDON_RESET_CONFIRMATION` (the literal "abandon-reset"); anything
-     * else is `invalid-argument`. With no reset pending it changes nothing.
+     * Drops a pending reset without sending any of it (the person chose
+     * another way, such as verifying this device from another one). It
+     * reads our own keys from the server and gives them to the machine, so
+     * the machine lets go of the reset's identity and returns to the
+     * server's: the status then reads as for any device the identity has
+     * not verified (`verify-this-device`, `hasMaster: false`), and a
+     * verification from another device works. That read can fail
+     * (`transport-failed`); the reset then stays pending, and calling this
+     * again retries. Takes `ABANDON_RESET_CONFIRMATION` (the literal
+     * "abandon-reset"); anything else is `invalid-argument`. With no reset
+     * pending it changes nothing.
      */
     abandonIdentityReset(confirmation: typeof ABANDON_RESET_CONFIRMATION): Promise<Result<CrossSigningState>>;
 

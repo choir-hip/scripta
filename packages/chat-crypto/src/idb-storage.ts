@@ -135,9 +135,9 @@ export async function deleteDatabase(name: string, timeoutMs = 10_000, factory: 
 export const driverDatabaseName = (storeName: string) => `${storeName}::chat-crypto-driver`;
 
 /** The driver's storage for a crypto store on IndexedDB; a store in memory gets storage in memory. Opening and deleting are bounded by `openTimeoutMs` (`WasmCrypto` gives its own, 20 s). */
-export function indexedDbStorageFactory(memory: DriverStorageFactory, openTimeoutMs = 10_000): DriverStorageFactory {
+export function indexedDbStorageFactory(memory: DriverStorageFactory, openTimeoutMs = 10_000, factory?: IDBFactory): DriverStorageFactory {
     return {
-        open: async (storeName) => (storeName === null ? memory.open(null) : IndexedDbDriverStorage.open(driverDatabaseName(storeName), openTimeoutMs)),
-        destroy: async (storeName) => (storeName === null ? memory.destroy(null) : deleteDatabase(driverDatabaseName(storeName), openTimeoutMs)),
+        open: async (storeName) => (storeName === null ? memory.open(null) : IndexedDbDriverStorage.open(driverDatabaseName(storeName), openTimeoutMs, factory ?? indexedDB)),
+        destroy: async (storeName) => (storeName === null ? memory.destroy(null) : deleteDatabase(driverDatabaseName(storeName), openTimeoutMs, factory ?? indexedDB)),
     };
 }

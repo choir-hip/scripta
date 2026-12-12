@@ -70,6 +70,8 @@ export const DEFAULT_WASM_OPTIONS: WasmCoreOptions = { callTimeoutMs: 60_000, sy
 
 interface Realm {
     stopped: string | null;
+    /** The machine and call that stopped the module (its trap or its guard), when one did. */
+    stoppedBy: { readonly owner: object; readonly call: string } | null;
     readonly pending: Set<(e: CoreError) => void>;
 }
 
@@ -79,7 +81,7 @@ const realms = new WeakMap<HybridBinding, Realm>();
 function realmOf(b: HybridBinding): Realm {
     let r = realms.get(b);
     if (!r) {
-        r = { stopped: null, pending: new Set() };
+        r = { stopped: null, stoppedBy: null, pending: new Set() };
         realms.set(b, r);
     }
     return r;
@@ -94,10 +96,11 @@ function healthy(b: HybridBinding): boolean {
 }
 
 /** Stops the realm's module: every pending call rejects now, every later call at once. */
-export function stopModule(b: HybridBinding, reason: string): void {
+export function stopModule(b: HybridBinding, reason: string, by: { readonly owner: object; readonly call: string } | null = null): void {
     const realm = realmOf(b);
     if (realm.stopped) return;
     realm.stopped = reason;
+    realm.stoppedBy = by;
     const error = new CoreError("module-stopped", reason);
     for (const reject of realm.pending) reject(error);
     realm.pending.clear();
@@ -172,7 +175,13 @@ export class WasmCore implements CryptoCore {
     }
 
     private call<T>(name: string, fn: () => T | Promise<T>, timeoutMs = this.options.callTimeoutMs): Promise<T> {
-        return guard(this.b, name, timeoutMs, fn, this.options.clock ?? realClock);
+        return guard(this.b, name, timeoutMs, fn, this.options.clock ?? realClock, this);
+    }
+
+    /** The call of this machine whose trap or guard stopped the module, or null (another machine's, a panic found later, or none). */
+    stoppedIn(): string | null {
+        const by = realmOf(this.b).stoppedBy;
+        return moduleStopped(this.b) && by && by.owner === this ? by.call : null;
     }
 
     healthy(): boolean {
@@ -584,7 +593,7 @@ export class WasmCore implements CryptoCore {
  * with `module-stopped` if it does not settle in time (the module then
  * stops), and with a typed `CoreError` otherwise.
  */
-async function guard<T>(b: HybridBinding, name: string, timeoutMs: number, fn: () => T | Promise<T>, clock: Clock): Promise<T> {
+async function guard<T>(b: HybridBinding, name: string, timeoutMs: number, fn: () => T | Promise<T>, clock: Clock, owner: object | null = null): Promise<T> {
     const stopped = moduleStopped(b);
     if (stopped) throw new CoreError("module-stopped", stopped);
     const realm = realmOf(b);
@@ -599,7 +608,7 @@ async function guard<T>(b: HybridBinding, name: string, timeoutMs: number, fn: (
         };
         const onStop = (e: CoreError) => settle(() => reject(e));
         realm.pending.add(onStop);
-        const timer = clock.setTimeout(() => stopModule(b, `${name} did not settle within ${timeoutMs} ms`), timeoutMs);
+        const timer = clock.setTimeout(() => stopModule(b, `${name} did not settle within ${timeoutMs} ms`, owner && { owner, call: name }), timeoutMs);
         let p: Promise<T>;
         try {
             p = Promise.resolve(fn());
@@ -608,20 +617,20 @@ async function guard<T>(b: HybridBinding, name: string, timeoutMs: number, fn: (
         }
         p.then(
             (value) => settle(() => (moduleStopped(b) ? reject(new CoreError("module-stopped", realm.stopped ?? "stopped")) : resolve(value))),
-            (e: unknown) => settle(() => reject(convert(b, name, e))),
+            (e: unknown) => settle(() => reject(convert(b, name, e, owner))),
         );
     });
 }
 
 /** A binding error as a `CoreError`; a fatal one stops the module. */
-function convert(b: HybridBinding, name: string, e: unknown): CoreError {
+function convert(b: HybridBinding, name: string, e: unknown, owner: object | null = null): CoreError {
     if (e instanceof CoreError) return e;
     if (e instanceof v.InvalidArgument) return new CoreError("invalid-argument", e.message);
     const errorName = typeof e === "object" && e !== null ? String((e as { name?: unknown }).name ?? "") : "";
     const message = typeof e === "object" && e !== null ? String((e as { message?: unknown; description?: unknown }).message ?? (e as { description?: unknown }).description ?? "") : String(e);
     if (errorName === "ModuleStoppedError" || isRuntimeError(e) || !healthy(b)) {
         // The reason names the call and the error's class, not its text: a trap's message is not ours to hand on.
-        stopModule(b, `${name}: ${errorName || "error"}`);
+        stopModule(b, `${name}: ${errorName || "error"}`, owner && { owner, call: name });
         return new CoreError("module-stopped", realmOf(b).stopped ?? name);
     }
     // upstream's MegolmDecryptionError: a class with a numeric code, not an Error.

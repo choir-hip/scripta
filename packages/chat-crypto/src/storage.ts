@@ -14,7 +14,14 @@
 // - only one process writes (the main one); a decrypt-only process opens
 //   it read-only and never calls `write`.
 
-/** The storage could not be opened (or deleted) in time: blocked by another connection, or hung. */
+/**
+ * The storage is not available now, its data intact: it could not be
+ * opened (or deleted) in time (blocked by another connection, or hung), or
+ * its connection was closed under this process (another tab's upgrade of
+ * the database, or the platform closing it, as WebKit does when an app is
+ * backgrounded). Recoverable: the driver answers `store-unavailable`, and
+ * `recreate()` reopens. Never report a closed connection as deleted.
+ */
 export class StorageUnavailable extends Error {}
 
 /**
@@ -29,9 +36,13 @@ export class StorageFailure extends Error {}
 
 export interface DriverStorage {
     /**
-     * True once the storage was deleted (or force-closed) under this
-     * process. Optional: storage that cannot be deleted from outside
-     * (memory) leaves it out.
+     * True once the storage was deleted under this process (its database
+     * removed: another tab's `destroy()`, the site's data cleared). Never
+     * true for a connection that was only closed (an upgrade elsewhere, the
+     * platform closing it): that is `StorageUnavailable`, recoverable, and
+     * reporting it as deleted would make the app throw the device away.
+     * Optional: storage that cannot be deleted from outside (memory) leaves
+     * it out.
      */
     readonly deleted?: boolean;
     get(key: string): Promise<unknown>;
