@@ -384,21 +384,18 @@ class GuardedStorage implements DriverStorage {
     private readonly inner: DriverStorage;
     /** The storage as opened (under any sealing): it says whether it was deleted. */
     private readonly raw: DriverStorage;
-    constructor(inner: DriverStorage, raw: DriverStorage) {
+    /** Whether the open this storage belongs to is still the current one: no read or write of an ended open. */
+    private readonly alive: () => boolean;
+    constructor(inner: DriverStorage, raw: DriverStorage, alive: () => boolean = () => true) {
         this.inner = inner;
         this.raw = raw;
+        this.alive = alive;
     }
     get deleted(): boolean {
         return this.raw.deleted === true;
     }
     async get(key: string): Promise<unknown> {
-        try {
-            return await this.inner.get(key);
-        } catch (e) {
-            if (e instanceof StoreDeleted || this.deleted) throw new StoreDeleted("read");
-            if (e instanceof StorageUnavailable) throw e;
-            throw new StorageFailure("read");
-        }
+        return this.guard("read", () => this.inner.get(key));
     }
     async write(entries: ReadonlyArray<readonly [string, unknown]>): Promise<void> {
         return this.guard("write", () => this.inner.write(entries));
@@ -411,9 +408,13 @@ class GuardedStorage implements DriverStorage {
         return this.guard("write", () => this.raw.write(entries));
     }
     private async guard<T>(what: "read" | "write", f: () => Promise<T>): Promise<T> {
+        if (!this.alive()) throw new SessionEnded(`a ${what} of an open that has ended`);
         try {
-            return await f();
+            const out = await f();
+            if (!this.alive()) throw new SessionEnded(`a ${what} of an open that has ended`);
+            return out;
         } catch (e) {
+            if (e instanceof SessionEnded || !this.alive()) throw e instanceof SessionEnded ? e : new SessionEnded(`a ${what} of an open that has ended`);
             if (e instanceof StoreDeleted || this.deleted) throw new StoreDeleted(what);
             if (e instanceof StorageUnavailable) throw e;
             throw new StorageFailure(what);
@@ -425,6 +426,51 @@ class GuardedStorage implements DriverStorage {
 }
 
 class ReadOnly extends Error {}
+
+/**
+ * The open an operation started in has ended (`close()`, `recreate()`, a
+ * store deleted under it) while the operation waited: it stops, and writes
+ * nothing to the next open's storage or state.
+ */
+class SessionEnded extends Error {}
+
+/** For a best-effort step: its failure is ignored, never the end of the open it belongs to. */
+function ignoreUnlessEnded(e: unknown): void {
+    if (e instanceof SessionEnded) throw e;
+}
+
+const ENDED: CryptoError = { code: "not-open", message: "the store was closed while this call ran: nothing of it was kept" };
+
+/** The members of a `CryptoCore` that are not calls into the module (read at any time). */
+const CORE_PLAIN = new Set<string | symbol>(["userId", "deviceId", "healthy", "stopReason", "stoppedIn"]);
+
+/**
+ * The core of one open: every call checks, before it starts and when it
+ * settles, that the open is still the current one, and otherwise throws
+ * `SessionEnded`. The raw core is kept for `close()`.
+ */
+function sessionCore(raw: CryptoCore, alive: () => boolean): CryptoCore {
+    return new Proxy(raw, {
+        get(target, name, receiver) {
+            const value = Reflect.get(target, name, receiver) as unknown;
+            if (typeof value !== "function" || CORE_PLAIN.has(name)) return typeof value === "function" ? value.bind(target) : value;
+            return (...args: unknown[]) => {
+                if (!alive()) return Promise.reject(new SessionEnded("the open this call belongs to has ended"));
+                const result = (value as (...a: unknown[]) => unknown).apply(target, args);
+                if (!(result instanceof Promise)) return result;
+                return result.then(
+                    (v) => {
+                        if (!alive()) throw new SessionEnded("the open this call belongs to has ended");
+                        return v;
+                    },
+                    (e: unknown) => {
+                        throw alive() ? e : new SessionEnded("the open this call belongs to has ended");
+                    },
+                );
+            };
+        },
+    });
+}
 
 
 /** To-device event types that belong to the crypto protocol, never handed to the client. */
@@ -449,6 +495,15 @@ export class CryptoDriver implements CryptoPort {
     protected readonly now: () => number;
     protected readonly roomAlgorithm: string;
     protected core: CryptoCore | null = null;
+    /** The raw core of the current open (its calls are not bound to the open): only for close(). */
+    private rawCore: CryptoCore | null = null;
+    /**
+     * The current open: a number every open and every drop of an instance
+     * advances. An operation captures it when it starts; its core, storage
+     * and transport answers are bound to it, so once it has ended the
+     * operation stops at its next wait and writes nothing.
+     */
+    protected session = 0;
     protected params: OpenParams | null = null;
     protected storage: DriverStorage | null = null;
     protected replay: ReplayGuard | null = null;
@@ -519,9 +574,45 @@ export class CryptoDriver implements CryptoPort {
     /** Every read-then-write of the identity record (the check, the bootstrap) runs alone, in call order. */
     private identityTurn: Promise<unknown> = Promise.resolve();
     protected inIdentityTurn<T>(fn: () => Promise<T>): Promise<T> {
-        const run = this.identityTurn.then(fn, fn);
+        const run = this.afterQueue(this.identityTurn, fn);
         this.identityTurn = run.catch(() => undefined);
         return run;
+    }
+
+    /** Throws `SessionEnded` when the open `token` names is no longer the current one. */
+    protected current(token: number): void {
+        if (token !== this.session) throw new SessionEnded("the open this operation belongs to has ended");
+    }
+
+    /** Runs `fn` once `before` settles, if the open it was queued in is still the current one. */
+    protected afterQueue<T>(before: Promise<unknown>, fn: () => Promise<T>): Promise<T> {
+        const token = this.session;
+        const go = () => {
+            this.current(token);
+            return fn();
+        };
+        return before.then(go, go);
+    }
+
+    /** A wait on something not bound to the open (a digest): the open must still be current when it settles. */
+    protected async bound<T>(p: Promise<T>): Promise<T> {
+        const token = this.session;
+        const out = await p;
+        this.current(token);
+        return out;
+    }
+
+    /** One transport send, its answer bound to the open it was sent in. */
+    protected async transportSend(r: OutgoingRequest): Promise<TransportResponse> {
+        const token = this.session;
+        try {
+            const res = await this.options.transport.send(r);
+            this.current(token);
+            return res;
+        } catch (e) {
+            this.current(token);
+            throw e;
+        }
     }
 
     /** While the identity is not accepted, a method its policy row does not allow is refused. */
@@ -551,6 +642,7 @@ export class CryptoDriver implements CryptoPort {
         try {
             return await fn(this.core as CryptoCore);
         } catch (e) {
+            if (e instanceof SessionEnded) return err(ENDED);
             return err(this.failure(e));
         }
     }
@@ -585,6 +677,8 @@ export class CryptoDriver implements CryptoPort {
      * an unexpected failure is named by its kind only.
      */
     protected failure(e: unknown): CryptoError {
+        // Never mapped here: an operation of an ended open stops (run() and open() answer it), writing nothing.
+        if (e instanceof SessionEnded) throw e;
         if (e instanceof v.InvalidArgument) return e.toError();
         if (this.storeDeleted(e instanceof StoreDeleted)) return this.deletedError();
         if (e instanceof ReadOnly) return { code: "read-only", message: "opened decrypt-only: this call would send or write" };
@@ -665,7 +759,9 @@ export class CryptoDriver implements CryptoPort {
             // The driver's own storage first: it is cheap, and a store a decrypt-only process may not create stops here.
             const raw = await this.options.storage.open(checked.storeName);
             const keys = await driverKeys(checked.passphrase);
-            const guarded = new GuardedStorage(checked.passphrase === null ? raw : new SealedDriverStorage(raw, keys), raw);
+            const token = ++this.session;
+            const alive = () => this.session === token;
+            const guarded = new GuardedStorage(checked.passphrase === null ? raw : new SealedDriverStorage(raw, keys), raw, alive);
             this.storage = guarded;
             const opened = (await this.storage.get(OPENED_KEY)) === true;
             const present = checked.storeName !== null && (await guarded.getUnsealed(PRESENT_KEY)) === true;
@@ -685,14 +781,16 @@ export class CryptoDriver implements CryptoPort {
                 if (checked.storeName !== null) await guarded.writeUnsealed([[PRESENT_KEY, true]]);
             }
             this.replay = new ReplayGuard(this.storage, keys.digests, { readOnly: mode === "decrypt-only" });
-            const core = await this.options.core(checked);
+            const rawCore = await this.options.core(checked);
+            this.rawCore = rawCore;
+            const core = sessionCore(rawCore, alive);
             if (mode === "full") await this.restoreOwnIdentity(core);
             this.core = core;
             const identityKeys = await core.identityKeys();
             if (mode === "full") {
                 // Our own identity, so that cross-signing status can be read; best effort.
                 await core.updateTrackedUsers([checked.userId]);
-                await this.flush().catch(() => undefined);
+                await this.flush().catch(ignoreUnlessEnded);
                 // Whether the identity keys held are the server's, read again (from the record, or the server).
                 try {
                     await this.checkOwnIdentity(core);
@@ -704,6 +802,8 @@ export class CryptoDriver implements CryptoPort {
             }
             return ok({ userId: checked.userId, deviceId: checked.deviceId, identityKeys, mode });
         } catch (e) {
+            // Closed while it opened: the open that ended is not this instance's to clean up again.
+            if (e instanceof SessionEnded) return err(ENDED);
             const error = this.failure(e);
             await this.dropInstance();
             this.params = null;
@@ -719,8 +819,12 @@ export class CryptoDriver implements CryptoPort {
 
     /** Forgets the instance (and its in-memory state); never calls the module once it is dead. */
     protected async dropInstance(): Promise<void> {
-        const core = this.core;
+        // The open ends first: what of it still waits stops at its next wait and writes nothing.
+        this.session += 1;
+        const core = this.rawCore;
         this.core = null;
+        this.rawCore = null;
+        this.identityTurn = Promise.resolve();
         if (core && !this.dead) await core.close().catch(() => undefined);
         await this.storage?.close().catch(() => undefined);
         this.storage = null;
@@ -873,8 +977,9 @@ export class CryptoDriver implements CryptoPort {
             const busy = this.syncSingleFlight();
             if (busy) return err(busy);
             this.syncing = true;
+            const token = this.session;
             try {
-                const digest = await this.syncDigest(input, dropped);
+                const digest = await this.bound(this.syncDigest(input, dropped));
                 // The same sync again, after its answer was lost: the same result, from storage, without the machine.
                 const again = await this.storedResult(input, digest);
                 if (again) return ok({ ...again, fromStore: true });
@@ -883,7 +988,8 @@ export class CryptoDriver implements CryptoPort {
                 if (refused) return err(refused);
                 return await this.feedSync(core, input, digest, dropped, await this.syncProgress(input.since));
             } finally {
-                this.syncing = false;
+                // Only this open's flag: a sync of an ended open leaves the next open's alone.
+                if (this.session === token) this.syncing = false;
             }
         });
     }
@@ -957,12 +1063,12 @@ export class CryptoDriver implements CryptoPort {
             this.partial = { progress: { ...progress, inFlight: null }, isolation: isolation(), chunks, stored };
         };
         const tooMuch = async (): Promise<Result<SyncOutput>> => {
-            await this.clearHeld(chunks.length).catch(() => undefined);
+            await this.clearHeld(chunks.length).catch(ignoreUnlessEnded);
             return this.syncFailed(input, { code: "internal", message: "more held for this sync than the bound" }, true);
         };
 
         const fed = new Set(chunks.flatMap((c) => c.fed));
-        const keys = await eventKeys(input.toDevice);
+        const keys = await this.bound(eventKeys(input.toDevice));
         const present = new Set(keys);
         const pending = input.toDevice.map((event, i) => ({ key: keys[i] as string, event })).filter((x) => !fed.has(x.key));
         let carry: SyncChunk[] = [];
@@ -994,7 +1100,7 @@ export class CryptoDriver implements CryptoPort {
         }
         if (over(LISTS)) {
             // The lists alone stopped the module at their limit: only a start over leaves them.
-            await save(null, carry).catch(() => undefined);
+            await save(null, carry).catch(ignoreUnlessEnded);
             return this.syncFailed(input, { code: "internal", message: "the device lists stopped the module" }, true);
         }
         if (heldEvents > this.limits.maxHeldEvents || heldBytes > this.limits.maxHeldBytes) return tooMuch();
@@ -1061,7 +1167,7 @@ export class CryptoDriver implements CryptoPort {
                 if ((e instanceof CoreError && e.code === "module-stopped") || !core.healthy()) {
                     // Attributed to this call by the core: recorded (best effort; the driver's storage is not the module's).
                     if (core.stoppedIn?.() === "receiveSyncChanges") {
-                        await this.keepProgress({ ...current, inFlight: stepKeys, inFlightTrap: true }, chunks, stored, null).catch(() => undefined);
+                        await this.keepProgress({ ...current, inFlight: stepKeys, inFlightTrap: true }, chunks, stored, null).catch(ignoreUnlessEnded);
                     }
                     return this.syncFailed(input, this.failure(e));
                 }
@@ -1083,6 +1189,7 @@ export class CryptoDriver implements CryptoPort {
                 try {
                     await save(null, []);
                 } catch (s) {
+                    ignoreUnlessEnded(s);
                     if (s instanceof HeldTooMuch) return tooMuch();
                 }
                 return this.syncFailed(input, error, step.lists && step.items.length === 0 && attempts > limit);
@@ -1200,6 +1307,7 @@ export class CryptoDriver implements CryptoPort {
         try {
             await this.store.write(entries);
         } catch (e) {
+            ignoreUnlessEnded(e);
             // Kept for the same sync fed again; another (an initial one) carries what was fed instead (in this
             // instance: a stop before the next feed, or the bound on what is held, can still lose it, counted or not).
             this.unsaved = { sync: stored, entries };
@@ -1239,7 +1347,7 @@ export class CryptoDriver implements CryptoPort {
             }
             const senderDevice = p.kind === "decrypted" ? p.senderDevice : null;
             next.candidates.push({
-                id: await toDeviceId(p.kind === "decrypted" ? "d" : "p", sender, senderDevice, type, content),
+                id: await this.bound(toDeviceId(p.kind === "decrypted" ? "d" : "p", sender, senderDevice, type, content)),
                 sender,
                 senderDevice,
                 type,
@@ -1330,9 +1438,12 @@ export class CryptoDriver implements CryptoPort {
         }
         if (!this.flushQueued) {
             const current = this.flushRun;
+            const token = this.session;
             this.flushQueued = current
                 .catch(() => undefined)
                 .then(() => {
+                    // Queued in an open that has ended: that open's drain is over, and the next open's is its own.
+                    this.current(token);
                     this.flushQueued = null;
                     return this.flush();
                 });
@@ -1419,11 +1530,13 @@ export class CryptoDriver implements CryptoPort {
             this.uploadSettled = new Promise<void>((resolve) => (uploadDone = resolve));
         }
         if (r.id) this.inFlight.add(r.id);
+        const token = this.session;
         try {
             let res: TransportResponse;
             try {
-                res = await this.options.transport.send(r);
+                res = await this.transportSend(r);
             } catch (e) {
+                if (e instanceof SessionEnded) throw e;
                 res = { ok: false, retryable: true, message: e instanceof Error ? e.message : String(e) };
             }
             // Only a JSON object is an answer: anything else would be handed to the machine as one.
@@ -1444,11 +1557,12 @@ export class CryptoDriver implements CryptoPort {
             }
             return res;
         } finally {
-            if (r.id) this.inFlight.delete(r.id);
-            if (r.kind === "keys-upload") {
-                this.uploadInFlight = false;
-                uploadDone();
+            // The answer of an open that has ended leaves the next open's request state alone.
+            if (this.session === token) {
+                if (r.id) this.inFlight.delete(r.id);
+                if (r.kind === "keys-upload") this.uploadInFlight = false;
             }
+            if (r.kind === "keys-upload") uploadDone();
         }
     }
 
@@ -1564,7 +1678,7 @@ export class CryptoDriver implements CryptoPort {
     /** One share or encryption at a time per room: two at once would each share a session and race the claims. */
     protected inRoom<T>(room: string, fn: () => Promise<T>): Promise<T> {
         const before = this.roomQueues.get(room) ?? Promise.resolve();
-        const run = before.then(fn, fn);
+        const run = this.afterQueue(before, fn);
         const tail = run.catch(() => undefined);
         this.roomQueues.set(room, tail);
         void tail.then(() => {
@@ -2040,8 +2154,9 @@ export class CryptoDriver implements CryptoPort {
         const query = await core.queryKeysForUsers([core.userId]);
         let res: TransportResponse;
         try {
-            res = await this.options.transport.send(query);
+            res = await this.transportSend(query);
         } catch (e) {
+            if (e instanceof SessionEnded) throw e;
             res = { ok: false, retryable: true, message: e instanceof Error ? e.message : String(e) };
         }
         if (!res.ok) throw new TransportFailure("failed", res.retryable, "keys-query");
@@ -2066,8 +2181,9 @@ export class CryptoDriver implements CryptoPort {
     private async sendSigningKeys(upload: OutgoingRequest): Promise<void> {
         let res: TransportResponse;
         try {
-            res = await this.options.transport.send(upload);
+            res = await this.transportSend(upload);
         } catch (e) {
+            if (e instanceof SessionEnded) throw e;
             res = { ok: false, retryable: true, message: e instanceof Error ? e.message : String(e) };
         }
         if (!res.ok) throw new TransportFailure("failed", res.retryable, "signing-keys-upload");
@@ -2077,7 +2193,11 @@ export class CryptoDriver implements CryptoPort {
 
     /** A key upload an operation needs: waits for one in flight to get its answer instead of sending a second. */
     protected async sendUploadWaiting(r: OutgoingRequest): Promise<void> {
-        while (this.uploadInFlight) await this.uploadSettled;
+        const token = this.session;
+        while (this.uploadInFlight) {
+            await this.uploadSettled;
+            this.current(token);
+        }
         await this.sendRequired(r);
     }
 
