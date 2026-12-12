@@ -308,9 +308,9 @@ replaces a stopped worker (which still holds the databases open).
 
 - **The binding's calls** (`WasmCoreOptions`): 60 s for a call, 120 s for
   a sync's processing, 20 s for opening the store. A call past its guard is
-  treated as a hung module (it stops). Measured on the release binding
-  (`test/measure/timeouts.ts`, Node 22 on an Apple M-series laptop):
-  MEASUREMENTS. The guards sit well above that.
+  treated as a hung module (it stops). Not yet measured on the release
+  binding: `test/measure/timeouts.ts` times a 200-member share and a
+  500-event sync, and the guards must sit well above what it reports.
 - **The page's call timeout** (`CryptoWorkerClient`, default 180 s) counts
   only the crypto side's own time: it is paused while any of the side's
   transport requests is with the client, and starts again in full when the

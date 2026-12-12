@@ -57,10 +57,10 @@ const realClock: Clock = {
     clearTimeout: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
 };
 
-// Measured on the release binding (README, "Timeouts"): a 200-member share
-// with every claim and query answered takes under 2 s, a first sync with
-// 1,000 to-device events under 5 s. The guards sit an order of magnitude
-// above that; a call past them is treated as a hung module.
+// Guards against a hung module, not performance budgets: a call past them
+// stops the module. Not yet measured on the release binding; run
+// test/measure/timeouts.ts (README, "Timeouts") and keep the guards well
+// above what it reports.
 export const DEFAULT_WASM_OPTIONS: WasmCoreOptions = { callTimeoutMs: 60_000, syncTimeoutMs: 120_000, openTimeoutMs: 20_000 };
 
 interface Realm {
