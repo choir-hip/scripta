@@ -1,0 +1,80 @@
+// A TEST DOUBLE. NOT ENCRYPTION. The `testing` entry point: `FakeCrypto`, a
+// deterministic in-memory `CryptoPort` for developing and testing the chat
+// client without the WebAssembly build. It is the real driver (every caller
+// rule, error and verdict of the port) over `FakeCore`, which has no
+// cryptography: its "ciphertext" carries the plaintext in a field named
+// `chat_crypto_test_double_NOT_ENCRYPTED`.
+//
+// It refuses to construct when `NODE_ENV` is "production" or after
+// `forbidTestDoubles()` (the main entry point) was called, and nothing in
+// the main or `wasm` entry points imports it.
+
+import { CryptoDriver, type DriverLimits } from "../driver.ts";
+import { testDoublesForbidden } from "../guard.ts";
+import { memoryStorageFactory, type DriverStorageFactory } from "../storage.ts";
+import type { CryptoTransport } from "../transport.ts";
+import { FakeCore, newFakeStore, type FakeControls, type FakeStoreState } from "./fake-core.ts";
+
+export { FakeCore, NOT_ENCRYPTED_FIELD, FAKE_OLM_ALGORITHM, type FakeControls, type FakeStoreState } from "./fake-core.ts";
+
+/** Fake "stores" by name, shared in this realm (so a reopen or `recreate()` finds what was there, like a store on disk). */
+const STORES = new Map<string, FakeStoreState>();
+
+export interface FakeCryptoOptions {
+    readonly transport: CryptoTransport;
+    readonly storage?: DriverStorageFactory;
+    readonly limits?: Partial<DriverLimits>;
+}
+
+export class FakeCrypto extends CryptoDriver {
+    /** What the test can make the fake do: fail syncs, stop the module, set prekey health, move the clock. */
+    readonly controls: FakeControls;
+
+    constructor(options: FakeCryptoOptions) {
+        if (testDoublesForbidden()) {
+            throw new Error("FakeCrypto is a test double with no encryption: it refuses to run in a production build");
+        }
+        const state = { failSyncs: 0, stopped: null as string | null, offset: 0 };
+        let current: FakeStoreState | null = null;
+        super({
+            core: async (params) => {
+                // A recreated instance starts with the module running again (a fresh "realm").
+                state.stopped = null;
+                let store: FakeStoreState;
+                if (params.storeName === null) store = newFakeStore();
+                else {
+                    store = STORES.get(params.storeName) ?? newFakeStore();
+                    STORES.set(params.storeName, store);
+                }
+                current = store;
+                return new FakeCore(params, store, state);
+            },
+            transport: options.transport,
+            storage: options.storage ?? memoryStorageFactory(),
+            recreateAfterStop: true,
+            limits: options.limits,
+        });
+        this.controls = {
+            get failSyncs() {
+                return state.failSyncs;
+            },
+            set failSyncs(n: number) {
+                state.failSyncs = n;
+            },
+            stop(reason = "stopped by the test") {
+                state.stopped = reason;
+            },
+            setHealth(health) {
+                if (current) current.health = { ...current.health, ...health };
+            },
+            advance(ms: number) {
+                state.offset += ms;
+            },
+        };
+    }
+}
+
+/** Forgets every fake store of this realm (between tests). */
+export function resetFakeStores(): void {
+    STORES.clear();
+}

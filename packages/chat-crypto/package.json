@@ -1,0 +1,42 @@
+{
+  "name": "chat-crypto",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The chat client's crypto interface (CryptoPort) and the driver that keeps the hybrid binding's caller rules (unaudited; not for real conversations yet)",
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./wasm": {
+      "types": "./dist/wasm/index.d.ts",
+      "default": "./dist/wasm/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing/index.d.ts",
+      "default": "./dist/testing/index.js"
+    },
+    "./worker-protocol": {
+      "types": "./dist/worker-protocol/index.d.ts",
+      "default": "./dist/worker-protocol/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test --test-reporter=spec \"test/*.test.ts\"",
+    "test:chrome": "npm run build && node test/chrome/run.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.4",
+    "typescript": "7.0.2"
+  },
+  "engines": {
+    "node": ">=22.18"
+  }
+}

@@ -1,0 +1,512 @@
+// The crypto interface the chat client codes against. Everything that
+// crosses it is plain data (strings, numbers, booleans, plain objects and
+// arrays), so the same interface can be carried over a message channel: to a
+// dedicated worker that runs the WebAssembly binding (worker-protocol/), or
+// to a native plugin on mobile. Every method is async and resolves to a
+// `Result`: a typed value or a typed error, never a thrown string.
+//
+// What is deliberately not here, and why, is listed in README.md ("What the
+// port does not offer"): key backup, key export and import, history sharing,
+// dehydrated devices, QR login, forwarded room keys and libolm migration.
+
+/** A typed success or a typed failure. Methods of the port never reject. */
+export type Result<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: CryptoError };
+
+/** Why an operation failed. `code` is the discriminant; every variant carries a `message` for logs, never for people. */
+export type CryptoError =
+    /** The crypto module stopped (a trap, a hang past the call timeout, or a stop reported by the binding). Nothing works until `recreate()`. `restartRealm`: the module can only come back in a new worker or page. */
+    | { readonly code: "module-stopped"; readonly message: string; readonly restartRealm: boolean }
+    | { readonly code: "not-open"; readonly message: string }
+    | { readonly code: "already-open"; readonly message: string }
+    /** Another machine in this realm already has this store open (one machine per store). */
+    | { readonly code: "store-in-use"; readonly message: string }
+    /** An argument failed validation before it reached the crypto module. */
+    | { readonly code: "invalid-argument"; readonly message: string; readonly argument: string }
+    /** A sync is being processed; feed the next one after it resolves. */
+    | { readonly code: "sync-in-flight"; readonly message: string }
+    /** The last sync failed: feed that same sync again (`expectedSince`) before any newer one. */
+    | { readonly code: "sync-out-of-order"; readonly message: string; readonly expectedSince: string | null }
+    /** This sync's crypto processing failed: keep the old sync position and feed the same sync again. */
+    | { readonly code: "sync-failed"; readonly message: string }
+    /** The client's transport could not deliver a request the operation needed. */
+    | { readonly code: "transport-failed"; readonly message: string; readonly retryable: boolean }
+    /** The room has no stored encryption settings yet: feed its `m.room.encryption` state with `setRoomEncryption`. */
+    | { readonly code: "room-not-encrypted"; readonly message: string }
+    /** The room's encryption names another algorithm: this build does not send into it. */
+    | { readonly code: "room-unsupported"; readonly message: string; readonly algorithm: string | null }
+    /** Sending is paused: these users' identities changed and the change is not acknowledged. */
+    | { readonly code: "identity-needs-acknowledgement"; readonly message: string; readonly users: readonly string[] }
+    /** Our own cross-signing is not ready to send: set it up (first login) or verify this device. */
+    | { readonly code: "own-identity-not-ready"; readonly message: string; readonly reason: "cross-signing-not-set-up" | "device-not-verified" }
+    /** The room key could not be shared and used even after preparing again. */
+    | { readonly code: "room-key-not-shared"; readonly message: string }
+    /** Key claims for new devices did not settle within the bound. */
+    | { readonly code: "claims-did-not-settle"; readonly message: string }
+    /** Retirement refused: health does not ask for it and no restore was named. */
+    | { readonly code: "retirement-not-needed"; readonly message: string }
+    /** Retirement refused while keys wait for upload, and the upload could not be sent. */
+    | { readonly code: "keys-waiting-for-upload"; readonly message: string }
+    /** No verification flow with this id. */
+    | { readonly code: "unknown-verification"; readonly message: string }
+    /** The verification is not in a phase where this step applies. */
+    | { readonly code: "verification-step-refused"; readonly message: string; readonly phase: VerificationPhase }
+    /** Bootstrap refused: an identity exists on the server and this device holds none of its keys; verify this device from another one. */
+    | { readonly code: "identity-exists"; readonly message: string }
+    /** No identity is known for this user yet. */
+    | { readonly code: "unknown-identity"; readonly message: string }
+    /** Anything else; the message says what, for logs. */
+    | { readonly code: "internal"; readonly message: string };
+
+export type CryptoErrorCode = CryptoError["code"];
+
+// ---------------------------------------------------------------- lifecycle
+
+export interface OpenParams {
+    /** `@local:server`. */
+    readonly userId: string;
+    readonly deviceId: string;
+    /**
+     * The persistent store's name (IndexedDB in a browser), or `null` for a
+     * store in memory that is lost with the instance (tests only).
+     */
+    readonly storeName: string | null;
+    /** The key the store is encrypted with at rest; required with a `storeName`. */
+    readonly passphrase: string | null;
+}
+
+export interface OpenInfo {
+    readonly userId: string;
+    readonly deviceId: string;
+    /** This device's public identity keys, unpadded base64. */
+    readonly identityKeys: { readonly ed25519: string; readonly curve25519: string };
+}
+
+export interface HealthReport {
+    readonly open: boolean;
+    /** True once the module stopped; then only `recreate()` helps. */
+    readonly moduleStopped: boolean;
+    readonly restartRealm: boolean;
+    /** Why it stopped, for logs. */
+    readonly stopReason: string | null;
+    readonly prekeys: PrekeyHealthReport | null;
+}
+
+// ---------------------------------------------------------------- sync
+
+/** The crypto half of one `/sync` response. */
+export interface SyncInput {
+    /** The position this sync was requested from (`since`), or null for the first. */
+    readonly since: string | null;
+    /** The response's `next_batch`: released back to the caller only once this sync's crypto processing succeeded. */
+    readonly nextBatch: string;
+    /** `to_device.events`, as received. */
+    readonly toDevice: readonly ToDeviceEventJson[];
+    readonly deviceLists: { readonly changed: readonly string[]; readonly left: readonly string[] };
+    /** `device_one_time_keys_count`, or null when the response has none. */
+    readonly oneTimeKeyCounts: Readonly<Record<string, number>> | null;
+    /** `device_unused_fallback_key_types`, or null when the response has none. */
+    readonly unusedFallbackKeyTypes: readonly string[] | null;
+}
+
+/** A to-device event as the homeserver delivers it. */
+export interface ToDeviceEventJson {
+    readonly sender: string;
+    readonly type: string;
+    readonly content: Readonly<Record<string, unknown>>;
+    readonly [key: string]: unknown;
+}
+
+export interface SyncOutput {
+    /** The sync position to persist now: this sync's crypto processing is stored. */
+    readonly nextBatch: string;
+    /** To-device events for the client (not the crypto protocol's own), each once. */
+    readonly toDevice: readonly ClientToDeviceEvent[];
+    /** Room keys that arrived in this sync: retry undecryptable events of these sessions. */
+    readonly roomKeys: readonly RoomKeyArrival[];
+    /** To-device events that could not be decrypted (held or refused), counted. */
+    readonly undecryptableToDevice: number;
+    /** What happened to the requests sent after the sync. */
+    readonly requests: FlushReport;
+    /**
+     * The sync's crypto processing is stored, so `nextBatch` is released;
+     * the work after it (requests, claims, verification, health) failed with
+     * this, or null. A `module-stopped` here means: persist `nextBatch`, then
+     * `recreate()`.
+     */
+    readonly followUpError: CryptoError | null;
+}
+
+export interface ClientToDeviceEvent {
+    /** A stable id: the same event delivered twice has the same id, and is delivered to the client once. */
+    readonly id: string;
+    readonly sender: string;
+    /** The sending device, when the event was encrypted (and so its device is known). */
+    readonly senderDevice: string | null;
+    readonly type: string;
+    readonly content: Readonly<Record<string, unknown>>;
+    readonly encrypted: boolean;
+}
+
+export interface RoomKeyArrival {
+    readonly roomId: string;
+    readonly sessionId: string;
+    readonly sender: string;
+}
+
+export interface FlushReport {
+    readonly sent: number;
+    readonly failed: number;
+    /** The kinds of the requests that failed (for example "keys-query"). */
+    readonly failedKinds: readonly string[];
+}
+
+// ---------------------------------------------------------------- rooms
+
+/** The content of a room's `m.room.encryption` state event. */
+export interface RoomEncryptionContent {
+    readonly algorithm: string;
+    readonly rotation_period_ms?: number;
+    readonly rotation_period_msgs?: number;
+    readonly [key: string]: unknown;
+}
+
+export type RoomEncryptionOutcome =
+    /** Stored for the first time. */
+    | { readonly status: "stored" }
+    /** The same settings as stored: nothing to do. */
+    | { readonly status: "unchanged" }
+    /** The options changed; settings are written once, so the stored ones stay in force. Report it. */
+    | { readonly status: "kept-stored"; readonly stored: RoomEncryptionSettings }
+    /** The room names another algorithm (now or before): unsupported from now on; nothing is stored or sent. */
+    | { readonly status: "unsupported"; readonly algorithm: string };
+
+export interface RoomEncryptionSettings {
+    readonly algorithm: string;
+    readonly rotationPeriodMs: number | null;
+    readonly rotationPeriodMessages: number | null;
+}
+
+export type RoomSupport =
+    | { readonly status: "hybrid"; readonly settings: RoomEncryptionSettings }
+    | { readonly status: "not-encrypted" }
+    | { readonly status: "unsupported"; readonly algorithm: string | null };
+
+export interface PrepareOutcome {
+    /** Rounds of key claims it took (each claim answered before the next). */
+    readonly claimRounds: number;
+    /** To-device requests the room key share sent. */
+    readonly sharedWith: number;
+}
+
+export interface EncryptInput {
+    readonly roomId: string;
+    /** Every member the event is for (joined, and invited where history visibility allows). */
+    readonly members: readonly string[];
+    readonly type: string;
+    readonly content: Readonly<Record<string, unknown>>;
+}
+
+/** The `m.room.encrypted` content to send. */
+export interface EncryptedContent {
+    readonly type: "m.room.encrypted";
+    readonly content: Readonly<Record<string, unknown>>;
+}
+
+export interface DecryptInput {
+    readonly roomId: string;
+    /** The `m.room.encrypted` event as received (with `event_id` and `sender`). */
+    readonly event: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * What is known of a decrypted event's sender. Read before rendering, every
+ * time; there is no default. Fixed when the room key was first used: it does
+ * not update for events already decrypted.
+ */
+export type SenderTrust =
+    /** The room key came from a device signed by its owner's identity, which is verified. */
+    | "verified"
+    /** The device is signed by its owner's identity, which is pinned (seen) but not verified. */
+    | "unverified"
+    /** The owner's identity was verified before and has changed since. */
+    | "identity-changed"
+    /** The owner's identity does not sign the device. */
+    | "unsigned-device"
+    /** The device that sent the room key is not known. */
+    | "unknown-device"
+    /** The room key came from a source that cannot vouch for it. */
+    | "insecure-source";
+
+export interface Shield {
+    readonly color: "red" | "grey" | "none";
+    readonly code: string | null;
+    readonly message: string | null;
+}
+
+export type DecryptOutcome =
+    | {
+          readonly kind: "decrypted";
+          readonly eventId: string;
+          readonly sender: string;
+          readonly senderDevice: string | null;
+          /** The plaintext event's type and content. */
+          readonly type: string;
+          readonly content: Readonly<Record<string, unknown>>;
+          readonly trust: SenderTrust;
+          readonly shieldStrict: Shield;
+          readonly shieldLax: Shield;
+          readonly sessionId: string;
+          readonly messageIndex: number;
+      }
+    /** The same ciphertext (session, index) as an earlier event under another event id: never render it. */
+    | {
+          readonly kind: "replay";
+          readonly eventId: string;
+          readonly firstEventId: string;
+          readonly sessionId: string;
+          readonly messageIndex: number;
+      }
+    | {
+          readonly kind: "undecryptable";
+          readonly eventId: string;
+          readonly reason: UndecryptableReason;
+          /** A withheld code the sender's device gave, if any (for the text shown). */
+          readonly withheldCode: string | null;
+      };
+
+export type UndecryptableReason =
+    /** The room key (or this message index of it) is not here; retry when it arrives. */
+    | "missing-key"
+    /** Not encrypted under the hybrid room algorithm, or its key did not come over a hybrid session. */
+    | "not-hybrid"
+    /** The claimed sender does not own the device that sent the room key, even after fetching the sender's devices. */
+    | "sender-mismatch"
+    /** Its session's replay records were retired (bounded storage), so a replay could not be ruled out. */
+    | "replay-window-passed"
+    /** Anything else the module refused. */
+    | "failed";
+
+// ---------------------------------------------------------------- identity and devices
+
+export interface DeviceInfo {
+    readonly userId: string;
+    readonly deviceId: string;
+    readonly displayName: string | null;
+    /** Signed by its owner's cross-signing identity: the trust rule's requirement. */
+    readonly signedByOwner: boolean;
+    /** Verified: signed by an identity we verified (or our own verified identity). */
+    readonly verified: boolean;
+    readonly blacklisted: boolean;
+    readonly isThisDevice: boolean;
+}
+
+export type IdentityState =
+    /** No identity is known for this user (none on the server, or not fetched yet). */
+    | { readonly kind: "unknown"; readonly userId: string }
+    /** Seen and pinned at first sight, not verified. */
+    | { readonly kind: "pinned"; readonly userId: string; readonly masterKey: string }
+    | { readonly kind: "verified"; readonly userId: string; readonly masterKey: string }
+    /**
+     * Changed since it was pinned (`was: "pinned"`) or verified (`was:
+     * "verified"`): nothing is sent to or taken from this user until
+     * `acknowledgeIdentityChange`.
+     */
+    | { readonly kind: "changed"; readonly userId: string; readonly masterKey: string; readonly was: "pinned" | "verified" }
+    /** Our own identity: verified here (we hold its keys, or verified it from another device) or not. */
+    | { readonly kind: "own"; readonly userId: string; readonly masterKey: string; readonly verified: boolean };
+
+export interface AcknowledgeOutcome {
+    /** "pinned": the new identity is pinned; "withdrawn": the earlier verification was withdrawn; "nothing": no change was pending. */
+    readonly action: "pinned" | "withdrawn" | "nothing";
+    /**
+     * What the change held back is taken at the next syncs' starts, for 60
+     * seconds from its arrival: sync within this many milliseconds.
+     */
+    readonly syncWithinMs: number;
+}
+
+export interface CrossSigningState {
+    /**
+     * - "needs-bootstrap": no identity on the server; call `bootstrapCrossSigning` (first login);
+     * - "verify-this-device": an identity exists that this device holds no keys of; verify it from another device;
+     * - "waiting-for-secrets": verified from another device, waiting for the identity's keys to arrive;
+     * - "ready": this device holds the keys, the identity is verified and this device is signed.
+     */
+    readonly status: "needs-bootstrap" | "verify-this-device" | "waiting-for-secrets" | "ready";
+    readonly hasMaster: boolean;
+    readonly hasSelfSigning: boolean;
+    readonly hasUserSigning: boolean;
+    readonly ownIdentityVerified: boolean;
+    readonly thisDeviceSigned: boolean;
+}
+
+// ---------------------------------------------------------------- verification
+
+export type VerificationPhase =
+    /** We asked; the other side has not answered. */
+    | "requested"
+    /** The other side asked us: accept or cancel. */
+    | "incoming"
+    /** Both sides are ready: either may start the emoji comparison. */
+    | "ready"
+    /** The other side started the comparison: accept it. */
+    | "sas-incoming"
+    /** The comparison is starting (keys being exchanged). */
+    | "sas-started"
+    /** Compare the seven emoji with the other device, then confirm or reject. */
+    | "emoji"
+    /** We confirmed; waiting for the other side. */
+    | "confirmed"
+    | "done"
+    | "cancelled";
+
+export interface VerificationEmoji {
+    readonly symbol: string;
+    readonly description: string;
+}
+
+export interface VerificationState {
+    readonly flowId: string;
+    readonly otherUserId: string;
+    readonly otherDeviceId: string | null;
+    readonly ownDevice: boolean;
+    readonly weStarted: boolean;
+    readonly phase: VerificationPhase;
+    /** The seven emoji, in the "emoji" and "confirmed" phases. */
+    readonly emoji: readonly VerificationEmoji[] | null;
+    readonly cancelReason: string | null;
+}
+
+// ---------------------------------------------------------------- prekeys
+
+export interface PrekeyHealthReport {
+    readonly needsRetirement: boolean;
+    readonly waitingForUpload: boolean;
+    readonly waitingReports: number;
+    readonly rotationHeldBack: string | null;
+    readonly lastError: string | null;
+    /** What to surface, derived from the above. */
+    readonly problems: readonly PrekeyProblem[];
+}
+
+export type PrekeyProblem = "needs-retirement" | "upload-stuck" | "rotation-held-back" | "upkeep-error";
+
+// ---------------------------------------------------------------- events
+
+/** Events the client takes with `takeEvents()`: plain data, in order. */
+export type CryptoEvent =
+    | { readonly type: "verification"; readonly state: VerificationState }
+    | { readonly type: "identity-changed"; readonly userId: string; readonly state: IdentityState }
+    | { readonly type: "prekey-health"; readonly health: PrekeyHealthReport }
+    | { readonly type: "prekeys-retired"; readonly reason: "health" | "restore" }
+    | { readonly type: "replay-detected"; readonly roomId: string; readonly eventId: string; readonly firstEventId: string }
+    | { readonly type: "module-stopped"; readonly reason: string; readonly restartRealm: boolean }
+    | { readonly type: "own-cross-signing"; readonly state: CrossSigningState }
+    /** The queue was full: this many older events were dropped. */
+    | { readonly type: "events-dropped"; readonly count: number };
+
+// ---------------------------------------------------------------- the port
+
+export interface CryptoPort {
+    /** Opens the machine on its store (one machine per store) and the driver's own storage beside it. */
+    open(params: OpenParams): Promise<Result<OpenInfo>>;
+    close(): Promise<Result<void>>;
+    health(): Promise<Result<HealthReport>>;
+    /**
+     * Drops the machine and opens it again from the store with the same
+     * parameters. After the module stopped, a realm that cannot load a new
+     * module instance answers `module-stopped` with `restartRealm: true`;
+     * the worker protocol's client then starts a new worker.
+     */
+    recreate(): Promise<Result<OpenInfo>>;
+
+    /** The crypto half of one sync. Single flight; see `SyncInput`, `SyncOutput` and the errors. */
+    receiveSync(sync: SyncInput): Promise<Result<SyncOutput>>;
+    /** Sends the requests the machine has waiting (one key upload at a time). */
+    flushRequests(): Promise<Result<FlushReport>>;
+
+    /** Feeds a room's `m.room.encryption` state. Settings are written once. */
+    setRoomEncryption(roomId: string, content: RoomEncryptionContent): Promise<Result<RoomEncryptionOutcome>>;
+    roomSupport(roomId: string): Promise<Result<RoomSupport>>;
+    /** Tracks the members, waits for their key queries, claims keys until nothing is missing, and shares the room key. */
+    prepareRoom(roomId: string, members: readonly string[]): Promise<Result<PrepareOutcome>>;
+    /** Prepares the room, then encrypts (the checked call only). */
+    encryptRoomEvent(input: EncryptInput): Promise<Result<EncryptedContent>>;
+    /** Decrypts (the checked call only), with explicit trust and the replay verdict. */
+    decryptRoomEvent(input: DecryptInput): Promise<Result<DecryptOutcome>>;
+
+    userDevices(userId: string): Promise<Result<readonly DeviceInfo[]>>;
+    identityState(userId: string): Promise<Result<IdentityState>>;
+    /** Accepts a changed identity: pins it, or withdraws the earlier verification. */
+    acknowledgeIdentityChange(userId: string): Promise<Result<AcknowledgeOutcome>>;
+    withdrawVerification(userId: string): Promise<Result<void>>;
+    crossSigningStatus(): Promise<Result<CrossSigningState>>;
+    /** First login: uploads the device keys, then the new identity, then this device's signature. */
+    bootstrapCrossSigning(): Promise<Result<CrossSigningState>>;
+
+    /**
+     * Starts an emoji verification with one device: another of ours, or
+     * another user's. With our own user id and `deviceId` null, asks all our
+     * other devices (a new device asking to be verified).
+     */
+    startVerification(userId: string, deviceId: string | null): Promise<Result<VerificationState>>;
+    acceptVerification(flowId: string): Promise<Result<VerificationState>>;
+    startSas(flowId: string): Promise<Result<VerificationState>>;
+    acceptSas(flowId: string): Promise<Result<VerificationState>>;
+    /** The emoji match. */
+    confirmSas(flowId: string): Promise<Result<VerificationState>>;
+    /** The emoji do not match: cancels with the mismatch code. */
+    rejectSas(flowId: string): Promise<Result<VerificationState>>;
+    cancelVerification(flowId: string): Promise<Result<VerificationState>>;
+    verification(flowId: string): Promise<Result<VerificationState>>;
+    verifications(): Promise<Result<readonly VerificationState[]>>;
+
+    prekeyHealth(): Promise<Result<PrekeyHealthReport>>;
+    /**
+     * Retires the fallback keys. Refused unless health reports
+     * `needsRetirement` or `afterKnownRestore` says this device was restored
+     * from a copy of its store: it is destructive.
+     */
+    retireAfterRestore(options: { readonly afterKnownRestore: boolean }): Promise<Result<void>>;
+
+    /** Takes (and clears) the queued events. */
+    takeEvents(): Promise<Result<readonly CryptoEvent[]>>;
+}
+
+/** The names of the port's methods, for the worker protocol. */
+export const PORT_METHODS = [
+    "open",
+    "close",
+    "health",
+    "recreate",
+    "receiveSync",
+    "flushRequests",
+    "setRoomEncryption",
+    "roomSupport",
+    "prepareRoom",
+    "encryptRoomEvent",
+    "decryptRoomEvent",
+    "userDevices",
+    "identityState",
+    "acknowledgeIdentityChange",
+    "withdrawVerification",
+    "crossSigningStatus",
+    "bootstrapCrossSigning",
+    "startVerification",
+    "acceptVerification",
+    "startSas",
+    "acceptSas",
+    "confirmSas",
+    "rejectSas",
+    "cancelVerification",
+    "verification",
+    "verifications",
+    "prekeyHealth",
+    "retireAfterRestore",
+    "takeEvents",
+] as const satisfies readonly (keyof CryptoPort)[];
+
+export type PortMethod = (typeof PORT_METHODS)[number];
+
+export const ok = <T>(value: T): Result<T> => ({ ok: true, value });
+export const err = <T = never>(error: CryptoError): Result<T> => ({ ok: false, error });
