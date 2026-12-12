@@ -1,0 +1,45 @@
+{
+    "name": "hybrid-crypto-wasm",
+    "version": "0.0.0",
+    "private": true,
+    "description": "WebAssembly binding of a hybrid-only matrix-sdk-crypto build (unaudited; tests only)",
+    "license": "AGPL-3.0-only",
+    "type": "module",
+    "exports": {
+        ".": {
+            "matrix-org:wasm-esm": {
+                "types": "./index.d.ts",
+                "default": "./index-wasm-esm.mjs"
+            },
+            "require": {
+                "types": "./index.d.ts",
+                "node": "./node.cjs",
+                "default": "./index.cjs"
+            },
+            "import": {
+                "types": "./index.d.ts",
+                "node": "./node.mjs",
+                "default": "./index.mjs"
+            }
+        }
+    },
+    "files": [
+        "index.mjs",
+        "index.cjs",
+        "index-wasm-esm.mjs",
+        "index.d.ts",
+        "node.mjs",
+        "node.cjs",
+        "pkg/matrix_sdk_crypto_wasm.d.ts",
+        "pkg/matrix_sdk_crypto_wasm_bg.js",
+        "pkg/matrix_sdk_crypto_wasm_bg.cjs",
+        "pkg/matrix_sdk_crypto_wasm_bg.wasm.d.ts",
+        "pkg/matrix_sdk_crypto_wasm_bg.wasm",
+        "LICENSE",
+        "NOTICE",
+        "BUILD-INFO"
+    ],
+    "engines": {
+        "node": ">= 18"
+    }
+}

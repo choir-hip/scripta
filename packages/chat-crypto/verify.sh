@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Everything that checks packages/chat-crypto: its wording, that the
-# binding build is not stale, types, the Node tests (the driver's rules
+# Everything that checks packages/chat-crypto: that the binding build is
+# not stale, that the checked-in release matches its manifest and is not
+# stale, its wording, types, the Node tests (the driver's rules
 # with their controls, WasmCore over a scripted binding, the test double
 # in place and over JSON, the worker protocol, and the integration tests
 # and the reviewers' probes against the real built binding), the build, a
@@ -27,18 +28,33 @@ echo "== the binding build matches the binding's sources"
 pkg="$(bash "$here/binding.sh" --check)"
 export HYBRID_BINDING_PKG="$pkg"
 
+echo "== the checked-in release (release/) matches its manifest and this checkout's sources"
+# No build: every file's sha256 and size against release-manifest.json, and
+# the manifest's recorded inputs (sources, lockfiles, pins, patch series,
+# the build container's Dockerfile) recomputed from this checkout. A stale
+# release says how to regenerate it.
+node "$here/../matrix-crypto/wasm-binding/release-manifest.mjs" check "$here/release"
+
 echo "== wording"
 # Identifiers and text stay free of the product's name and of any claim the
 # audit has not cleared (the same guard as packages/matrix-crypto/verify.sh).
 # The brand's name, slug, URL scheme and former names, as brand.json has them now.
 names=$(node -e 'const b = require(process.argv[1]); console.log([b.name, b.slug, b.urlScheme, ...(b.formerNames ?? [])].filter(Boolean).map((n) => n.replace(/[^A-Za-z0-9-]/g, ".")).join("|"))' "$here/../brand/brand.json")
-files=$(git ls-files --cached --others --exclude-standard . | grep -v '^package-lock.json$')
+# Not release/: it is generated from the sources scanned here and the
+# upstream and third-party files named in its notice, whose text (licences,
+# authors) is not ours to word.
+files=$(git ls-files --cached --others --exclude-standard . | grep -v -e '^package-lock.json$' -e '^release/')
 # The fixed words are split here so this file, which is scanned too, does
 # not name them itself.
 forbidden="${names:+$names|}mi""ke|ch""oir|post-quan""tum|quan""tum"
 # shellcheck disable=SC2086
 if grep -n -i -w -E "$forbidden" $files; then
 	echo "✗ the package names the product or makes a claim it must not (lines above)" >&2
+	exit 1
+fi
+# The release's file names, though, are ours.
+if git ls-files --cached --others --exclude-standard release | grep -i -w -E "$forbidden"; then
+	echo "✗ a file name in release/ names the product or makes a claim it must not (above)" >&2
 	exit 1
 fi
 

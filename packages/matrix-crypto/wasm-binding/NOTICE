@@ -19,9 +19,12 @@ The module and its JavaScript combine:
   repository this package is built in. GNU Affero General Public License,
   version 3 only.
 - Other Rust crates, each under its own licence (among them MPL-2.0,
-  BSD-3-Clause, ISC, Unicode-3.0 and BSL-1.0). This notice does not list
-  them yet, and the AGPL text is not yet shipped with the package: it is
-  not ready to be redistributed (README, "S3.7f's entry criteria").
+  BSD-3-Clause, ISC, Unicode-3.0 and BSL-1.0). The checked-in release
+  (packages/chat-crypto/release/) carries, beside this package,
+  THIRD-PARTY-NOTICES.txt: every crate with its version and licence, the
+  licence texts the crates ship, and the AGPL text. Whether that is all a
+  redistributor must include is not settled yet (counsel; README,
+  "S3.7f's entry criteria").
 
 The combined work is distributed under the GNU Affero General Public
 License, version 3 only (AGPL-3.0-only); its corresponding source is the

@@ -141,7 +141,9 @@ export default defineConfig({
             // availability, utils, and the cookie-session auth wrapper.
             include: ["src/app/lib/**"],
             // Dormant features' sources leave with their tests.
-            exclude: ["src/app/lib/**/*.test.*", ...DORMANT_SOURCES],
+            // Documents beside the code (lib/chat/matrix/README.md) are not
+            // sources: the provider would try to parse them as JavaScript.
+            exclude: ["src/app/lib/**/*.test.*", "src/app/lib/**/*.md", ...DORMANT_SOURCES],
             // No-regression RATCHET floor, not a target. The lib layer is
             // effectively fully tested: every mikeApi endpoint wrapper has a
             // route/method/body assertion, and the remaining gap is only the

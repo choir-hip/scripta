@@ -102,7 +102,15 @@ export interface BindingIdentity {
     withdrawVerification(): Promise<void>;
     identityNeedsUserApproval?(): boolean;
     pinCurrentMasterKey?(): Promise<void>;
-    requestVerification?(methods?: number[]): Promise<[BindingVerificationRequest, BindingRequest]> | unknown;
+    /**
+     * Present on both identity classes with different signatures: our own
+     * identity's takes `(methods?)` and resolves to the request pair (the one
+     * WasmCore calls, after checking it is ours); another user's takes
+     * `(roomId, requestEventId, methods?)` for in-room verification, which
+     * this package never starts. Typed so that both of the real binding's
+     * classes fit (test/consumer assigns the real module).
+     */
+    requestVerification?(...args: never[]): unknown;
     readonly masterKey: string;
 }
 
@@ -147,8 +155,17 @@ export interface HybridBinding {
     readonly UserId: new (id: string) => BindingUserId;
     readonly DeviceId: new (id: string) => BindingUserId;
     readonly RoomId: new (id: string) => unknown;
-    readonly DeviceLists: new (changed?: BindingUserId[], left?: BindingUserId[]) => unknown;
-    readonly EncryptionSettings: new () => { algorithm: unknown; rotationPeriod: bigint; rotationPeriodMessages: bigint; onlyAllowTrustedDevices: boolean };
+    /**
+     * The real constructor takes only the binding's own `UserId` objects,
+     * which no structural type here can name (a constructor's parameters are
+     * checked strictly, so `BindingUserId[]` would not fit it). WasmCore
+     * passes the ids it made with `UserId` (src/wasm/core.ts,
+     * receiveSyncChanges). test/consumer pins the real constructor's
+     * parameters, and our own identity's requestVerification's, so a change
+     * in the binding fails verify.sh.
+     */
+    readonly DeviceLists: new (changed?: never[], left?: never[]) => unknown;
+    readonly EncryptionSettings: new () => { algorithm: unknown; rotationPeriod: bigint; rotationPeriodMessages: bigint };
     readonly DecryptionSettings: new (trust: number) => unknown;
     readonly RequestType: { readonly [name: string]: number | string };
     readonly ProcessedToDeviceEventType: { readonly [name: string]: number | string };

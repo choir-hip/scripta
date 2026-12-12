@@ -1,0 +1,259 @@
+{
+  "format": 2,
+  "what": "The browser crypto module's release: binding/ (the built binding package, its package.json `files` only), js/ (packages/chat-crypto's emit without testing/), THIRD-PARTY-NOTICES.txt. Built by packages/matrix-crypto/wasm-binding/build-release.sh in its pinned container; checked by release-manifest.mjs.",
+  "inputs": {
+    "image": {
+      "base": "rust:1.99.1-slim-trixie@sha256:e97df055c54a05160e7c67ba3b2963de6ddb95903911baf8922dbcd1b394f698",
+      "platform": "linux/amd64",
+      "dockerfile_sha256": "c13cbe84c60f0f9b1e8d9f9d49b9e916ab3c6af65ab61277eb822af93a77ea29"
+    },
+    "upstream": {
+      "matrix-rust-sdk": {
+        "url": "https://github.com/matrix-org/matrix-rust-sdk.git",
+        "commit": "615b381dbf0e39a0302d94133309b65dabf25f8d",
+        "series_sha256": "c1b3a7c36bbaa9a36787d756ef13ea822efb422fe8d5f8cc4788133f5567d650"
+      },
+      "matrix-sdk-crypto-wasm": {
+        "url": "https://github.com/matrix-org/matrix-sdk-crypto-wasm.git",
+        "commit": "d1d03afa9895abe70075a575f0b50dc6302e5442",
+        "series_sha256": "f07f2ddc96b7de077ab9d5aa9099713c46e8c03601c90ccb7534b5aa215d69de"
+      }
+    },
+    "sources": {
+      "packages/matrix-crypto": {
+        "files": 53,
+        "sha256": "637356c10d7ccbb3f6fe859512808808164f49a2e70d72d41d21ce2d1b0bc607"
+      },
+      "packages/pqolm": {
+        "files": 14,
+        "sha256": "edc8dd631420cad85cac14359901d3a400110ff341b6c967e52be2097307717b"
+      },
+      "packages/chat-crypto": {
+        "files": 22,
+        "sha256": "c8af51686fd88393a938705fdcbcce9da0712c59aba40b93197ef635b33cf0b4"
+      },
+      "LICENSE": {
+        "files": 1,
+        "sha256": "d886f4429ceaa014066d5522df4112f07512fcb696ba15523b41135b533324a4"
+      }
+    },
+    "lockfiles": {
+      "packages/matrix-crypto/locks/sdk.Cargo.lock": "bdc107cb8386203ae2abc8ed244b39ae548f42f845f0983cdde8f1662a854818",
+      "packages/matrix-crypto/locks/wasm.Cargo.lock": "33d5d8d7871c2310b253a8900ecf9d0dbde4f1c3d30e754426c73278f192546b",
+      "packages/matrix-crypto/wasm-binding/Cargo.lock": "39cf5c6a05c04c1f9d1227cf87a5fabdb969efcec1c5ae24cbc650773d132974",
+      "packages/matrix-crypto/wasm-binding/package-lock.json": "66e61e2f6c0ab56ab5526d4ad7a2cbe0dc676a3622356fe9a59577a03faada62",
+      "packages/pqolm/Cargo.lock": "3e10f840480c5ff3ae59e6f4aa50e21669b2bc298b35d9b393d96a1dd42b8daf",
+      "packages/chat-crypto/package-lock.json": "556f3010cdf3def6a148c4d59e595a1df34f1cd6432b58161499cfe35928146d"
+    }
+  },
+  "build": {
+    "clean": true,
+    "cache": "the volume (target folder, CARGO_HOME, npm cache) emptied before the build"
+  },
+  "tools": {
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)",
+    "wasm-bindgen": "wasm-bindgen 0.2.130",
+    "wasm-pack": "wasm-pack 0.14.0",
+    "wasm-opt": "wasm-opt version 133 (version_133)",
+    "node": "v22.24.0",
+    "npm": "10.9.9",
+    "typescript": "Version 7.0.2",
+    "clang": "Debian clang version 19.1.7 (3+b1)",
+    "llvm-ar": "LLVM version 23.1.1-rust-1.99.1-stable"
+  },
+  "files": {
+    "THIRD-PARTY-NOTICES.txt": {
+      "sha256": "4d2c86d7ffd7b2c68ae92cdd52d830a809bc846ef0028f9a68f7a5b96fb4ed87",
+      "size": 529633
+    },
+    "binding/BUILD-INFO": {
+      "sha256": "f6aa34848565ed19ad466858fe16875d4292b3a03aba39ff0525d19537d4c0fc",
+      "size": 2206
+    },
+    "binding/LICENSE": {
+      "sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594",
+      "size": 10174
+    },
+    "binding/NOTICE": {
+      "sha256": "5378660f8010ce429a93ef55053265befe0bc7373eef33668496eecd821aac85",
+      "size": 1844
+    },
+    "binding/index-wasm-esm.mjs": {
+      "sha256": "1521511996550b42b33495b6dbb8c504bcb4bd19ef65c5531bcaca7e72b5f475",
+      "size": 2601
+    },
+    "binding/index.cjs": {
+      "sha256": "dea044f6b904c12913ae2551a3db64d45647db542ab4b9ec63b22fc492743c57",
+      "size": 2570
+    },
+    "binding/index.d.ts": {
+      "sha256": "47f1929fa7600a230393988b82ea340e837029d09a531195505ceb5f4848a84b",
+      "size": 2584
+    },
+    "binding/index.mjs": {
+      "sha256": "3fd47497d3cd98e9084474cc200917b0b3192376b80fef1f9338e4b194c17599",
+      "size": 2950
+    },
+    "binding/node.cjs": {
+      "sha256": "56b71798e4fcd9cc990b55a29b6f6d73e404fae8cb290189dd4f751fdb7c960f",
+      "size": 4147
+    },
+    "binding/node.mjs": {
+      "sha256": "13741b843c10835a589422bbab80c03b4ac7b3486bdbec05154770f3bc52d13c",
+      "size": 4060
+    },
+    "binding/package.json": {
+      "sha256": "2261b3a4cb664644eea2ae78db05cd83a34cd08b80568b573af4c589db93ede3",
+      "size": 1244
+    },
+    "binding/pkg/matrix_sdk_crypto_wasm.d.ts": {
+      "sha256": "7ad13f81619b6d40cea89d701076701f47bc0273663739097903732a8086adb7",
+      "size": 186600
+    },
+    "binding/pkg/matrix_sdk_crypto_wasm_bg.cjs": {
+      "sha256": "30358e6fad83b99cb7d74032aa5aded4b485ad69f1d76b9685ff1b427c7ec9b7",
+      "size": 467803
+    },
+    "binding/pkg/matrix_sdk_crypto_wasm_bg.js": {
+      "sha256": "94ba455ad9e30be0e0afc051364dac6120420ed4d725293adc8c7a1bd34144ba",
+      "size": 473957
+    },
+    "binding/pkg/matrix_sdk_crypto_wasm_bg.wasm": {
+      "sha256": "dcac286c25dfba5c642dcf08e664504e58ba0052cccec2f304e735164f4806a4",
+      "size": 5378121
+    },
+    "binding/pkg/matrix_sdk_crypto_wasm_bg.wasm.d.ts": {
+      "sha256": "351fe0c0489cb745282f1d17018b9b92bffc8e743eab0110c3ac204b40136975",
+      "size": 58658
+    },
+    "js/core.d.ts": {
+      "sha256": "8cfd4f0fee318cde5e1d7ce079ba5f8b0cf26aa3fa1a9f8faaa70e771249ea32",
+      "size": 8434
+    },
+    "js/core.js": {
+      "sha256": "9cd5a1576cbd1599e415e10add11bfddcd357259d95a4ab407ff8757cbde9460",
+      "size": 929
+    },
+    "js/dedupe.d.ts": {
+      "sha256": "f341de513a1400f9e6e499ea30a60dc84b560d9f59b80617be6c54b945ac7486",
+      "size": 641
+    },
+    "js/dedupe.js": {
+      "sha256": "386dda2c4650f08673dbca78c12a6663532e520f5bbbce1eeb68b625ba2f25db",
+      "size": 1976
+    },
+    "js/driver.d.ts": {
+      "sha256": "573b736b9c4d2a6baa10dce97231d50d8b559a0212987b5f7adcaa9bf30585a2",
+      "size": 34320
+    },
+    "js/driver.js": {
+      "sha256": "8fd15b8ea9358b09cc10aa3105d6bde2b05cdf5583516762d30d101b14d3f998",
+      "size": 124692
+    },
+    "js/guard.d.ts": {
+      "sha256": "40ffebbe2f121cc591070892c6bef80b5c6b63231d7c22af57f0d531f65752d5",
+      "size": 225
+    },
+    "js/guard.js": {
+      "sha256": "58a098477a82cef88866fcf9a238bfeb3dcd113eae8d3d0c996cbae8be4a0919",
+      "size": 1361
+    },
+    "js/idb-storage.d.ts": {
+      "sha256": "63f6d6f7c56bc62b086e372f8ede680ba3168d62dd7472cca68f7f0809b247cb",
+      "size": 1827
+    },
+    "js/idb-storage.js": {
+      "sha256": "d7e7f929e3a0386ab24aae9033aa3c9284cc101079ae34e601776797c661f2f7",
+      "size": 6343
+    },
+    "js/index.d.ts": {
+      "sha256": "e60b6b10fe5b71cc8362a9d655c503bd7a974ea5bcc97f4cb25eeb61ade744b8",
+      "size": 1173
+    },
+    "js/index.js": {
+      "sha256": "f610d0acbd3638df500267419c47527ecbb3979e45435466ec60995e049ec844",
+      "size": 806
+    },
+    "js/port.d.ts": {
+      "sha256": "53dd78b0dc6a1281081a57f80995d3b683f36417e9d4a86d966a2950847b159e",
+      "size": 36598
+    },
+    "js/port.js": {
+      "sha256": "3f97061f6a6608ca74fb0c85c2eedc32c4856049138f128198357d1813be532e",
+      "size": 4539
+    },
+    "js/replay.d.ts": {
+      "sha256": "8ef550e4c94e20f4d91ecb68b18332ad9a3b896225d237dea442247225cdfad7",
+      "size": 1584
+    },
+    "js/replay.js": {
+      "sha256": "c7d8d5095bb392dfb2b0c81fef15f78b2374980b1205bb904a66725dad831532",
+      "size": 4417
+    },
+    "js/sealed-storage.d.ts": {
+      "sha256": "3464930d6f65c7f36e155254a64a16b0e56fd19133a3d38d090020e561b2e8d3",
+      "size": 864
+    },
+    "js/sealed-storage.js": {
+      "sha256": "81fcceea41f930bd3a72595823799c40b9c49908af0466a07c8b87823eb46bea",
+      "size": 3980
+    },
+    "js/storage.d.ts": {
+      "sha256": "998cda7215d44180a23fa5401d89f64f57ffd2102865f91c61dc59c86f5e0432",
+      "size": 2646
+    },
+    "js/storage.js": {
+      "sha256": "68c3d8c63215992cf91300b8d277b4fd485296d7f54259afcef9fbe271a78ce2",
+      "size": 3022
+    },
+    "js/transport.d.ts": {
+      "sha256": "7f0c7aeff9511fb58cac908eac70109a3a32b66a7395c9cea33d0583764ef3c8",
+      "size": 3744
+    },
+    "js/transport.js": {
+      "sha256": "541d3ba5390f4c40bce9d5eb474279977787308bfb272399cf04d82801a8ad83",
+      "size": 272
+    },
+    "js/validate.d.ts": {
+      "sha256": "d85fbd1dbc9f6e6a950fb698153e29ed38cd9004b38d94e29ea969eed079561c",
+      "size": 3546
+    },
+    "js/validate.js": {
+      "sha256": "e60a3c5a54af551963be2220e04fa80923ce2fd8e8e343603ee6885ffa0fbc03",
+      "size": 10524
+    },
+    "js/wasm/binding.d.ts": {
+      "sha256": "879f1fbce997d414625692b760824d90e6bbb2781e3d6c6c49c655c2e992d7bb",
+      "size": 9353
+    },
+    "js/wasm/binding.js": {
+      "sha256": "e12abde0d2cb557e0869e4f04655ed630f5591aac4ca85707a1c4cbfe518f76f",
+      "size": 896
+    },
+    "js/wasm/core.d.ts": {
+      "sha256": "858b6c92b891af281eeff098515bbbc6eb471feed6f74cc765bfc0366f3f4330",
+      "size": 4808
+    },
+    "js/wasm/core.js": {
+      "sha256": "4a942cec67042e70ca40855ed98000dfb23176c8922500a170cb52e04954a67f",
+      "size": 32376
+    },
+    "js/wasm/index.d.ts": {
+      "sha256": "316fac65ece7e50c83bdce21d6338c6235ee9518b6dde89ebf2a623c1d3ae816",
+      "size": 967
+    },
+    "js/wasm/index.js": {
+      "sha256": "f0e073463924844cb30be1f46775f74e2621a3edb7313ae77fcb3ed0e0d574b7",
+      "size": 2323
+    },
+    "js/worker-protocol/index.d.ts": {
+      "sha256": "07f18d5023f0b11c3e394c38d9ac1edc1d8dbd634f1a72c03d24f72e072794fe",
+      "size": 9461
+    },
+    "js/worker-protocol/index.js": {
+      "sha256": "5dc18a77a230a797df443a77e53b57fa29149aa46a36fdb975d2fa9bbfa83aee",
+      "size": 20922
+    }
+  }
+}

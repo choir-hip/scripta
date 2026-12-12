@@ -1,0 +1,6 @@
+# release/ is generated in the pinned container and checked byte for byte
+# against release/release-manifest.json: git must never convert its line
+# endings, and its whitespace (TypeScript's emit, licence texts) is not ours
+# to correct. Merged as binary, as the lockfiles are: two branches that
+# both regenerate it conflict explicitly; resolve by regenerating it.
+release/** -text -whitespace merge=binary
