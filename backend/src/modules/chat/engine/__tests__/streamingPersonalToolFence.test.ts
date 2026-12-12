@@ -145,13 +145,22 @@ function guest() {
   };
 }
 
-// The four audiences as the routes hand them to the engine (the derivations
+/** The same guest where there are no VMs (development, e2e): a local kernel. */
+function guestOnLocalKernel() {
+  return {
+    workstationUserId: "host",
+    guestCode: { hostName: "Pat", standing: true, request: vi.fn(async () => "once" as const) },
+  };
+}
+
+// The audiences as the routes hand them to the engine (the derivations
 // themselves are pinned in the chat and project-chat route tests).
 const AUDIENCES: [string, () => Record<string, unknown>][] = [
   ["a chat shared with specific people", () => ({ memorySharedAudience: true })],
   ["an org chat", () => ({ memorySharedAudience: true, projectId: "org-project", memoryProjectId: "org-project" })],
   ["a chat in a shared project", () => ({ memorySharedAudience: true, projectId: "shared-project", memoryProjectId: "shared-project" })],
   ["a guest's turn in someone else's thread", guest],
+  ["a guest's turn in someone else's thread, on local kernels", guestOnLocalKernel],
 ];
 
 /** Every personal tool, named directly, plus one ordinary tool as a witness. */
