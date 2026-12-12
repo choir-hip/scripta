@@ -46,7 +46,7 @@
 import { err, PORT_METHODS, type CryptoError, type CryptoPort, type OpenInfo, type OpenParams, type PortMethod, type Result } from "../port.ts";
 import type { CryptoTransport, OutgoingRequest, TransportResponse } from "../transport.ts";
 
-export const PROTOCOL_VERSION = 5;
+export const PROTOCOL_VERSION = 6;
 
 type V = typeof PROTOCOL_VERSION;
 
@@ -423,31 +423,67 @@ export class CryptoWorkerClient implements CryptoPort {
         this.side = this.start();
     }
 
-    async open(params: OpenParams): Promise<Result<OpenInfo>> {
-        const r = await this.call("open", [params]);
+    /** Settles once the last lifecycle call made has posted its message to the crypto side. */
+    private posted: Promise<void> = Promise.resolve();
+
+    /**
+     * `open`, `close`, `destroy` and `recreate` reach the crypto side in
+     * the order they were made, so the driver's lifecycle order there is
+     * the caller's: each waits until the one before it has posted its call
+     * (a destroy after its own health check), not for its answer. The
+     * crypto side runs calls as they arrive.
+     */
+    private async ordered<T>(fn: (sent: () => void) => Promise<T>): Promise<T> {
+        const before = this.posted;
+        let sent: () => void = () => undefined;
+        this.posted = new Promise<void>((resolve) => (sent = resolve));
+        await before;
+        try {
+            return await fn(sent);
+        } finally {
+            sent();
+        }
+    }
+
+    open(params: OpenParams): Promise<Result<OpenInfo>> {
+        return this.ordered((sent) => this.openNow(params, sent));
+    }
+
+    private async openNow(params: OpenParams, sent: () => void = () => undefined): Promise<Result<OpenInfo>> {
+        const answer = this.call("open", [params]);
+        sent();
+        const r = await answer;
         if (r.ok) this.lastOpen = params;
         return r;
     }
 
-    async close(): Promise<Result<null>> {
-        const r = await this.call("close", []);
-        if (r.ok) this.lastOpen = null;
-        return r;
+    close(): Promise<Result<null>> {
+        return this.ordered(async (sent) => {
+            const answer = this.call("close", []);
+            sent();
+            const r = await answer;
+            if (r.ok) this.lastOpen = null;
+            return r;
+        });
     }
 
     /**
      * Deletes the store. A worker whose module stopped still holds the
      * store's databases open, so it is replaced by a fresh one first.
      */
-    async destroy(storeName: string): Promise<Result<null>> {
-        if (!this.stopped) {
-            const h = await this.call("health", []);
-            if (!h.ok || h.value.moduleStopped) this.markStopped("the module stopped");
-        }
-        if (this.stopped) this.restart();
-        const r = await this.call("destroy", [storeName]);
-        if (r.ok) this.lastOpen = null;
-        return r;
+    destroy(storeName: string): Promise<Result<null>> {
+        return this.ordered(async (sent) => {
+            if (!this.stopped) {
+                const h = await this.call("health", []);
+                if (!h.ok || h.value.moduleStopped) this.markStopped("the module stopped");
+            }
+            if (this.stopped) this.restart();
+            const answer = this.call("destroy", [storeName]);
+            sent();
+            const r = await answer;
+            if (r.ok) this.lastOpen = null;
+            return r;
+        });
     }
 
     health = () => this.call("health", []);
@@ -457,16 +493,21 @@ export class CryptoWorkerClient implements CryptoPort {
      * worker stopped answering): a new worker, opened on the same store.
      * Otherwise the crypto side's own `recreate()`.
      */
-    async recreate(): Promise<Result<OpenInfo>> {
-        if (!this.stopped) {
-            const r = await this.call("recreate", []);
-            if (r.ok || r.error.code !== "module-stopped" || !r.error.restartRealm) return r;
-            this.markStopped(r.error.message);
-        }
-        const params = this.lastOpen;
-        if (!params) return err({ code: "not-open", message: "nothing was open to recreate" });
-        this.restart();
-        return this.open(params);
+    recreate(): Promise<Result<OpenInfo>> {
+        return this.ordered(async (sent) => {
+            if (!this.stopped) {
+                const answer = this.call("recreate", []);
+                sent();
+                const r = await answer;
+                if (r.ok || r.error.code !== "module-stopped" || !r.error.restartRealm) return r;
+                this.markStopped(r.error.message);
+            }
+            // A new worker (the module stopped): it starts with no store open, so its open is this call's own.
+            const params = this.lastOpen;
+            if (!params) return err({ code: "not-open", message: "nothing was open to recreate" });
+            this.restart();
+            return this.openNow(params);
+        });
     }
 
     /** Stops the crypto side for good (`close()` first to release the store cleanly). */

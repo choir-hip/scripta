@@ -330,8 +330,8 @@ for (const mode of ["in place", "over JSON"] as const) {
                 assert.deepEqual(during.filter((k) => k === "room-message"), [], `no room event (${[...new Set(during)].sort().join(", ")})`);
                 for (const k of new Set(during)) assert.ok(/^(to-device (m\.key\.verification\.[a-z_.]+|m\.room\.encrypted)|keys-query|keys-claim|keys-upload|signature-upload)$/.test(k), `an unexpected request during the verification: ${k}`);
                 assert.ok(during.includes("to-device m.key.verification.request"), "the request went to-device");
-                // In place, the driver is the port: it refused nothing, so the machine handed out no room event at all.
-                if (via === "in place") for (const p of [alice, bob]) assert.equal((p.port as unknown as { refusedRoomMessages: number }).refusedRoomMessages, 0, "the machine handed out no room event to refuse");
+                // The driver refused nothing, so the machine handed out no room event at all.
+                for (const p of [alice, bob]) assert.equal(must(await p.port.health()).refusedRoomEvents, 0, "the machine handed out no room event to refuse");
                 if (process.env.PROBE_LOG) console.log(`requests during a verification between two users: ${[...new Set(during)].sort().join(", ")}`);
                 await until([alice, bob], "Bob's identity verified for Alice", async () => must(await alice.port.identityState(BOB)).kind === "verified");
                 // Trust is fixed per room key when it is first used: the room's key, first used before, still reads unverified...

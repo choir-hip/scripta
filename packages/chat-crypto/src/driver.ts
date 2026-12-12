@@ -574,8 +574,8 @@ export class CryptoDriver implements CryptoPort {
     /** Signature uploads the request loop did not send while the identity was not accepted (a count, for tests and logs). */
     discardedSignatures = 0;
 
-    /** Room events the machine handed out that were never sent (a count, for tests and logs): see refusedRequest. */
-    protected refusedRoomMessages = 0;
+    /** The ids of the room events the machine handed out this open that were never sent: see refusedRequest. */
+    protected refusedRoomRequests = new Set<string>();
 
     /**
      * A request the driver never hands to the transport, and why. Room
@@ -812,6 +812,8 @@ export class CryptoDriver implements CryptoPort {
             return err({ code: "store-in-use", message: "a machine in this realm already has this store open (one machine per store)" });
         }
         // The open's number before its first wait: anything that ends it (a store deleted under it) is seen at once.
+        // A second guard today: in the lifecycle turn nothing can end an open before its storage is in place (a
+        // deleted store is seen only through `this.storage`), so taking it after the storage's waits would do too.
         const token = ++this.session;
         const alive = () => this.openAlive(token);
         // What this open made, so an open that ends part way closes exactly that, and nothing of the next open's.
@@ -824,6 +826,8 @@ export class CryptoDriver implements CryptoPort {
             // The driver's own storage first: it is cheap, and a store a decrypt-only process may not create stops here.
             const raw = await this.options.storage.open(checked.storeName);
             made.raw = raw;
+            // This check and the next two are second guards today (see the open's number above): kept so that an open
+            // never goes on once ended, whatever ends it later.
             if (!alive()) throw new SessionEnded("the open ended while its storage opened");
             const keys = await driverKeys(checked.passphrase);
             if (!alive()) throw new SessionEnded("the open ended while its keys were derived");
@@ -862,6 +866,7 @@ export class CryptoDriver implements CryptoPort {
             if (e instanceof SessionEnded || !alive()) {
                 // Ended part way (a store deleted under it): what it made is closed here, never left to the next open.
                 if (made.core && !made.corePlaced && !this.dead) await made.core.close().catch(() => undefined);
+                // A second guard today, as the checks above: the storage is in place before anything can end the open.
                 if (made.raw && !made.rawPlaced) await made.raw.close().catch(() => undefined);
                 // Its realm entry went with the drop that ended it (the entry `this.params` names is this open's).
                 return err(ENDED);
@@ -964,7 +969,7 @@ export class CryptoDriver implements CryptoPort {
         this.events = [];
         this.dropped = 0;
         this.discardedSignatures = 0;
-        this.refusedRoomMessages = 0;
+        this.refusedRoomRequests = new Set();
         this.heldIdentity = "none";
         this.identityTurn = Promise.resolve();
     }
@@ -1038,6 +1043,7 @@ export class CryptoDriver implements CryptoPort {
             stopReason: this.dead?.reason ?? null,
             mode: this.core ? this.mode : null,
             discardedSignatures: this.discardedSignatures,
+            refusedRoomEvents: this.refusedRoomRequests.size,
         };
         if (this.dead || !this.core) return ok({ ...base, prekeys: null, thisDeviceTrusted: null });
         const read = await this.run(true, async (core) => ok({ prekeys: await this.prekeyHealthNow(core), trusted: (await this.crossSigningNow(core)).thisDeviceTrusted }));
@@ -1500,7 +1506,7 @@ export class CryptoDriver implements CryptoPort {
         const previous = (await this.store.get(DEDUPE_KEY)) as string[] | undefined;
         const { events: toDevice, window } = this.dedupeToDevice(part.candidates, Array.isArray(previous) ? previous : []);
         let followUpError: CryptoError | null = null;
-        let requests: FlushReport = { sent: 0, failed: 0, failedKinds: [] };
+        let requests: FlushReport = { sent: 0, failed: 0, failedKinds: [], refusedRoomEvents: 0 };
         try {
             requests = await this.flush(core);
             await this.serveClaims(core);
@@ -1599,9 +1605,10 @@ export class CryptoDriver implements CryptoPort {
      * one is in flight (the machine builds a fresh one next time).
      */
     protected async flushNow(core: CryptoCore): Promise<FlushReport> {
-        if (this.mode !== "full") return { sent: 0, failed: 0, failedKinds: [] };
+        if (this.mode !== "full") return { sent: 0, failed: 0, failedKinds: [], refusedRoomEvents: 0 };
         let sent = 0;
         let failed = 0;
+        let refusedRoomEvents = 0;
         const failedKinds = new Set<string>();
         const attempted = new Set<string>();
         for (let pass = 0; pass < this.limits.flushPasses; pass++) {
@@ -1624,6 +1631,9 @@ export class CryptoDriver implements CryptoPort {
                 if (res.ok) {
                     sent += 1;
                     progressed = true;
+                } else if (this.refusedRequest(r)) {
+                    // Not a failure to deliver: never sent, by rule (reported apart, so a caller retrying failures does not chase it).
+                    refusedRoomEvents += 1;
                 } else {
                     failed += 1;
                     failedKinds.add(r.kind);
@@ -1631,7 +1641,7 @@ export class CryptoDriver implements CryptoPort {
             }
             if (!progressed) break;
         }
-        return { sent, failed, failedKinds: [...failedKinds] };
+        return { sent, failed, failedKinds: [...failedKinds], refusedRoomEvents };
     }
 
     /**
@@ -1664,7 +1674,8 @@ export class CryptoDriver implements CryptoPort {
         this.current(token);
         const refused = this.refusedRequest(r);
         if (refused) {
-            this.refusedRoomMessages += 1;
+            // Counted by id: the machine hands the same request out again on every drain (it is never marked sent).
+            this.refusedRoomRequests.add(r.id ?? `(untracked ${this.refusedRoomRequests.size})`);
             return { ok: false, retryable: false, message: refused };
         }
         // Decrypt-only sends nothing, whatever asks.

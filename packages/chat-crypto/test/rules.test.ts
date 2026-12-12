@@ -5,39 +5,27 @@
 // passes means the check does not test the rule.
 
 import assert from "node:assert/strict";
-import { describe, test } from "node:test";
+import { describe } from "node:test";
+import { bounded, raceIdle, test } from "./support/bounded.ts";
 import { CoreError, type CoreSyncInput, type CoreToDevice, type CryptoCore } from "../src/core.ts";
 import { CryptoDriver, DEFAULT_LIMITS, HYBRID_ROOM_ALGORITHM, type DriverOptions } from "../src/driver.ts";
 import { err, ok, PORT_METHODS, UNACCEPTED_IDENTITY_POLICY, type HeldIdentity, type OwnIdentityNotReadyReason, type ClientToDeviceEvent, type CryptoError, type OpenParams, type PrekeyHealthReport, type Result, type RoomEncryptionSettings, type SyncInput, type SyncOutput } from "../src/port.ts";
 import { BUCKET, MAX_INDEX, ReplayGuard } from "../src/replay.ts";
 import { driverKeys, keyedDigest, SealedDriverStorage } from "../src/sealed-storage.ts";
 import { digest } from "../src/validate.ts";
-import { memoryStorageFactory, MemoryDriverStorage, StorageUnavailable, StoreDeleted, type DriverStorage, type DriverStorageFactory } from "../src/storage.ts";
+import { memoryStorageFactory, MemoryDriverStorage, StorageUnavailable, StoreDeleted } from "../src/storage.ts";
 import type { OutgoingRequest, TransportResponse } from "../src/transport.ts";
 import { settled } from "./support/clock.ts";
 import { decrypted, deferred, ScriptedCore, signingKeysBody } from "./support/scripted-core.ts";
+import { lifecycleRig, type Hold } from "./support/lifecycle-rig.ts";
 
 type Make = (options: DriverOptions) => CryptoDriver;
 const real: Make = (o) => new CryptoDriver(o);
 
 /** Runs `check` on the real driver (must pass) and on each control (must fail with an assertion). */
-/**
- * A check bounded in time: one waiting on a step the code under test never
- * reaches fails with an assertion (an ordinary timer keeps the event loop
- * alive), instead of leaving the loop empty, which makes the runner cancel
- * every test after it.
- */
-function bounded(check: Promise<void>, ms = 20_000): Promise<void> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const late = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new assert.AssertionError({ message: `the check did not finish within ${ms} ms (a step it waits for never came)` })), ms);
-    });
-    return Promise.race([check, late]).finally(() => clearTimeout(timer));
-}
-
 function rule(name: string, check: (make: Make) => Promise<void>, controls: Record<string, Make>): void {
     describe(name, () => {
-        test("holds with the driver", () => bounded(check(real)));
+        test("holds with the driver", () => check(real));
         for (const [label, make] of Object.entries(controls)) {
             test(`fails without it: ${label}`, async (t) => {
                 const failure = await bounded(check(make)).then(
@@ -196,7 +184,7 @@ rule(
         "the position is released after a failure": (o) =>
             new (class extends CryptoDriver {
                 protected override syncFailed(s: SyncInput): Result<SyncOutput> {
-                    return ok({ nextBatch: s.nextBatch, toDevice: [], roomKeys: [], undecryptableToDevice: 0, possiblyProcessedToDevice: 0, droppedToDevice: { tooLarge: 0, malformed: 0, refused: 0, trapped: 0, details: [] }, requests: { sent: 0, failed: 0, failedKinds: [] }, followUpError: null, fromStore: false });
+                    return ok({ nextBatch: s.nextBatch, toDevice: [], roomKeys: [], undecryptableToDevice: 0, possiblyProcessedToDevice: 0, droppedToDevice: { tooLarge: 0, malformed: 0, refused: 0, trapped: 0, details: [] }, requests: { sent: 0, failed: 0, failedKinds: [], refusedRoomEvents: 0 }, followUpError: null, fromStore: false });
                 }
             })(o),
         "the failed sync is not remembered": (o) =>
@@ -2143,10 +2131,9 @@ async function bootstrapDuringCheck(make: Make) {
     };
     const syncing = h.d.receiveSync(sync(null, "s1"));
     await atRead;
-    let booted = false;
-    const booting = h.d.bootstrapCrossSigning().then((r) => ((booted = true), r));
-    for (let i = 0; i < 200 && !booted; i++) await new Promise((resolve) => setImmediate(resolve));
-    const bootedDuringCheck = booted;
+    const booting = h.d.bootstrapCrossSigning();
+    // Done while the check is held, or waiting once nothing else is left to run.
+    const bootedDuringCheck = (await raceIdle(booting)).done;
     (release as unknown as () => void)();
     must(await syncing);
     must(await booting);
@@ -2498,19 +2485,28 @@ test("the default bound on stops from any cause: an event in flight at eight sto
     assert.equal((out as SyncOutput).droppedToDevice.trapped, 1);
 });
 
-test("the default bound on events held for a sync not released: 50,000 held fit, 50,500 are sync-unprocessable (the default slices of 500)", async () => {
-    // Held: the events of the steps before the one that stops; the event after them stops the module.
-    const STOPPER = 1_000_000;
-    const run = async (count: number) => {
-        const m = await machine(real);
-        m.hooks.before = (input, core) => {
-            if (has(input, STOPPER)) stop(core);
+rule(
+    "the bound on events held for a sync not released (a small configured bound: 20, slices of 5): 20 held fit, 25 are sync-unprocessable",
+    async (make) => {
+        // Held: the events of the steps before the one that stops; the event after them stops the module.
+        const STOPPER = 1_000_000;
+        const run = async (count: number) => {
+            const m = await machine((o) => make({ ...o, limits: { ...o.limits, sliceEvents: 5, maxHeldEvents: 20, maxHeldBytes: 1e12 } }));
+            m.hooks.before = (input, core) => {
+                if (has(input, STOPPER)) stop(core);
+            };
+            const r = await m.d.receiveSync(sync(null, "s1", [...pings(count), ping(STOPPER)]));
+            return r.ok ? "ok" : r.error.code;
         };
-        const r = await m.d.receiveSync(sync(null, "s1", [...pings(count), ping(STOPPER)]));
-        return r.ok ? "ok" : r.error.code;
-    };
-    assert.equal(await run(50_000), "module-stopped", "50,000 held: within the bound, the stop is reported");
-    assert.equal(await run(50_500), "sync-unprocessable", "50,500 held: past the bound");
+        assert.equal(await run(20), "module-stopped", "20 held: within the bound, the stop is reported");
+        assert.equal(await run(25), "sync-unprocessable", "25 held: past the bound");
+    },
+    { "no event bound": (o) => new CryptoDriver({ ...o, limits: { ...o.limits, maxHeldEvents: 1e9 } }) },
+);
+
+test("a driver given no limits holds at most the default 50,000 events for a sync not released", () => {
+    const d = new CryptoDriver({ core: async () => new ScriptedCore(), storage: memoryStorageFactory(), transport: { send: async () => ({ ok: true, body: "{}" }) }, recreateAfterStop: false });
+    assert.equal((d as unknown as { limits: { maxHeldEvents: number } }).limits.maxHeldEvents, 50_000);
 });
 
 rule(
@@ -3169,8 +3165,6 @@ describe("an open that ended: what still waits from it stops, and writes nothing
 // ---------------------------------------------------------------- lifecycle calls on one instance
 
 describe("lifecycle calls on one instance (open, close, destroy, recreate) run one at a time; each overlapping pair answers as the README's table says", () => {
-    /** Where the first call is held: each wait of an open's part in the lifecycle turn, and of a destroy and a close. */
-    type Hold = "storage-open" | "storage-read" | "machine" | "restore" | "destroy" | "machine-close";
     const OPEN_HOLDS: Hold[] = ["storage-open", "storage-read", "machine", "restore"];
     let stores = 0;
 
@@ -3193,89 +3187,10 @@ describe("lifecycle calls on one instance (open, close, destroy, recreate) run o
             }
         })(o);
 
-    /**
-     * A driver over scripted doubles that count what they make: machines
-     * (closed when their `close` was called) and storage connections; the
-     * first wait at `hold` is held until `release()`, and `reached` settles
-     * when it is.
-     */
+    /** The lifecycle rig (test/support/lifecycle-rig.ts) with a driver made by `make`. */
     function rig(make: Make = real) {
-        const mem = memoryStorageFactory();
-        const conns = { opened: 0, closed: 0 };
-        const machines: ScriptedCore[] = [];
-        /** Set: every storage reports itself deleted (another tab's destroy, the site's data cleared). */
-        const deleted = { now: false };
-        const gate = deferred();
-        const reached = deferred();
-        let hold: Hold | null = null;
-        const take = async (at: Hold) => {
-            if (hold !== at) return;
-            hold = null;
-            reached.resolve();
-            await gate.promise;
-        };
-        const storage: DriverStorageFactory = {
-            async open(name) {
-                const inner = await mem.open(name);
-                conns.opened += 1;
-                await take("storage-open");
-                let closed = false;
-                const s: DriverStorage = {
-                    get deleted() {
-                        return deleted.now;
-                    },
-                    async get(k) {
-                        await take("storage-read");
-                        return inner.get(k);
-                    },
-                    write: (e) => inner.write(e),
-                    async close() {
-                        if (!closed) conns.closed += 1;
-                        closed = true;
-                    },
-                };
-                return s;
-            },
-            async destroy(name) {
-                await take("destroy");
-                await mem.destroy(name);
-            },
-        };
-        const d = make({
-            core: async () => {
-                const c = new ScriptedCore();
-                machines.push(c);
-                const status = c.crossSigningStatus.bind(c);
-                c.crossSigningStatus = async () => {
-                    await take("restore");
-                    return status();
-                };
-                const close = c.close.bind(c);
-                c.close = async () => {
-                    await close();
-                    await take("machine-close");
-                };
-                await take("machine");
-                return c;
-            },
-            transport: { send: async () => ({ ok: true, body: "{}" }) },
-            storage,
-            recreateAfterStop: true,
-        });
-        return {
-            d,
-            mem,
-            /** Holds the next wait at `at`. */
-            arm(at: Hold) {
-                hold = at;
-            },
-            reached: reached.promise,
-            release: () => gate.resolve(),
-            deleteUnder: () => (deleted.now = true),
-            /** Machines not closed, and storage connections not closed. */
-            live: () => ({ machines: machines.filter((c) => c.calls("close") === 0).length, connections: conns.opened - conns.closed }),
-            made: () => machines.length,
-        };
+        const r = lifecycleRig();
+        return { ...r, d: make(r.options()) };
     }
 
     const at = (name: string): OpenParams => ({ ...ALICE, storeName: name, passphrase: "p" });
@@ -3384,14 +3299,40 @@ describe("lifecycle calls on one instance (open, close, destroy, recreate) run o
 
     test("an open ended part way by its store deleted under it (seen by a call meanwhile) closes the machine it made and its connection", async () => {
         const r = rig();
+        const name = `a-${stores++}`;
         r.arm("machine");
-        const opening = r.d.open(at(`a-${stores++}`));
+        const opening = r.d.open(at(name));
         await r.reached;
         r.deleteUnder();
         failed(await r.d.health(), "store-deleted");
         r.release();
         failed(await opening, "not-open");
         assert.deepEqual(r.live(), { machines: 0, connections: 0 }, "nothing the ended open made is left");
+        assert.equal(await freeInRealm(r.mem, name), true, "and the store is free in the realm: another instance opens it");
+    });
+
+    test("a lifecycle call that throws does not hold up the next one", async () => {
+        let throwOnClose = true;
+        const d = new CryptoDriver({
+            core: async () => {
+                const c = new ScriptedCore();
+                // Not a promise: the drop's own catch cannot take it, so close() itself throws.
+                (c as unknown as { close: () => Promise<void> }).close = () => {
+                    if (throwOnClose) throw new Error("close refused (test)");
+                    return Promise.resolve();
+                };
+                return c;
+            },
+            transport: { send: async () => ({ ok: true, body: "{}" }) },
+            storage: memoryStorageFactory(),
+            recreateAfterStop: true,
+        });
+        must(await d.open(at(`t-${stores++}`)));
+        const closing = d.close();
+        const next = d.open(at(`t-${stores++}`));
+        await assert.rejects(closing, /close refused/);
+        throwOnClose = false;
+        must(await next);
     });
 
     async function destroyPlusOpen(make: Make) {
@@ -3838,8 +3779,14 @@ rule(
         const report = must(await h.d.flushRequests());
         assert.deepEqual(h.sent.filter((r) => r.kind === "room-message"), [], "no room event was handed to the transport");
         assert.equal(h.sent.filter((r) => r.kind === "to-device").length, 1, "the to-device request still went");
-        assert.equal(report.failed, 2);
+        assert.deepEqual([report.refusedRoomEvents, report.failed, report.failedKinds], [2, 0, []], "reported apart from failures to deliver");
         assert.equal(h.core.log.filter((l) => l.startsWith("markRequestAsSent:r")).length, 0, "and none is marked sent");
+        // Never marked sent, the machine hands the same two out again: counted once each, by id.
+        assert.deepEqual(h.core.queue.map((r) => r.id), ["r1", "r2"]);
+        assert.equal(must(await h.d.flushRequests()).refusedRoomEvents, 2, "each drain reports what it did not send");
+        const health = must(await h.d.health());
+        assert.equal(health.refusedRoomEvents, 2, "health counts distinct requests, not drains");
+        assert.equal(JSON.parse(JSON.stringify(health)).refusedRoomEvents, 2, "JSON-safe");
     },
     {
         "room events sent as given": (o) =>
@@ -3850,3 +3797,57 @@ rule(
             })(o),
     },
 );
+
+// ---------------------------------------------------------------- the identity gate while an open restores it
+
+describe("while an open restores the identity gate, no call gets through: the machine is in place only after the restore", () => {
+    /** Keys held and no record (so the gate must shut); the reopen held inside its restore; three calls made then. */
+    async function callsDuringRestore(make: Make) {
+        const params = ALICE_STORE();
+        const storage = memoryStorageFactory();
+        const h = await setup(make, { params, storage });
+        await hybridRoom(h);
+        must(await h.d.close());
+        h.core.heldMaster = "HELD-1";
+        h.core.bootstrap = { keysUpload: null, signingKeys: { kind: "signing-keys-upload", id: null, body: signingKeysBody("HELD-1") }, signatures: { kind: "signature-upload", id: "sig", body: "{}" } };
+        h.core.queue = [h.core.toDevice()];
+        const inRestore = deferred();
+        const gate = deferred();
+        const status = h.core.crossSigningStatus.bind(h.core);
+        let first = true;
+        h.core.crossSigningStatus = async () => {
+            if (first) {
+                first = false;
+                inRestore.resolve();
+                await gate.promise;
+            }
+            return status();
+        };
+        const sentBefore = h.sent.length;
+        const opening = h.d.open(params);
+        await inRestore.promise;
+        const answers = [await h.d.encryptRoomEvent(encryptInput()), await h.d.startVerification("@alice:test", null), await h.d.flushRequests()].map((r) => (r.ok ? "ok" : r.error.code));
+        const sentInWindow = h.sent.slice(sentBefore).map((r) => r.kind);
+        gate.resolve();
+        must(await opening);
+        return { answers, sentInWindow, held: must(await h.d.crossSigningStatus()).heldIdentity };
+    }
+
+    test("encryptRoomEvent, startVerification and flushRequests during the restore answer not-open, and nothing is sent", async () => {
+        const o = await callsDuringRestore(real);
+        assert.deepEqual(o.answers, ["not-open", "not-open", "not-open"]);
+        assert.deepEqual(o.sentInWindow, []);
+        assert.equal(o.held, "unaccepted", "after the open, the gate is shut");
+        // The control: the machine put in place before the restore (the two lines swapped): calls get through the gate.
+        const c = await callsDuringRestore(
+            (o) =>
+                new (class extends CryptoDriver {
+                    protected override async restoreOwnIdentity(core: CryptoCore): Promise<void> {
+                        this.core = core;
+                        return super.restoreOwnIdentity(core);
+                    }
+                })(o),
+        );
+        assert.ok(c.answers.includes("ok") || c.sentInWindow.length > 0, `control: a call got through during the restore: ${JSON.stringify(c)}`);
+    });
+});

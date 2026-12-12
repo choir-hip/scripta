@@ -3,7 +3,8 @@
 // replaced it (README, "The replay records", "Large syncs", "Timeouts").
 
 import assert from "node:assert/strict";
-import { before, describe, test } from "node:test";
+import { before, describe } from "node:test";
+import { raceIdle, test } from "./support/bounded.ts";
 import { CoreError, type CoreSyncInput, type CryptoCore } from "../src/core.ts";
 import { CryptoDriver, type DriverLimits } from "../src/driver.ts";
 import { PORT_METHODS, type DecryptOutcome, type RoomEncryptionContent, type SyncInput, type SyncOutput } from "../src/port.ts";
@@ -422,10 +423,9 @@ describe("a first identity the server has not accepted (its upload failed), on t
         const boot = c1.port.bootstrapCrossSigning();
         await atUpload;
         must(await c1.port.close());
-        let opened = false;
-        const reopening = c1.open().then(() => (opened = true));
-        for (let i = 0; i < 2000 && !opened; i++) await new Promise((resolve) => setImmediate(resolve));
-        const openedWhileHeld = opened;
+        const reopening = c1.open();
+        // Done while the old request is held, or waiting once nothing else is left to run.
+        const openedWhileHeld = (await raceIdle(reopening)).done;
         held.resolve();
         net.gate = null;
         await reopening;
@@ -469,10 +469,8 @@ describe("a first identity the server has not accepted (its upload failed), on t
         const syncing = c1.sync();
         await atRead;
         net.answerGate = null;
-        let booted = false;
-        const booting = c1.port.bootstrapCrossSigning().then((r) => ((booted = true), r));
-        for (let i = 0; i < 200 && !booted; i++) await new Promise((resolve) => setImmediate(resolve));
-        const bootedDuringCheck = booted;
+        const booting = c1.port.bootstrapCrossSigning();
+        const bootedDuringCheck = (await raceIdle(booting)).done;
         (release as unknown as () => void)();
         await syncing;
         const boot = must(await booting);

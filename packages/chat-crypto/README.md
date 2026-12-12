@@ -627,10 +627,10 @@ loss, counted by nothing, after an attack or a broken server only. The
 held results are cleared when the sync is released, at that bound, and by
 `destroy()`; the list of isolated events and their stop counts is stored
 apart, written only when it changes (a stop; `test/rules.test.ts` counts
-the writes). The default bounds are pinned by behaviour, not only by
-value: 50,000 held events stop normally and 50,500 are
-`sync-unprocessable`, and a configured byte bound of 8 KiB ends a sync of
-forty 1 KiB events.
+the writes). The bounds are tested by behaviour at small configured
+values (20 held events stop normally and 25 are `sync-unprocessable`; a
+byte bound of 8 KiB ends a sync of forty 1 KiB events), and a driver
+given no limits is checked to hold the default of 50,000.
 
 **The cost, measured.** Each refusal ends its call, so one call feeds at
 most one refused step (500 events) one event at a time, and the rest in
@@ -733,12 +733,23 @@ open by forgetting a check of its own.
 
 Most of these guards have a test that fails without them (see the rules
 table), because a step after a wait reaches the instance's current
-storage and state, which by then may belong to the next open. Three are
-kept although another guard covers them today, each with a comment that
-says so: the start checks in `sendAndMark` and `transportSend` (every
-caller reaches them only after a wait bound to its open), and the
-lifecycle turn and session check around the drop after an open's first
-operation fails (only a current open's failure gets there).
+storage and state, which by then may belong to the next open. Some are
+kept although another guard covers them today, each with a comment in
+the code that says so; no test can fail without one of these alone:
+
+- the start checks in `sendAndMark` and `transportSend`, and the core
+  that `flush`, `sendAndMark` and `prekeyHealthNow` take as a parameter
+  rather than read from the instance: every caller reaches them only
+  after a wait bound to its open, so they are defence in depth for a
+  future caller;
+- the lifecycle turn and session check around the drop after an open's
+  first operation fails (only a current open's failure gets there);
+- in an open's part of the lifecycle turn: its number taken before its
+  first wait, the checks after its storage opened, its keys were derived
+  and its storage was read, and its closing of a storage connection not
+  yet in place. With lifecycle calls taking turns, nothing can end an
+  open before its storage is in place (a deleted store is seen only
+  through it).
 
 ### What belongs to an open
 
@@ -755,9 +766,12 @@ store until `close()`, a failed sync that `recreate()` must feed again).
 ### Lifecycle calls overlapping
 
 `open`, `close`, `destroy` and `recreate` run one at a time per instance,
-in call order (the worker runs calls as they arrive, so nothing before
-the driver orders them). An open's part in that order ends when its
-machine is in place; its first drain and identity check run after it,
+in call order. The worker runs calls as they arrive, so the order must
+hold on the way there too: `CryptoWorkerClient` posts its lifecycle calls
+in the order they were made (each after the one before it has posted,
+a destroy's own health check included, not after its answer), and every
+pair below answers the same through the worker as in process. An
+open's part in that order ends when its machine is in place; its first drain and identity check run after it,
 as its first operation, which a later lifecycle call ends rather than
 waits for. An open takes its number before its first wait; one that finds
 itself ended at any wait closes the storage connection and machine it
@@ -779,8 +793,11 @@ first call at each of an open's waits (its storage opening, a storage
 read, its machine being made, the identity restore), and destroy and
 close at theirs, with controls that take the lifecycle turn away (and,
 for destroy and recreate, the open's own number too, since either alone
-keeps them right). The Chrome page checks open + destroy and open +
-recreate on real IndexedDB.
+keeps them right). `test/protocol.test.ts` checks every row through
+`CryptoWorkerClient`, by a MessageChannel and by the JSON channel (control:
+a destroy whose health check is not ordered lets a later open overtake
+it). The Chrome page checks open + destroy and open + recreate on real
+IndexedDB.
 
 ## A stopped module and `recreate()`
 
@@ -809,6 +826,16 @@ Every rule is a named method of `CryptoDriver` (`src/driver.ts`), or of
 subclass with that method's rule taken out, or the limit set to the unsafe
 value) and requires the same check to fail; the report prints what the
 control broke.
+
+A test that waits for a step that never comes fails on its own, by an
+event and not a clock: `test/support/bounded.ts` watches for the moment
+nothing is left to run (no timer, immediate, socket, port or WebCrypto
+call of anyone else's) and fails the test then, instead of leaving the
+runner to cancel it and every test after it. Waits that are meant to be
+seen not to end ("the bootstrap waited for the check", "the open did not
+wait for the old request") use the same signal rather than a count of
+turns. Each test also has its own time limit, 10 minutes, reported under
+its name; the file limit is an hour, for a loaded machine.
 
 | Rule | Kept in | Test (control) |
 |---|---|---|
@@ -870,11 +897,11 @@ control broke.
 | Interactive auth on an identity upload is a failure, never answered | `transport.ts`, the caller's duties | "an identity upload carries no hint of interactive auth…"; probe (i) (the test homeserver demands it by default) |
 | The own-keys answer is untrusted | `serverMaster` | "the own-keys answer is untrusted…" |
 | Replay records under the store's own digest key | `open` (`ReplayGuard`) | "the driver's replay records use the store's own digest key…" |
-| An operation of an ended open stops and writes nothing to the next | `sessionCore`, `GuardedStorage`, `transportSend`, `afterQueue`, `bound`, `dropInstance`, `flush`/`sendAndMark` taking the operation's core | "an open that ended…": the bootstrap held at its upload (the next open answers at once), a different user opened in between (control: the answer unbound), a held sync, a key upload's late answer; held inside the machine and at a storage read with another user opened after; closed with nothing opened after (a bootstrap, a sync in its digest, the open's own drain); a queued step (control: the same open); "each remaining guard on its own": a bootstrap waiting for an upload, a queued drain, the release write's failure, a failing machine call, a room's share, a request id in flight; probe (j) |
+| An operation of an ended open stops and writes nothing to the next | `sessionCore`, `GuardedStorage`, `transportSend`, `afterQueue`, `bound`, `dropInstance` (`flush`/`sendAndMark`/`prekeyHealthNow` taking the operation's core is defence in depth: see "Closing while calls wait") | "an open that ended…": the bootstrap held at its upload (the next open answers at once), a different user opened in between (control: the answer unbound), a held sync, a key upload's late answer; held inside the machine and at a storage read with another user opened after; closed with nothing opened after (a bootstrap, a sync in its digest, the open's own drain); a queued step (control: the same open); "each remaining guard on its own": a bootstrap waiting for an upload, a queued drain, the release write's failure, a failing machine call, a room's share, a request id in flight; probe (j) |
 | Lifecycle calls run one at a time; an open that ends part way closes what it made | `inLifecycle`, `openLocal`, `openAlive` | "lifecycle calls on one instance…": each overlapping pair at each wait (control: no turn, and for destroy and recreate no open number either); Chrome: open + destroy, open + recreate |
 | Nothing of one open reaches the next | `resetOpenState` | "nothing of one open reaches the next…": the field walk (control: a field left out), events dropped, flows, key counts (each with a control) |
 | The identity record is written before a bootstrap's first request | `setUpIdentity` | "the identity record is written before the first request…" |
-| No room event of the machine's reaches the transport (no plaintext into an encrypted room) | `refusedRequest` (`sendAndMark`) | "a room event the machine hands out…" (control: sent as given); the real-binding verification between two users captures every request |
+| No room event of the machine's reaches the transport (no plaintext into an encrypted room) | `refusedRequest` (`sendAndMark`) | "a room event the machine hands out…" (control: sent as given; also reported apart from failures, and counted once per id in `health()`); through the worker, "health carries the refused room events"; the real-binding verification between two users captures every request, and its `health()` counts none |
 | Keys held and no record: shut by default at open | `restoreOwnIdentity` | "keys held and no record at all…" (controls: the missing record read as accepted, and as none) |
 | The server read immediately before the identity upload | `setUpIdentity` | "another identity that appears while the device keys upload…" |
 | A genuine change of our own identity is an event | `checkIdentities` | "a genuine change of our own identity…" |
@@ -883,7 +910,7 @@ control broke.
 | A wrong passphrase is `wrong-passphrase` and writes nothing | `open` (`PRESENT_KEY`) | "the driver's storage is sealed…"; `idb-storage.test.ts` "a store opened before is reopened…"; Chrome (driver database read before and after) |
 | An interrupted first open is retried | `open` (markers before the machine) | "a first open stopped after the machine made its store…"; `idb-storage.test.ts`; Chrome |
 | An omitted in-flight event carried again is fed and counted once | `feedSync` (`returned`) | "an event left out at a stop and carried again…" (both orders) |
-| Default bounds pinned by behaviour | `DEFAULT_LIMITS` | "the default bound on stops from any cause…"; "the default bound on events held…"; "the bytes held… are bounded too" (no byte bound) |
+| Default bounds pinned by behaviour | `DEFAULT_LIMITS` | "the default bound on stops from any cause…"; "a driver given no limits holds at most the default 50,000…"; at small configured values, "the bound on events held…" (no event bound) and "the bytes held… are bounded too" (no byte bound) |
 | Drop details stored bounded at the trapped-drop site; release clears stop counts and chunks | `feedSync`, `releaseSync` | "a trapped drop stores at most 32 details…"; "release clears the stop counts…" (both read storage) |
 | The isolation record written only when it changed | `keepProgress` | "the isolation record is written only when it changed…" |
 | A sync's digest is canonical | `syncDigest` | "a sync's digest is of its canonical JSON…" |
@@ -994,7 +1021,19 @@ declarations (`any`, casts through `unknown`, computed members, eval).
   (`receiveVerificationEvent` is outside the binding surface), so no
   in-room flow exists. The driver also refuses a `room-message` should
   one appear (`refusedRequest`), so a transport may refuse the kind
-  outright. Observed with the real binding: a verification between two
+  outright. A refused room event is reported apart from failures to
+  deliver: a drain's (and a sync's) `requests.refusedRoomEvents`, and in
+  `health()` as `refusedRoomEvents`, counted once per request id since
+  the store was opened. It is left unfinished in the machine, which
+  hands it out again on every drain. The binding's only way to finish a
+  request is `markRequestAsSent` with the server's answer; for a room
+  event that answer names the event the server stored, and the flow of
+  an in-room verification is named by that event. Marking it sent would
+  tell the machine a verification request was delivered when nobody can
+  see it, and leave a flow waiting on an event that does not exist, so
+  it is not done. Cancelling the flow would not help either: the
+  machine's cancel of an in-room flow is itself a plaintext room event.
+  Observed with the real binding: a verification between two
   users sends `to-device` `m.key.verification.request`, `.ready`,
   `.start`, `.accept`, `.key`, `.mac` and `.done`, a `keys-query` and a
   `signature-upload`, and no room event (`test/integration.test.ts`,
@@ -1058,7 +1097,7 @@ declarations (`any`, casts through `unknown`, computed members, eval).
 
 The crypto runs in a dedicated worker; the page holds a
 `CryptoWorkerClient`, which implements `CryptoPort`. Messages carry the
-protocol version `v` (5) and survive both structured cloning and JSON:
+protocol version `v` (6) and survive both structured cloning and JSON:
 
 | Direction | Message |
 |---|---|
