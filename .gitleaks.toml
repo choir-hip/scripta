@@ -246,8 +246,18 @@ regexes = [
 description = "chat-crypto probe fixture: the base64 of the words \"not a key\", used as a junk sender_key in a hostile to-device event (packages/chat-crypto/test/probes.test.ts)"
 regexes = ['''^bm90IGEga2V5$''']
 
-[[allowlists]]
-description = "wasm-bindgen's generated glue in the checked-in crypto module release (packages/chat-crypto/release/binding/pkg/*.cjs): its import shims are named __wbg_<name>_<16 hex digits of a content hash> and change whenever the module does, so they are matched by that exact shape rather than value; and the binding's exported class name Curve25519SecretKey. Identifiers, not credentials."
+# Scoped to one default rule (generic-api-key) and AND-ed with a path: a
+# global [[allowlists]] entry with `paths` makes gitleaks 8.30.1 skip the
+# whole folder unread even with condition = "AND" (verified; see the note at
+# the top), so this one lives on the rule, where both conditions are applied
+# to each finding.
+[[rules]]
+id = "generic-api-key"
+
+[[rules.allowlists]]
+description = "wasm-bindgen's generated glue in the checked-in crypto module release (packages/chat-crypto/release/binding/pkg/*.cjs): its import shims are named __wbg_<name>_<16 hex digits of a content hash> and change whenever the module does, so they are matched by that exact shape rather than value; and the binding's exported class name Curve25519SecretKey. Identifiers, not credentials. Both conditions must hold (AND): only inside the release folder, and only these shapes. Verified with gitleaks 8.30.1: the same identifiers outside the folder, and a planted high-entropy key inside it, are still reported."
+condition = "AND"
+paths = ['''^packages/chat-crypto/release/''']
 regexes = [
     '''^__wbg_[A-Za-z0-9]+_[0-9a-f]{16}$''',
     '''^Curve25519SecretKey$''',
