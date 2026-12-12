@@ -76,6 +76,23 @@ try {
     const five = sync(events(500));
     for (let i = 0; i < 3; i++) await alone.receiveSync(five);
     await timed("500 events one at a time", alone, five);
+    // Every slice refused, always: each call after the third feeds one refused step alone and ends on the next.
+    const every = await driver(Infinity);
+    const all = sync(events(12_000));
+    let worstCall = 0;
+    let total = 0;
+    let calls = 0;
+    for (;;) {
+        const t0 = performance.now();
+        const r = await every.receiveSync(all);
+        const s = (performance.now() - t0) / 1000;
+        worstCall = Math.max(worstCall, s);
+        total += s;
+        calls += 1;
+        if (r.ok) break;
+        if (r.error.code !== "sync-failed" || calls > 100) throw new Error(`every slice refused: ${r.error.code} after ${calls} calls`);
+    }
+    passed.push(`12,000 events, every slice refused: ${calls} calls, the worst ${worstCall.toFixed(1)} s, ${total.toFixed(1)} s in all`);
     window.done = { phase: "timings on IndexedDB in headless Chrome (not a test)", passed };
 } catch (e) {
     window.done = { error: String(e?.stack ?? e) };

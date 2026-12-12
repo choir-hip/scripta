@@ -27,6 +27,35 @@ const fakeSide = (options: Parameters<typeof jsonSide>[2] = {}, hold?: { side?: 
     jsonSide((t) => (hold ? (hold.side = new FakeCrypto({ transport: testTransport(t) })) : new FakeCrypto({ transport: testTransport(t) })), violations, options);
 
 describe("the protocol", () => {
+    test("the protocol version is the documented one (README, \"The worker protocol\": 3)", () => {
+        assert.equal(PROTOCOL_VERSION, 3);
+    });
+
+    test("recreate() after store-deleted passes the answer on and starts no new worker", async () => {
+        const deleted = async () => ({ ok: false as const, error: { code: "store-deleted" as const, message: "deleted (test)" } });
+        const client = new CryptoWorkerClient({
+            spawn: jsonSide(
+                (t) =>
+                    new Proxy(new FakeCrypto({ transport: testTransport(t) }), {
+                        get(target, name, receiver) {
+                            if (name === "recreate" || name === "health") return deleted;
+                            const value = Reflect.get(target, name, receiver) as unknown;
+                            return typeof value === "function" ? value.bind(target) : value;
+                        },
+                    }) as CryptoPort,
+                violations,
+            ),
+            transport: { send: ok },
+        });
+        assert.ok((await client.open(OPEN)).ok);
+        for (let i = 0; i < 2; i++) {
+            const r = await client.recreate();
+            assert.equal(!r.ok && r.error.code, "store-deleted");
+        }
+        assert.equal(client.spawned, 1, "no new worker for a deleted store");
+        client.terminate();
+    });
+
     test("every method of the port is carried", async () => {
         const calls: string[] = [];
         const client = new CryptoWorkerClient({

@@ -1,12 +1,12 @@
 // The reviewers' probes, kept as tests against the real binding: each was a
 // way to break the first version, and each asserts the behaviour that
-// replaced it (README, "The replay records", "Syncs", "Timeouts").
+// replaced it (README, "The replay records", "Large syncs", "Timeouts").
 
 import assert from "node:assert/strict";
 import { before, describe, test } from "node:test";
 import { CoreError, type CoreSyncInput, type CryptoCore } from "../src/core.ts";
 import { CryptoDriver, type DriverLimits } from "../src/driver.ts";
-import { PORT_METHODS, RESET_CONFIRMATION, type DecryptOutcome, type RoomEncryptionContent, type SyncInput, type SyncOutput } from "../src/port.ts";
+import { ABANDON_RESET_CONFIRMATION, PORT_METHODS, RESET_CONFIRMATION, type DecryptOutcome, type RoomEncryptionContent, type SyncInput, type SyncOutput } from "../src/port.ts";
 import type { ReplayGuard } from "../src/replay.ts";
 import { memoryStorageFactory } from "../src/storage.ts";
 import type { HybridBinding } from "../src/wasm/binding.ts";
@@ -77,7 +77,7 @@ describe("the replay records", () => {
         for (let i = 0; i < N; i++) {
             batch.push(await mallory.send(ROOM, members, `spam ${i}`, `$m${i}`));
             if (batch.length === 50 || i === N - 1) {
-                // Two syncs: a first message from a sender Bob has not fetched keys for is held one sync (README, "Held messages").
+                // Two syncs: a first message from a sender Bob has not fetched keys for is held one sync (README, "Held first messages").
                 await bob.catchUp();
                 for (const e of batch) {
                     const out = await bob.read(ROOM, e);
@@ -374,6 +374,93 @@ describe("identity reset through interactive auth (the test homeserver enforces 
         assert.equal(must(await bob.port.crossSigningStatus()).resetPending, null);
     });
 
+    // Seat A, round 4: abandoning a pending reset left the machine on the reset's identity (never accepted
+    // by the server); a verification from a trusted device then failed (QR) or was wasted (emoji).
+    async function abandoned(t: { diagnostic(m: string): void }) {
+        const net = new Net();
+        const [b1] = (await users(net, [[BOB, "B1"]])) as [Party];
+        const b2 = party(net, BOB, "B2");
+        await b2.open();
+        await settle([b1, b2], 2);
+        net.hs.requireAuthForReset();
+        net.resetBackend = () => false;
+        const server = JSON.stringify(net.hs.state.master[BOB]);
+        const refused = await b2.port.resetCrossSigning(RESET_CONFIRMATION);
+        assert.equal(!refused.ok && refused.error.code, "transport-failed");
+        const pending = must(await b2.port.crossSigningStatus());
+        const pendingOwn = must(await b2.port.identityState(BOB));
+        const gone = must(await b2.port.abandonIdentityReset(ABANDON_RESET_CONFIRMATION));
+        const own = must(await b2.port.identityState(BOB));
+        const boot = await b2.port.bootstrapCrossSigning();
+        const sequence = {
+            pending: [pending.status, pending.resetPending, pending.hasMaster, pending.ownIdentityVerified],
+            pendingOwnVerified: pendingOwn.kind === "own" && pendingOwn.verified,
+            abandoned: [gone.status, gone.resetPending, gone.hasMaster, gone.ownIdentityVerified],
+            ownAfter: own.kind === "own" && [JSON.stringify(net.hs.state.master[BOB]) === server, own.verified],
+            bootstrap: boot.ok ? "ok" : boot.error.code,
+        };
+        t.diagnostic(JSON.stringify(sequence));
+        assert.deepEqual(sequence, {
+            // While pending, the reset's identity is the machine's, not the server's: never shown as verified.
+            pending: ["verify-this-device", "signing-keys", true, false],
+            pendingOwnVerified: false,
+            // Abandoned: the machine is back on the server's identity, holding none of its keys.
+            abandoned: ["verify-this-device", null, false, false],
+            ownAfter: [true, false],
+            bootstrap: "identity-exists",
+        });
+        assert.equal(JSON.stringify(net.hs.state.master[BOB]), server, "nothing of the reset was sent");
+        return { net, b1, b2 };
+    }
+    async function trustedAfter(t: { diagnostic(m: string): void }, b1: Party, b2: Party) {
+        await until([b1, b2], "B2 is trusted", async () => must(await b2.port.crossSigningStatus()).status === "ready");
+        const state = must(await b2.port.crossSigningStatus());
+        t.diagnostic(JSON.stringify({ afterVerification: state }));
+        assert.deepEqual([state.status, state.hasMaster, state.ownIdentityVerified, state.thisDeviceTrusted], ["ready", true, true, true]);
+    }
+    async function qrVerify(shower: Party, scanner: Party, starter: Party, other: Party) {
+        const flow = must(await starter.port.startVerification(BOB, null)).flowId;
+        await until([other], "the request arrives", () => other.verificationEvents().some((s) => s.flowId === flow));
+        must(await other.port.acceptVerification(flow));
+        await until([starter], "ready", async () => must(await starter.port.verification(flow)).phase === "ready");
+        const shown = must(await shower.port.showQrCode(flow));
+        assert.equal(shown.phase, "qr-shown");
+        assert.equal(must(await scanner.port.scanQrCode(flow, shown.qrCode as string)).phase, "qr-reciprocated");
+        await until([shower], "the scan is seen", async () => must(await shower.port.verification(flow)).phase === "qr-scanned-by-other");
+        must(await shower.port.confirmQrScanned(flow));
+        await until([shower, scanner], "done on both", async () => must(await shower.port.verification(flow)).phase === "done" && must(await scanner.port.verification(flow)).phase === "done");
+    }
+
+    test("an abandoned reset: the device is back on the server's identity, and a QR verification from the trusted device (it shows) makes it trusted", async (t) => {
+        const { b1, b2 } = await abandoned(t);
+        await qrVerify(b1, b2, b2, b1);
+        await trustedAfter(t, b1, b2);
+    });
+
+    test("an abandoned reset, then QR the other way (the abandoning device shows, the trusted one scans): trusted", async (t) => {
+        const { b1, b2 } = await abandoned(t);
+        await qrVerify(b2, b1, b2, b1);
+        await trustedAfter(t, b1, b2);
+    });
+
+    test("an abandoned reset, then an emoji verification from the trusted device: trusted, holding the identity's keys", async (t) => {
+        const { b1, b2 } = await abandoned(t);
+        const flow = must(await b2.port.startVerification(BOB, null)).flowId;
+        const phaseOf = async (p: Party) => must(await p.port.verification(flow)).phase;
+        await until([b1], "the request arrives", () => b1.verificationEvents().some((s) => s.flowId === flow));
+        must(await b1.port.acceptVerification(flow));
+        await until([b2], "ready", async () => (await phaseOf(b2)) === "ready");
+        must(await b2.port.startSas(flow));
+        await until([b1], "sas arrives", async () => (await phaseOf(b1)) === "sas-incoming");
+        must(await b1.port.acceptSas(flow));
+        await until([b1, b2], "emoji on both", async () => (await phaseOf(b1)) === "emoji" && (await phaseOf(b2)) === "emoji");
+        assert.deepEqual(must(await b1.port.verification(flow)).emoji, must(await b2.port.verification(flow)).emoji);
+        must(await b1.port.confirmSas(flow));
+        must(await b2.port.confirmSas(flow));
+        await until([b1, b2], "done on both", async () => (await phaseOf(b1)) === "done" && (await phaseOf(b2)) === "done");
+        await trustedAfter(t, b1, b2);
+    });
+
     test("the backend allows three resets per user, then refuses", async () => {
         const { net, bob } = await resetSetUp();
         for (let i = 0; i < 3; i++) assert.equal(must(await bob.port.resetCrossSigning(RESET_CONFIRMATION)).status, "ready");
@@ -474,7 +561,7 @@ describe("large to-device batches never stop the sync (P11)", () => {
         const out = await bob.sync();
         assert.deepEqual(out.droppedToDevice, { tooLarge: 0, malformed: 0, refused: 0, trapped: 0, details: [] });
         const m = await alice.send(ROOM, [ALICE, BOB], "after the flood", "$after");
-        await bob.catchUp(); // a first message from Alice is held one sync (README, "Held messages")
+        await bob.catchUp(); // a first message from Alice is held one sync (README, "Held first messages")
         assert.equal(await bob.body(ROOM, m), "after the flood");
     });
 
@@ -511,7 +598,8 @@ describe("large to-device batches never stop the sync (P11)", () => {
 // comes back on the same machine (a switch in front of one real WasmCore), as a worker on the same
 // store would.
 describe("the sync feed across stops and re-fetches, on the real binding (round 3)", () => {
-    type Verdict = "stop" | "refuse" | null;
+    /** "stop": a trap in this sync call (the core attributes it); "kill": a stop from elsewhere (another call, a timeout, a reload). */
+    type Verdict = "stop" | "kill" | "refuse" | null;
     async function switchedBob(net: Net, limits: Partial<DriverLimits>) {
         let real: CryptoCore | null = null;
         const ctl = { before: null as ((input: CoreSyncInput) => Verdict) | null, after: null as ((input: CoreSyncInput) => Verdict) | null, fed: 0 };
@@ -519,23 +607,28 @@ describe("the sync feed across stops and re-fetches, on the real binding (round 
             real ??= await WasmCore.open(b, p);
             const target = real;
             let stopped = false;
+            let inSync = false;
             return new Proxy(target, {
                 get(t, name, receiver) {
                     if (name === "healthy") return () => !stopped && t.healthy();
+                    if (name === "stoppedIn") return () => (stopped && inSync ? "receiveSyncChanges" : null);
                     if (name === "close") return async () => undefined;
                     if (name === "receiveSyncChanges") {
                         return async (input: CoreSyncInput) => {
                             if (stopped) throw new CoreError("module-stopped", "stopped (probe)");
                             ctl.fed += input.toDevice.length;
                             const pre = ctl.before?.(input) ?? null;
-                            if (pre === "stop") {
+                            if (pre === "stop" || pre === "kill") {
                                 stopped = true;
-                                throw new CoreError("module-stopped", "a trap (probe)");
+                                inSync = pre === "stop";
+                                throw new CoreError("module-stopped", pre === "stop" ? "a trap (probe)" : "stopped elsewhere (probe)");
                             }
                             if (pre === "refuse") throw new CoreError("failed", "refused (probe)");
                             const out = await t.receiveSyncChanges(input);
-                            if ((ctl.after?.(input) ?? null) === "stop") {
+                            const post = ctl.after?.(input) ?? null;
+                            if (post === "stop" || post === "kill") {
                                 stopped = true;
+                                inSync = post === "stop";
                                 throw new CoreError("module-stopped", "a trap after the machine's write (probe)");
                             }
                             return out;
@@ -625,6 +718,50 @@ describe("the sync feed across stops and re-fetches, on the real binding (round 
         assert.deepEqual([out.possiblyProcessedToDevice, out.undecryptableToDevice], [4, 0]);
         assert.equal(arrivals([out, after]).length, 2, "the four arrivals the machine stored unreported are lost to the client (the window README, \"Large syncs\", states)");
         for (const [i, room] of names.entries()) assert.equal(await bob.body(room, messages[i] as Record<string, unknown>), `message ${i}`, "the room keys are in the machine: every message reads");
+    });
+
+    // Seat A, round 4: a sync of one event, stopped twice by something else, dropped the event as trapped.
+    test("one room key alone in a sync, two stops from elsewhere (not its own trap): fed again and delivered", async (t) => {
+        const { net, bob, port, ctl, names, messages } = await roomKeysFor({}, 1, true);
+        const input = net.sync(BOB, "B1");
+        let kills = 2;
+        ctl.before = (i) => (encrypted(i) && kills > 0 ? (kills--, "kill") : null);
+        const codes: string[] = [];
+        let out: SyncOutput | null = null;
+        for (let i = 0; i < 6 && !out; i++) {
+            const r = await port.receiveSync(input);
+            codes.push(r.ok ? "ok" : r.error.code);
+            if (r.ok) out = r.value;
+            else must(await port.recreate());
+        }
+        const done = out as SyncOutput;
+        const after = must(await port.receiveSync(next(net, input)));
+        t.diagnostic(JSON.stringify({ codes, sync: summary(done), nextSync: summary(after), fed: ctl.fed }));
+        assert.deepEqual(codes, ["module-stopped", "module-stopped", "ok"]);
+        assert.equal(done.droppedToDevice.trapped, 0, "not dropped");
+        assert.deepEqual(arrivals([done, after]), [...names].sort(), "the key's arrival is reported");
+        assert.equal(await bob.body(names[0] as string, messages[0] as Record<string, unknown>), "message 0", "and the message reads");
+    });
+
+    // Seat A, round 4: a re-fetch without the events in flight at a stop lost their arrival notices uncounted.
+    test("a stop after the machine stored four room keys, then a re-fetch without them: the four are counted as possibly processed", async (t) => {
+        const { net, bob, port, ctl, names, messages } = await roomKeysFor({ sliceEvents: 4 }, 6, true);
+        const input = net.sync(BOB, "B1");
+        let once = true;
+        let inFlight: SyncInput["toDevice"] = [];
+        ctl.after = (i) => (once && encrypted(i) ? ((once = false), (inFlight = i.toDevice as SyncInput["toDevice"]), "stop") : null);
+        const first = await port.receiveSync(input);
+        assert.equal(!first.ok && first.error.code, "module-stopped");
+        must(await port.recreate());
+        const left = new Set(inFlight.map((e) => JSON.stringify(e)));
+        const refetch: SyncInput = { ...input, nextBatch: `${input.nextBatch}-refetched`, toDevice: input.toDevice.filter((e) => !left.has(JSON.stringify(e))) };
+        const out = must(await port.receiveSync(refetch));
+        const after = must(await port.receiveSync(next(net, refetch)));
+        t.diagnostic(JSON.stringify({ inFlight: inFlight.length, refetchCarries: refetch.toDevice.length, refetch: summary(out), nextSync: summary(after), fed: ctl.fed }));
+        assert.equal(inFlight.length, 4);
+        assert.deepEqual([out.possiblyProcessedToDevice, out.undecryptableToDevice], [4, 0], "the four left out are counted");
+        assert.equal(arrivals([out, after]).length, 2, "two arrivals reported; the other four are the counted ones");
+        for (const [i, room] of names.entries()) assert.equal(await bob.body(room, messages[i] as Record<string, unknown>), `message ${i}`, "every message reads");
     });
 
     test("a re-fetch with another nextBatch and more events after a refusal: what was fed is skipped, each room key reported once", async (t) => {

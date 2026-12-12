@@ -74,6 +74,11 @@ export class ScriptedCore implements CryptoCore {
     stopReason(): string | null {
         return this.stopped;
     }
+    /** The call a stop is attributed to (`stoppedIn`), set by whoever stops it. */
+    stoppedCall: string | null = null;
+    stoppedIn(): string | null {
+        return this.stopped ? this.stoppedCall : null;
+    }
     async identityKeys() {
         this.alive("identityKeys");
         return { ed25519: "ed", curve25519: "curve" };
@@ -99,8 +104,17 @@ export class ScriptedCore implements CryptoCore {
     async markRequestAsSent(id: string, kind: RequestKind): Promise<void> {
         this.alive(`markRequestAsSent:${id}`);
         this.queue = this.queue.filter((r) => r.id !== id);
+        // As the release binding: an answer to a query of our own keys that shows another identity than the
+        // one whose keys are held makes the machine let go of them (opt-in: `ownAnswerDiscards`).
+        if (this.ownAnswerDiscards && this.ownQueries.delete(id)) {
+            const server = this.identities.get(this.userId);
+            if (this.heldMaster !== null && server?.masterKey !== this.heldMaster) this.heldMaster = null;
+        }
         this.onMarked(id, kind);
     }
+    /** Model the machine discarding held keys on an own-keys answer that shows another identity. */
+    ownAnswerDiscards = false;
+    private readonly ownQueries = new Set<string>();
     /** Called when users are tracked (to queue their key query, as the machine does). */
     onTrack: (users: readonly string[]) => void = () => undefined;
     async updateTrackedUsers(users: readonly string[]): Promise<void> {
@@ -109,7 +123,9 @@ export class ScriptedCore implements CryptoCore {
     }
     async queryKeysForUsers(users: readonly string[]): Promise<OutgoingRequest> {
         this.alive(`queryKeysForUsers:${users.join(",")}`);
-        return this.request("keys-query", { device_keys: Object.fromEntries(users.map((u) => [u, []])) });
+        const r = this.request("keys-query", { device_keys: Object.fromEntries(users.map((u) => [u, []])) });
+        if (users.includes(this.userId) && r.id) this.ownQueries.add(r.id);
+        return r;
     }
     async getMissingSessions(): Promise<OutgoingRequest | null> {
         this.alive("getMissingSessions");

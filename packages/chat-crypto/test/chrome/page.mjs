@@ -258,6 +258,23 @@ async function afterReload() {
     must(await x.close(), "close");
     x.terminate();
 
+    // A destroy() that deleted the driver's database and stopped before the crypto store's: a full open refuses it.
+    const CAROL = { user: "@carol:c.test", device: "CAROL1", store: "chat-crypto-test-carol", passphrase: "carol's passphrase" };
+    const c = client(CAROL);
+    must(await open(c, CAROL), "open Carol's store");
+    must(await c.close(), "close Carol's store");
+    await new Promise((resolve, reject) => {
+        const r = indexedDB.deleteDatabase(`${CAROL.store}::chat-crypto-driver`);
+        r.onsuccess = () => resolve();
+        r.onerror = () => reject(r.error);
+    });
+    const half = await open(c, CAROL);
+    check(!half.ok && half.error.code === "store-incomplete", `a crypto store without its driver storage is refused: store-incomplete (${half.ok ? "ok" : half.error.code})`);
+    must(await c.destroy(CAROL.store), "destroy() again finishes it");
+    const carolLeft = (await indexedDB.databases()).filter((d) => d.name?.startsWith(CAROL.store));
+    check(carolLeft.length === 0, "and nothing of that store is left");
+    c.terminate();
+
     // Bob's store deleted from another tab (here another worker, never opened) while Bob's port holds it open.
     const other = client(BOB);
     const deletedAt = performance.now();

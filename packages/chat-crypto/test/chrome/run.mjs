@@ -26,7 +26,9 @@ import { fileURLToPath } from "node:url";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const MEASURE = process.argv.includes("--measure");
-const pkgArg = process.argv.slice(2).find((a) => a !== "--measure");
+// --throttle=N: Chrome's CPU slowed N times (DevTools' CPU throttling), for the measurement.
+const THROTTLE = Number(process.argv.find((a) => a.startsWith("--throttle="))?.slice("--throttle=".length) ?? 1);
+const pkgArg = process.argv.slice(2).find((a) => !a.startsWith("--"));
 // The same check as verify.sh and the Node tests (binding.sh --check): a missing build, or one from other sources, stops here.
 const checked = spawnSync("bash", [fileURLToPath(new URL("../../binding.sh", import.meta.url)), "--check"], {
     encoding: "utf8",
@@ -38,7 +40,7 @@ if (checked.status !== 0) {
 }
 const pkg = checked.stdout.trim();
 const dist = fileURLToPath(new URL("../../dist/", import.meta.url));
-const TIMEOUT_MS = Number(process.env.HYBRID_BROWSER_TIMEOUT_MS ?? 600_000);
+const TIMEOUT_MS = Number(process.env.HYBRID_BROWSER_TIMEOUT_MS ?? (MEASURE ? 3_600_000 : 600_000));
 
 function findChrome() {
     if (process.env.CHROME) return process.env.CHROME;
@@ -133,6 +135,17 @@ async function main() {
     const server = await serve();
     const origin = `http://127.0.0.1:${server.address().port}`;
     const profile = mkdtempSync(join(tmpdir(), "chat-crypto-chrome-"));
+    // The profile is removed on every way out: after Chrome has exited, and (synchronously) at process exit.
+    const removeProfile = () => {
+        for (let i = 0; i < 5 && existsSync(profile); i++) {
+            try {
+                rmSync(profile, { recursive: true, force: true });
+            } catch {
+                // Chrome may still be closing a file; try again.
+            }
+        }
+    };
+    process.on("exit", removeProfile);
     let { chrome, url } = launch(profile, []);
     const timer = setTimeout(() => {
         for (const line of currentLog) console.log(line);
@@ -177,6 +190,7 @@ async function main() {
         await page("Page.enable");
         await page("Runtime.enable");
         await page("Log.enable");
+        if (THROTTLE > 1) await page("Emulation.setCPUThrottlingRate", { rate: THROTTLE });
 
         const load = async (action) => {
             pageLog = [];
@@ -216,10 +230,12 @@ async function main() {
         }
     } finally {
         clearTimeout(timer);
+        const exited = chrome.exitCode !== null || chrome.signalCode !== null ? Promise.resolve() : new Promise((r) => chrome.once("exit", r));
         chrome.kill();
         server.close();
-        await new Promise((r) => setTimeout(r, 200));
-        rmSync(profile, { recursive: true, force: true });
+        // Chrome writes to its profile while it closes: remove it once Chrome has exited (or after 10 s, then at exit).
+        await Promise.race([exited, new Promise((r) => setTimeout(r, 10_000))]);
+        removeProfile();
     }
 }
 

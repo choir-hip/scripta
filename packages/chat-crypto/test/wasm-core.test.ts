@@ -273,6 +273,47 @@ describe("a stopped module is fatal", () => {
         assert.equal(core.stopReason(), "encryptRoomEventChecked: RuntimeError");
     });
 
+    test("a stop is attributed to the machine and call that caused it (a trap or its guard), never to another machine", async () => {
+        const sync = { toDevice: [], changed: [], left: [], counts: {}, unusedFallback: null };
+        // A trap in A's sync call: A's stoppedIn names it; B, whose call was pending, gets null.
+        {
+            const { b, s } = fakeBinding();
+            const a = await WasmCore.open(b, params, fast);
+            const other = await WasmCore.open(b, { ...params, userId: "@bob:test", deviceId: "BOB" }, { callTimeoutMs: 10_000, syncTimeoutMs: 10_000, openTimeoutMs: 10_000 });
+            s.encrypt = never;
+            const pending = other.encryptRoomEvent("!r:test", "m.room.message", "{}");
+            s.sync = () => Promise.reject(Object.assign(new Error("unreachable"), { name: "RuntimeError" }));
+            await rejectsWith(a.receiveSyncChanges(sync), "module-stopped");
+            await rejectsWith(pending, "module-stopped");
+            assert.deepEqual([a.stoppedIn(), other.stoppedIn()], ["receiveSyncChanges", null]);
+        }
+        // Another machine's trap: the sync call pending on A is stopped, but not attributed to it.
+        {
+            const { b, s } = fakeBinding();
+            const a = await WasmCore.open(b, params, { callTimeoutMs: 10_000, syncTimeoutMs: 10_000, openTimeoutMs: 10_000 });
+            const other = await WasmCore.open(b, { ...params, userId: "@bob:test", deviceId: "BOB" }, fast);
+            s.sync = never;
+            const feeding = a.receiveSyncChanges(sync);
+            s.encrypt = () => Promise.reject(Object.assign(new Error("unreachable"), { name: "RuntimeError" }));
+            await rejectsWith(other.encryptRoomEvent("!r:test", "m.room.message", "{}"), "module-stopped");
+            await rejectsWith(feeding, "module-stopped");
+            assert.deepEqual([a.stoppedIn(), other.stoppedIn()], [null, "encryptRoomEventChecked"]);
+        }
+        // A's sync call past its guard: attributed to it. A panic found later: to nobody.
+        {
+            const { b, s } = fakeBinding();
+            const a = await WasmCore.open(b, params, fast);
+            s.sync = never;
+            await rejectsWith(a.receiveSyncChanges(sync), "module-stopped");
+            assert.equal(a.stoppedIn(), "receiveSyncChanges");
+            const { b: b2, s: s2 } = fakeBinding();
+            const c = await WasmCore.open(b2, params, fast);
+            s2.healthy = false;
+            assert.equal(c.healthy(), false);
+            assert.equal(c.stoppedIn(), null);
+        }
+    });
+
     // On a clock the test moves: the guard's deadline is what stops a hung call.
     const hungCallStops = async (callTimeoutMs: number) => {
         const { b, s } = fakeBinding();
