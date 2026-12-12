@@ -574,6 +574,25 @@ export class CryptoDriver implements CryptoPort {
     /** Signature uploads the request loop did not send while the identity was not accepted (a count, for tests and logs). */
     discardedSignatures = 0;
 
+    /** Room events the machine handed out that were never sent (a count, for tests and logs): see refusedRequest. */
+    protected refusedRoomMessages = 0;
+
+    /**
+     * A request the driver never hands to the transport, and why. Room
+     * events: the machine makes one only for a verification in a room, and
+     * as given it is plaintext (`m.room.message` with
+     * `msgtype: m.key.verification.request`, then `m.key.verification.*`),
+     * which must never go into an encrypted room. This port verifies over
+     * to-device only: `startVerification` asks the machine for to-device
+     * requests, and nothing gives the machine a room's verification event
+     * (`receiveVerificationEvent` is outside the binding surface), so the
+     * machine has no in-room flow and makes none; this refusal holds should
+     * one appear.
+     */
+    protected refusedRequest(r: OutgoingRequest): string | null {
+        return r.kind === "room-message" ? "a room event of the machine's is never sent (this port verifies over to-device only)" : null;
+    }
+
     /** Whether the machine holds identity keys, and whether the server holds them (kept beside the stored record). */
     protected heldIdentity: CrossSigningState["heldIdentity"] = "none";
 
@@ -945,6 +964,7 @@ export class CryptoDriver implements CryptoPort {
         this.events = [];
         this.dropped = 0;
         this.discardedSignatures = 0;
+        this.refusedRoomMessages = 0;
         this.heldIdentity = "none";
         this.identityTurn = Promise.resolve();
     }
@@ -1642,6 +1662,11 @@ export class CryptoDriver implements CryptoPort {
         // new caller cannot send for an ended open by forgetting its own.
         const token = this.tokenOf(core);
         this.current(token);
+        const refused = this.refusedRequest(r);
+        if (refused) {
+            this.refusedRoomMessages += 1;
+            return { ok: false, retryable: false, message: refused };
+        }
         // Decrypt-only sends nothing, whatever asks.
         if (this.mode !== "full") return { ok: false, retryable: false, message: "opened decrypt-only: nothing is sent" };
         let uploadDone: () => void = () => undefined;

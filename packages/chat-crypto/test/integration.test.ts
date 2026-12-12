@@ -323,7 +323,16 @@ for (const mode of ["in place", "over JSON"] as const) {
                 assert.equal((await alice.read(ROOM, hello)).kind, "decrypted");
                 await alice.port.prepareRoom(ROOM, [ALICE, BOB]);
                 await bob.catchUp();
+                const from = net.sent.length;
                 await emojiVerify(alice, bob, "BOB1");
+                // Every request either side sent during the verification: to-device only, never a room event.
+                const during = net.sent.slice(from).map((s) => (s.request.kind === "to-device" ? `to-device ${s.request.eventType}` : s.request.kind));
+                assert.deepEqual(during.filter((k) => k === "room-message"), [], `no room event (${[...new Set(during)].sort().join(", ")})`);
+                for (const k of new Set(during)) assert.ok(/^(to-device (m\.key\.verification\.[a-z_.]+|m\.room\.encrypted)|keys-query|keys-claim|keys-upload|signature-upload)$/.test(k), `an unexpected request during the verification: ${k}`);
+                assert.ok(during.includes("to-device m.key.verification.request"), "the request went to-device");
+                // In place, the driver is the port: it refused nothing, so the machine handed out no room event at all.
+                if (via === "in place") for (const p of [alice, bob]) assert.equal((p.port as unknown as { refusedRoomMessages: number }).refusedRoomMessages, 0, "the machine handed out no room event to refuse");
+                if (process.env.PROBE_LOG) console.log(`requests during a verification between two users: ${[...new Set(during)].sort().join(", ")}`);
                 await until([alice, bob], "Bob's identity verified for Alice", async () => must(await alice.port.identityState(BOB)).kind === "verified");
                 // Trust is fixed per room key when it is first used: the room's key, first used before, still reads unverified...
                 const same = await bob.send(ROOM, [ALICE, BOB], "same key", "$same");

@@ -3821,3 +3821,32 @@ describe("an open that ended, each remaining guard on its own: nothing waits for
         failed(await old, "not-open");
     });
 });
+
+// ---------------------------------------------------------------- room events of the machine's
+
+rule(
+    "a room event the machine hands out (an in-room verification's, plaintext) never reaches the transport, for an encrypted room or any other",
+    async (make) => {
+        const h = await setup(make);
+        await hybridRoom(h);
+        const roomEvent = (id: string, eventType: string, body: Record<string, unknown>): OutgoingRequest => ({ kind: "room-message", id, roomId: ROOM, eventType, txnId: id, body: JSON.stringify(body) });
+        h.core.queue = [
+            roomEvent("r1", "m.room.message", { msgtype: "m.key.verification.request", to: "@bob:test", from_device: "ALICE", methods: ["m.sas.v1"] }),
+            roomEvent("r2", "m.key.verification.start", { method: "m.sas.v1" }),
+            h.core.toDevice("m.key.verification.request"),
+        ];
+        const report = must(await h.d.flushRequests());
+        assert.deepEqual(h.sent.filter((r) => r.kind === "room-message"), [], "no room event was handed to the transport");
+        assert.equal(h.sent.filter((r) => r.kind === "to-device").length, 1, "the to-device request still went");
+        assert.equal(report.failed, 2);
+        assert.equal(h.core.log.filter((l) => l.startsWith("markRequestAsSent:r")).length, 0, "and none is marked sent");
+    },
+    {
+        "room events sent as given": (o) =>
+            new (class extends CryptoDriver {
+                protected override refusedRequest(): string | null {
+                    return null;
+                }
+            })(o),
+    },
+);

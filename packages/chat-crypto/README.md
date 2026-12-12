@@ -874,6 +874,7 @@ control broke.
 | Lifecycle calls run one at a time; an open that ends part way closes what it made | `inLifecycle`, `openLocal`, `openAlive` | "lifecycle calls on one instance…": each overlapping pair at each wait (control: no turn, and for destroy and recreate no open number either); Chrome: open + destroy, open + recreate |
 | Nothing of one open reaches the next | `resetOpenState` | "nothing of one open reaches the next…": the field walk (control: a field left out), events dropped, flows, key counts (each with a control) |
 | The identity record is written before a bootstrap's first request | `setUpIdentity` | "the identity record is written before the first request…" |
+| No room event of the machine's reaches the transport (no plaintext into an encrypted room) | `refusedRequest` (`sendAndMark`) | "a room event the machine hands out…" (control: sent as given); the real-binding verification between two users captures every request |
 | Keys held and no record: shut by default at open | `restoreOwnIdentity` | "keys held and no record at all…" (controls: the missing record read as accepted, and as none) |
 | The server read immediately before the identity upload | `setUpIdentity` | "another identity that appears while the device keys upload…" |
 | A genuine change of our own identity is an event | `checkIdentities` | "a genuine change of our own identity…" |
@@ -980,6 +981,24 @@ declarations (`any`, casts through `unknown`, computed members, eval).
   identity, and this package never asks for that. A transport that
   completed it (for example by following the backend's "Identity reset"
   flow in `docs/matrix-identity.md`) would turn an upload into a reset.
+- **The transport never sends a room event for the port.** The request
+  kinds it is handed are `keys-upload`, `keys-query`, `keys-claim`,
+  `to-device`, `signature-upload` and `signing-keys-upload`. The
+  `room-message` kind exists in the type (the binding has it) but carries
+  no event type the port sends: the machine makes room events only for a
+  verification in a room, as plaintext (`m.room.message` with
+  `msgtype: m.key.verification.request`, then `m.key.verification.*`),
+  and this port verifies over to-device only. `startVerification` asks
+  for to-device requests (another user's device, or our own other
+  devices), and nothing gives the machine a room's verification event
+  (`receiveVerificationEvent` is outside the binding surface), so no
+  in-room flow exists. The driver also refuses a `room-message` should
+  one appear (`refusedRequest`), so a transport may refuse the kind
+  outright. Observed with the real binding: a verification between two
+  users sends `to-device` `m.key.verification.request`, `.ready`,
+  `.start`, `.accept`, `.key`, `.mac` and `.done`, a `keys-query` and a
+  `signature-upload`, and no room event (`test/integration.test.ts`,
+  "verifying another user by emoji").
 - **The passphrase** is a per-device random secret (32 random bytes,
   encoded), made when the device first opens its store, kept on this
   device only (the browser's storage for it, the platform keychain) and
