@@ -147,6 +147,26 @@ async function main() {
     };
     process.on("exit", removeProfile);
     let { chrome, url } = launch(profile, []);
+    // Interrupted (Ctrl-C, or a runner stopping the job): stop the Chrome this run started, by its PID (never by
+    // name), wait for it to exit so it no longer writes to the profile, then remove the profile.
+    for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]]) {
+        process.once(signal, () => {
+            const started = chrome;
+            const exited = started.exitCode !== null || started.signalCode !== null ? Promise.resolve() : new Promise((r) => started.once("exit", r));
+            if (started.pid !== undefined) {
+                try {
+                    process.kill(started.pid, "SIGKILL");
+                } catch {
+                    // Already gone.
+                }
+            }
+            void Promise.race([exited, new Promise((r) => setTimeout(r, 5_000))]).then(() => {
+                removeProfile();
+                console.error(`✗ stopped by ${signal}: Chrome (pid ${started.pid}) stopped and its profile removed`);
+                process.exit(code);
+            });
+        });
+    }
     const timer = setTimeout(() => {
         for (const line of currentLog) console.log(line);
         console.error(`✗ the browser test did not finish within ${TIMEOUT_MS / 1000} s`);

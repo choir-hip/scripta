@@ -8,8 +8,8 @@
 
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { CryptoDriver } from "../src/driver.ts";
-import { IndexedDbDriverStorage, indexedDbStorageFactory, StorageUnavailable, StoreDeleted } from "../src/idb-storage.ts";
+import { CryptoDriver, type DriverOptions } from "../src/driver.ts";
+import { coreDatabaseName, driverDatabaseName, IndexedDbDriverStorage, indexedDbCoreStoreExists, indexedDbStorageFactory, StorageUnavailable, StoreDeleted } from "../src/idb-storage.ts";
 import { memoryStorageFactory } from "../src/storage.ts";
 import { ScriptedCore } from "./support/scripted-core.ts";
 
@@ -27,6 +27,9 @@ class FakeIndexedDb {
             r.onsuccess?.();
         }, 0);
         return r as unknown as IDBOpenDBRequest;
+    }
+    async databases(): Promise<{ name: string; version: number }[]> {
+        return [...this.data.keys()].map((name) => ({ name, version: 1 }));
     }
     deleteDatabase(name: string): IDBOpenDBRequest {
         const r = { onsuccess: null as (() => void) | null, onerror: null };
@@ -140,5 +143,78 @@ describe("the driver's IndexedDB storage (on a double of IndexedDB)", () => {
         const recreated = await d.recreate();
         assert.equal(!recreated.ok && recreated.error.code, "store-deleted");
         assert.ok((await d.close()).ok);
+    });
+});
+
+describe("telling a wrong passphrase, an interrupted first open and a half-destroyed store apart (on the double of IndexedDB)", () => {
+    const ALICE = { userId: "@alice:test", deviceId: "ALICE", storeName: "w", passphrase: "right" };
+    /** A driver whose machine makes its crypto store in the double (as the real one does in IndexedDB). */
+    const driver = (idb: FakeIndexedDb, extra: Partial<DriverOptions> = {}) =>
+        new CryptoDriver({
+            core: async (p) => {
+                if (p.storeName) idb.data.set(coreDatabaseName(p.storeName), idb.data.get(coreDatabaseName(p.storeName)) ?? new Map());
+                return new ScriptedCore();
+            },
+            coreStoreExists: indexedDbCoreStoreExists(idb as unknown as IDBFactory),
+            transport: { send: async () => ({ ok: true, body: "{}" }) },
+            storage: indexedDbStorageFactory(memoryStorageFactory(), 1_000, idb as unknown as IDBFactory),
+            recreateAfterStop: true,
+            ...extra,
+        });
+
+    test("the database list is read by the crypto store's name; a realm without the list skips the check", async () => {
+        const idb = new FakeIndexedDb();
+        const exists = indexedDbCoreStoreExists(idb as unknown as IDBFactory);
+        assert.ok(exists);
+        assert.equal(await exists("w"), false);
+        idb.data.set(coreDatabaseName("w"), new Map());
+        idb.data.set(driverDatabaseName("v"), new Map());
+        assert.deepEqual([await exists("w"), await exists("v")], [true, false], "only the crypto store's own database counts");
+        assert.equal(indexedDbCoreStoreExists({} as IDBFactory), undefined);
+    });
+
+    test("a store opened before is reopened (never store-incomplete); a wrong passphrase answers wrong-passphrase and writes nothing", async () => {
+        const idb = new FakeIndexedDb();
+        const d = driver(idb);
+        assert.ok((await d.open(ALICE)).ok);
+        assert.ok((await d.close()).ok);
+        const again = await d.open(ALICE);
+        assert.ok(again.ok, `reopened: ${JSON.stringify(again)}`);
+        assert.ok((await d.close()).ok);
+        const before = JSON.stringify([...(idb.data.get(driverDatabaseName("w")) ?? new Map())]);
+        const wrong = await d.open({ ...ALICE, passphrase: "wrong" });
+        assert.equal(!wrong.ok && wrong.error.code, "wrong-passphrase");
+        assert.equal(JSON.stringify([...(idb.data.get(driverDatabaseName("w")) ?? new Map())]), before, "nothing was written under the wrong passphrase");
+        assert.ok((await d.open(ALICE)).ok, "the right passphrase still opens it");
+        assert.ok((await d.close()).ok);
+    });
+
+    test("a first open stopped after the markers and before the machine finished is retried, never store-incomplete", async () => {
+        const idb = new FakeIndexedDb();
+        let stop = true;
+        const d = driver(idb, {
+            core: async (p) => {
+                if (p.storeName) idb.data.set(coreDatabaseName(p.storeName), new Map());
+                if (stop) throw new Error("the page closed while the machine made its store (test)");
+                return new ScriptedCore();
+            },
+        });
+        const first = await d.open(ALICE);
+        assert.equal(first.ok, false);
+        assert.ok(idb.data.has(coreDatabaseName("w")), "the crypto store was made part way");
+        stop = false;
+        const retried = await d.open(ALICE);
+        assert.ok(retried.ok, `retried: ${JSON.stringify(retried)}`);
+        assert.ok((await d.close()).ok);
+    });
+
+    test("a crypto store whose driver database is gone is still refused with store-incomplete", async () => {
+        const idb = new FakeIndexedDb();
+        const d = driver(idb);
+        assert.ok((await d.open(ALICE)).ok);
+        assert.ok((await d.close()).ok);
+        idb.data.delete(driverDatabaseName("w"));
+        const half = await d.open(ALICE);
+        assert.equal(!half.ok && half.error.code, "store-incomplete");
     });
 });

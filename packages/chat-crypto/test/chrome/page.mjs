@@ -275,6 +275,37 @@ async function afterReload() {
     check(carolLeft.length === 0, "and nothing of that store is left");
     c.terminate();
 
+    // A wrong passphrase is told apart from a half-destroyed store: wrong-passphrase, and nothing is changed.
+    const DAVE = { user: "@dave:d.test", device: "DAVE1", store: "chat-crypto-test-dave", passphrase: "dave's passphrase" };
+    const dv = client(DAVE);
+    must(await open(dv, DAVE), "open Dave's store");
+    must(await dv.close(), "close Dave's store");
+    const wrong = await open(dv, { ...DAVE, passphrase: "not Dave's passphrase" });
+    check(!wrong.ok && wrong.error.code === "wrong-passphrase", `a wrong passphrase answers wrong-passphrase, not store-incomplete (${wrong.ok ? "ok" : wrong.error.code})`);
+    must(await open(dv, DAVE), "the right passphrase still opens Dave's store");
+    must(await dv.close(), "close Dave's store");
+    must(await dv.destroy(DAVE.store), "destroy Dave's store");
+    dv.terminate();
+
+    // A first open stopped part way (its worker ended as soon as the driver's database appeared) is retried.
+    const ERIN = { user: "@erin:e.test", device: "ERIN1", store: "chat-crypto-test-erin", passphrase: "erin's passphrase" };
+    const e1 = client(ERIN);
+    const interrupted = open(e1, ERIN).catch(() => null);
+    for (let i = 0; i < 500; i++) {
+        if ((await indexedDB.databases()).some((d) => d.name === `${ERIN.store}::chat-crypto-driver`)) break;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    e1.terminate();
+    await Promise.race([interrupted, new Promise((resolve) => setTimeout(resolve, 5000))]);
+    const e2 = client(ERIN);
+    const retried = await open(e2, ERIN);
+    check(retried.ok, `a first open stopped part way opens on the next try, never store-incomplete (${retried.ok ? "ok" : retried.error.code})`);
+    must(await e2.close(), "close Erin's store");
+    must(await e2.destroy(ERIN.store), "destroy Erin's store");
+    e2.terminate();
+    const smallLeft = (await indexedDB.databases()).filter((d) => d.name?.startsWith(DAVE.store) || d.name?.startsWith(ERIN.store));
+    check(smallLeft.length === 0, "nothing of Dave's or Erin's store is left");
+
     // Bob's store deleted from another tab (here another worker, never opened) while Bob's port holds it open.
     const other = client(BOB);
     const deletedAt = performance.now();

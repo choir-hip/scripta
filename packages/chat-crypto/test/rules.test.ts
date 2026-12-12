@@ -1264,6 +1264,70 @@ rule(
     },
 );
 
+/** A trap before the machine took the input: the stop is the sync call's, and nothing of the slice was processed. */
+const stopBefore = (core: ScriptedCore): never => stop(core);
+
+test("an event left out at a stop and carried again by a later re-fetch is fed, and its count taken back (the stop after the omission was written)", async () => {
+        const m = await machine(real, undefined);
+        let first = true;
+        let second = true;
+        m.hooks.before = (input, core) => {
+            if (first && has(input, 0)) {
+                first = false;
+                stopBefore(core);
+            }
+            if (second && has(input, 10)) {
+                second = false;
+                stopBefore(core);
+            }
+        };
+        const input = sync(null, "s1", pings(4));
+        failed(await m.d.receiveSync(input), "module-stopped");
+        must(await m.d.recreate());
+        // A re-fetch without the four (counted as left out, written), stopped on its own new events.
+        failed(await m.d.receiveSync({ ...input, nextBatch: "s1-a", toDevice: [ping(10), ping(11)] }), "module-stopped");
+        must(await m.d.recreate());
+        // A re-fetch that carries the four again: fed, and delivered; the count given when they were left out is taken back.
+        const out = must(await m.d.receiveSync({ ...input, nextBatch: "s1-b", toDevice: [...pings(4), ping(10), ping(11)] }));
+        assert.deepEqual(numbers(out), [0, 1, 2, 3, 10, 11], "the four left out, then carried again, were fed");
+        assert.deepEqual([out.possiblyProcessedToDevice, out.undecryptableToDevice], [0, 0], "counted once: delivered, not also possibly processed");
+});
+
+test("an event left out at a stop, where the stop came before the omission was written: carried again, it is fed as in flight and counted once", async () => {
+    let stopAtWrite = false;
+    let core: ScriptedCore | null = null;
+    const make: Make = (o) =>
+        new (class extends CryptoDriver {
+            protected override keepProgress(...a: Parameters<CryptoDriver["keepProgress"]>): Promise<void> {
+                if (stopAtWrite && core) {
+                    stopAtWrite = false;
+                    // The worker ends during the write: nothing of it lands.
+                    core.stopped = "the page timeout ended the worker (test)";
+                    return Promise.reject(new CoreError("module-stopped", "the worker ended (test)"));
+                }
+                return super.keepProgress(...a);
+            }
+        })(o);
+    const m = await machine(make, undefined);
+    let first = true;
+    m.hooks.before = (input, c) => {
+        if (first && has(input, 0)) {
+            first = false;
+            stopBefore(c);
+        }
+    };
+    const input = sync(null, "s1", pings(4));
+    failed(await m.d.receiveSync(input), "module-stopped");
+    must(await m.d.recreate());
+    core = m.cores.at(-1) as ScriptedCore;
+    stopAtWrite = true;
+    failed(await m.d.receiveSync({ ...input, nextBatch: "s1-a", toDevice: [ping(10), ping(11)] }), "module-stopped");
+    must(await m.d.recreate());
+    const out = must(await m.d.receiveSync({ ...input, nextBatch: "s1-b", toDevice: [...pings(4), ping(10), ping(11)] }));
+    assert.deepEqual(numbers(out), [0, 1, 2, 3, 10, 11]);
+    assert.deepEqual([out.possiblyProcessedToDevice, out.undecryptableToDevice], [0, 0], "never counted: the omission was not written");
+});
+
 rule(
     "what a sync not released holds is bounded: past it, sync-unprocessable and the held results cleared; release clears them too",
     async (make) => {
@@ -2230,6 +2294,29 @@ test("a reset cancels every verification not finished before making the new iden
     assert.equal(must(await h.d.verification(flow)).phase, "cancelled");
 });
 
+test("a transport failure's own text never reaches an answer: a URL with an access token, thrown or answered, gives the fixed message of its request kind", async () => {
+    const LEAK = "https://hs.example/_matrix/client/v3/keys/query?access_token=syt_SECRET_TOKEN failed: 502";
+    for (const how of ["throws", "answers"] as const) {
+        const h = await setup(real);
+        h.core.identities.set("@alice:test", ownIdentity("OLD"));
+        h.respond = () => {
+            if (how === "throws") throw new Error(LEAK);
+            return { ok: false, retryable: true, message: LEAK };
+        };
+        const answers: unknown[] = [];
+        const boot = failed(await h.d.bootstrapCrossSigning(), "transport-failed");
+        assert.deepEqual([boot.message, (boot as { request: string | null }).request], ["the transport could not deliver the keys-query request", "keys-query"], how);
+        answers.push(boot);
+        h.core.queue.push(h.core.request("keys-upload"));
+        answers.push(await h.d.flushRequests());
+        answers.push(await h.d.receiveSync({ since: null, nextBatch: "s1", toDevice: [], deviceLists: { changed: [], left: [] }, oneTimeKeyCounts: {}, unusedFallbackKeyTypes: null }));
+        answers.push(await h.d.health());
+        answers.push(h.d.takeEvents ? await h.d.takeEvents() : null);
+        const all = JSON.stringify(answers);
+        for (const secret of ["access_token", "SECRET", "https://", "hs.example"]) assert.ok(!all.includes(secret), `${how}: "${secret}" reached an answer: ${all}`);
+    }
+});
+
 test("the identity upload's answer must be a JSON object, like every other answer", async () => {
     const h = await setup(real);
     h.core.bootstrap = {
@@ -2406,6 +2493,9 @@ rule(
         const first = make(options(false));
         must(await first.open(params));
         must(await first.close());
+        // A store opened before has its crypto store: reopened, never taken for a half-destroyed one.
+        must(await first.open(params));
+        must(await first.close());
         // The destroy deletes the driver's storage, then fails on the crypto store.
         failed(await make(options(true)).destroy(params.storeName), "store-unavailable");
         const opened = make(options(false));
@@ -2425,6 +2515,30 @@ rule(
             })(o),
     },
 );
+
+test("a first open stopped after the machine made its store is retried (the markers are written first), and a wrong passphrase is never store-incomplete", async () => {
+    const storage = memoryStorageFactory();
+    const coreStores = new Set<string>();
+    let stop = true;
+    const params = { ...ALICE, storeName: `interrupted-${machines++}`, passphrase: "p" };
+    const d = new CryptoDriver({
+        core: async (p: OpenParams) => {
+            if (p.storeName) coreStores.add(p.storeName);
+            if (stop) throw new CoreError("failed", "the page closed while the machine made its store (test)");
+            return new ScriptedCore();
+        },
+        coreStoreExists: async (name: string) => coreStores.has(name),
+        transport: { send: async () => ({ ok: true, body: "{}" }) },
+        storage,
+        recreateAfterStop: true,
+    });
+    failed(await d.open(params), "internal");
+    assert.ok(coreStores.has(params.storeName), "the crypto store exists, made part way");
+    failed(await d.open({ ...params, passphrase: "not it" }), "wrong-passphrase");
+    stop = false;
+    must(await d.open(params));
+    must(await d.close());
+});
 
 rule(
     "a destroy that fails before the crypto store is deleted leaves a store a decrypt-only open refuses",

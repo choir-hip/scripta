@@ -141,3 +141,16 @@ export function indexedDbStorageFactory(memory: DriverStorageFactory, openTimeou
         destroy: async (storeName) => (storeName === null ? memory.destroy(null) : deleteDatabase(driverDatabaseName(storeName), openTimeoutMs, factory ?? indexedDB)),
     };
 }
+
+/** The name of the crypto store's main database (upstream's IndexedDB store names it so). */
+export const coreDatabaseName = (storeName: string) => `${storeName}::matrix-sdk-crypto`;
+
+/**
+ * Whether a crypto store exists, read from the database list, for the
+ * driver's `coreStoreExists`; undefined where the realm has no list (the
+ * check is then skipped: a half-destroyed store is not told apart there).
+ */
+export function indexedDbCoreStoreExists(factory: IDBFactory | undefined = typeof indexedDB === "undefined" ? undefined : indexedDB): ((storeName: string) => Promise<boolean>) | undefined {
+    if (factory === undefined || typeof factory.databases !== "function") return undefined;
+    return async (storeName) => (await factory.databases()).some((d) => d.name === coreDatabaseName(storeName));
+}
