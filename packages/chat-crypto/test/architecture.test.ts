@@ -39,6 +39,8 @@ const FORBIDDEN: [string, RegExp][] = [
     ["QR login", /\b(QrCodeData|QrCodeIntent|QrCodeMode|loginWithQrCode|newMsc4388|Rendezvous\w*|QrLogin\w*)\b/],
     ["forwarded room keys and key requests", /\b(forwardedRoomKey|ForwardedRoomKey|requestRoomKey|queryKeysForSession)\b/],
     ["callbacks into JavaScript", /\bregister\w*Callback\b/],
+    // The binding's flag makes a new identity inside the live machine (docs/staged-identity-reset.md): only `false` is passed.
+    ["an identity reset in the live machine", /\bm\.bootstrapCrossSigning\(\s*(?!false\s*\))/],
 ];
 
 function violations(text: string): string[] {
@@ -153,8 +155,10 @@ describe("only src/wasm/ touches the binding, and only its permitted calls", () 
             "b.QrCodeData.fromBytes(bytes);",
             "this.m.requestRoomKey(event, room);",
             "this.m.registerRoomKeyUpdatedCallback(f);",
+            "this.m.bootstrapCrossSigning(true);",
         ].join("\n");
         assert.deepEqual(violations(sample), FORBIDDEN.map(([name]) => name));
+        assert.deepEqual(violations("this.m.bootstrapCrossSigning(false);"), []);
         assert.deepEqual(violations(`// m.encryptRoomEvent( is named here\n/* setRoomSettings */`), []);
     });
 });
