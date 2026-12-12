@@ -268,6 +268,11 @@ async function afterReload() {
     must(await open(x, ALICE), "open Alice's store in an instrumented worker");
     must(await x.crossSigningStatus(), "a read before");
     const driverDb = `${ALICE.store}::chat-crypto-driver`;
+    // A call that reads the driver's storage (a sync from Alice's position; it fails before anything is fed).
+    const touch = () => {
+        const n = tokens[`${ALICE.user}|${ALICE.device}`] ?? 0;
+        return x.receiveSync({ since: n === 0 ? null : `s${n}`, nextBatch: `s${n + 1}`, toDevice: [], deviceLists: { changed: [], left: [] }, oneTimeKeyCounts: null, unusedFallbackKeyTypes: null });
+    };
     // Another tab upgrades the driver's database: the open connection gives way; the data is intact.
     const version = (await indexedDB.databases()).find((d) => d.name === driverDb)?.version ?? 1;
     await new Promise((resolve, reject) => {
@@ -276,7 +281,7 @@ async function afterReload() {
         r.onsuccess = () => (r.result.close(), resolve());
         r.onerror = () => reject(r.error);
     });
-    const upgraded = await x.crossSigningStatus();
+    const upgraded = await touch();
     check(!upgraded.ok && upgraded.error.code === "store-unavailable", `another tab's upgrade answers store-unavailable, not store-deleted (${upgraded.ok ? "ok" : upgraded.error.code})`);
     must(await x.recreate(), "recreate after the upgrade");
     check(must(await x.crossSigningStatus(), "cs").status === "ready", "recreate() reopens it: the data intact");
@@ -284,7 +289,7 @@ async function afterReload() {
     const droppedNow = new Promise((resolve) => xWorker.addEventListener("message", (e) => e.data?.t === "test-dropped" && resolve()));
     xWorker.postMessage({ t: "test-drop" });
     await droppedNow;
-    const dropped = await x.crossSigningStatus();
+    const dropped = await touch();
     check(!dropped.ok && dropped.error.code === "store-unavailable", `a connection the browser closed answers store-unavailable, not store-deleted (${dropped.ok ? "ok" : dropped.error.code})`);
     must(await x.recreate(), "recreate after the dropped connection");
     check(must(await x.crossSigningStatus(), "cs").status === "ready", "recreate() reopens it");
