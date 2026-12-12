@@ -5,7 +5,6 @@ import {
     BASE,
     FakeClock,
     FakeHomeserver,
-    flush,
     lazyBody,
     outcome,
     respond,
