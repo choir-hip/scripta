@@ -29,3 +29,26 @@ export function real(): CryptoPort {
     void typed;
     return port;
 }
+
+// HybridBinding types two parameter lists `never[]` (src/wasm/binding.ts):
+// DeviceLists' constructor takes only the binding's own UserId objects, and
+// the two identity classes' requestVerification differ. No structural type
+// can check those calls without making WasmCrypto and WasmCore generic over
+// the binding's UserId (it is both what UserId returns and what DeviceLists
+// takes, so no single type fits both ways), so WasmCore narrows to never[]
+// there (src/wasm/core.ts, receiveSyncChanges) and these pins check the
+// real module instead: if either signature changes in the binding, this
+// file stops typechecking and verify.sh fails.
+type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+type Expect<T extends true> = T;
+type OwnUserId = InstanceType<typeof binding.UserId>;
+type BindingMachine = Awaited<ReturnType<HybridBinding["OlmMachine"]["initialize"]>>;
+type BindingVerificationRequest = NonNullable<ReturnType<BindingMachine["getVerificationRequest"]>>;
+type BindingRequest = Awaited<ReturnType<BindingMachine["outgoingRequests"]>>[number];
+export type Pins = [
+    // WasmCore passes arrays of what `new binding.UserId(...)` returned.
+    Expect<Equal<ConstructorParameters<typeof binding.DeviceLists>, [changed?: OwnUserId[] | null, left?: OwnUserId[] | null]>>,
+    // WasmCore calls our own identity's with the methods (numbers) and reads the pair.
+    Expect<Equal<Parameters<binding.OwnUserIdentity["requestVerification"]>, [methods?: binding.VerificationMethod[]]>>,
+    Expect<ReturnType<binding.OwnUserIdentity["requestVerification"]> extends Promise<[BindingVerificationRequest, BindingRequest]> ? true : false>,
+];

@@ -160,7 +160,9 @@ export interface HybridBinding {
      * which no structural type here can name (a constructor's parameters are
      * checked strictly, so `BindingUserId[]` would not fit it). WasmCore
      * passes the ids it made with `UserId` (src/wasm/core.ts,
-     * receiveSyncChanges).
+     * receiveSyncChanges). test/consumer pins the real constructor's
+     * parameters, and our own identity's requestVerification's, so a change
+     * in the binding fails verify.sh.
      */
     readonly DeviceLists: new (changed?: never[], left?: never[]) => unknown;
     readonly EncryptionSettings: new () => { algorithm: unknown; rotationPeriod: bigint; rotationPeriodMessages: bigint };
