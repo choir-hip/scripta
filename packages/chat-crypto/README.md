@@ -141,7 +141,23 @@ go of the keys it made), and answers `identity-exists`. The check after
 each sync does the same, and confirms that the machine let go; one that
 did not stays `"unaccepted"`, gated, and uploads nothing. The status then
 reads `verify-this-device` with `heldIdentity: "none"`: verify this device
-from the other one.
+from the other one. An *accepted* device whose identity another client
+later replaces ends the same way: `verify-this-device`, `heldIdentity:
+"none"`, `hasMaster: false`; the bootstrap answers `identity-exists`,
+sending answers `device-not-verified`, new messages from contacts stay
+undecryptable until this device is verified from the device that made the
+new identity, and nothing is signed or uploaded meanwhile (no retry loop).
+
+**One at a time, and read before sending.** The check and the bootstrap
+take turns (each read-then-write of the record runs alone), so a check
+reading the server while a bootstrap is accepted cannot write its stale
+answer over the bootstrap's. A bootstrap of keys the record does not call
+accepted reads the server first: when an earlier upload went through and
+only its answer was lost, the server already holds exactly these keys and
+nothing is uploaded again (a server that asks for interactive auth on a
+second upload is never asked). A check that fails at `open` (the network,
+or a storage error) does not fail the open: keys held are not accepted,
+and the next sync checks again.
 
 **What the real binding shows** (`test/probes.test.ts`, "a first identity
 the server has not accepted"):
@@ -700,6 +716,9 @@ control broke.
 | No signature upload while unaccepted | `flushNow` | "while the identity is not accepted, the request loop never sends a signature upload…" (the record not kept in memory) |
 | Never uploaded over another identity; the machine moved to it, checked | `setUpIdentity`, `checkOwnIdentity` | "another of our devices set up an identity first…"; probes (e) |
 | No identity reset in the live machine: the binding's bootstrap only ever called with `false` | `WasmCore.bootstrapCrossSigning` | `architecture.test.ts` "no forbidden call anywhere in the source" and its control |
+| The check and the bootstrap take turns | `inIdentityTurn` | "a bootstrap accepted while a sync's check reads the server…" (with a control without the turns); probes (g) |
+| A bootstrap reads the server before uploading keys not known accepted | `setUpIdentity` | "an upload delivered whose answer was lost, then a server demanding interactive auth…"; probes (f) |
+| A failed check at open: open succeeds, keys held not accepted | `open` | "open survives a failure inside the own-identity check…" (the network, storage) |
 | A genuine change of our own identity is an event | `checkIdentities` | "a genuine change of our own identity…" |
 | A failed request named in `transport-failed`, with a fixed message | `TransportFailure` | "a transport failure's own text never reaches an answer…" (every path: queries, uploads, the identity upload) |
 | The markers written sealed first, then unsealed | `open` | "the markers are written sealed first…" (a stop between the two) |

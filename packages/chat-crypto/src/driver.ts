@@ -516,6 +516,14 @@ export class CryptoDriver implements CryptoPort {
     /** Whether the machine holds identity keys, and whether the server holds them (kept beside the stored record). */
     protected heldIdentity: CrossSigningState["heldIdentity"] = "none";
 
+    /** Every read-then-write of the identity record (the check, the bootstrap) runs alone, in call order. */
+    private identityTurn: Promise<unknown> = Promise.resolve();
+    protected inIdentityTurn<T>(fn: () => Promise<T>): Promise<T> {
+        const run = this.identityTurn.then(fn, fn);
+        this.identityTurn = run.catch(() => undefined);
+        return run;
+    }
+
     /** While the identity is not accepted, a method its policy row does not allow is refused. */
     protected gated(method: string): CryptoError | null {
         if (this.heldIdentity !== "unaccepted") return null;
@@ -685,7 +693,13 @@ export class CryptoDriver implements CryptoPort {
                 await core.updateTrackedUsers([checked.userId]);
                 await this.flush().catch(() => undefined);
                 // Whether the identity keys held are the server's, read again (from the record, or the server).
-                await this.checkOwnIdentity(core);
+                try {
+                    await this.checkOwnIdentity(core);
+                } catch (e) {
+                    if (!(e instanceof TransportFailure || e instanceof StorageUnavailable || e instanceof StorageFailure)) throw e;
+                    // Not decided: the store opens, keys held are never taken as accepted, and the next sync checks again.
+                    this.heldIdentity = (await core.crossSigningStatus()).hasMaster ? "unaccepted" : "none";
+                }
             }
             return ok({ userId: checked.userId, deviceId: checked.deviceId, identityKeys, mode });
         } catch (e) {
@@ -1875,7 +1889,7 @@ export class CryptoDriver implements CryptoPort {
     }
 
     async bootstrapCrossSigning(): Promise<Result<CrossSigningState>> {
-        return this.run(true, (core) => this.setUpIdentity(core));
+        return this.run(true, (core) => this.inIdentityTurn(() => this.setUpIdentity(core)));
     }
 
     /**
@@ -1894,14 +1908,16 @@ export class CryptoDriver implements CryptoPort {
             const cs = await core.crossSigningStatus();
             const current = await core.identity(core.userId);
             if (current && !cs.hasMaster) {
-                await this.checkOwnIdentity(core);
+                await this.checkOwnIdentityNow(core);
                 return err({ code: "identity-exists", message: "the identity on the server is not one this device holds the keys of: verify this device from another one" });
             }
             await this.flush();
             const b = await core.bootstrapCrossSigning();
             const master = masterOfUpload(b.signingKeys.body);
             const record = (await this.store.get(OWN_IDENTITY_KEY)) as OwnIdentityRecord | null | undefined;
-            const accepted = master !== null && record?.master === master && record.accepted;
+            let accepted = master !== null && record?.master === master && record.accepted;
+            // An upload that went through with its answer lost: the server holds these keys, so none is sent again.
+            if (master !== null && !accepted && (await this.serverMaster(core)) === master) accepted = true;
             // Recorded as not accepted before anything is sent: a failure, or a stop, leaves the gate shut.
             if (master !== null && !accepted) await this.keepOwnIdentity({ master, accepted: false });
             if (b.keysUpload) await this.sendUploadWaiting(b.keysUpload);
@@ -1930,7 +1946,11 @@ export class CryptoDriver implements CryptoPort {
      * machine is given our own keys so it lets go of the one it made, and
      * that is checked: one never acts on keys nobody else has.
      */
-    protected async checkOwnIdentity(core: CryptoCore): Promise<void> {
+    protected checkOwnIdentity(core: CryptoCore): Promise<void> {
+        return this.inIdentityTurn(() => this.checkOwnIdentityNow(core));
+    }
+
+    private async checkOwnIdentityNow(core: CryptoCore): Promise<void> {
         if (this.mode !== "full") return;
         const record = (await this.store.get(OWN_IDENTITY_KEY)) as OwnIdentityRecord | null | undefined;
         const cs = await core.crossSigningStatus();

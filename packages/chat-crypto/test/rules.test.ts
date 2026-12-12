@@ -65,13 +65,16 @@ interface Harness {
     readonly storage: ReturnType<typeof memoryStorageFactory>;
 }
 
-async function setup(make: Make, extra: { params?: OpenParams; storage?: ReturnType<typeof memoryStorageFactory>; core?: ScriptedCore; recreateAfterStop?: boolean } = {}): Promise<Harness> {
+async function setup(
+    make: Make,
+    extra: { params?: OpenParams; storage?: ReturnType<typeof memoryStorageFactory>; core?: ScriptedCore; recreateAfterStop?: boolean; respond?: Harness["respond"] } = {},
+): Promise<Harness> {
     const core = extra.core ?? new ScriptedCore();
     const storage = extra.storage ?? memoryStorageFactory();
     const h: Harness = {
         core,
         sent: [],
-        respond: (r) => serverAnswer(core, r),
+        respond: extra.respond ?? ((r) => serverAnswer(core, r)),
         storage,
         d: null as unknown as CryptoDriver,
     };
@@ -2056,6 +2059,109 @@ test("closed, the port answers not-open, never the gate of the identity it held"
     must(await h.d.close());
     failed(await h.d.encryptRoomEvent(encryptInput()), "not-open");
     failed(await h.d.startVerification("@alice:test", null), "not-open");
+});
+
+/** A bootstrap started while a sync's own-identity check waits for the server's (stale) answer; the answer released once the bootstrap went as far as it could. */
+async function bootstrapDuringCheck(make: Make) {
+    const { h } = await unaccepted(make);
+    let release: (() => void) | null = null;
+    let reached!: () => void;
+    const atRead = new Promise<void>((resolve) => (reached = resolve));
+    h.respond = async (r) => {
+        if (r.kind === "signing-keys-upload") h.core.identities.set("@alice:test", { ...ownIdentity("NEW-1"), verified: true });
+        if (r.kind === "keys-query" && release === null) {
+            const stale = serverAnswer(h.core, r); // the server before the bootstrap: no identity
+            await new Promise<void>((resolve) => {
+                release = resolve;
+                reached();
+            });
+            return stale;
+        }
+        return serverAnswer(h.core, r);
+    };
+    const syncing = h.d.receiveSync(sync(null, "s1"));
+    await atRead;
+    let booted = false;
+    const booting = h.d.bootstrapCrossSigning().then((r) => ((booted = true), r));
+    for (let i = 0; i < 200 && !booted; i++) await new Promise((resolve) => setImmediate(resolve));
+    const bootedDuringCheck = booted;
+    (release as unknown as () => void)();
+    must(await syncing);
+    must(await booting);
+    return { h, bootedDuringCheck };
+}
+
+test("a bootstrap accepted while a sync's check reads the server is not undone by that check: the two run one at a time", async () => {
+    const { h, bootedDuringCheck } = await bootstrapDuringCheck(real);
+    assert.equal(bootedDuringCheck, false, "the bootstrap waited for the check");
+    assert.equal(must(await h.d.crossSigningStatus()).heldIdentity, "accepted");
+    assert.ok((await h.d.startVerification("@alice:test", null)).ok, "the gate stays lifted");
+    // The control: the same interleaving without the turn reproduces the stale write.
+    const unordered: Make = (o) =>
+        new (class extends CryptoDriver {
+            protected override inIdentityTurn<T>(fn: () => Promise<T>): Promise<T> {
+                return fn();
+            }
+        })(o);
+    const c = await bootstrapDuringCheck(unordered);
+    assert.equal(c.bootedDuringCheck, true);
+    assert.equal(must(await c.h.d.crossSigningStatus()).heldIdentity, "unaccepted", "control: the check's stale answer undid the bootstrap");
+});
+
+test("an upload delivered whose answer was lost, then a server demanding interactive auth: the next bootstrap reads the server first and uploads nothing", async () => {
+    const { h } = await unaccepted();
+    // The first upload went through (the server holds NEW-1); only its answer was lost.
+    h.core.identities.set("@alice:test", { ...ownIdentity("NEW-1"), verified: true });
+    // From now on the server demands interactive auth for any signing-keys upload.
+    h.respond = (r) => {
+        if (r.kind === "signing-keys-upload") return { ok: false, retryable: false, message: "interactive auth required" };
+        if (r.kind === "signature-upload") h.core.deviceSigned = true;
+        return serverAnswer(h.core, r);
+    };
+    const state = must(await h.d.bootstrapCrossSigning());
+    assert.deepEqual([state.status, state.heldIdentity], ["ready", "accepted"]);
+    assert.deepEqual(signingUploadsOf(h), ["NEW-1"], "no second upload");
+});
+
+test("open survives a failure inside the own-identity check: the state is not accepted, and the next sync decides", async () => {
+    // The server holds another identity (another of our devices set one up first); the query that would move
+    // the machine to it fails, so the machine still holds NEW-1 when open ends.
+    {
+        const { h, params, storage } = await unaccepted();
+        must(await h.d.close());
+        h.core.ownAnswerDiscards = true;
+        h.core.identities.set("@alice:test", { ...ownIdentity("OTHER"), verified: false });
+        let queries = 0;
+        const respond: Harness["respond"] = (r) => {
+            if (r.kind === "keys-query" && ++queries === 2) return fail("the network dropped");
+            return serverAnswer(h.core, r);
+        };
+        const g = await setup(real, { params, storage, core: h.core, respond });
+        assert.equal(queries, 2, "the check read the server, then its second query failed");
+        assert.equal(must(await g.d.crossSigningStatus()).heldIdentity, "unaccepted");
+        failed(await g.d.startVerification("@alice:test", null), "own-identity-not-ready");
+        // The next sync checks again, the server reachable: the machine moved to OTHER and let go of NEW-1.
+        must(await g.d.receiveSync(sync(null, "s1")));
+        const after = must(await g.d.crossSigningStatus());
+        assert.deepEqual([after.status, after.heldIdentity], ["verify-this-device", "none"]);
+        assert.deepEqual(signingUploadsOf(g), [], "nothing uploaded over the other identity");
+    }
+    // The check's write of the record fails: still not accepted, and the next sync writes it.
+    {
+        const { h, params, storage } = await unaccepted();
+        must(await h.d.close());
+        const store = [...storage.stores.values()][0] as MemoryDriverStorage;
+        const bootstrap = h.core.bootstrapCrossSigning.bind(h.core);
+        // The check reads the keys held through a bootstrap, then writes the record: that write fails.
+        h.core.bootstrapCrossSigning = async () => ((store.failWrites = 1), bootstrap());
+        const g = await setup(real, { params, storage, core: h.core });
+        h.core.bootstrapCrossSigning = bootstrap;
+        assert.equal(store.failWrites, 0, "the injected write failure was used");
+        assert.equal(must(await g.d.crossSigningStatus()).heldIdentity, "unaccepted");
+        failed(await g.d.startVerification("@alice:test", null), "own-identity-not-ready");
+        must(await g.d.receiveSync(sync(null, "s1")));
+        assert.equal(must(await g.d.crossSigningStatus()).heldIdentity, "unaccepted");
+    }
 });
 
 test("an upload accepted whose answer was lost: the next check reads the server, finds our master key, and accepts it without a second upload", async () => {

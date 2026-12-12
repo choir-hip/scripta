@@ -227,7 +227,7 @@ describe("sending", () => {
 
 describe("a first identity the server has not accepted (its upload failed), on the real binding", () => {
     /** Alice and Bob ready; Carol's first device C1 has pinned them and synced, and its first identity upload failed. */
-    async function carolUnaccepted() {
+    async function carolUnaccepted(delivered = false) {
         const net = new Net();
         const [alice, bob] = (await users(net, [[ALICE, "A1"], [BOB, "B1"]])) as [Party, Party];
         const c1 = party(net, CAROL, "C1");
@@ -244,12 +244,13 @@ describe("a first identity the server has not accepted (its upload failed), on t
             alice: must(await c1.port.identityState(ALICE)),
             bob: must(await c1.port.identityState(BOB)),
         };
-        net.fail({ match: (r, user) => r.kind === "signing-keys-upload" && user === CAROL, times: 1, retryable: true });
+        net.fail({ match: (r, user) => r.kind === "signing-keys-upload" && user === CAROL, times: 1, retryable: true, afterDelivery: delivered });
         const first = await c1.port.bootstrapCrossSigning();
         assert.equal(!first.ok && first.error.code, "transport-failed");
         const state = must(await c1.port.crossSigningStatus());
         assert.deepEqual([state.status, state.heldIdentity, state.hasMaster, state.ownIdentityVerified, state.thisDeviceTrusted], ["needs-bootstrap", "unaccepted", true, false, false]);
-        assert.equal(net.hs.state.master[CAROL], undefined, "the server holds no identity for Carol");
+        if (delivered) assert.notEqual(net.hs.state.master[CAROL], undefined, "delivered: the server holds Carol's identity; only the answer was lost");
+        else assert.equal(net.hs.state.master[CAROL], undefined, "the server holds no identity for Carol");
         return { net, alice, bob, c1, before, from: net.sent.length };
     }
     /** The master key of each identity upload Carol tried, in order (failed ones too). */
@@ -344,6 +345,55 @@ describe("a first identity the server has not accepted (its upload failed), on t
         const msg = await c1.send(ROOM, [ALICE, CAROL], "from Carol", "$c-1");
         await alice.catchUp();
         assert.equal(await alice.body(ROOM, msg), "from Carol");
+    });
+
+    test("(f) the upload delivered, its answer lost, and the server then demanding interactive auth: the next bootstrap reads the server and uploads nothing", async (t) => {
+        const { net, alice, c1 } = await carolUnaccepted(true);
+        const tried = carolsMasters(net);
+        // From here the homeserver would ask for interactive auth on any identity upload of Carol's.
+        net.fail({ match: (r, user) => r.kind === "signing-keys-upload" && user === CAROL, times: 99, retryable: false });
+        const ready = must(await c1.port.bootstrapCrossSigning());
+        const state = must(await c1.port.crossSigningStatus());
+        t.diagnostic(JSON.stringify({ ready: ready.status, state: `${state.status}/${state.heldIdentity}`, uploads: carolsMasters(net).length }));
+        assert.deepEqual([ready.status, state.status, state.heldIdentity], ["ready", "ready", "accepted"]);
+        assert.deepEqual(carolsMasters(net), tried, "no second identity upload");
+        await settle([alice, c1], 2);
+        const msg = await c1.send(ROOM, [ALICE, CAROL], "from Carol", "$c-f");
+        await alice.catchUp();
+        assert.equal(await alice.body(ROOM, msg), "from Carol");
+    });
+
+    test("(g) a bootstrap while a sync's own-identity check waits for the server's (stale) answer: the bootstrap is not undone", async (t) => {
+        const { net, c1 } = await carolUnaccepted();
+        let release: (() => void) | null = null;
+        let reached!: () => void;
+        const atRead = new Promise<void>((resolve) => (reached = resolve));
+        // The first own-keys answer to C1 during its sync is computed now (no identity on the server) and returned late.
+        net.answerGate = async (r, user) => {
+            if (release !== null || user !== CAROL || r.kind !== "keys-query") return;
+            await new Promise<void>((resolve) => {
+                release = resolve;
+                reached();
+            });
+        };
+        const syncing = c1.sync();
+        await atRead;
+        net.answerGate = null;
+        let booted = false;
+        const booting = c1.port.bootstrapCrossSigning().then((r) => ((booted = true), r));
+        for (let i = 0; i < 200 && !booted; i++) await new Promise((resolve) => setImmediate(resolve));
+        const bootedDuringCheck = booted;
+        (release as unknown as () => void)();
+        await syncing;
+        const boot = must(await booting);
+        const afterCheck = must(await c1.port.crossSigningStatus());
+        const enc = await c1.port.encryptRoomEvent({ roomId: ROOM, members: [ALICE, CAROL], type: "m.room.message", content: { body: "x" } });
+        await c1.sync();
+        const afterSync = must(await c1.port.crossSigningStatus());
+        t.diagnostic(JSON.stringify({ bootedDuringCheck, boot: boot.status, afterCheck: `${afterCheck.status}/${afterCheck.heldIdentity}`, enc: enc.ok ? "ok" : enc.error.code, afterSync: `${afterSync.status}/${afterSync.heldIdentity}` }));
+        assert.equal(bootedDuringCheck, false, "the bootstrap waited for the check");
+        assert.deepEqual([boot.status, afterCheck.status, afterCheck.heldIdentity, afterSync.heldIdentity], ["ready", "ready", "accepted", "accepted"]);
+        assert.equal(enc.ok, true);
     });
 
     test("(e) another of Carol's devices sets up an identity first: C1 uploads nothing over it, lets go of its own, and is verified from the other", async (t) => {

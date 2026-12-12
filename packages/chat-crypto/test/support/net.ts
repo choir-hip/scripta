@@ -52,6 +52,8 @@ export class Net {
     private readonly tokens = new Map<string, number>();
     /** Optional hook run before each request is answered (to hold a request in flight). */
     gate: ((r: OutgoingRequest, user: string, device: string) => Promise<void>) | null = null;
+    /** Optional hook run after a request was answered and before the answer is returned (to deliver a stale answer late). */
+    answerGate: ((r: OutgoingRequest, user: string, device: string) => Promise<void>) | null = null;
     /** Every identity upload body the transport tried, in order. */
     readonly identityUploads: Record<string, unknown>[] = [];
 
@@ -85,6 +87,7 @@ export class Net {
                     return { ok: false, retryable: false, message: "the homeserver asked for interactive auth" };
                 }
                 this.sent.push({ user, device, request: r, ok: true });
+                if (this.answerGate) await this.answerGate(r, user, device);
                 return { ok: true, body: JSON.stringify(body) };
             },
         };
