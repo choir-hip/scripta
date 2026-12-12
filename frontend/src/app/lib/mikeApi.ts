@@ -67,6 +67,8 @@ import type { VoicePrice } from "@/app/lib/voice/pricing";
 import type {
     ComputerDevice,
     CreatedComputerDevice,
+    MatrixAccountResponse,
+    MatrixSessionResponse,
     MessageOrigin,
 } from "@mike/contracts";
 
@@ -578,6 +580,28 @@ export async function createComputer(
 export async function revokeComputer(id: string): Promise<void> {
     return apiRequest<void>(`/computers/${encodeURIComponent(id)}`, {
         method: "DELETE",
+    });
+}
+
+/**
+ * The chat bridge's view of the caller's chat account (GET /matrix/account):
+ * `{ enabled: false }` when the bridge is off. Never creates an account.
+ */
+export async function getMatrixAccount(): Promise<MatrixAccountResponse> {
+    return apiRequest<MatrixAccountResponse>("/matrix/account");
+}
+
+/**
+ * A 60-second login token for the caller's own chat account (POST
+ * /matrix/session), creating the account the first time. The token signs in
+ * once with the homeserver: never store or log it.
+ */
+export async function createMatrixSession(
+    signal?: AbortSignal,
+): Promise<MatrixSessionResponse> {
+    return apiRequest<MatrixSessionResponse>("/matrix/session", {
+        method: "POST",
+        signal,
     });
 }
 
