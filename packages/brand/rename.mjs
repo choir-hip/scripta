@@ -24,7 +24,7 @@ export const PROTOCOL_PATHS = [
     "packages/matrix-crypto/wasm-binding",
     "packages/matrix-crypto/series-tests",
     "packages/matrix-crypto/idb-tests",
-    "packages/chat-crypto", // not there yet; a missing path is skipped
+    "packages/chat-crypto",
     "backend/src/modules/matrix-identity",
 ];
 
@@ -75,7 +75,7 @@ export function renamedBrand(brand, { name = brand.name, slug = brand.slug, urlS
 
 /** Groups of files that still mention a name after a rename, by why they were left. */
 export const LEFT_CLASSES = [
-    { label: "F  protocol code (must never carry a product name; guarded)", test: (rel) => /^packages\/(?:pqolm|matrix-crypto)\/|^backend\/src\/modules\/matrix-identity\//.test(rel) },
+    { label: "F  protocol code (must never carry a product name; guarded)", test: (rel) => /^packages\/(?:pqolm|matrix-crypto|chat-crypto)\/|^backend\/src\/modules\/matrix-identity\//.test(rel) },
     { label: "records  goals/, dated reports and evidence (keep the name they were written with)", test: (rel) => /^(?:goals|reports|research_notes)\/|^docs\/(?:reports|test-evidence|incidents)\/|\d{4}-\d{2}-\d{2}/.test(rel) },
     { label: "E/D  infrastructure and deploy config (live units, paths, hosts; owner decision)", test: (rel) => /^infra\/|^\.github\/|^docker|^scripts\/(?:staging|one-stack|e2e-local)/.test(rel) },
     { label: "brand  the brand package, runbook and checklist (talk about names)", test: (rel) => /^packages\/brand\/|^docs\/(?:renaming|app-store-readiness|upstream-watch)\.md$|^CREDITS\.md$/.test(rel) },

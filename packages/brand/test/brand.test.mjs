@@ -301,3 +301,12 @@ test("an invalid app id is refused, and a published one cannot change", () => {
     assert.throws(() => rename(published, { name: "Bolt", slug: "bolt", desktopAppId: "news.example.desktop" }), /desktop\.appId cannot change once published/);
     rename(published, { appId: "com.example.app" }); // the same id is not a change
 });
+
+test("the chat crypto package is protocol code (class F): guarded, and left alone by a rename", async () => {
+    const { LEFT_CLASSES, PROTOCOL_PATHS } = await import("../rename.mjs");
+    assert.ok(PROTOCOL_PATHS.includes("packages/chat-crypto"));
+    const classOf = (rel) => LEFT_CLASSES.find((c) => c.test(rel))?.label.split(" ")[0];
+    assert.equal(classOf("packages/chat-crypto/src/driver.ts"), "F");
+    assert.equal(classOf("packages/matrix-crypto/glue/src/lib.rs"), "F");
+    assert.equal(classOf("packages/brand/brand.json"), "brand", "the control: another class");
+});

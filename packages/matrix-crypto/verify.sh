@@ -124,7 +124,8 @@ series_guards() {
 	brand=$(sed -n 's/^ *"name": *"\([^"]*\)".*/\1/p' "$here/../brand/brand.json")
 	# The patches, and the crates of ours they build with.
 	files=$(series_files sdk; series_files wasm; find "$here/glue" "$here/series-tests" "$here/idb-tests" -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -not -path '*/target/*'
-		find "$here/wasm-binding" -type f \( -name '*.rs' -o -name 'Cargo.toml' -o -name '*.mjs' -o -name '*.sh' -o -name '*.html' -o -name 'package.json' -o -name NOTICE \) -not -path '*/node_modules/*')
+		find "$here/wasm-binding" -type f \( -name '*.rs' -o -name 'Cargo.toml' -o -name '*.mjs' -o -name '*.sh' -o -name '*.html' -o -name 'package.json' -o -name NOTICE \) -not -path '*/node_modules/*'
+		find "$here/test-support" -type f -name '*.mjs')
 	# Protocol and code identifiers stay free of the product name (and of any
 	# claim the audit has not cleared).
 	# shellcheck disable=SC2086

@@ -11,6 +11,10 @@
 //   npm run verify -- matrix-crypto the upstream crypto patch series
 //                                   (packages/matrix-crypto/verify.sh); opt-in
 //                                   too (its own workflow, matrix-crypto.yml)
+//   npm run verify -- chat-crypto   the crypto port over the binding
+//                                   (packages/chat-crypto/verify.sh; needs the
+//                                   binding built by matrix-crypto); opt-in (run
+//                                   by matrix-crypto.yml after the binding)
 //   npm run verify -- matrix-local  the two-home Matrix federation harness
 //                                   (infra/matrix-local/verify.sh; needs
 //                                   Docker); opt-in (its own workflow,
@@ -32,7 +36,7 @@ const workersAt = args.indexOf("--workers");
 const workers = workersAt === -1 ? null : Number(args[workersAt + 1]);
 if (workersAt !== -1 && !(workers > 0)) usage("--workers needs a positive number");
 const packages = args.filter((arg, i) => !arg.startsWith("--") && (workersAt === -1 || i !== workersAt + 1));
-for (const name of packages) if (!["backend", "frontend", "pqolm", "matrix-crypto", "matrix-local"].includes(name)) usage(`unknown package ${name}`);
+for (const name of packages) if (!["backend", "frontend", "pqolm", "matrix-crypto", "chat-crypto", "matrix-local"].includes(name)) usage(`unknown package ${name}`);
 const wants = (name) => packages.length === 0 || packages.includes(name);
 // Opt-in only: named on the command line, never part of the default run.
 const named = (name) => packages.includes(name);
@@ -49,6 +53,7 @@ if (packages.length === 0) steps.push({ label: "npm run brand:check", cwd: ".", 
 if (packages.length === 0) steps.push({ label: "npm run brand:test", cwd: ".", command: "npm", args: ["run", "brand:test"] });
 if (named("pqolm")) steps.push({ label: "packages/pqolm/verify.sh", cwd: "packages/pqolm", command: "bash", args: ["verify.sh"] });
 if (named("matrix-crypto")) steps.push({ label: "packages/matrix-crypto/verify.sh", cwd: "packages/matrix-crypto", command: "bash", args: ["verify.sh"] });
+if (named("chat-crypto")) steps.push({ label: "packages/chat-crypto/verify.sh", cwd: "packages/chat-crypto", command: "bash", args: ["verify.sh"] });
 if (named("matrix-local")) steps.push({ label: "infra/matrix-local/verify.sh", cwd: "infra/matrix-local", command: "bash", args: ["verify.sh"] });
 if (wants("backend")) {
     npm("backend", "typecheck:test");
@@ -93,6 +98,6 @@ for (const [index, step] of steps.entries()) {
 console.log(`\n✓ All ${steps.length} checks passed in ${Math.round((Date.now() - started) / 1000)}s.`);
 
 function usage(message) {
-    console.error(`${message}\nusage: npm run verify -- [backend|frontend|pqolm|matrix-crypto|matrix-local] [--full] [--workers N]`);
+    console.error(`${message}\nusage: npm run verify -- [backend|frontend|pqolm|matrix-crypto|chat-crypto|matrix-local] [--full] [--workers N]`);
     process.exit(2);
 }
