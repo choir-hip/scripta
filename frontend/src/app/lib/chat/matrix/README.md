@@ -68,7 +68,12 @@ not retryable): the binding emits it only for an in-room verification flow,
 whose content is a plaintext `m.key.verification.*` event that matrix-rust-sdk
 expects its room layer to encrypt, and the port starts verifications only
 over to-device and has no way to feed in-room verification events. Sending
-the body as given would put plaintext into an encrypted room.
+the body as given would put plaintext into an encrypted room. The crypto
+package's builder confirmed this on the real binding (a full verification
+between two users makes only `keys-query`, `signature-upload` and to-device
+`m.key.verification.*` requests, no room event), and the driver refuses the
+kind itself on branch `fix/chat-crypto-followup`. The kind stays in the
+exhaustive switch because it is still in the port's types.
 
 ## Results
 
