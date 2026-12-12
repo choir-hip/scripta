@@ -726,10 +726,61 @@ closes that machine itself and never puts it in place of the next
 open's; an open whose own first drain is cut short answers `not-open`
 rather than opened.
 
-Each of these guards is needed on its own: every one has a test that
-fails without it (see the rules table), because a step after a wait
-reaches the instance's current storage and state, which by then may
-belong to the next open.
+The request loop takes the operation's own core (`flush`,
+`sendAndMark`, `prekeyHealthNow`): each checks at its start that this
+core's open is the current one, so a new caller cannot send for an ended
+open by forgetting a check of its own.
+
+Most of these guards have a test that fails without them (see the rules
+table), because a step after a wait reaches the instance's current
+storage and state, which by then may belong to the next open. Three are
+kept although another guard covers them today, each with a comment that
+says so: the start checks in `sendAndMark` and `transportSend` (every
+caller reaches them only after a wait bound to its open), and the
+lifecycle turn and session check around the drop after an open's first
+operation fails (only a current open's failure gets there).
+
+### What belongs to an open
+
+Everything the driver keeps for an open (its machine and storage, the
+sync state, the request loop's state, the verification flows and
+snapshots, the key counts, the events not yet taken) is reset in one
+place, `resetOpenState`, when the open ends. Events not taken by then are
+dropped: the next open, of the same user or another, starts with none. A
+test walks the instance's own fields and fails on one that is neither
+reset there nor named as the instance's own (fixed options, the open's
+number, the parameters `recreate()` reopens, a stopped module, a deleted
+store until `close()`, a failed sync that `recreate()` must feed again).
+
+### Lifecycle calls overlapping
+
+`open`, `close`, `destroy` and `recreate` run one at a time per instance,
+in call order (the worker runs calls as they arrive, so nothing before
+the driver orders them). An open's part in that order ends when its
+machine is in place; its first drain and identity check run after it,
+as its first operation, which a later lifecycle call ends rather than
+waits for. An open takes its number before its first wait; one that finds
+itself ended at any wait closes the storage connection and machine it
+made and removes its realm entry, and answers `not-open`.
+
+| First call (held at any of its waits) | Second call | First answers | Second answers | Afterwards |
+|---|---|---|---|---|
+| `open(A)` | `open(B)` | ok | `already-open` (it waited) | A open; one machine, one connection; B never marked open |
+| `open(A)` | `close()` | `not-open` | ok (it waited, then ended the open) | nothing open, nothing left |
+| `open(A)` | `destroy(A)` | `not-open` | ok (it waited, ended the open, deleted A) | no store A; a later open makes a new one |
+| `open(A)` | `recreate()` | `not-open` | ok (it waited, ended the open, opened A again) | one machine, one connection |
+| `destroy(A)` | `open(A)` | ok | ok (it waited: a new store A) | the new store only |
+| `recreate()` | `open(A)` | ok | `already-open` (it waited) | A open; one machine, one connection |
+| `recreate()` | `recreate()` | `not-open` | ok (it waited, ended the first's open, opened again) | one machine, one connection |
+| `close()` | `close()` | ok | `not-open` (nothing is open) | nothing open |
+
+Tests: "lifecycle calls on one instance…" in `test/rules.test.ts` holds the
+first call at each of an open's waits (its storage opening, a storage
+read, its machine being made, the identity restore), and destroy and
+close at theirs, with controls that take the lifecycle turn away (and,
+for destroy and recreate, the open's own number too, since either alone
+keeps them right). The Chrome page checks open + destroy and open +
+recreate on real IndexedDB.
 
 ## A stopped module and `recreate()`
 
@@ -819,7 +870,10 @@ control broke.
 | Interactive auth on an identity upload is a failure, never answered | `transport.ts`, the caller's duties | "an identity upload carries no hint of interactive auth…"; probe (i) (the test homeserver demands it by default) |
 | The own-keys answer is untrusted | `serverMaster` | "the own-keys answer is untrusted…" |
 | Replay records under the store's own digest key | `open` (`ReplayGuard`) | "the driver's replay records use the store's own digest key…" |
-| An operation of an ended open stops and writes nothing to the next | `sessionCore`, `GuardedStorage`, `transportSend`, `afterQueue`, `bound`, `dropInstance` | "an open that ended…": the bootstrap held at its upload (the next open answers at once), a different user opened in between (control: the answer unbound), a held sync, a key upload's late answer; held inside the machine and at a storage read with another user opened after; closed with nothing opened after (a bootstrap, a sync in its digest, the open's own drain); ended while its machine was made; a queued step (control: the same open); probe (j) |
+| An operation of an ended open stops and writes nothing to the next | `sessionCore`, `GuardedStorage`, `transportSend`, `afterQueue`, `bound`, `dropInstance`, `flush`/`sendAndMark` taking the operation's core | "an open that ended…": the bootstrap held at its upload (the next open answers at once), a different user opened in between (control: the answer unbound), a held sync, a key upload's late answer; held inside the machine and at a storage read with another user opened after; closed with nothing opened after (a bootstrap, a sync in its digest, the open's own drain); a queued step (control: the same open); "each remaining guard on its own": a bootstrap waiting for an upload, a queued drain, the release write's failure, a failing machine call, a room's share, a request id in flight; probe (j) |
+| Lifecycle calls run one at a time; an open that ends part way closes what it made | `inLifecycle`, `openLocal`, `openAlive` | "lifecycle calls on one instance…": each overlapping pair at each wait (control: no turn, and for destroy and recreate no open number either); Chrome: open + destroy, open + recreate |
+| Nothing of one open reaches the next | `resetOpenState` | "nothing of one open reaches the next…": the field walk (control: a field left out), events dropped, flows, key counts (each with a control) |
+| The identity record is written before a bootstrap's first request | `setUpIdentity` | "the identity record is written before the first request…" |
 | Keys held and no record: shut by default at open | `restoreOwnIdentity` | "keys held and no record at all…" (controls: the missing record read as accepted, and as none) |
 | The server read immediately before the identity upload | `setUpIdentity` | "another identity that appears while the device keys upload…" |
 | A genuine change of our own identity is an event | `checkIdentities` | "a genuine change of our own identity…" |

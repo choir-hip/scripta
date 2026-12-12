@@ -174,13 +174,13 @@ describe("time", () => {
         };
         const client = make({ spawn: fakeSide(), transport, callTimeoutMs: 1_000, clock });
         let outcome = "pending";
-        client.open(OPEN).then((r) => (outcome = r.ok ? "opened" : r.error.code));
+        const opening = client.open(OPEN).then((r) => (outcome = r.ok ? "opened" : r.error.code));
         await reached;
         assert.equal(waiting, 1, "the upload reached the network");
         await clock.advance(10_000);
         assert.equal(outcome, "pending", "the call was given up while the network was slow");
         release();
-        await settled();
+        await opening;
         assert.equal(outcome, "opened");
         // The crypto side's own time still counts: a side that stops answering is stopped.
         client.terminate();
@@ -267,8 +267,9 @@ describe("time", () => {
             await settled();
             assert.equal(most, 1, "a second key upload went out while the first was still on the network");
             release();
-            must(await answered(opening, "open, once the upload was answered"));
-            for (const f of flushes) must(await answered(f, "the flushes"));
+            // Plain waits: the open does real work (key derivation), so no count of turns bounds it.
+            must(await opening);
+            for (const f of flushes) must(await f);
             assert.equal(most, 1);
         } finally {
             release();

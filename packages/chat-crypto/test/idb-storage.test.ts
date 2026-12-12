@@ -220,3 +220,71 @@ describe("telling a wrong passphrase, an interrupted first open and a half-destr
         assert.equal(!half.ok && half.error.code, "store-incomplete");
     });
 });
+
+describe("lifecycle calls overlapping, on a double of IndexedDB: connections and machines counted", () => {
+    const params = (store: string) => ({ userId: "@alice:test", deviceId: "ALICE", storeName: store, passphrase: "p" });
+    /** The driver over the double; `bare` takes the lifecycle turn and the open's own number away (the control). */
+    function rig(bare = false) {
+        const idb = new FakeIndexedDb();
+        const machines: ScriptedCore[] = [];
+        const options: DriverOptions = {
+            core: async () => {
+                const c = new ScriptedCore();
+                machines.push(c);
+                return c;
+            },
+            transport: { send: async () => ({ ok: true, body: "{}" }) },
+            storage: indexedDbStorageFactory(memoryStorageFactory(), 1_000, idb as unknown as IDBFactory),
+            recreateAfterStop: true,
+        };
+        const d = bare
+            ? new (class extends CryptoDriver {
+                  protected override inLifecycle<T>(fn: () => Promise<T>): Promise<T> {
+                      return fn();
+                  }
+                  protected override openAlive(): boolean {
+                      return true;
+                  }
+              })(options)
+            : new CryptoDriver(options);
+        const live = () => ({ connections: idb.connections.filter((c) => !c.closed).length, machines: machines.filter((c) => c.calls("close") === 0).length });
+        return { d, idb, live };
+    }
+    const code = (r: { ok: boolean; error?: { code: string } }) => (r.ok ? "ok" : (r.error as { code: string }).code);
+
+    async function openPlusRecreate(bare: boolean) {
+        const { d, live } = rig(bare);
+        const opening = d.open(params("r"));
+        const recreating = d.recreate();
+        const answers = [code(await opening), code(await recreating)];
+        const open = live();
+        await d.close();
+        return { answers, open, closed: live() };
+    }
+
+    test("open + recreate: the open answers not-open, the recreate opens; one connection and one machine, none after close", async () => {
+        const o = await openPlusRecreate(false);
+        assert.deepEqual(o.answers, ["not-open", "ok"]);
+        assert.deepEqual(o.open, { connections: 1, machines: 1 });
+        assert.deepEqual(o.closed, { connections: 0, machines: 0 });
+        const c = await openPlusRecreate(true);
+        assert.notDeepEqual([c.answers, c.open, c.closed], [o.answers, o.open, o.closed], `control: ${JSON.stringify(c)}`);
+    });
+
+    async function openPlusDestroy(bare: boolean) {
+        const { d, idb, live } = rig(bare);
+        const opening = d.open(params("x"));
+        const destroying = d.destroy("x");
+        const answers = [code(await opening), code(await destroying)];
+        return { answers, left: [...idb.data.keys()].filter((n) => n === driverDatabaseName("x")), live: live() };
+    }
+
+    test("open + destroy: the open answers not-open, the destroy deletes the store; nothing left open, no database left", async () => {
+        const o = await openPlusDestroy(false);
+        assert.deepEqual(o.answers, ["not-open", "ok"]);
+        assert.deepEqual(o.left, []);
+        assert.deepEqual(o.live, { connections: 0, machines: 0 });
+        const c = await openPlusDestroy(true);
+        assert.notDeepEqual([c.answers, c.left, c.live], [o.answers, o.left, o.live], `control: ${JSON.stringify(c)}`);
+    });
+});
