@@ -50,10 +50,8 @@ import {
     type AcknowledgeOutcome,
     type ClientToDeviceEvent,
     type CrossSigningState,
-    ABANDON_RESET_CONFIRMATION,
-    PENDING_RESET_POLICY,
     PORT_METHODS,
-    RESET_CONFIRMATION,
+    UNACCEPTED_IDENTITY_POLICY,
     type CryptoError,
     type CryptoEvent,
     type CryptoPort,
@@ -198,18 +196,17 @@ const OPENED_KEY = "store:opened";
 const PRESENT_KEY = "store:present";
 const PROGRESS_KEY = "sync:progress";
 const ISOLATION_KEY = "sync:isolation";
-const RESET_PENDING_KEY = "identity:reset-pending";
+/**
+ * Our own identity as this store holds it: the master key (public) whose
+ * private part the machine holds, and whether the driver has seen the
+ * server hold exactly that key. Written before an identity made here is
+ * uploaded, so a failed upload or a stop leaves it "not accepted".
+ */
+const OWN_IDENTITY_KEY = "identity:own";
 
-/** A reset's uploads, kept until the server accepted them, with what it set out to replace. */
-interface PendingReset {
-    readonly signingKeys: OutgoingRequest;
-    readonly signatures: OutgoingRequest;
-    /** The new identity's master key (public). */
+interface OwnIdentityRecord {
     readonly master: string;
-    /** The master key on the server when the reset began (null: none). */
-    readonly replaces: string | null;
-    /** What is left to send: the signing keys (with interactive auth), or only this device's signatures. */
-    readonly stage: "signing-keys" | "signatures";
+    readonly accepted: boolean;
 }
 
 /** The master key (public) in a signing-keys upload's body, or null. */
@@ -499,39 +496,41 @@ export class CryptoDriver implements CryptoPort {
         this.limits = { ...DEFAULT_LIMITS, ...options.limits };
         this.now = options.now ?? (() => Date.now());
         this.roomAlgorithm = options.roomAlgorithm ?? HYBRID_ROOM_ALGORITHM;
-        // The quarantine of a pending reset, by allow-list: every port method passes through it, and one
-        // whose row in PENDING_RESET_POLICY is not "allowed" (or that has none) is refused while a reset is pending.
+        // The gate of an identity the server does not hold, by allow-list: every port method passes through it,
+        // and one whose row in UNACCEPTED_IDENTITY_POLICY is not "allowed" (or that has none) is refused while
+        // the machine holds identity keys the server has not been seen to hold.
         const self = this as unknown as Record<string, (...a: unknown[]) => Promise<Result<unknown>>>;
         for (const method of PORT_METHODS) {
             const original = self[method];
             if (typeof original !== "function") continue;
             self[method] = (...args: unknown[]) => {
-                const refused = this.quarantined(method);
+                const refused = this.gated(method);
                 return refused ? Promise.resolve(err(refused)) : original.apply(this, args);
             };
         }
     }
 
-    /** Signature uploads the request loop discarded while a reset was pending (a count, for tests and logs). */
+    /** Signature uploads the request loop did not send while the identity was not accepted (a count, for tests and logs). */
     discardedSignatures = 0;
 
-    /** The stage of the reset pending on the open store, kept beside its stored record. */
-    protected pendingStage: PendingReset["stage"] | null = null;
+    /** Whether the machine holds identity keys, and whether the server holds them (kept beside the stored record). */
+    protected heldIdentity: CrossSigningState["heldIdentity"] = "none";
 
-    /** While a reset is pending, a method its policy row does not allow is refused. */
-    protected quarantined(method: string): CryptoError | null {
-        if (this.pendingStage === null) return null;
-        if ((PENDING_RESET_POLICY as Record<string, string>)[method] === "allowed") return null;
+    /** While the identity is not accepted, a method its policy row does not allow is refused. */
+    protected gated(method: string): CryptoError | null {
+        if (this.heldIdentity !== "unaccepted") return null;
+        if ((UNACCEPTED_IDENTITY_POLICY as Record<string, string>)[method] === "allowed") return null;
         return {
-            code: "identity-reset-pending",
-            message: `a reset of the identity is pending (${this.pendingStage}): ${method} waits until it is finished (resetCrossSigning) or abandoned`,
+            code: "own-identity-not-ready",
+            message: `this device's identity is not on the server yet: ${method} waits until bootstrapCrossSigning has uploaded it`,
+            reason: "identity-not-accepted",
         };
     }
 
-    /** Writes the pending reset (or clears it), and keeps its stage in memory for the quarantine. */
-    protected async keepPendingReset(pending: PendingReset | null): Promise<void> {
-        await this.store.write([[RESET_PENDING_KEY, pending]]);
-        this.pendingStage = pending ? pending.stage : null;
+    /** Writes our own identity's record (or clears it), and keeps what it says in memory for the gate. */
+    protected async keepOwnIdentity(record: OwnIdentityRecord | null): Promise<void> {
+        await this.store.write([[OWN_IDENTITY_KEY, record]]);
+        this.heldIdentity = record === null ? "none" : record.accepted ? "accepted" : "unaccepted";
     }
 
     // ------------------------------------------------------------ plumbing
@@ -677,7 +676,6 @@ export class CryptoDriver implements CryptoPort {
                 await this.storage.write([[OPENED_KEY, true]]);
                 if (checked.storeName !== null) await guarded.writeUnsealed([[PRESENT_KEY, true]]);
             }
-            this.pendingStage = (await this.pendingReset())?.stage ?? null;
             this.replay = new ReplayGuard(this.storage, keys.digests, { readOnly: mode === "decrypt-only" });
             const core = await this.options.core(checked);
             this.core = core;
@@ -686,6 +684,8 @@ export class CryptoDriver implements CryptoPort {
                 // Our own identity, so that cross-signing status can be read; best effort.
                 await core.updateTrackedUsers([checked.userId]);
                 await this.flush().catch(() => undefined);
+                // Whether the identity keys held are the server's, read again (from the record, or the server).
+                await this.checkOwnIdentity(core);
             }
             return ok({ userId: checked.userId, deviceId: checked.deviceId, identityKeys, mode });
         } catch (e) {
@@ -721,7 +721,7 @@ export class CryptoDriver implements CryptoPort {
         this.syncing = false;
         this.unsaved = null;
         this.partial = null;
-        this.pendingStage = null;
+        this.heldIdentity = "none";
     }
 
     async close(): Promise<Result<null>> {
@@ -1248,6 +1248,7 @@ export class CryptoDriver implements CryptoPort {
             await this.pollVerifications(core);
             await this.checkIdentities(core);
             await this.checkHealth(core);
+            await this.checkOwnIdentity(core);
             await this.checkCrossSigning(core);
         } catch (e) {
             followUpError = this.failure(e);
@@ -1343,8 +1344,8 @@ export class CryptoDriver implements CryptoPort {
             for (const [key, r] of todo) {
                 if (attempted.has(key) || this.inFlight.has(key)) continue;
                 if (r.kind === "keys-upload" && !this.mayStartUpload()) continue;
-                if (r.kind === "signature-upload" && this.pendingStage !== null) {
-                    // A signature made while a reset is pending is made with an identity the server does not
+                if (r.kind === "signature-upload" && this.heldIdentity === "unaccepted") {
+                    // A signature made while our identity is not accepted is made with keys the server does not
                     // hold: never sent. Discarded (the machine is told it went, so it does not hand it out again).
                     attempted.add(key);
                     this.retryQueue.delete(key);
@@ -1774,8 +1775,8 @@ export class CryptoDriver implements CryptoPort {
     protected async identityNow(core: CryptoCore, user: string): Promise<IdentityState> {
         const id = await core.identity(user);
         if (!id) return { kind: "unknown", userId: user };
-        // A pending reset's identity is the machine's, not yet the server's: never reported as verified.
-        if (id.own) return { kind: "own", userId: user, masterKey: id.masterKey, verified: id.verified && !(this.storage && (await this.pendingReset())) };
+        // An identity made here that the server has not been seen to hold: never reported as verified.
+        if (id.own) return { kind: "own", userId: user, masterKey: id.masterKey, verified: id.verified && this.heldIdentity !== "unaccepted" };
         const stored = await this.store.get(acceptedKey(user));
         const accepted = typeof stored === "string" ? stored : null;
         if (id.verificationViolation || id.needsApproval) {
@@ -1822,10 +1823,6 @@ export class CryptoDriver implements CryptoPort {
         const users = [...this.queried];
         this.queried.clear();
         for (const user of users) {
-            // While a reset is pending, the machine's own identity is the reset's, which the server has not
-            // accepted: no change is reported (the snapshot stays the server's), so abandoning shows none either.
-            // Finishing reports the new identity at the next query of our keys.
-            if (user === core.userId && this.pendingStage !== null) continue;
             const state = await this.identityNow(core, user);
             const snapshot = JSON.stringify(state);
             const before = this.identitySnapshots.get(user);
@@ -1845,20 +1842,20 @@ export class CryptoDriver implements CryptoPort {
         const own = await core.identity(core.userId);
         const device = (await core.devices(core.userId)).find((d) => d.deviceId === core.deviceId);
         const allKeys = cs.hasMaster && cs.hasSelfSigning && cs.hasUserSigning;
-        const pending = this.storage ? await this.pendingReset() : null;
-        // While a reset is pending, the machine holds its identity as ours and verified; the server has not
-        // accepted it (or this device has not signed it), so it is reported as not verified.
-        const ownIdentityVerified = Boolean(own?.verified) && !pending;
+        // The machine holds an identity it made as ours and verified; until the server is seen to hold it, it
+        // is reported as not verified, and the status asks for the bootstrap that uploads it.
+        const unaccepted = this.heldIdentity === "unaccepted";
+        const ownIdentityVerified = Boolean(own?.verified) && !unaccepted;
         const thisDeviceSigned = Boolean(device?.signedByOwner);
         let status: CrossSigningState["status"];
-        if (!own) status = "needs-bootstrap";
+        if (!own || unaccepted) status = "needs-bootstrap";
         else if (!ownIdentityVerified) status = "verify-this-device";
         else if (!allKeys) status = "waiting-for-secrets";
         else if (!thisDeviceSigned) status = "needs-bootstrap";
         else status = "ready";
         return {
             status,
-            resetPending: pending ? pending.stage : null,
+            heldIdentity: this.heldIdentity,
             hasMaster: cs.hasMaster,
             hasSelfSigning: cs.hasSelfSigning,
             hasUserSigning: cs.hasUserSigning,
@@ -1878,134 +1875,42 @@ export class CryptoDriver implements CryptoPort {
     }
 
     async bootstrapCrossSigning(): Promise<Result<CrossSigningState>> {
-        return this.run(true, (core) => this.setUpIdentity(core, false));
-    }
-
-    async resetCrossSigning(confirmation: typeof RESET_CONFIRMATION): Promise<Result<CrossSigningState>> {
-        return this.run(true, (core) => {
-            if (confirmation !== RESET_CONFIRMATION) throw new v.InvalidArgument("confirmation", `must be "${RESET_CONFIRMATION}" (the person confirmed the reset)`);
-            return this.setUpIdentity(core, true);
-        });
-    }
-
-    async abandonIdentityReset(confirmation: typeof ABANDON_RESET_CONFIRMATION): Promise<Result<CrossSigningState>> {
-        return this.run(true, async (core) => {
-            if (confirmation !== ABANDON_RESET_CONFIRMATION) throw new v.InvalidArgument("confirmation", `must be "${ABANDON_RESET_CONFIRMATION}" (the person chose not to finish the reset)`);
-            this.writable();
-            const pending = await this.pendingReset();
-            if (pending) {
-                const accepted: CryptoError = {
-                    code: "identity-reset-accepted",
-                    message: "the server holds the reset's identity: finish it with resetCrossSigning (only this device's signatures are left, at no cost)",
-                };
-                if (pending.stage === "signatures") return err(accepted);
-                try {
-                    // The server's identity first, read without giving the answer to the machine (untrusted input:
-                    // a malformed answer is a transport failure, and nothing is decided on it).
-                    const server = await this.serverMaster(core);
-                    if (server === pending.master) {
-                        // Accepted, its answer lost: abandoning now would cost a reset to recover.
-                        await this.keepPendingReset({ ...pending, stage: "signatures" });
-                        return err(accepted);
-                    }
-                    if (server !== null) {
-                        await this.returnToServerIdentity(core);
-                        // Cleared only once the machine let go of the reset's identity; an answer it did not
-                        // take (a replayed or forged one) leaves the reset pending.
-                        if ((await this.heldMaster(core)) === pending.master) {
-                            return err({ code: "identity-reset-pending", message: "the machine still holds the reset's identity (the server's answer did not replace it): the reset stays pending; try again, or finish it" });
-                        }
-                    }
-                    // No identity on the server: nothing to return to. The machine keeps the reset's keys, and a
-                    // bootstrap uploads them as a first identity (no interactive auth, no cost).
-                } catch (e) {
-                    if (e instanceof TransportFailure) return err({ code: "transport-failed", message: e.message, retryable: e.retryable, request: e.request });
-                    throw e;
-                }
-                // Nothing of the reset is sent; the uploads kept are forgotten.
-                await this.keepPendingReset(null);
-            }
-            const state = await this.crossSigningNow(core);
-            this.crossSigningSnapshot = JSON.stringify(state);
-            return ok(state);
-        });
-    }
-
-    /** Cancels every verification not finished (before a reset: none may sign with the identity it replaces). */
-    protected async cancelOpenFlows(core: CryptoCore): Promise<void> {
-        for (const flow of [...this.flows.keys()]) {
-            const state = await this.flowState(core, flow);
-            if (!state || state.phase === "done" || state.phase === "cancelled") continue;
-            const r = await core.cancelVerification(state.otherUserId, flow, null);
-            if (r) await this.sendAndMark(r);
-        }
+        return this.run(true, (core) => this.setUpIdentity(core));
     }
 
     /**
-     * After an abandoned reset: the machine holds the reset's identity as
-     * ours, which the server never accepted. Our own keys, read from the
-     * server and given to the machine, bring it back to the server's
-     * identity (it lets go of the reset's keys), so status, identity and
-     * bootstrap agree, and a verification from another device works.
-     */
-    protected async returnToServerIdentity(core: CryptoCore): Promise<void> {
-        await this.sendRequired(await core.queryKeysForUsers([core.userId]));
-        await this.flush();
-    }
-
-    /**
-     * Makes our identity: the device keys first, then the identity, then
-     * this device's signature. Without `reset`, an identity on the server
+     * Makes our identity, or uploads the one this device made before (the
+     * same keys, never a second identity): the device keys first, then the
+     * identity, then this device's signature. An identity on the server
      * this device holds no keys of is refused (verify from another device
-     * instead); with it, a new identity replaces it, and its upload asks the
-     * transport for interactive auth.
+     * instead): the machine is given the server's answer, so it lets go of
+     * an identity it made here that the server does not hold.
      */
-    private async setUpIdentity(core: CryptoCore, reset: boolean): Promise<Result<CrossSigningState>> {
+    private async setUpIdentity(core: CryptoCore): Promise<Result<CrossSigningState>> {
         this.writable();
         try {
-            let pending = await this.pendingReset();
-            if (pending) {
-                if (!reset) return err({ code: "identity-reset-pending", message: "a reset of the identity did not finish: finish it with resetCrossSigning (the same keys), or abandon it" });
-                const gate = await this.resumable(core, pending);
-                if (gate.stale) {
-                    await this.keepPendingReset(null);
-                    const message =
-                        gate.stale === "identity-changed"
-                            ? "the identity on the server changed since this reset began (another device reset it): the reset was dropped, nothing was sent"
-                            : "this device no longer holds the keys of the reset's identity: the reset was dropped, nothing was sent";
-                    return err({ code: "identity-reset-stale", message, reason: gate.stale });
-                }
-                pending = gate.pending;
-            } else {
-                // What the server holds now, not what we last heard.
-                await this.sendRequired(await core.queryKeysForUsers([core.userId]));
-                const cs = await core.crossSigningStatus();
-                const current = await core.identity(core.userId);
-                if (!reset && current && !cs.hasMaster) {
-                    return err({ code: "identity-exists", message: "the identity on the server is not one this device holds the keys of: verify this device from another one, or reset the identity" });
-                }
-                await this.flush();
-                // A verification in progress would go on signing with the identity being replaced: ended first.
-                if (reset) await this.cancelOpenFlows(core);
-                const b = await core.bootstrapCrossSigning(reset);
-                const master = masterOfUpload(b.signingKeys.body);
-                // A reset is checked against its master key before it is resumed: one without is not made.
-                if (reset && master === null) throw new CoreError("failed", "the identity upload names no master key");
-                pending = { signingKeys: b.signingKeys, signatures: b.signatures, master: master ?? "", replaces: current?.masterKey ?? null, stage: "signing-keys" };
-                // Kept before anything is sent: a failure, or a stop, resumes with these keys rather than making others.
-                if (reset) await this.keepPendingReset(pending);
-                if (b.keysUpload) await this.sendUploadWaiting(b.keysUpload);
+            // What the server holds now, not what we last heard.
+            await this.sendRequired(await core.queryKeysForUsers([core.userId]));
+            const cs = await core.crossSigningStatus();
+            const current = await core.identity(core.userId);
+            if (current && !cs.hasMaster) {
+                await this.checkOwnIdentity(core);
+                return err({ code: "identity-exists", message: "the identity on the server is not one this device holds the keys of: verify this device from another one" });
             }
-            if (pending.stage === "signing-keys") {
-                await this.sendSigningKeys(pending);
-                pending = { ...pending, stage: "signatures" };
-                // Accepted: a retry from here sends only the signatures (another interactive auth would cost another reset).
-                if (reset) await this.keepPendingReset(pending);
-            }
-            await this.sendRequired(pending.signatures);
+            await this.flush();
+            const b = await core.bootstrapCrossSigning();
+            const master = masterOfUpload(b.signingKeys.body);
+            const record = (await this.store.get(OWN_IDENTITY_KEY)) as OwnIdentityRecord | null | undefined;
+            const accepted = master !== null && record?.master === master && record.accepted;
+            // Recorded as not accepted before anything is sent: a failure, or a stop, leaves the gate shut.
+            if (master !== null && !accepted) await this.keepOwnIdentity({ master, accepted: false });
+            if (b.keysUpload) await this.sendUploadWaiting(b.keysUpload);
+            if (!accepted) await this.sendSigningKeys(b.signingKeys);
+            // The server holds this identity: the device may act on it (its own signature goes out next).
+            if (master !== null) await this.keepOwnIdentity({ master, accepted: true });
+            await this.sendRequired(b.signatures);
             await this.sendRequired(await core.queryKeysForUsers([core.userId]));
             await this.flush();
-            if (reset) await this.keepPendingReset(null);
         } catch (e) {
             if (e instanceof TransportFailure) return err({ code: "transport-failed", message: e.message, retryable: e.retryable, request: e.request });
             throw e;
@@ -2016,25 +1921,70 @@ export class CryptoDriver implements CryptoPort {
     }
 
     /**
-     * Whether a pending reset may go on, read now: the server's identity is
-     * still the one it set out to replace (or already its own: the upload
-     * went through and its answer was lost, so only the signatures are
-     * left), and this device still holds the keys of the identity it sends.
+     * Reads again whether the identity keys the machine holds are the
+     * server's (after open, a sync, a bootstrap that was refused). From the
+     * record when it already says so for the same master key; otherwise
+     * from an own-keys answer the driver reads itself (best effort: a
+     * failed read leaves the record as it is). When the server holds
+     * another identity (another of our devices set one up first), the
+     * machine is given our own keys so it lets go of the one it made, and
+     * that is checked: one never acts on keys nobody else has.
      */
-    protected async resumable(core: CryptoCore, pending: PendingReset): Promise<{ stale: null; pending: PendingReset } | { stale: "identity-changed" | "keys-lost" }> {
-        const server = await this.serverMaster(core);
-        if (server === pending.master) return { stale: null, pending: { ...pending, stage: "signatures" } };
-        if (pending.stage === "signatures" || server !== pending.replaces) return { stale: "identity-changed" };
-        if ((await this.heldMaster(core)) !== pending.master) return { stale: "keys-lost" };
-        return { stale: null, pending };
+    protected async checkOwnIdentity(core: CryptoCore): Promise<void> {
+        if (this.mode !== "full") return;
+        const record = (await this.store.get(OWN_IDENTITY_KEY)) as OwnIdentityRecord | null | undefined;
+        const cs = await core.crossSigningStatus();
+        if (!cs.hasMaster) {
+            if (record) await this.keepOwnIdentity(null);
+            else this.heldIdentity = "none";
+            return;
+        }
+        // Cheap first: the machine's own identity names the master key it holds.
+        const own = await core.identity(core.userId);
+        if (record?.accepted && own?.masterKey === record.master) {
+            this.heldIdentity = "accepted";
+            return;
+        }
+        const held = await this.heldMaster(core);
+        if (held === null) {
+            if (record) await this.keepOwnIdentity(null);
+            else this.heldIdentity = "none";
+            return;
+        }
+        if (record?.accepted && record.master === held) {
+            this.heldIdentity = "accepted";
+            return;
+        }
+        let server: string | null;
+        try {
+            server = await this.serverMaster(core);
+        } catch (e) {
+            if (!(e instanceof TransportFailure)) throw e;
+            // Not read: what the record says stands; keys it does not name are not accepted.
+            this.heldIdentity = record?.master === held && record.accepted ? "accepted" : "unaccepted";
+            if (record?.master !== held) await this.keepOwnIdentity({ master: held, accepted: false });
+            return;
+        }
+        if (server === held) {
+            await this.keepOwnIdentity({ master: held, accepted: true });
+            return;
+        }
+        if (server !== null) {
+            // Another identity on the server: the machine is moved to it, and must let go of ours.
+            await this.sendRequired(await core.queryKeysForUsers([core.userId]));
+            await this.flush();
+            if ((await this.heldMaster(core)) === null) {
+                await this.keepOwnIdentity(null);
+                return;
+            }
+        }
+        await this.keepOwnIdentity({ master: held, accepted: false });
     }
 
     /**
      * Our master key on the server now, read from an own-keys query whose
-     * answer is NOT given to the machine: given an answer that still shows
-     * the old identity, the machine discards the new identity's private
-     * keys (measured on the release binding), which would make the pending
-     * reset impossible to finish.
+     * answer is NOT given to the machine (untrusted input: one that is not
+     * a JSON object is a transport failure, and nothing is decided on it).
      */
     protected async serverMaster(core: CryptoCore): Promise<string | null> {
         const query = await core.queryKeysForUsers([core.userId]);
@@ -2053,27 +2003,20 @@ export class CryptoDriver implements CryptoPort {
 
     /**
      * The master key whose private part the machine holds, or null. Read
-     * from a bootstrap without reset, which reuses the keys held and makes
-     * none when all three are held (it is only called then); its requests
-     * are not sent.
+     * from a bootstrap, which reuses the keys held and makes none when all
+     * three are held (it is only called then); its requests are not sent.
      */
     protected async heldMaster(core: CryptoCore): Promise<string | null> {
         const cs = await core.crossSigningStatus();
         if (!cs.hasMaster || !cs.hasSelfSigning || !cs.hasUserSigning) return null;
-        return masterOfUpload((await core.bootstrapCrossSigning(false)).signingKeys.body);
+        return masterOfUpload((await core.bootstrapCrossSigning()).signingKeys.body);
     }
 
-    /** A reset whose upload has not gone through, or null. */
-    protected async pendingReset(): Promise<PendingReset | null> {
-        const p = (await this.store.get(RESET_PENDING_KEY)) as PendingReset | null | undefined;
-        return p ?? null;
-    }
-
-    /** The identity's keys (for a reset, the transport runs the interactive auth). */
-    private async sendSigningKeys(upload: PendingReset): Promise<void> {
+    /** The identity's keys. */
+    private async sendSigningKeys(upload: OutgoingRequest): Promise<void> {
         let res: TransportResponse;
         try {
-            res = await this.options.transport.send(upload.signingKeys);
+            res = await this.options.transport.send(upload);
         } catch (e) {
             res = { ok: false, retryable: true, message: e instanceof Error ? e.message : String(e) };
         }

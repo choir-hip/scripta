@@ -77,7 +77,7 @@ for (const mode of ["in place", "over JSON"] as const) {
                 assert.equal(must(await alice.port.crossSigningStatus()).status, "needs-bootstrap");
                 const kinds = () => net.sentBy(ALICE, "ALICE1").map((s) => s.request.kind);
                 const cs = must(await alice.port.bootstrapCrossSigning());
-                assert.deepEqual(cs, { status: "ready", resetPending: null, hasMaster: true, hasSelfSigning: true, hasUserSigning: true, ownIdentityVerified: true, thisDeviceSigned: true, thisDeviceTrusted: true });
+                assert.deepEqual(cs, { status: "ready", heldIdentity: "accepted", hasMaster: true, hasSelfSigning: true, hasUserSigning: true, ownIdentityVerified: true, thisDeviceSigned: true, thisDeviceTrusted: true });
                 const order = kinds();
                 assert.ok(order.indexOf("keys-upload") < order.indexOf("signing-keys-upload"), "device keys before the identity");
                 assert.ok(order.indexOf("signing-keys-upload") < order.indexOf("signature-upload"), "the identity before the signature");

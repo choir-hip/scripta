@@ -14,9 +14,6 @@ interface HomeserverLike {
     unusedFallbacks(user: string, device: string): string[];
     takeInbox(user: string, device: string): Record<string, unknown>[];
     deliver(user: string, device: string, event: Record<string, unknown>): void;
-    requireAuthForReset(): void;
-    approveReset(user: string, session: string): boolean;
-    finishReset(user: string, session: string): void;
 }
 
 /** The homeserver's 401 (AuthRequired in homeserver.mjs). */
@@ -48,8 +45,6 @@ export interface Sent {
     readonly ok: boolean;
 }
 
-class ResetRefused extends Error {}
-
 export class Net {
     readonly hs: HomeserverLike = new hsModule.Homeserver();
     readonly faults: Fault[] = [];
@@ -57,14 +52,6 @@ export class Net {
     private readonly tokens = new Map<string, number>();
     /** Optional hook run before each request is answered (to hold a request in flight). */
     gate: ((r: OutgoingRequest, user: string, device: string) => Promise<void>) | null = null;
-    /** The app's backend approving an identity reset's session (POST /matrix/identity-reset); a test can refuse. */
-    resetBackend: (user: string, session: string) => boolean = (user, session) => this.hs.approveReset(user, session);
-    /** The session the transport retries with (a test can give a wrong one). */
-    resetSession: (session: string) => string = (session) => session;
-    /** The app's backend told a reset finished (POST /matrix/identity-reset/finish); a test can make it fail. */
-    resetFinish: (user: string, session: string) => void = (user, session) => this.hs.finishReset(user, session);
-    /** Finish calls that failed (recorded by the transport, not reported). */
-    finishFailures = 0;
     /** Every identity upload body the transport tried, in order. */
     readonly identityUploads: Record<string, unknown>[] = [];
 
@@ -80,7 +67,7 @@ export class Net {
                 if (fault) {
                     fault.times -= 1;
                     if (fault.afterDelivery) {
-                        // Delivered as the transport would have (a reset's interactive auth included); only the answer is lost.
+                        // Delivered as the transport would have; only the answer is lost.
                         if (r.kind === "signing-keys-upload") this.identityUpload(r, user, device);
                         else this.answer(r, user, device);
                     }
@@ -91,9 +78,11 @@ export class Net {
                 try {
                     body = r.kind === "signing-keys-upload" ? this.identityUpload(r, user, device) : this.answer(r, user, device);
                 } catch (e) {
-                    if (!(e instanceof ResetRefused) && !isAuthRequired(e)) throw e;
+                    // An upload replacing an identity: the homeserver asks for interactive auth, which this
+                    // package never runs (it never replaces an identity), so the upload fails.
+                    if (!isAuthRequired(e)) throw e;
                     this.sent.push({ user, device, request: r, ok: false });
-                    return { ok: false, retryable: false, message: e instanceof ResetRefused ? e.message : "the homeserver asked for interactive auth" };
+                    return { ok: false, retryable: false, message: "the homeserver asked for interactive auth" };
                 }
                 this.sent.push({ user, device, request: r, ok: true });
                 return { ok: true, body: JSON.stringify(body) };
@@ -106,31 +95,11 @@ export class Net {
         return this.hs.answer(r.kind, user, device, JSON.parse(r.body), eventType);
     }
 
-    /**
-     * The identity upload, as the app's transport must send it (README,
-     * "Identity reset"): as it is; for a reset, on the homeserver's 401 the
-     * app's backend approves the session, the upload goes again with
-     * `auth: { session }`, and the backend is told it finished. That last
-     * step is best effort: once the upload is accepted the reset happened,
-     * so a failure to tell the backend is recorded, never reported.
-     */
+    /** The identity upload, sent as it is (a first identity, or the same keys again). */
     private identityUpload(r: Extract<OutgoingRequest, { kind: "signing-keys-upload" }>, user: string, device: string): Record<string, unknown> {
         const body = JSON.parse(r.body) as Record<string, unknown>;
         this.identityUploads.push(body);
-        try {
-            return this.hs.answer(r.kind, user, device, body);
-        } catch (e) {
-            if (!isAuthRequired(e) || r.interactiveAuth !== "identity-reset") throw e;
-            const session = e.body.session;
-            if (!this.resetBackend(user, session)) throw new ResetRefused("the app's backend refused the identity reset");
-            const answer = this.hs.answer(r.kind, user, device, { ...body, auth: { session: this.resetSession(session) } });
-            try {
-                this.resetFinish(user, session);
-            } catch {
-                this.finishFailures += 1;
-            }
-            return answer;
-        }
+        return this.hs.answer(r.kind, user, device, body);
     }
 
     /** The next sync of a device (its to-device events, changed users, counts), from its last position. */

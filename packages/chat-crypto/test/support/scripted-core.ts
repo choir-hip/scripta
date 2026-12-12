@@ -192,12 +192,12 @@ export class ScriptedCore implements CryptoCore {
     }
     /** Called while the identity is made (to start something else meanwhile). */
     beforeBootstrap: (() => Promise<void>) | null = null;
-    /** As the machine: without reset, keys held are reused; otherwise the scripted bootstrap's keys are made (and held). */
-    async bootstrapCrossSigning(reset: boolean): Promise<CoreBootstrap> {
-        this.alive(`bootstrapCrossSigning:${reset}`);
+    /** As the machine: keys held are reused; otherwise the scripted bootstrap's keys are made (and held). */
+    async bootstrapCrossSigning(): Promise<CoreBootstrap> {
+        this.alive("bootstrapCrossSigning");
         if (this.beforeBootstrap) await this.beforeBootstrap();
         if (!this.bootstrap) throw new CoreError("failed", "no bootstrap scripted");
-        if (!reset && this.heldMaster !== null) return { ...this.bootstrap, signingKeys: { ...this.bootstrap.signingKeys, body: signingKeysBody(this.heldMaster) } };
+        if (this.heldMaster !== null) return { ...this.bootstrap, signingKeys: { ...this.bootstrap.signingKeys, body: signingKeysBody(this.heldMaster) } };
         const made = masterIn(this.bootstrap.signingKeys.body);
         if (made !== null) this.heldMaster = made;
         return this.bootstrap;

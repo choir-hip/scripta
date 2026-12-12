@@ -15,12 +15,10 @@
  * - `to-device`: PUT /_matrix/client/v3/sendToDevice/{eventType}/{txnId}
  * - `signature-upload`: POST /_matrix/client/v3/keys/signatures/upload
  * - `signing-keys-upload`: POST /_matrix/client/v3/keys/device_signing/upload.
- *   `interactiveAuth` null: a first identity; send it as is (a homeserver
- *   lets a first upload through without auth). "identity-reset": it
- *   replaces an identity, so the homeserver asks for interactive auth (a
- *   401 with a `session`); the transport completes that exchange and
- *   answers ok only once the upload itself is accepted (README, "Identity
- *   reset").
+ *   Always a first identity (or the same keys again): send it as is, a
+ *   homeserver lets a first upload through without interactive auth. This
+ *   package never replaces an identity (README, "What the port does not
+ *   offer").
  * - `room-message`: PUT /_matrix/client/v3/rooms/{roomId}/send/{eventType}/{txnId}
  */
 export type OutgoingRequest =
@@ -29,7 +27,7 @@ export type OutgoingRequest =
     | { readonly kind: "keys-claim"; readonly id: string; readonly body: string }
     | { readonly kind: "to-device"; readonly id: string; readonly eventType: string; readonly txnId: string; readonly body: string }
     | { readonly kind: "signature-upload"; readonly id: string | null; readonly body: string }
-    | { readonly kind: "signing-keys-upload"; readonly id: null; readonly body: string; readonly interactiveAuth: "identity-reset" | null }
+    | { readonly kind: "signing-keys-upload"; readonly id: null; readonly body: string }
     | {
           readonly kind: "room-message";
           readonly id: string;

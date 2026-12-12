@@ -66,6 +66,8 @@ function fakeBinding(): { b: HybridBinding; s: Script } {
             s.calls.push(`markRequestAsSent:${body.length}`);
             return true;
         },
+        // No identity keys held (the driver reads this at open).
+        crossSigningStatus: async () => ({ hasMaster: false, hasSelfSigning: false, hasUserSigning: false }),
         close: () => s.calls.push("close"),
     };
     const b = {
@@ -406,7 +408,8 @@ describe("a stopped module is fatal", () => {
     test("through the port: everything answers module-stopped, and recreate() asks for a new realm", async () => {
         const { b, s } = fakeBinding();
         const port = new WasmCrypto({ binding: b, transport: { send: async () => ({ ok: true, body: "{}" }) }, timeouts: fast });
-        assert.ok((await port.open(params)).ok);
+        const opened = await port.open(params);
+        assert.ok(opened.ok, JSON.stringify(opened));
         s.outgoing = never;
         const r = await port.flushRequests();
         assert.equal(!r.ok && r.error.code, "module-stopped");

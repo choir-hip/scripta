@@ -174,8 +174,12 @@ export interface CryptoCore {
     withdrawVerification(userId: string): Promise<void>;
     devices(userId: string): Promise<readonly CoreDevice[]>;
     crossSigningStatus(): Promise<CoreCrossSigning>;
-    /** `reset`: a new identity even if this device holds one (an identity reset); otherwise keys held are reused. */
-    bootstrapCrossSigning(reset: boolean): Promise<CoreBootstrap>;
+    /**
+     * Our identity's uploads: keys this device already holds are reused (so
+     * a bootstrap whose upload failed sends the same keys again); new ones
+     * are made only when none are held.
+     */
+    bootstrapCrossSigning(): Promise<CoreBootstrap>;
     requestMissingSecrets(): Promise<boolean>;
 
     requestVerification(userId: string, deviceId: string): Promise<{ readonly flowId: string; readonly request: OutgoingRequest }>;

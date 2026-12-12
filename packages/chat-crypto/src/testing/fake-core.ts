@@ -533,9 +533,8 @@ export class FakeCore implements CryptoCore {
         return { hasMaster: Boolean(k), hasSelfSigning: Boolean(k), hasUserSigning: Boolean(k) };
     }
 
-    async bootstrapCrossSigning(reset: boolean): Promise<CoreBootstrap> {
+    async bootstrapCrossSigning(): Promise<CoreBootstrap> {
         this.alive();
-        if (reset) this.s.privateKeys = null;
         this.s.privateKeys ??= { master: fakeId("fake-master-NOT-A-KEY"), selfSigning: fakeId("fake-ssk-NOT-A-KEY"), userSigning: fakeId("fake-usk-NOT-A-KEY") };
         const k = this.s.privateKeys;
         const identity = this.s.identities.get(this.userId);
@@ -544,7 +543,7 @@ export class FakeCore implements CryptoCore {
         const key = (usage: string, value: string) => ({ user_id: this.userId, usage: [usage], keys: { [`ed25519:${value}`]: value }, [NOT_ENCRYPTED_FIELD]: "test double: not a key" });
         return {
             keysUpload: this.s.uploaded ? null : this.queue({ kind: "keys-upload", id: fakeId("upload"), body: JSON.stringify({ device_keys: this.deviceKeys(), one_time_keys: {} }) }),
-            signingKeys: { kind: "signing-keys-upload", id: null, interactiveAuth: reset ? "identity-reset" : null, body: JSON.stringify({ master_key: key("master", k.master), self_signing_key: key("self_signing", k.selfSigning), user_signing_key: key("user_signing", k.userSigning) }) },
+            signingKeys: { kind: "signing-keys-upload", id: null, body: JSON.stringify({ master_key: key("master", k.master), self_signing_key: key("self_signing", k.selfSigning), user_signing_key: key("user_signing", k.userSigning) }) },
             signatures: { kind: "signature-upload", id: fakeId("sig"), body: JSON.stringify({ [this.userId]: { [this.deviceId]: signed } }) },
         };
     }

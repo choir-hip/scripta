@@ -133,10 +133,12 @@ describe("the driver's IndexedDB storage (on a double of IndexedDB)", () => {
         const opened = await d.open({ userId: "@alice:test", deviceId: "ALICE", storeName: "x", passphrase: "p" });
         assert.ok(opened.ok);
         (idb.connections.at(-1) as FakeConnection).onversionchange?.({ newVersion: 2 });
-        const upgraded = await d.crossSigningStatus();
+        // A call that reads the driver's storage (a sync): the closed connection answers store-unavailable.
+        const initial = { since: null, nextBatch: "s1", toDevice: [], deviceLists: { changed: [], left: [] }, oneTimeKeyCounts: {}, unusedFallbackKeyTypes: null };
+        const upgraded = await d.receiveSync(initial);
         assert.equal(!upgraded.ok && upgraded.error.code, "store-unavailable");
         assert.ok((await d.recreate()).ok, "recreate() reopens");
-        assert.ok((await d.crossSigningStatus()).ok);
+        assert.ok((await d.receiveSync(initial)).ok);
         (idb.connections.at(-1) as FakeConnection).onversionchange?.({ newVersion: null });
         const deleted = await d.crossSigningStatus();
         assert.equal(!deleted.ok && deleted.error.code, "store-deleted");

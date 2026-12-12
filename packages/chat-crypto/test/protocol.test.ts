@@ -27,8 +27,8 @@ const fakeSide = (options: Parameters<typeof jsonSide>[2] = {}, hold?: { side?: 
     jsonSide((t) => (hold ? (hold.side = new FakeCrypto({ transport: testTransport(t) })) : new FakeCrypto({ transport: testTransport(t) })), violations, options);
 
 describe("the protocol", () => {
-    test("the protocol version is the documented one (README, \"The worker protocol\": 4)", () => {
-        assert.equal(PROTOCOL_VERSION, 4);
+    test("the protocol version is the documented one (README, \"The worker protocol\": 5)", () => {
+        assert.equal(PROTOCOL_VERSION, 5);
     });
 
     test("recreate() after store-deleted passes the answer on and starts no new worker", async () => {

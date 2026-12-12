@@ -43,10 +43,10 @@
 // `restartRealm: true` terminates the worker, starts a new one and opens
 // the same store with the parameters of the last successful `open`.
 
-import { err, PORT_METHODS, type CryptoError, type CryptoPort, type OpenInfo, type OpenParams, type PortMethod, type RESET_CONFIRMATION, type ABANDON_RESET_CONFIRMATION, type Result } from "../port.ts";
+import { err, PORT_METHODS, type CryptoError, type CryptoPort, type OpenInfo, type OpenParams, type PortMethod, type Result } from "../port.ts";
 import type { CryptoTransport, OutgoingRequest, TransportResponse } from "../transport.ts";
 
-export const PROTOCOL_VERSION = 4;
+export const PROTOCOL_VERSION = 5;
 
 type V = typeof PROTOCOL_VERSION;
 
@@ -217,7 +217,7 @@ export function isOutgoingRequest(x: unknown): x is OutgoingRequest {
         case "signature-upload":
             return x.id === null || isString(x.id);
         case "signing-keys-upload":
-            return x.id === null && (x.interactiveAuth === null || x.interactiveAuth === "identity-reset");
+            return x.id === null;
         default:
             return isString(x.id);
     }
@@ -487,8 +487,6 @@ export class CryptoWorkerClient implements CryptoPort {
     withdrawVerification = (...a: Parameters<CryptoPort["withdrawVerification"]>) => this.call("withdrawVerification", a);
     crossSigningStatus = () => this.call("crossSigningStatus", []);
     bootstrapCrossSigning = () => this.call("bootstrapCrossSigning", []);
-    resetCrossSigning = (confirmation: typeof RESET_CONFIRMATION) => this.call("resetCrossSigning", [confirmation]);
-    abandonIdentityReset = (confirmation: typeof ABANDON_RESET_CONFIRMATION) => this.call("abandonIdentityReset", [confirmation]);
     startVerification = (...a: Parameters<CryptoPort["startVerification"]>) => this.call("startVerification", a);
     acceptVerification = (...a: Parameters<CryptoPort["acceptVerification"]>) => this.call("acceptVerification", a);
     startSas = (...a: Parameters<CryptoPort["startSas"]>) => this.call("startSas", a);

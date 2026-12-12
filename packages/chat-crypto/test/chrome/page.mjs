@@ -35,7 +35,7 @@ function must(r, what) {
     return r.value;
 }
 
-/** Identity uploads tried, and whether they are made to fail (the reset test). */
+/** Identity uploads tried, and whether they are made to fail (the first-upload test). */
 const identityUploads = [];
 let failIdentityUploads = false;
 
@@ -43,7 +43,7 @@ const transport = (who) => ({
     async send(r) {
         if (r.kind === "signing-keys-upload") {
             identityUploads.push(JSON.parse(r.body));
-            if (failIdentityUploads) return { ok: false, retryable: false, message: "the interactive auth was not finished" };
+            if (failIdentityUploads) return { ok: false, retryable: true, message: "the identity upload did not go through (test)" };
         }
         const eventType = r.kind === "to-device" || r.kind === "room-message" ? r.eventType : undefined;
         return { ok: true, body: JSON.stringify(hs.answer(r.kind, who.user, who.device, JSON.parse(r.body), eventType)) };
@@ -203,23 +203,35 @@ async function afterReload() {
     const third = await send(a, ALICE, "after the trap", "$5");
     await catchUp(b, BOB);
     check((await read(b, third)).kind === "decrypted", "and sends again");
-    // An identity reset whose upload fails, then a reload: still pending, finished with the same keys.
-    failIdentityUploads = true;
-    const reset = await a.resetCrossSigning("reset-identity");
-    check(!reset.ok && reset.error.code === "transport-failed", "a reset whose upload fails answers transport-failed");
-    check(must(await a.crossSigningStatus(), "cs").resetPending === "signing-keys", "and leaves the reset pending");
-    const attempted = JSON.stringify(identityUploads.at(-1).master_key);
     must(await a.close(), "close");
     a.terminate();
-    const a2 = client(ALICE);
-    must(await open(a2, ALICE), "reopen after the failed reset");
-    check(must(await a2.crossSigningStatus(), "cs").resetPending === "signing-keys", "after a reload (a new worker on the store) the reset is still pending");
-    const loop = await a2.bootstrapCrossSigning();
-    check(!loop.ok && loop.error.code === "identity-reset-pending", "a bootstrap does not start another reset");
+
+    // A first identity whose upload fails, then a reload: not accepted, nothing sent with it; the bootstrap
+    // then uploads the same keys from the store.
+    const FRANK = { user: "@frank:f.test", device: "FRANK1", store: "chat-crypto-test-frank", passphrase: "frank's passphrase" };
+    const f1 = client(FRANK);
+    must(await open(f1, FRANK), "open Frank's store");
+    failIdentityUploads = true;
+    const first = await f1.bootstrapCrossSigning();
+    check(!first.ok && first.error.code === "transport-failed", "a first identity whose upload fails answers transport-failed");
+    const unaccepted = must(await f1.crossSigningStatus(), "cs");
+    check(unaccepted.status === "needs-bootstrap" && unaccepted.heldIdentity === "unaccepted" && !unaccepted.ownIdentityVerified, "and reads needs-bootstrap, its identity not accepted, not verified");
+    must(await f1.setRoomEncryption(ROOM, HYBRID), "room");
+    const refusedSend = await f1.encryptRoomEvent({ roomId: ROOM, members: [FRANK.user], type: "m.room.message", content: { msgtype: "m.text", body: "no" } });
+    check(!refusedSend.ok && refusedSend.error.code === "own-identity-not-ready" && refusedSend.error.reason === "identity-not-accepted", "sending is refused: identity-not-accepted");
+    const attempted = JSON.stringify(identityUploads.at(-1).master_key);
+    must(await f1.close(), "close");
+    f1.terminate();
+    const f2 = client(FRANK);
+    must(await open(f2, FRANK), "reopen Frank's store");
+    check(must(await f2.crossSigningStatus(), "cs").heldIdentity === "unaccepted", "after a reload (a new worker on the store) the identity is still not accepted");
     failIdentityUploads = false;
-    check(must(await a2.resetCrossSigning("reset-identity"), "finish the reset").status === "ready", "finishing it: cross-signing ready");
-    check(JSON.stringify(identityUploads.at(-1).master_key) === attempted && JSON.stringify(hs.state.master[ALICE.user]) === attempted, "with the same identity the failed upload carried, from the store");
-    must(await a2.close(), "close");
+    check(must(await f2.bootstrapCrossSigning(), "bootstrap again").status === "ready", "the bootstrap again: cross-signing ready");
+    check(JSON.stringify(identityUploads.at(-1).master_key) === attempted && JSON.stringify(hs.state.master[FRANK.user]) === attempted, "with the same identity the failed upload carried, from the store");
+    check(must(await f2.crossSigningStatus(), "cs").heldIdentity === "accepted", "and the identity is accepted");
+    must(await f2.close(), "close Frank's store");
+    must(await f2.destroy(FRANK.store), "destroy Frank's store");
+    f2.terminate();
 
     // Alice's store, open in an instrumented worker: a connection closed under it is not a deletion.
     let xWorker = null;
@@ -324,7 +336,9 @@ async function afterReload() {
     must(await b.close(), "close after store-deleted");
 
     // Sign-out: every database of both stores deleted.
-    must(await a2.destroy(ALICE.store), "destroy Alice");
+    const signOut = client(ALICE);
+    must(await signOut.destroy(ALICE.store), "destroy Alice");
+    signOut.terminate();
     must(await b.destroy(BOB.store), "destroy Bob");
     must(await b.destroy(BOB.store), "destroy Bob again");
     const left = (await indexedDB.databases()).map((d) => d.name ?? "").filter((n) => n.startsWith(ALICE.store) || n.startsWith(BOB.store));

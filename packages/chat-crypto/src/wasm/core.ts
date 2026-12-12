@@ -429,13 +429,12 @@ export class WasmCore implements CryptoCore {
         return { hasMaster: s.hasMaster, hasSelfSigning: s.hasSelfSigning, hasUserSigning: s.hasUserSigning };
     }
 
-    async bootstrapCrossSigning(reset: boolean): Promise<CoreBootstrap> {
-        // reset = false: keys this device already holds are reused, so a bootstrap interrupted before its upload can run again.
-        // reset = true: a new identity (an identity reset), whose upload needs interactive auth.
-        const b = await this.call("bootstrapCrossSigning", () => this.m.bootstrapCrossSigning(reset === true));
+    async bootstrapCrossSigning(): Promise<CoreBootstrap> {
+        // Never a reset: keys this device already holds are reused, so a bootstrap whose upload failed sends the same keys.
+        const b = await this.call("bootstrapCrossSigning", () => this.m.bootstrapCrossSigning(false));
         return {
             keysUpload: b.uploadKeysRequest ? this.request(b.uploadKeysRequest) : null,
-            signingKeys: { kind: "signing-keys-upload", id: null, body: b.uploadSigningKeysRequest.body, interactiveAuth: reset ? "identity-reset" : null },
+            signingKeys: { kind: "signing-keys-upload", id: null, body: b.uploadSigningKeysRequest.body },
             signatures: this.required(b.uploadSignaturesRequest, "signature upload"),
         };
     }
