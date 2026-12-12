@@ -1,0 +1,222 @@
+// A scripted `CryptoCore` for the driver's rule tests: every call is
+// recorded in order, and each behaviour is a field a test sets. It does no
+// cryptography and is never exported from the package.
+
+import { CoreError, type CoreBootstrap, type CoreDecrypted, type CoreIdentity, type CorePrekeyHealth, type CoreSyncInput, type CoreToDevice, type CryptoCore } from "../../src/core.ts";
+import { HYBRID_ROOM_ALGORITHM } from "../../src/driver.ts";
+import type { RoomEncryptionSettings } from "../../src/port.ts";
+import type { OutgoingRequest, RequestKind } from "../../src/transport.ts";
+
+export class ScriptedCore implements CryptoCore {
+    readonly userId: string;
+    readonly deviceId: string;
+    /** Every call, in order: "name" or "name:detail". */
+    readonly log: string[] = [];
+    stopped: string | null = null;
+
+    /** Handed out by `outgoingRequests` until marked as sent. */
+    queue: OutgoingRequest[] = [];
+    /** Called whenever a request is marked as sent (to hand out the next one). */
+    onMarked: (id: string, kind: RequestKind) => void = () => undefined;
+    /** Each call to `getMissingSessions` takes the next one (null: nothing missing). */
+    claims: (OutgoingRequest | null)[] = [];
+    /** Each sync takes the next one: an error to throw, or the events to return. */
+    syncs: (CoreError | readonly CoreToDevice[])[] = [];
+    /** Blocks the sync until resolved. */
+    syncGate: Promise<void> | null = null;
+    rooms = new Map<string, RoomEncryptionSettings>();
+    shareRequests: OutgoingRequest[] = [];
+    shareErrors: CoreError[] = [];
+    encryptErrors: CoreError[] = [];
+    decrypt: (room: string, event: string, attempt: number) => CoreDecrypted = () => {
+        throw new CoreError("missing-key", "no key");
+    };
+    private decryptAttempts = 0;
+    identities = new Map<string, CoreIdentity>();
+    health: CorePrekeyHealth = { needsRetirement: false, waitingForUpload: false, waitingReports: 0, rotationHeldBack: null, lastError: null };
+    bootstrap: CoreBootstrap | null = null;
+    private ids = 0;
+
+    constructor(userId = "@alice:test", deviceId = "ALICE") {
+        this.userId = userId;
+        this.deviceId = deviceId;
+    }
+
+    /** Logs the call (so a call reaching a stopped core is seen), then refuses it if stopped. */
+    private alive(name: string): void {
+        this.log.push(name);
+        if (this.stopped) throw new CoreError("module-stopped", this.stopped);
+    }
+
+    request(kind: "keys-upload" | "keys-query" | "keys-claim", body: unknown = {}): OutgoingRequest {
+        return { kind, id: `${kind}-${this.ids++}`, body: JSON.stringify(body) };
+    }
+
+    toDevice(eventType = "m.room.encrypted"): OutgoingRequest {
+        const id = `to-device-${this.ids++}`;
+        return { kind: "to-device", id, eventType, txnId: id, body: JSON.stringify({ messages: {} }) };
+    }
+
+    healthy(): boolean {
+        return this.stopped === null;
+    }
+    stopReason(): string | null {
+        return this.stopped;
+    }
+    async identityKeys() {
+        this.alive("identityKeys");
+        return { ed25519: "ed", curve25519: "curve" };
+    }
+    async close(): Promise<void> {
+        this.alive("close");
+    }
+    async receiveSyncChanges(input: CoreSyncInput): Promise<readonly CoreToDevice[]> {
+        this.alive(`receiveSyncChanges:${input.toDevice.length}`);
+        if (this.syncGate) await this.syncGate;
+        const next = this.syncs.shift() ?? [];
+        if (next instanceof CoreError) throw next;
+        return next;
+    }
+    async outgoingRequests(): Promise<readonly OutgoingRequest[]> {
+        this.alive("outgoingRequests");
+        return [...this.queue];
+    }
+    async markRequestAsSent(id: string, kind: RequestKind): Promise<void> {
+        this.alive(`markRequestAsSent:${id}`);
+        this.queue = this.queue.filter((r) => r.id !== id);
+        this.onMarked(id, kind);
+    }
+    /** Called when users are tracked (to queue their key query, as the machine does). */
+    onTrack: (users: readonly string[]) => void = () => undefined;
+    async updateTrackedUsers(users: readonly string[]): Promise<void> {
+        this.alive(`updateTrackedUsers:${users.join(",")}`);
+        this.onTrack(users);
+    }
+    async queryKeysForUsers(users: readonly string[]): Promise<OutgoingRequest> {
+        this.alive(`queryKeysForUsers:${users.join(",")}`);
+        return this.request("keys-query", { device_keys: Object.fromEntries(users.map((u) => [u, []])) });
+    }
+    async getMissingSessions(): Promise<OutgoingRequest | null> {
+        this.alive("getMissingSessions");
+        return this.claims.shift() ?? null;
+    }
+    async setRoomEncryption(roomId: string, settings: RoomEncryptionSettings): Promise<void> {
+        this.alive(`setRoomEncryption:${roomId}`);
+        if (this.rooms.has(roomId)) throw new CoreError("settings-written", "the new settings would cause a downgrade of encryption security");
+        this.rooms.set(roomId, { ...settings, algorithm: HYBRID_ROOM_ALGORITHM });
+    }
+    async getRoomEncryption(roomId: string): Promise<RoomEncryptionSettings | null> {
+        this.alive(`getRoomEncryption:${roomId}`);
+        return this.rooms.get(roomId) ?? null;
+    }
+    async shareRoomKey(roomId: string): Promise<readonly OutgoingRequest[]> {
+        this.alive(`shareRoomKey:${roomId}`);
+        const e = this.shareErrors.shift();
+        if (e) throw e;
+        return this.shareRequests.map((r) => ({ ...r, id: `${r.id}-${this.ids++}` }) as OutgoingRequest);
+    }
+    async encryptRoomEvent(roomId: string, type: string, content: string): Promise<string> {
+        this.alive(`encryptRoomEvent:${roomId}`);
+        const e = this.encryptErrors.shift();
+        if (e) throw e;
+        return JSON.stringify({ algorithm: HYBRID_ROOM_ALGORITHM, scripted: { type, content } });
+    }
+    async decryptRoomEvent(roomId: string, event: string): Promise<CoreDecrypted> {
+        this.alive(`decryptRoomEvent:${roomId}`);
+        return this.decrypt(roomId, event, this.decryptAttempts++);
+    }
+    async identity(userId: string): Promise<CoreIdentity | null> {
+        this.alive(`identity:${userId}`);
+        return this.identities.get(userId) ?? null;
+    }
+    async pinIdentity(userId: string): Promise<void> {
+        this.alive(`pinIdentity:${userId}`);
+        const id = this.identities.get(userId);
+        if (id) this.identities.set(userId, { ...id, needsApproval: false });
+    }
+    async withdrawVerification(userId: string): Promise<void> {
+        this.alive(`withdrawVerification:${userId}`);
+        const id = this.identities.get(userId);
+        if (id) this.identities.set(userId, { ...id, verificationViolation: false, verified: false });
+    }
+    async devices(userId: string) {
+        this.alive(`devices:${userId}`);
+        return [];
+    }
+    async crossSigningStatus() {
+        this.alive("crossSigningStatus");
+        return { hasMaster: false, hasSelfSigning: false, hasUserSigning: false };
+    }
+    async bootstrapCrossSigning(): Promise<CoreBootstrap> {
+        this.alive("bootstrapCrossSigning");
+        if (!this.bootstrap) throw new CoreError("failed", "no bootstrap scripted");
+        return this.bootstrap;
+    }
+    async requestMissingSecrets(): Promise<boolean> {
+        this.alive("requestMissingSecrets");
+        return false;
+    }
+    async requestVerification(): Promise<{ readonly flowId: string; readonly request: OutgoingRequest }> {
+        this.alive("requestVerification");
+        return { flowId: "flow", request: this.toDevice("m.key.verification.request") };
+    }
+    async verification() {
+        this.alive("verification");
+        return null;
+    }
+    async acceptVerification() {
+        this.alive("acceptVerification");
+        return null;
+    }
+    async startSas() {
+        this.alive("startSas");
+        return null;
+    }
+    async acceptSas() {
+        this.alive("acceptSas");
+        return null;
+    }
+    async confirmSas() {
+        this.alive("confirmSas");
+        return [];
+    }
+    async cancelVerification() {
+        this.alive("cancelVerification");
+        return null;
+    }
+    async prekeyHealth(): Promise<CorePrekeyHealth> {
+        this.alive("prekeyHealth");
+        return this.health;
+    }
+    async retireAfterRestore(force: boolean): Promise<void> {
+        this.alive(`retireAfterRestore:${force}`);
+        this.health = { ...this.health, needsRetirement: false };
+    }
+
+    calls(prefix: string): number {
+        return this.log.filter((l) => l === prefix || l.startsWith(`${prefix}:`)).length;
+    }
+}
+
+/** A decryption result for the scripted core. */
+export function decrypted(sessionId: string, messageIndex: number, sender = "@bob:test"): CoreDecrypted {
+    const none = { color: "none" as const, code: null, message: null };
+    return {
+        event: { type: "m.room.message", content: { body: `message ${messageIndex}` } },
+        sender,
+        senderDevice: "BOB",
+        algorithm: HYBRID_ROOM_ALGORITHM,
+        trust: "unverified",
+        shieldStrict: none,
+        shieldLax: none,
+        sessionId,
+        messageIndex,
+    };
+}
+
+/** A promise and its resolver. */
+export function deferred(): { promise: Promise<void>; resolve: () => void } {
+    let resolve = () => undefined as void;
+    const promise = new Promise<void>((r) => (resolve = r));
+    return { promise, resolve };
+}

@@ -1,0 +1,164 @@
+// The Chrome test's page (run.mjs drives it). Alice and Bob, each a
+// CryptoWorkerClient over a dedicated worker running WasmCrypto on an
+// IndexedDB store with a passphrase, against the shared in-memory
+// homeserver held by the page. First load: first login, a room, a message
+// both ways. After a real reload: both reopened from their stores (same
+// identities, cross-signing still ready, the earlier messages still read,
+// a replay recorded before the reload still caught), a new message both
+// ways; then Alice's module traps, every call answers module-stopped, and
+// recreate() starts a new worker that continues from the store.
+import { CryptoWorkerClient } from "/dist/worker-protocol/index.js";
+import { Homeserver, newHomeserverState } from "/test-support/homeserver.mjs";
+
+const ALICE = { user: "@alice:a.test", device: "ALICE1", store: "chat-crypto-test-alice", passphrase: "alice's passphrase" };
+const BOB = { user: "@bob:b.test", device: "BOB1", store: "chat-crypto-test-bob", passphrase: "bob's passphrase" };
+const ROOM = "!room:a.test";
+const HYBRID = { algorithm: "x.megolm.v1.aes-sha2.olm-mlkem768" };
+const KEY = "chat-crypto-test";
+
+const saved = JSON.parse(sessionStorage.getItem(KEY) ?? "null");
+const hs = new Homeserver(saved?.hs ?? newHomeserverState());
+const tokens = saved?.tokens ?? {};
+const passed = [];
+const workers = [];
+
+function check(ok, what) {
+    if (!ok) throw new Error(`failed: ${what}`);
+    passed.push(what);
+}
+
+function must(r, what) {
+    if (!r.ok) throw new Error(`${what}: ${r.error.code}: ${r.error.message}`);
+    return r.value;
+}
+
+const transport = (who) => ({
+    async send(r) {
+        const eventType = r.kind === "to-device" || r.kind === "room-message" ? r.eventType : undefined;
+        return { ok: true, body: JSON.stringify(hs.answer(r.kind, who.user, who.device, JSON.parse(r.body), eventType)) };
+    },
+});
+
+function client(who) {
+    return new CryptoWorkerClient({
+        spawn: () => {
+            const worker = new Worker("/chrome/worker.mjs", { type: "module" });
+            workers.push(worker);
+            return { endpoint: worker, terminate: () => worker.terminate() };
+        },
+        transport: transport(who),
+    });
+}
+
+async function sync(port, who) {
+    const key = `${who.user}|${who.device}`;
+    const n = tokens[key] ?? 0;
+    tokens[key] = n + 1;
+    const out = must(
+        await port.receiveSync({
+            since: n === 0 ? null : `s${n}`,
+            nextBatch: `s${n + 1}`,
+            toDevice: hs.takeInbox(who.user, who.device),
+            deviceLists: { changed: hs.changedSince(who.user, who.device), left: [] },
+            oneTimeKeyCounts: hs.counts(who.user, who.device),
+            unusedFallbackKeyTypes: hs.unusedFallbacks(who.user, who.device),
+        }),
+        `${who.device} sync`,
+    );
+    if (out.followUpError) throw new Error(`${who.device} sync follow-up: ${out.followUpError.message}`);
+    return out;
+}
+
+const catchUp = async (port, who) => {
+    await sync(port, who);
+    await sync(port, who);
+};
+
+const event = (who, id, content) => ({ type: "m.room.encrypted", event_id: id, sender: who.user, origin_server_ts: 1, room_id: ROOM, content });
+
+async function send(port, who, body, id) {
+    const enc = must(await port.encryptRoomEvent({ roomId: ROOM, members: [ALICE.user, BOB.user], type: "m.room.message", content: { msgtype: "m.text", body } }), `${who.device} encrypt`);
+    return event(who, id, enc.content);
+}
+
+async function read(port, ev) {
+    return must(await port.decryptRoomEvent({ roomId: ROOM, event: ev }), "decrypt");
+}
+
+const open = (port, who) => port.open({ userId: who.user, deviceId: who.device, storeName: who.store, passphrase: who.passphrase });
+
+async function firstLoad() {
+    const a = client(ALICE);
+    const b = client(BOB);
+    const keys = {};
+    for (const [port, who] of [[a, ALICE], [b, BOB]]) {
+        keys[who.device] = must(await open(port, who), `${who.device} open`).identityKeys;
+        check(must(await port.bootstrapCrossSigning(), "bootstrap").status === "ready", `${who.device}: first login, cross-signing ready`);
+        check(must(await port.setRoomEncryption(ROOM, HYBRID), "room").status === "stored", `${who.device}: the room's settings stored`);
+    }
+    check((await indexedDB.databases()).some((d) => d.name?.startsWith(ALICE.store)), "the machines opened IndexedDB stores (in workers)");
+    await sync(a, ALICE);
+    await sync(b, BOB);
+    const first = await send(a, ALICE, "before the reload", "$1");
+    await catchUp(b, BOB);
+    const r1 = await read(b, first);
+    check(r1.kind === "decrypted" && r1.content.body === "before the reload" && r1.trust === "unverified", "Bob read Alice's message, trust stated");
+    const copy = await read(b, { ...first, event_id: "$copy-before" });
+    check(copy.kind === "replay", "a replay is caught");
+    const back = await send(b, BOB, "Bob before the reload", "$2");
+    await catchUp(a, ALICE);
+    check((await read(a, back)).kind === "decrypted", "Alice read Bob's message");
+    // Close cleanly (the stores stay), then reload.
+    must(await a.close(), "close");
+    must(await b.close(), "close");
+    sessionStorage.setItem(KEY, JSON.stringify({ hs: hs.state, tokens, keys, first, back }));
+    return { phase: "first load: first login, a room, both ways, on IndexedDB in workers", passed };
+}
+
+async function afterReload() {
+    const a = client(ALICE);
+    const b = client(BOB);
+    for (const [port, who] of [[a, ALICE], [b, BOB]]) {
+        const info = must(await open(port, who), `${who.device} reopen`);
+        check(JSON.stringify(info.identityKeys) === JSON.stringify(saved.keys[who.device]), `${who.device}: the same identity from the store`);
+        check(must(await port.crossSigningStatus(), "cs").status === "ready", `${who.device}: cross-signing still ready`);
+        check(must(await port.roomSupport(ROOM), "room").status === "hybrid", `${who.device}: the room's settings kept`);
+    }
+    const again = await read(b, saved.first);
+    check(again.kind === "decrypted" && again.content.body === "before the reload", "Bob still reads the message from before the reload");
+    const copy = await read(b, { ...saved.first, event_id: "$copy-after" });
+    check(copy.kind === "replay" && copy.firstEventId === "$1", "the replay record from before the reload still catches a replay");
+    const second = await send(a, ALICE, "after the reload", "$3");
+    await catchUp(b, BOB);
+    check((await read(b, second)).kind === "decrypted", "a new message after the reload, Alice to Bob");
+    const back = await send(b, BOB, "Bob after the reload", "$4");
+    await catchUp(a, ALICE);
+    check((await read(a, back)).kind === "decrypted", "and Bob to Alice");
+
+    // A trap in Alice's worker.
+    const worker = workers[0];
+    const trapped = new Promise((resolve) => worker.addEventListener("message", (e) => e.data?.t === "test-trapped" && resolve(e.data)));
+    worker.postMessage({ t: "test-trap" });
+    check((await trapped).healthy === false, "the module trapped and reports itself stopped");
+    for (const r of [await a.flushRequests(), await a.prekeyHealth(), await a.decryptRoomEvent({ roomId: ROOM, event: back })]) {
+        check(!r.ok && r.error.code === "module-stopped", `a call after the trap answers module-stopped`);
+    }
+    const health = must(await a.health(), "health");
+    check(health.moduleStopped && health.restartRealm, "health: stopped, a new realm needed");
+    const info = must(await a.recreate(), "recreate");
+    check(a.spawned === 2, "recreate() started a new worker");
+    check(JSON.stringify(info.identityKeys) === JSON.stringify(saved.keys[ALICE.device]), "the new worker opened the same store");
+    check((await read(a, back)).kind === "decrypted", "it reads what Alice could read before the trap");
+    const third = await send(a, ALICE, "after the trap", "$5");
+    await catchUp(b, BOB);
+    check((await read(b, third)).kind === "decrypted", "and sends again");
+    must(await a.close(), "close");
+    must(await b.close(), "close");
+    sessionStorage.removeItem(KEY);
+    return { phase: "after a reload: reopened from the stores; then a trap, module-stopped, and a new worker from the store", passed };
+}
+
+(saved ? afterReload() : firstLoad()).then(
+    (r) => (window.done = r),
+    (e) => (window.done = { error: String(e?.stack ?? e) }),
+);

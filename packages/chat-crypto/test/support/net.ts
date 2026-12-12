@@ -1,0 +1,98 @@
+// The network for the tests: the shared in-memory homeserver
+// (packages/matrix-crypto/test-support/homeserver.mjs) behind one
+// `CryptoTransport` per device, with faults that can be injected, and the
+// sync each device would receive.
+
+import type { SyncInput } from "../../src/port.ts";
+import type { CryptoTransport, OutgoingRequest, TransportResponse } from "../../src/transport.ts";
+
+interface HomeserverLike {
+    state: { claims: string[]; master: Record<string, unknown>; devices: Record<string, Record<string, unknown>> };
+    answer(kind: string, user: string, device: string, body: unknown, eventType?: string): Record<string, unknown>;
+    changedSince(user: string, device: string): string[];
+    counts(user: string, device: string): Record<string, number>;
+    unusedFallbacks(user: string, device: string): string[];
+    takeInbox(user: string, device: string): Record<string, unknown>[];
+    deliver(user: string, device: string, event: Record<string, unknown>): void;
+}
+
+// A dynamic specifier: the shared module is plain JavaScript without declarations.
+const shared = "../../../matrix-crypto/test-support/homeserver.mjs";
+const hsModule = (await import(new URL(shared, import.meta.url).href)) as { Homeserver: new () => HomeserverLike };
+
+export interface Fault {
+    /** Which requests fail. */
+    readonly match: (r: OutgoingRequest, user: string, device: string) => boolean;
+    /** How many more times. */
+    times: number;
+    readonly retryable: boolean;
+    /** Delivered to the server first, and the answer lost (the client sees a failure). */
+    readonly afterDelivery?: boolean;
+}
+
+export interface Sent {
+    readonly user: string;
+    readonly device: string;
+    readonly request: OutgoingRequest;
+    readonly ok: boolean;
+}
+
+export class Net {
+    readonly hs: HomeserverLike = new hsModule.Homeserver();
+    readonly faults: Fault[] = [];
+    readonly sent: Sent[] = [];
+    private readonly tokens = new Map<string, number>();
+    /** Optional hook run before each request is answered (to hold a request in flight). */
+    gate: ((r: OutgoingRequest, user: string, device: string) => Promise<void>) | null = null;
+
+    fail(fault: Fault): void {
+        this.faults.push(fault);
+    }
+
+    transport(user: string, device: string): CryptoTransport {
+        return {
+            send: async (r: OutgoingRequest): Promise<TransportResponse> => {
+                if (this.gate) await this.gate(r, user, device);
+                const fault = this.faults.find((f) => f.times > 0 && f.match(r, user, device));
+                if (fault) {
+                    fault.times -= 1;
+                    if (fault.afterDelivery) this.answer(r, user, device);
+                    this.sent.push({ user, device, request: r, ok: false });
+                    return { ok: false, retryable: fault.retryable, message: "injected transport failure" };
+                }
+                const body = this.answer(r, user, device);
+                this.sent.push({ user, device, request: r, ok: true });
+                return { ok: true, body: JSON.stringify(body) };
+            },
+        };
+    }
+
+    private answer(r: OutgoingRequest, user: string, device: string): Record<string, unknown> {
+        const eventType = r.kind === "to-device" || r.kind === "room-message" ? r.eventType : undefined;
+        return this.hs.answer(r.kind, user, device, JSON.parse(r.body), eventType);
+    }
+
+    /** The next sync of a device (its to-device events, changed users, counts), from its last position. */
+    sync(user: string, device: string): SyncInput {
+        const key = `${user}|${device}`;
+        const n = this.tokens.get(key) ?? 0;
+        this.tokens.set(key, n + 1);
+        return {
+            since: n === 0 ? null : `s${n}`,
+            nextBatch: `s${n + 1}`,
+            toDevice: this.hs.takeInbox(user, device) as unknown as SyncInput["toDevice"],
+            deviceLists: { changed: this.hs.changedSince(user, device), left: [] },
+            oneTimeKeyCounts: this.hs.counts(user, device),
+            unusedFallbackKeyTypes: this.hs.unusedFallbacks(user, device),
+        };
+    }
+
+    sentBy(user: string, device: string, kind?: OutgoingRequest["kind"]): Sent[] {
+        return this.sent.filter((s) => s.user === user && s.device === device && (!kind || s.request.kind === kind));
+    }
+}
+
+/** A room event as the server would deliver it, from encrypted content. */
+export function roomEvent(roomId: string, sender: string, eventId: string, content: Record<string, unknown>): Record<string, unknown> {
+    return { type: "m.room.encrypted", event_id: eventId, sender, origin_server_ts: Date.now(), room_id: roomId, content };
+}
