@@ -34,6 +34,8 @@ interface Script {
     sync: () => Promise<unknown[]>;
     encrypt: () => Promise<string>;
     decrypt: () => Promise<unknown>;
+    invalidate: (room: unknown) => Promise<boolean>;
+    freed: number;
 }
 
 /** A binding stand-in: just what the calls under test touch. */
@@ -48,6 +50,11 @@ function fakeBinding(): { b: HybridBinding; s: Script } {
         decrypt: async () => {
             throw new Error("not scripted");
         },
+        invalidate: async (room: unknown) => {
+            s.calls.push(`invalidateGroupSession:${String(room)}`);
+            return true;
+        },
+        freed: 0,
     };
     const machine = {
         identityKeys: { ed25519: key("ed"), curve25519: key("curve") },
@@ -66,10 +73,16 @@ function fakeBinding(): { b: HybridBinding; s: Script } {
             s.calls.push(`markRequestAsSent:${body.length}`);
             return true;
         },
+        invalidateGroupSession: (room: unknown) => s.invalidate(room),
         // No identity keys held (the driver reads this at open).
         crossSigningStatus: async () => ({ hasMaster: false, hasSelfSigning: false, hasUserSigning: false }),
         close: () => s.calls.push("close"),
     };
+    class FakeRoomId extends Id {
+        free() {
+            s.freed += 1;
+        }
+    }
     const b = {
         OlmMachine: {
             initialize: async () => {
@@ -79,7 +92,7 @@ function fakeBinding(): { b: HybridBinding; s: Script } {
         },
         UserId: Id,
         DeviceId: Id,
-        RoomId: Id,
+        RoomId: FakeRoomId,
         DeviceLists: class {},
         EncryptionSettings: class {},
         DecryptionSettings: class {},
@@ -451,5 +464,26 @@ describe("destroy()", () => {
             if (had) Object.defineProperty(globalThis, "indexedDB", had);
             else delete (globalThis as { indexedDB?: unknown }).indexedDB;
         }
+    });
+});
+
+describe("discardRoomKey()", () => {
+    test("validates roomId, calls invalidateGroupSession, and frees RoomId", async () => {
+        const { b, s } = fakeBinding();
+        const core = await WasmCore.open(b, params, fast);
+        await assert.rejects(core.discardRoomKey("not-a-room"), /roomId/);
+        assert.equal(s.freed, 0);
+        await core.discardRoomKey("!r:test");
+        assert.deepEqual(s.calls.filter((c) => c.startsWith("invalidateGroupSession")), ["invalidateGroupSession:!r:test"]);
+        assert.equal(s.freed, 1);
+    });
+
+    test("does not free RoomId or call into a stopped/trapped module", async () => {
+        const { b, s } = fakeBinding();
+        const core = await WasmCore.open(b, params, fast);
+        s.invalidate = () => Promise.reject(Object.assign(new Error("unreachable"), { name: "RuntimeError" }));
+        await rejectsWith(core.discardRoomKey("!r:test"), "module-stopped");
+        assert.equal(s.freed, 0, "did not call free() after a trap");
+        await rejectsWith(core.discardRoomKey("!r:test"), "module-stopped");
     });
 });

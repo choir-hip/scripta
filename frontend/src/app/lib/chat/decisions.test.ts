@@ -135,6 +135,7 @@ const CRYPTO: Record<CryptoErrorCode, Row> = {
     "verification-step-refused": bug,
     "identity-exists": bug,
     "unknown-identity": bug,
+    "recipient-refused": bug,
 };
 
 describe("crypto errors", () => {

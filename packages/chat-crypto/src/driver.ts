@@ -173,6 +173,8 @@ export interface DriverOptions {
     readonly now?: () => number;
     /** The room algorithm this core speaks (default: the hybrid one); every other is unsupported. */
     readonly roomAlgorithm?: string;
+    /** Optional predicate refusing listed users from `prepareRoom` and `encryptRoomEvent`. */
+    readonly refuseUsers?: (userId: string) => boolean;
 }
 
 /**
@@ -551,6 +553,9 @@ export class CryptoDriver implements CryptoPort {
 
     private events: CryptoEvent[] = [];
     private dropped = 0;
+    private openRefusePattern: RegExp | null = null;
+    private openRefusedUsers = new Set<string>();
+    private dynamicRefusedUsers = new Set<string>();
 
     constructor(options: DriverOptions) {
         this.options = options;
@@ -792,17 +797,27 @@ export class CryptoDriver implements CryptoPort {
         if (this.core) return err({ code: "already-open", message: "this instance already has a store open" });
         let checked: OpenParams;
         let mode: OpenMode;
+        let refuseConfig: v.CheckedRefuseUsers | null;
         try {
             if (!v.isPlainObject(params)) throw new v.InvalidArgument("params", "must be an object");
             const storeName = v.storeName(params.storeName);
             mode = v.openMode(params.mode);
             if (mode === "decrypt-only" && storeName === null) throw new v.InvalidArgument("mode", "decrypt-only needs a stored store (a storeName)");
+            refuseConfig = v.refuseUsersConfig(params.refuseUsers);
             checked = {
                 userId: v.userId(params.userId),
                 deviceId: v.deviceId(params.deviceId),
                 storeName,
                 passphrase: v.passphrase(params.passphrase, storeName),
                 mode,
+                ...(refuseConfig
+                    ? {
+                          refuseUsers: {
+                              localpartPattern: refuseConfig.localpartPatternSource,
+                              userIds: refuseConfig.userIds,
+                          },
+                      }
+                    : {}),
             };
         } catch (e) {
             return err(this.failure(e));
@@ -822,6 +837,8 @@ export class CryptoDriver implements CryptoPort {
         if (key !== null) OPEN_STORES.add(key);
         this.params = checked;
         this.mode = mode;
+        this.openRefusePattern = refuseConfig?.localpartPattern ?? null;
+        this.openRefusedUsers = new Set(refuseConfig?.userIds ?? []);
         try {
             // The driver's own storage first: it is cheap, and a store a decrypt-only process may not create stops here.
             const raw = await this.options.storage.open(checked.storeName);
@@ -972,6 +989,9 @@ export class CryptoDriver implements CryptoPort {
         this.refusedRoomRequests = new Set();
         this.heldIdentity = "none";
         this.identityTurn = Promise.resolve();
+        this.openRefusePattern = null;
+        this.openRefusedUsers.clear();
+        this.dynamicRefusedUsers.clear();
     }
 
     async close(): Promise<Result<null>> {
@@ -1057,12 +1077,15 @@ export class CryptoDriver implements CryptoPort {
             if (this.storeDeleted()) return err(this.deletedError());
             if (!params) return err({ code: "not-open", message: "nothing was open to recreate" });
             if (this.dead && !this.options.recreateAfterStop) return err(this.stoppedError());
+            const dynamicRefused = [...this.dynamicRefusedUsers];
             await this.dropInstance();
             this.params = null;
             this.mode = null;
             this.dead = null;
             // The failed sync (if any) must still be fed again: the client still holds the old position.
-            return this.openLocal(params);
+            const reopened = await this.openLocal(params);
+            if (reopened.ok) this.dynamicRefusedUsers = new Set(dynamicRefused);
+            return reopened;
         });
         return local.ok ? this.openRest(local.value) : local;
     }
@@ -1823,11 +1846,50 @@ export class CryptoDriver implements CryptoPort {
         return { status: "hybrid", settings: stored };
     }
 
+    protected isRefusedUser(userId: string): boolean {
+        if (this.options.refuseUsers?.(userId)) return true;
+        if (this.openRefusedUsers.has(userId) || this.dynamicRefusedUsers.has(userId)) return true;
+        if (this.openRefusePattern !== null) {
+            const colon = userId.indexOf(":");
+            const localpart = colon > 1 ? userId.slice(1, colon) : "";
+            if (this.openRefusePattern.test(localpart)) return true;
+        }
+        return false;
+    }
+
+    /** Refuses any recipient list containing a disallowed user before any query, claim, or share. Never includes user ids in the message. */
+    protected checkRefusedUsers(users: readonly string[]): CryptoError | null {
+        for (const u of users) {
+            if (this.isRefusedUser(u)) return { code: "recipient-refused", message: "one or more recipients are refused" };
+        }
+        return null;
+    }
+
+    async setRefusedUsers(userIds: readonly string[]): Promise<Result<null>> {
+        return this.run(true, async () => {
+            this.dynamicRefusedUsers = new Set(v.users(userIds, "userIds"));
+            return ok(null);
+        });
+    }
+
+    async discardRoomKey(roomId: string): Promise<Result<null>> {
+        return this.run(true, (core) => {
+            this.writable();
+            const room = v.roomId(roomId);
+            return this.inRoom(room, async () => {
+                await core.discardRoomKey(room);
+                return ok(null);
+            });
+        });
+    }
+
     async prepareRoom(roomId: string, members: readonly string[]): Promise<Result<PrepareOutcome>> {
         return this.run(true, (core) => {
             this.writable();
             const room = v.roomId(roomId);
             const users = v.users(members);
+            const refused = this.checkRefusedUsers(users);
+            if (refused) return Promise.resolve(err(refused));
             return this.inRoom(room, () => this.prepare(core, room, users));
         });
     }
@@ -1855,6 +1917,8 @@ export class CryptoDriver implements CryptoPort {
     }
 
     protected async prepare(core: CryptoCore, room: string, members: readonly string[]): Promise<Result<PrepareOutcome>> {
+        const refused = this.checkRefusedUsers(members);
+        if (refused) return err(refused);
         const support = await this.roomSupportNow(core, room);
         if (support.status === "not-encrypted") return err({ code: "room-not-encrypted", message: "feed the room's m.room.encryption state first" });
         if (support.status === "unsupported") {
@@ -1918,6 +1982,8 @@ export class CryptoDriver implements CryptoPort {
             const members = v.users(input.members);
             const type = v.eventType(input.type);
             const content = v.jsonObject(input.content, "content");
+            const refused = this.checkRefusedUsers(members);
+            if (refused) return err(refused);
             return this.inRoom(room, async (): Promise<Result<EncryptedContent>> => {
                 for (let attempt = 0; attempt < 2; attempt++) {
                     const prepared = await this.prepare(core, room, members);

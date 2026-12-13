@@ -185,6 +185,89 @@ for (const mode of ["in place", "over JSON"] as const) {
                 const plain = await alice.port.encryptRoomEvent({ roomId: "!plain:a.test", members: [ALICE], type: "m.room.message", content: { body: "x" } });
                 assert.equal(!plain.ok && plain.error.code, "room-not-encrypted");
             });
+
+            test("refuseUsers refuses prepareRoom and encryptRoomEvent before any request, while userDevices and identityState stay allowed", async () => {
+                const net = new Net();
+                const AGENT = "@a22222222222222222222:a.test";
+                const alice = new Party(
+                    net,
+                    ALICE,
+                    "ALICE1",
+                    wrap(net.transport(ALICE, "ALICE1"), (t) => new WasmCrypto({ binding: b, transport: t, storage: memoryStorageFactory(), refuseUsers: (u) => /^@a[a-z2-7]{20}:/.test(u) })),
+                );
+                const bob = party(net, BOB, "BOB1");
+                const agent = party(net, AGENT, "AGENT1");
+                for (const p of [alice, bob, agent]) {
+                    await p.open();
+                    assert.equal(must(await p.port.bootstrapCrossSigning()).status, "ready");
+                    must(await p.port.setRoomEncryption(ROOM, { algorithm: "x.megolm.v1.aes-sha2.olm-mlkem768" }));
+                }
+                await settle([alice, bob, agent], 1);
+
+                const requestsBefore = net.sentBy(ALICE, "ALICE1").length;
+                const prep = await alice.port.prepareRoom(ROOM, [ALICE, BOB, AGENT]);
+                assert.equal(!prep.ok && prep.error.code, "recipient-refused");
+                if (!prep.ok) {
+                    assert.ok(!prep.error.message.includes(AGENT), "message must not contain user ids");
+                    assert.ok(!prep.error.message.includes(ALICE), "message must not contain user ids");
+                }
+                const enc = await alice.port.encryptRoomEvent({ roomId: ROOM, members: [ALICE, BOB, AGENT], type: "m.room.message", content: { body: "secret" } });
+                assert.equal(!enc.ok && enc.error.code, "recipient-refused");
+                if (!enc.ok) assert.ok(!enc.error.message.includes(AGENT));
+                assert.equal(net.sentBy(ALICE, "ALICE1").length, requestsBefore, "transport records zero requests");
+
+                // Inspection remains allowed for refused users.
+                assert.equal(must(await alice.port.identityState(AGENT)).kind, "unknown");
+                assert.deepEqual(must(await alice.port.userDevices(AGENT)), []);
+
+                // Also verify serializable OpenParams.refuseUsers and setRefusedUsers on the real binding.
+                const EXTRA = "@extra:a.test";
+                const carol = new Party(
+                    net,
+                    CAROL,
+                    "CAROL1",
+                    wrap(net.transport(CAROL, "CAROL1"), (t) => new WasmCrypto({ binding: b, transport: t, storage: memoryStorageFactory() })),
+                );
+                await carol.port.open({ userId: CAROL, deviceId: "CAROL1", storeName: null, passphrase: null, refuseUsers: { localpartPattern: "^a[a-z2-7]{20}$" } });
+                assert.equal(must(await carol.port.bootstrapCrossSigning()).status, "ready");
+                must(await carol.port.setRoomEncryption(ROOM, { algorithm: "x.megolm.v1.aes-sha2.olm-mlkem768" }));
+                await settle([carol], 1);
+                const carolBefore = net.sentBy(CAROL, "CAROL1").length;
+                const cp = await carol.port.prepareRoom(ROOM, [CAROL, AGENT]);
+                assert.equal(!cp.ok && cp.error.code, "recipient-refused");
+                must(await carol.port.setRefusedUsers([EXTRA]));
+                const ce = await carol.port.encryptRoomEvent({ roomId: ROOM, members: [CAROL, EXTRA], type: "m.room.message", content: { body: "secret" } });
+                assert.equal(!ce.ok && ce.error.code, "recipient-refused");
+                assert.equal(net.sentBy(CAROL, "CAROL1").length, carolBefore, "transport records zero requests");
+            });
+
+            test("discardRoomKey forces the next encryptRoomEvent to create a fresh outbound session and excludes removed members", async () => {
+                const net = new Net();
+                const [alice, bob, carol] = (await users(net, [[ALICE, "ALICE1"], [BOB, "BOB1"], [CAROL, "CAROL1"]])) as [Party, Party, Party];
+                const first = await alice.send(ROOM, [ALICE, BOB, CAROL], "before discard", "$d1");
+                const s1 = (first.content as { session_id?: string }).session_id;
+                assert.equal(typeof s1, "string");
+                await settle([bob, carol], 2);
+                assert.equal(await bob.body(ROOM, first), "before discard");
+                assert.equal(await carol.body(ROOM, first), "before discard");
+
+                // Calling discardRoomKey invalidates the active session; idempotent on repeat and on empty room.
+                must(await alice.port.discardRoomKey("!unused:a.test"));
+                must(await alice.port.discardRoomKey(ROOM));
+                must(await alice.port.discardRoomKey(ROOM));
+
+                const bad = await alice.port.discardRoomKey("not-a-room");
+                assert.equal(!bad.ok && bad.error.code, "invalid-argument");
+
+                const second = await alice.send(ROOM, [ALICE, BOB], "after discard", "$d2");
+                const s2 = (second.content as { session_id?: string }).session_id;
+                assert.equal(typeof s2, "string");
+                assert.notEqual(s2, s1, "discardRoomKey forces a new outbound session id");
+                await settle([bob, carol], 2);
+                assert.equal(await bob.body(ROOM, second), "after discard");
+                const carolRead = await carol.read(ROOM, second);
+                assert.equal(carolRead.kind === "undecryptable" && carolRead.reason, "missing-key");
+            });
         });
 
         describe("failures on the way", () => {

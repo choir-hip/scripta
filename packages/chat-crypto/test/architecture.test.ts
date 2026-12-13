@@ -64,6 +64,7 @@ function violations(text: string): string[] {
 /** Every member the binding types declare, per interface: the binding surface this package can reach. */
 const DECLARED: Record<string, string[]> = {
     BindingUserId: ["toString"],
+    BindingRoomId: ["toString", "free"],
     BindingRequest: ["id", "type", "body", "event_type", "txn_id", "room_id"],
     BindingProcessedToDevice: ["type", "rawEvent", "encryptionInfo"],
     BindingEmoji: ["symbol", "description"],
@@ -74,7 +75,7 @@ const DECLARED: Record<string, string[]> = {
     BindingIdentity: ["hasVerificationViolation", "isVerified", "wasPreviouslyVerified", "withdrawVerification", "identityNeedsUserApproval", "pinCurrentMasterKey", "requestVerification", "masterKey"],
     BindingMachine: [
         "bootstrapCrossSigning", "close", "crossSigningStatus", "getDevice", "getIdentity", "getMissingSessions", "getUserDevices", "getVerificationRequest",
-        "getVerification", "markRequestAsSent", "outgoingRequests", "queryKeysForUsers", "receiveSyncChanges", "requestMissingSecretsIfNeeded", "shareRoomKey",
+        "getVerification", "invalidateGroupSession", "markRequestAsSent", "outgoingRequests", "queryKeysForUsers", "receiveSyncChanges", "requestMissingSecretsIfNeeded", "shareRoomKey",
         "updateTrackedUsers", "identityKeys",
     ],
     HybridDecrypted: ["decrypted", "algorithm", "trust", "shieldStrict", "shieldLax", "sessionId", "messageIndex"],

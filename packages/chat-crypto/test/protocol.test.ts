@@ -20,6 +20,21 @@ import { CryptoDriver } from "../src/driver.ts";
 const ALICE = "@alice:a.test";
 const OPEN = { userId: ALICE, deviceId: "A", storeName: null, passphrase: null };
 const ok = async (): Promise<TransportResponse> => ({ ok: true, body: "{}" });
+function recordingTransport(sent: OutgoingRequest[]): CryptoTransport {
+    const masterKeys: Record<string, unknown> = {};
+    return testTransport({
+        send: async (r) => {
+            sent.push(r);
+            if (r.kind === "signing-keys-upload") {
+                const mk = (JSON.parse(r.body) as { master_key?: { user_id?: string } }).master_key;
+                if (mk?.user_id) masterKeys[mk.user_id] = mk;
+            } else if (r.kind === "keys-query") {
+                return { ok: true, body: JSON.stringify({ master_keys: masterKeys }) };
+            }
+            return { ok: true, body: "{}" };
+        },
+    });
+}
 const violations: string[] = [];
 afterEach(() => {
     assert.deepEqual(violations.splice(0), []);
@@ -30,8 +45,8 @@ const fakeSide = (options: Parameters<typeof jsonSide>[2] = {}, hold?: { side?: 
     jsonSide((t) => (hold ? (hold.side = new FakeCrypto({ transport: testTransport(t) })) : new FakeCrypto({ transport: testTransport(t) })), violations, options);
 
 describe("the protocol", () => {
-    test("the protocol version is the documented one (README, \"The worker protocol\": 6)", () => {
-        assert.equal(PROTOCOL_VERSION, 6);
+    test("the protocol version is the documented one (README, \"The worker protocol\": 7)", () => {
+        assert.equal(PROTOCOL_VERSION, 7);
     });
 
     test("recreate() after store-deleted passes the answer on and starts no new worker", async () => {
@@ -145,6 +160,311 @@ describe("the protocol", () => {
             const r = await answered(client.decryptRoomEvent({ roomId: "!r:a.test", event: { f: () => 1 } as unknown as Record<string, unknown> }), "an argument that cannot be sent");
             assert.deepEqual(!r.ok && [r.error.code, r.error.code === "invalid-argument" && r.error.argument], ["invalid-argument", "args"]);
             must(await client.health());
+        } finally {
+            client.terminate();
+        }
+    });
+
+    test("serializable refuseUsers on open and setRefusedUsers cross the worker boundary and survive recreate() after a stop", async () => {
+        const hold: { side?: FakeCrypto } = {};
+        const sent: unknown[] = [];
+        const client = new CryptoWorkerClient({
+            spawn: fakeSide({}, hold),
+            transport: testTransport({
+                send: async (r) => {
+                    sent.push(r);
+                    return { ok: true, body: "{}" };
+                },
+            }),
+        });
+        try {
+            const AGENT = "@a22222222222222222222:a.test";
+            const EXTRA = "@extra:a.test";
+            must(await client.open({ ...OPEN, refuseUsers: { localpartPattern: "^a[a-z2-7]{20}$" } }));
+            must(await client.bootstrapCrossSigning());
+            must(await client.setRoomEncryption("!r:a.test", { algorithm: "x.test-double.not-encrypted.megolm" }));
+            const requestsBefore = sent.length;
+
+            const r1 = await client.prepareRoom("!r:a.test", [ALICE, AGENT]);
+            assert.equal(!r1.ok && r1.error.code, "recipient-refused");
+            if (!r1.ok) assert.ok(!r1.error.message.includes(AGENT), "error message must not contain user ids");
+            assert.equal(sent.length, requestsBefore, "zero transport requests for refused recipient");
+
+            must(await client.setRefusedUsers([EXTRA]));
+            const r2 = await client.encryptRoomEvent({ roomId: "!r:a.test", members: [ALICE, EXTRA], type: "m.room.message", content: { body: "hi" } });
+            assert.equal(!r2.ok && r2.error.code, "recipient-refused");
+            assert.equal(sent.length, requestsBefore);
+
+            // Simulate worker stop -> recreate() in place preserves both open's refuseUsers and setRefusedUsers.
+            hold.side?.controls.stop("trap (test)");
+            const stopped = await client.flushRequests();
+            assert.equal(!stopped.ok && stopped.error.code, "module-stopped");
+            must(await client.recreate());
+            const afterBefore = sent.length;
+            const r3 = await client.prepareRoom("!r:a.test", [ALICE, AGENT]);
+            assert.equal(!r3.ok && r3.error.code, "recipient-refused");
+            const r4 = await client.prepareRoom("!r:a.test", [ALICE, EXTRA]);
+            assert.equal(!r4.ok && r4.error.code, "recipient-refused");
+            assert.equal(sent.length, afterBefore);
+        } finally {
+            client.terminate();
+        }
+    });
+
+    test("recreate() fails closed if setRefusedUsers replay fails on the restarted worker", async () => {
+        const sent: OutgoingRequest[] = [];
+        let spawned = 0;
+        const client = new CryptoWorkerClient({
+            spawn: jsonSide((t) => {
+                spawned += 1;
+                const workerNum = spawned;
+                const base = new FakeCrypto({ transport: testTransport(t) });
+                return new Proxy(base, {
+                    get(target, name, receiver) {
+                        if (workerNum === 1 && (name === "flushRequests" || name === "recreate")) {
+                            return async () => ({ ok: false as const, error: { code: "module-stopped" as const, message: "trapped", restartRealm: true } });
+                        }
+                        if (workerNum === 2 && name === "setRefusedUsers") {
+                            return async () => ({ ok: false as const, error: { code: "internal" as const, message: "replay failed (test)" } });
+                        }
+                        const value = Reflect.get(target, name, receiver) as unknown;
+                        return typeof value === "function" ? value.bind(target) : value;
+                    },
+                }) as CryptoPort;
+            }, violations),
+            transport: testTransport({
+                send: async (r) => {
+                    sent.push(r);
+                    return { ok: true, body: "{}" };
+                },
+            }),
+        });
+        try {
+            const EXTRA = "@blocked:a.test";
+            must(await client.open({ ...OPEN, storeName: "fail-closed-store", passphrase: "p" }));
+            must(await client.bootstrapCrossSigning());
+            must(await client.setRoomEncryption("!r:a.test", { algorithm: "x.test-double.not-encrypted.megolm" }));
+            must(await client.setRefusedUsers([EXTRA]));
+
+            const stopped = await client.flushRequests();
+            assert.equal(!stopped.ok && stopped.error.code, "module-stopped");
+
+            const recreated = await client.recreate();
+            assert.equal(recreated.ok, false, "recreate() fails when setRefusedUsers replay fails");
+            assert.equal(spawned, 2);
+
+            const sentBefore = sent.length;
+            const prep = await client.prepareRoom("!r:a.test", [ALICE, EXTRA]);
+            assert.equal(!prep.ok && prep.error.code, "module-stopped", "recreated worker was stopped rather than left open without refused users");
+            const enc = await client.encryptRoomEvent({ roomId: "!r:a.test", members: [ALICE, EXTRA], type: "m.room.message", content: { body: "hi" } });
+            assert.equal(!enc.ok && enc.error.code, "module-stopped");
+            assert.equal(sent.length, sentBefore, "zero transport requests sent after fail-closed recreate");
+        } finally {
+            client.terminate();
+        }
+    });
+
+    test("concurrent prepareRoom / encryptRoomEvent wait for recreate() to replay lastRefusedUsers", async () => {
+        const sent: OutgoingRequest[] = [];
+        let spawned = 0;
+        let releaseReplay!: () => void;
+        const replayHeld = new Promise<void>((resolve) => (releaseReplay = resolve));
+        let replayReached!: () => void;
+        const onReplayReached = new Promise<void>((resolve) => (replayReached = resolve));
+
+        const client = new CryptoWorkerClient({
+            spawn: jsonSide((t) => {
+                spawned += 1;
+                const workerNum = spawned;
+                const base = new FakeCrypto({ transport: testTransport(t) });
+                return new Proxy(base, {
+                    get(target, name, receiver) {
+                        if (workerNum === 1 && (name === "flushRequests" || name === "recreate")) {
+                            return async () => ({ ok: false as const, error: { code: "module-stopped" as const, message: "trapped", restartRealm: true } });
+                        }
+                        if (workerNum === 2 && name === "setRefusedUsers") {
+                            return async (...args: [readonly string[]]) => {
+                                replayReached();
+                                await replayHeld;
+                                return base.setRefusedUsers(...args);
+                            };
+                        }
+                        const value = Reflect.get(target, name, receiver) as unknown;
+                        return typeof value === "function" ? value.bind(target) : value;
+                    },
+                }) as CryptoPort;
+            }, violations),
+            transport: recordingTransport(sent),
+        });
+        try {
+            const EXTRA = "@blocked:a.test";
+            must(await client.open({ ...OPEN, storeName: "concurrent-refuse-store", passphrase: "p" }));
+            must(await client.bootstrapCrossSigning());
+            must(await client.setRoomEncryption("!r:a.test", { algorithm: "x.test-double.not-encrypted.megolm" }));
+            const mutable = [EXTRA];
+            must(await client.setRefusedUsers(mutable));
+            // Caller mutating the passed array must not mutate the client's stored snapshot.
+            mutable.length = 0;
+
+            const stopped = await client.flushRequests();
+            assert.equal(!stopped.ok && stopped.error.code, "module-stopped");
+
+            const recreating = client.recreate();
+            await onReplayReached;
+            const sentDuringRecreate = sent.length;
+            // Invoked while recreate() is still replaying setRefusedUsers on the new worker.
+            const prep = client.prepareRoom("!r:a.test", [ALICE, EXTRA]);
+            const enc = client.encryptRoomEvent({ roomId: "!r:a.test", members: [ALICE, EXTRA], type: "m.room.message", content: { body: "hi" } });
+            await settled();
+            assert.equal(sent.length, sentDuringRecreate, "calls wait while recreate() is in flight");
+
+            releaseReplay();
+            must(await recreating);
+            const prepResult = await prep;
+            const encResult = await enc;
+            assert.equal(!prepResult.ok && prepResult.error.code, "recipient-refused");
+            assert.equal(!encResult.ok && encResult.error.code, "recipient-refused");
+            assert.equal(sent.length, sentDuringRecreate, "zero transport requests for refused recipient");
+        } finally {
+            releaseReplay();
+            client.terminate();
+        }
+    });
+
+    test("concurrent setRefusedUsers(newerIds) during recreate() runs after recreate() and is not clobbered", async () => {
+        const sent: OutgoingRequest[] = [];
+        let spawned = 0;
+        let releaseReplay!: () => void;
+        const replayHeld = new Promise<void>((resolve) => (releaseReplay = resolve));
+        let replayReached!: () => void;
+        const onReplayReached = new Promise<void>((resolve) => (replayReached = resolve));
+        let replayCalls = 0;
+
+        const client = new CryptoWorkerClient({
+            spawn: jsonSide((t) => {
+                spawned += 1;
+                const workerNum = spawned;
+                const base = new FakeCrypto({ transport: testTransport(t) });
+                return new Proxy(base, {
+                    get(target, name, receiver) {
+                        if (workerNum === 1 && (name === "flushRequests" || name === "recreate")) {
+                            return async () => ({ ok: false as const, error: { code: "module-stopped" as const, message: "trapped", restartRealm: true } });
+                        }
+                        if (workerNum === 2 && name === "setRefusedUsers") {
+                            return async (...args: [readonly string[]]) => {
+                                replayCalls += 1;
+                                if (replayCalls === 1) {
+                                    replayReached();
+                                    await replayHeld;
+                                }
+                                return base.setRefusedUsers(...args);
+                            };
+                        }
+                        const value = Reflect.get(target, name, receiver) as unknown;
+                        return typeof value === "function" ? value.bind(target) : value;
+                    },
+                }) as CryptoPort;
+            }, violations),
+            transport: recordingTransport(sent),
+        });
+        try {
+            const OLD_USER = "@old:a.test";
+            const NEW_USER = "@new:a.test";
+            must(await client.open({ ...OPEN, storeName: "concurrent-update-store", passphrase: "p" }));
+            must(await client.bootstrapCrossSigning());
+            must(await client.setRoomEncryption("!r:a.test", { algorithm: "x.test-double.not-encrypted.megolm" }));
+            must(await client.setRefusedUsers([OLD_USER]));
+
+            const stopped = await client.flushRequests();
+            assert.equal(!stopped.ok && stopped.error.code, "module-stopped");
+
+            const recreating = client.recreate();
+            await onReplayReached;
+            const newer = [NEW_USER];
+            const updating = client.setRefusedUsers(newer);
+            // Mutate caller's array immediately after calling setRefusedUsers.
+            newer.length = 0;
+            await settled();
+            releaseReplay();
+
+            must(await recreating);
+            must(await updating);
+            assert.equal(replayCalls, 2);
+
+            // newerIds are active on worker #2, and OLD_USER is no longer refused.
+            const rNew = await client.prepareRoom("!r:a.test", [ALICE, NEW_USER]);
+            assert.equal(!rNew.ok && rNew.error.code, "recipient-refused");
+            must(await client.prepareRoom("!r:a.test", [ALICE, OLD_USER]));
+        } finally {
+            releaseReplay();
+            client.terminate();
+        }
+    });
+
+    test("destroy() of another store preserves current lastRefusedUsers; fresh open() clears stale lastRefusedUsers", async () => {
+        const sent: OutgoingRequest[] = [];
+        let spawned = 0;
+        const client = new CryptoWorkerClient({
+            spawn: jsonSide((t) => {
+                spawned += 1;
+                const workerNum = spawned;
+                const base = new FakeCrypto({ transport: testTransport(t) });
+                return new Proxy(base, {
+                    get(target, name, receiver) {
+                        if (workerNum === 1 && (name === "flushRequests" || name === "recreate")) {
+                            return async () => ({ ok: false as const, error: { code: "module-stopped" as const, message: "trapped", restartRealm: true } });
+                        }
+                        const value = Reflect.get(target, name, receiver) as unknown;
+                        return typeof value === "function" ? value.bind(target) : value;
+                    },
+                }) as CryptoPort;
+            }, violations),
+            transport: recordingTransport(sent),
+        });
+        try {
+            const BLOCKED = "@blocked:a.test";
+            must(await client.open({ ...OPEN, storeName: "active-store", passphrase: "p" }));
+            must(await client.bootstrapCrossSigning());
+            must(await client.setRoomEncryption("!r:a.test", { algorithm: "x.test-double.not-encrypted.megolm" }));
+            must(await client.setRefusedUsers([BLOCKED]));
+            // Destroying an unrelated store must not clear active-store's lastRefusedUsers.
+            must(await client.destroy("other-store"));
+            const stopped = await client.flushRequests();
+            assert.equal(!stopped.ok && stopped.error.code, "module-stopped");
+            must(await client.recreate());
+            const r1 = await client.prepareRoom("!r:a.test", [ALICE, BLOCKED]);
+            assert.equal(!r1.ok && r1.error.code, "recipient-refused");
+
+            // A fresh open() starts with clean refusal state (verified across a subsequent stop -> recreate()).
+            const BOB = "@bob:a.test";
+            must(await client.close());
+            must(await client.open({ userId: BOB, deviceId: "B", storeName: "fresh-store", passphrase: "p" }));
+            must(await client.bootstrapCrossSigning());
+            must(await client.setRoomEncryption("!r2:a.test", { algorithm: "x.test-double.not-encrypted.megolm" }));
+            must(await client.recreate());
+            must(await client.prepareRoom("!r2:a.test", [BOB, BLOCKED]));
+        } finally {
+            client.terminate();
+        }
+    });
+
+    test("unknown error codes from either side are rejected by isResult as malformed", async () => {
+        const [side, end] = jsonPair(violations);
+        const client = new CryptoWorkerClient({
+            spawn: () => ({ endpoint: end, terminate: () => undefined }),
+            transport: { send: ok },
+            clock: new ManualClock(),
+        });
+        try {
+            side.addEventListener("message", (e) => {
+                const m = e.data as { t?: string; id?: number };
+                if (m.t === "call" && typeof m.id === "number") {
+                    side.postMessage({ v: PROTOCOL_VERSION, t: "result", id: m.id, result: { ok: false, error: { code: "unknown-code", message: "bad" } } });
+                }
+            });
+            side.postMessage({ v: PROTOCOL_VERSION, t: "ready", protocol: PROTOCOL_VERSION });
+            const r = await client.health();
+            assert.equal(!r.ok && r.error.code, "internal");
         } finally {
             client.terminate();
         }

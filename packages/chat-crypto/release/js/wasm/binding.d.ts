@@ -1,6 +1,10 @@
 export interface BindingUserId {
     toString(): string;
 }
+export interface BindingRoomId {
+    toString(): string;
+    free?(): void;
+}
 export interface BindingRequest {
     readonly id?: string;
     readonly type: number;
@@ -126,6 +130,7 @@ export interface BindingMachine {
     }>;
     getVerificationRequest(user: BindingUserId, flowId: string): BindingVerificationRequest | undefined;
     getVerification(user: BindingUserId, flowId: string): BindingSas | BindingQr | object | undefined;
+    invalidateGroupSession(room: BindingRoomId): Promise<boolean>;
     markRequestAsSent(id: string, type: number, response: string): Promise<unknown>;
     outgoingRequests(): Promise<BindingRequest[]>;
     queryKeysForUsers(users: BindingUserId[]): BindingRequest;
@@ -171,7 +176,7 @@ export interface HybridBinding {
     };
     readonly UserId: new (id: string) => BindingUserId;
     readonly DeviceId: new (id: string) => BindingUserId;
-    readonly RoomId: new (id: string) => unknown;
+    readonly RoomId: new (id: string) => BindingRoomId;
     /**
      * The real constructor takes only the binding's own `UserId` objects,
      * which no structural type here can name (a constructor's parameters are

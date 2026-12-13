@@ -167,6 +167,7 @@ export interface CryptoCore {
     getRoomEncryption(roomId: string): Promise<RoomEncryptionSettings | null>;
     shareRoomKey(roomId: string, users: readonly string[], settings: RoomEncryptionSettings): Promise<readonly OutgoingRequest[]>;
     encryptRoomEvent(roomId: string, type: string, content: string): Promise<string>;
+    discardRoomKey(roomId: string): Promise<void>;
     decryptRoomEvent(roomId: string, event: string): Promise<CoreDecrypted>;
 
     identity(userId: string): Promise<CoreIdentity | null>;

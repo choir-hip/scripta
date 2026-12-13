@@ -13,6 +13,7 @@ export interface WasmCryptoOptions {
     readonly storage?: DriverStorageFactory;
     readonly timeouts?: Partial<WasmCoreOptions>;
     readonly limits?: Partial<DriverLimits>;
+    readonly refuseUsers?: (userId: string) => boolean;
 }
 export declare class WasmCrypto extends CryptoDriver {
     constructor(options: WasmCryptoOptions);

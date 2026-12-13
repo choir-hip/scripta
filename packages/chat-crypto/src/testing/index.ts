@@ -45,6 +45,7 @@ export interface FakeCryptoOptions {
     readonly transport: CryptoTransport;
     readonly storage?: DriverStorageFactory;
     readonly limits?: Partial<DriverLimits>;
+    readonly refuseUsers?: (userId: string) => boolean;
 }
 
 export class FakeCrypto extends CryptoDriver {
@@ -81,6 +82,7 @@ export class FakeCrypto extends CryptoDriver {
             storage: options.storage ?? memoryStorageFactory(),
             recreateAfterStop: true,
             limits: options.limits,
+            refuseUsers: options.refuseUsers,
         });
         this.controls = {
             get failSyncs() {

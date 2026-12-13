@@ -52,7 +52,7 @@
 // either way.
 import { err, PORT_METHODS } from "../port.js";
 import { hasStoreLocks } from "./store-locks.js";
-export const PROTOCOL_VERSION = 6;
+export const PROTOCOL_VERSION = 7;
 const realClock = {
     setTimeout: (fn, ms) => setTimeout(fn, ms),
     clearTimeout: (h) => clearTimeout(h),
@@ -224,6 +224,13 @@ export class CryptoWorkerClient {
     transports = new Map();
     nextId = 0;
     lastOpen = null;
+    lastRefusedUsers = null;
+    refusedEpoch = 0;
+    refuseTurn = Promise.resolve();
+    recreateCount = 0;
+    recreateIdle = Promise.resolve();
+    resolveRecreateIdle = null;
+    recoveryGate = Promise.resolve();
     /** Set when this side decided the crypto side is gone (a timeout); cleared by `recreate()`. */
     stopped = null;
     /** The version a crypto side announced, when it is not ours. */
@@ -329,6 +336,13 @@ export class CryptoWorkerClient {
             this.arm(id, call);
     }
     call(method, args) {
+        return (async () => {
+            while (this.recreateCount > 0)
+                await this.recreateIdle;
+            return this.send(method, args);
+        })();
+    }
+    sendTyped(method, args) {
         return this.send(method, args);
     }
     send(method, args) {
@@ -396,6 +410,7 @@ export class CryptoWorkerClient {
         let sent = () => undefined;
         this.posted = new Promise((resolve) => (sent = resolve));
         await before;
+        await this.recoveryGate;
         try {
             return await fn(sent);
         }
@@ -404,23 +419,34 @@ export class CryptoWorkerClient {
         }
     }
     open(params) {
-        return this.ordered((sent) => this.openNow(params, sent));
+        return this.ordered((sent) => {
+            const epochBefore = this.refusedEpoch;
+            if (this.lastOpen === null)
+                this.lastRefusedUsers = null;
+            return this.openNow(params, sent, epochBefore);
+        });
     }
-    async openNow(params, sent = () => undefined) {
-        const answer = this.call("open", [params]);
+    async openNow(params, sent = () => undefined, resetRefusedEpoch = null) {
+        const answer = this.sendTyped("open", [params]);
         sent();
         const r = await answer;
-        if (r.ok)
+        if (r.ok) {
             this.lastOpen = params;
+            if (resetRefusedEpoch !== null && this.refusedEpoch === resetRefusedEpoch) {
+                this.lastRefusedUsers = null;
+            }
+        }
         return r;
     }
     close() {
         return this.ordered(async (sent) => {
-            const answer = this.call("close", []);
+            const answer = this.sendTyped("close", []);
             sent();
             const r = await answer;
-            if (r.ok)
+            if (r.ok) {
                 this.lastOpen = null;
+                this.lastRefusedUsers = null;
+            }
             return r;
         });
     }
@@ -431,17 +457,19 @@ export class CryptoWorkerClient {
     destroy(storeName) {
         return this.ordered(async (sent) => {
             if (!this.stopped) {
-                const h = await this.call("health", []);
+                const h = await this.sendTyped("health", []);
                 if (!h.ok || h.value.moduleStopped)
                     this.markStopped("the module stopped");
             }
             if (this.stopped)
                 this.restart();
-            const answer = this.call("destroy", [storeName]);
+            const answer = this.sendTyped("destroy", [storeName]);
             sent();
             const r = await answer;
-            if (r.ok)
+            if (r.ok && (!this.lastOpen || storeName === this.lastOpen.storeName)) {
                 this.lastOpen = null;
+                this.lastRefusedUsers = null;
+            }
             return r;
         });
     }
@@ -452,21 +480,60 @@ export class CryptoWorkerClient {
      * Otherwise the crypto side's own `recreate()`.
      */
     recreate() {
+        if (this.recreateCount === 0) {
+            this.recreateIdle = new Promise((resolve) => {
+                this.resolveRecreateIdle = resolve;
+            });
+        }
+        this.recreateCount += 1;
         return this.ordered(async (sent) => {
             if (!this.stopped) {
-                const answer = this.call("recreate", []);
+                const answer = this.sendTyped("recreate", []);
                 sent();
                 const r = await answer;
                 if (r.ok || r.error.code !== "module-stopped" || !r.error.restartRealm)
                     return r;
                 this.markStopped(r.error.message);
             }
-            // A new worker (the module stopped): it starts with no store open, so its open is this call's own.
-            const params = this.lastOpen;
-            if (!params)
-                return err({ code: "not-open", message: "nothing was open to recreate" });
-            this.restart();
-            return this.openNow(params);
+            let releaseRecovery = () => undefined;
+            const prevGate = this.recoveryGate;
+            this.recoveryGate = new Promise((resolve) => (releaseRecovery = resolve));
+            await prevGate;
+            try {
+                // A new worker (the module stopped): it starts with no store open, so its open is this call's own.
+                const params = this.lastOpen;
+                if (!params)
+                    return err({ code: "not-open", message: "nothing was open to recreate" });
+                const refusedUsers = this.lastRefusedUsers ? [...this.lastRefusedUsers] : null;
+                this.restart();
+                const opened = await this.openNow(params);
+                if (!opened.ok || refusedUsers === null)
+                    return opened;
+                let applied;
+                try {
+                    applied = await this.sendTyped("setRefusedUsers", [refusedUsers]);
+                }
+                catch (e) {
+                    const reason = e instanceof Error ? e.message : "failed to replay refused users";
+                    this.markStopped(reason);
+                    return err(this.stoppedError(this.stopped ?? reason));
+                }
+                if (!applied.ok) {
+                    this.markStopped(`failed to replay refused users (${applied.error.code})`);
+                    return applied;
+                }
+                return opened;
+            }
+            finally {
+                releaseRecovery();
+            }
+        }).finally(() => {
+            this.recreateCount -= 1;
+            if (this.recreateCount === 0) {
+                const resolve = this.resolveRecreateIdle;
+                this.resolveRecreateIdle = null;
+                resolve?.();
+            }
         });
     }
     /** Stops the crypto side for good (`close()` first to release the store cleanly). */
@@ -479,6 +546,20 @@ export class CryptoWorkerClient {
     roomSupport = (...a) => this.call("roomSupport", a);
     prepareRoom = (...a) => this.call("prepareRoom", a);
     encryptRoomEvent = (...a) => this.call("encryptRoomEvent", a);
+    discardRoomKey = (...a) => this.call("discardRoomKey", a);
+    async setRefusedUsers(userIds) {
+        const copy = Array.isArray(userIds) ? [...userIds] : userIds;
+        const run = this.refuseTurn.then(async () => {
+            const r = await this.call("setRefusedUsers", [copy]);
+            if (r.ok) {
+                this.refusedEpoch += 1;
+                this.lastRefusedUsers = copy;
+            }
+            return r;
+        });
+        this.refuseTurn = run.then(() => undefined, () => undefined);
+        return run;
+    }
     decryptRoomEvent = (...a) => this.call("decryptRoomEvent", a);
     userDevices = (...a) => this.call("userDevices", a);
     identityState = (...a) => this.call("identityState", a);
@@ -502,12 +583,45 @@ export class CryptoWorkerClient {
     retireAfterRestore = (...a) => this.call("retireAfterRestore", a);
     takeEvents = () => this.call("takeEvents", []);
 }
+const CRYPTO_ERROR_CODES = new Set(Object.keys({
+    "module-stopped": true,
+    "not-open": true,
+    "already-open": true,
+    "store-in-use": true,
+    "invalid-argument": true,
+    "sync-in-flight": true,
+    "sync-out-of-order": true,
+    "sync-failed": true,
+    "sync-unprocessable": true,
+    "transport-failed": true,
+    "room-not-encrypted": true,
+    "room-unsupported": true,
+    "identity-needs-acknowledgement": true,
+    "own-identity-not-ready": true,
+    "room-key-not-shared": true,
+    "claims-did-not-settle": true,
+    "retirement-not-needed": true,
+    "keys-waiting-for-upload": true,
+    "unknown-verification": true,
+    "verification-step-refused": true,
+    "identity-exists": true,
+    "unknown-identity": true,
+    "recipient-refused": true,
+    "storage-failed": true,
+    "store-deleted": true,
+    "store-unavailable": true,
+    "store-incomplete": true,
+    "wrong-passphrase": true,
+    "read-only": true,
+    "protocol-mismatch": true,
+    internal: true,
+}));
 /** A `Result`'s shape: a success carries a value that is not `undefined` (JSON has none), a failure a typed error. */
 export function isResult(x) {
     if (!isObject(x))
         return false;
     if (x.ok === true)
         return "value" in x && x.value !== undefined;
-    return x.ok === false && isObject(x.error) && isString(x.error.code) && isString(x.error.message);
+    return x.ok === false && isObject(x.error) && isString(x.error.code) && CRYPTO_ERROR_CODES.has(x.error.code) && isString(x.error.message);
 }
 export { withStoreLocks, storeWriterLockName, storeAliveLockName } from "./store-locks.js";

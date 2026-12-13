@@ -240,7 +240,7 @@ const ALL_CRYPTO_CODES: CryptoErrorCode[] = [
     "module-stopped", "not-open", "already-open", "store-in-use", "invalid-argument", "sync-in-flight", "sync-out-of-order", "sync-failed",
     "sync-unprocessable", "transport-failed", "room-not-encrypted", "room-unsupported", "identity-needs-acknowledgement", "own-identity-not-ready",
     "room-key-not-shared", "claims-did-not-settle", "retirement-not-needed", "keys-waiting-for-upload", "unknown-verification",
-    "verification-step-refused", "identity-exists", "unknown-identity", "storage-failed", "store-deleted", "store-unavailable", "store-incomplete",
+    "verification-step-refused", "identity-exists", "unknown-identity", "recipient-refused", "storage-failed", "store-deleted", "store-unavailable", "store-incomplete",
     "wrong-passphrase", "read-only", "protocol-mismatch", "internal",
 ];
 

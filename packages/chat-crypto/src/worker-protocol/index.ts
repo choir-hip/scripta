@@ -51,11 +51,11 @@
 // store). A memory store (no `storeName`) has nothing to share and is served
 // either way.
 
-import { err, PORT_METHODS, type CryptoError, type CryptoPort, type OpenInfo, type OpenParams, type PortMethod, type Result } from "../port.ts";
+import { err, PORT_METHODS, type CryptoError, type CryptoErrorCode, type CryptoPort, type OpenInfo, type OpenParams, type PortMethod, type Result } from "../port.ts";
 import type { CryptoTransport, OutgoingRequest, TransportResponse } from "../transport.ts";
 import { hasStoreLocks } from "./store-locks.ts";
 
-export const PROTOCOL_VERSION = 6;
+export const PROTOCOL_VERSION = 7;
 
 type V = typeof PROTOCOL_VERSION;
 
@@ -305,6 +305,13 @@ export class CryptoWorkerClient implements CryptoPort {
     private readonly transports = new Map<number, AbortController>();
     private nextId = 0;
     private lastOpen: OpenParams | null = null;
+    private lastRefusedUsers: readonly string[] | null = null;
+    private refusedEpoch = 0;
+    private refuseTurn: Promise<void> = Promise.resolve();
+    private recreateCount = 0;
+    private recreateIdle: Promise<void> = Promise.resolve();
+    private resolveRecreateIdle: (() => void) | null = null;
+    private recoveryGate: Promise<void> = Promise.resolve();
     /** Set when this side decided the crypto side is gone (a timeout); cleared by `recreate()`. */
     private stopped: string | null = null;
     /** The version a crypto side announced, when it is not ours. */
@@ -411,6 +418,13 @@ export class CryptoWorkerClient implements CryptoPort {
     }
 
     private call<M extends PortMethod>(method: M, args: Parameters<CryptoPort[M]>): ReturnType<CryptoPort[M]> {
+        return (async () => {
+            while (this.recreateCount > 0) await this.recreateIdle;
+            return this.send(method, args);
+        })() as ReturnType<CryptoPort[M]>;
+    }
+
+    private sendTyped<M extends PortMethod>(method: M, args: Parameters<CryptoPort[M]>): ReturnType<CryptoPort[M]> {
         return this.send(method, args) as ReturnType<CryptoPort[M]>;
     }
 
@@ -478,6 +492,7 @@ export class CryptoWorkerClient implements CryptoPort {
         let sent: () => void = () => undefined;
         this.posted = new Promise<void>((resolve) => (sent = resolve));
         await before;
+        await this.recoveryGate;
         try {
             return await fn(sent);
         } finally {
@@ -486,23 +501,35 @@ export class CryptoWorkerClient implements CryptoPort {
     }
 
     open(params: OpenParams): Promise<Result<OpenInfo>> {
-        return this.ordered((sent) => this.openNow(params, sent));
+        return this.ordered((sent) => {
+            const epochBefore = this.refusedEpoch;
+            if (this.lastOpen === null) this.lastRefusedUsers = null;
+            return this.openNow(params, sent, epochBefore);
+        });
     }
 
-    private async openNow(params: OpenParams, sent: () => void = () => undefined): Promise<Result<OpenInfo>> {
-        const answer = this.call("open", [params]);
+    private async openNow(params: OpenParams, sent: () => void = () => undefined, resetRefusedEpoch: number | null = null): Promise<Result<OpenInfo>> {
+        const answer = this.sendTyped("open", [params]);
         sent();
         const r = await answer;
-        if (r.ok) this.lastOpen = params;
+        if (r.ok) {
+            this.lastOpen = params;
+            if (resetRefusedEpoch !== null && this.refusedEpoch === resetRefusedEpoch) {
+                this.lastRefusedUsers = null;
+            }
+        }
         return r;
     }
 
     close(): Promise<Result<null>> {
         return this.ordered(async (sent) => {
-            const answer = this.call("close", []);
+            const answer = this.sendTyped("close", []);
             sent();
             const r = await answer;
-            if (r.ok) this.lastOpen = null;
+            if (r.ok) {
+                this.lastOpen = null;
+                this.lastRefusedUsers = null;
+            }
             return r;
         });
     }
@@ -514,14 +541,17 @@ export class CryptoWorkerClient implements CryptoPort {
     destroy(storeName: string): Promise<Result<null>> {
         return this.ordered(async (sent) => {
             if (!this.stopped) {
-                const h = await this.call("health", []);
+                const h = await this.sendTyped("health", []);
                 if (!h.ok || h.value.moduleStopped) this.markStopped("the module stopped");
             }
             if (this.stopped) this.restart();
-            const answer = this.call("destroy", [storeName]);
+            const answer = this.sendTyped("destroy", [storeName]);
             sent();
             const r = await answer;
-            if (r.ok) this.lastOpen = null;
+            if (r.ok && (!this.lastOpen || storeName === this.lastOpen.storeName)) {
+                this.lastOpen = null;
+                this.lastRefusedUsers = null;
+            }
             return r;
         });
     }
@@ -534,19 +564,55 @@ export class CryptoWorkerClient implements CryptoPort {
      * Otherwise the crypto side's own `recreate()`.
      */
     recreate(): Promise<Result<OpenInfo>> {
+        if (this.recreateCount === 0) {
+            this.recreateIdle = new Promise<void>((resolve) => {
+                this.resolveRecreateIdle = resolve;
+            });
+        }
+        this.recreateCount += 1;
         return this.ordered(async (sent) => {
             if (!this.stopped) {
-                const answer = this.call("recreate", []);
+                const answer = this.sendTyped("recreate", []);
                 sent();
                 const r = await answer;
                 if (r.ok || r.error.code !== "module-stopped" || !r.error.restartRealm) return r;
                 this.markStopped(r.error.message);
             }
-            // A new worker (the module stopped): it starts with no store open, so its open is this call's own.
-            const params = this.lastOpen;
-            if (!params) return err({ code: "not-open", message: "nothing was open to recreate" });
-            this.restart();
-            return this.openNow(params);
+            let releaseRecovery: () => void = () => undefined;
+            const prevGate = this.recoveryGate;
+            this.recoveryGate = new Promise<void>((resolve) => (releaseRecovery = resolve));
+            await prevGate;
+            try {
+                // A new worker (the module stopped): it starts with no store open, so its open is this call's own.
+                const params = this.lastOpen;
+                if (!params) return err({ code: "not-open", message: "nothing was open to recreate" });
+                const refusedUsers = this.lastRefusedUsers ? [...this.lastRefusedUsers] : null;
+                this.restart();
+                const opened = await this.openNow(params);
+                if (!opened.ok || refusedUsers === null) return opened;
+                let applied: Result<null>;
+                try {
+                    applied = await this.sendTyped("setRefusedUsers", [refusedUsers]);
+                } catch (e) {
+                    const reason = e instanceof Error ? e.message : "failed to replay refused users";
+                    this.markStopped(reason);
+                    return err(this.stoppedError(this.stopped ?? reason));
+                }
+                if (!applied.ok) {
+                    this.markStopped(`failed to replay refused users (${applied.error.code})`);
+                    return applied;
+                }
+                return opened;
+            } finally {
+                releaseRecovery();
+            }
+        }).finally(() => {
+            this.recreateCount -= 1;
+            if (this.recreateCount === 0) {
+                const resolve = this.resolveRecreateIdle;
+                this.resolveRecreateIdle = null;
+                resolve?.();
+            }
         });
     }
 
@@ -561,6 +627,23 @@ export class CryptoWorkerClient implements CryptoPort {
     roomSupport = (...a: Parameters<CryptoPort["roomSupport"]>) => this.call("roomSupport", a);
     prepareRoom = (...a: Parameters<CryptoPort["prepareRoom"]>) => this.call("prepareRoom", a);
     encryptRoomEvent = (...a: Parameters<CryptoPort["encryptRoomEvent"]>) => this.call("encryptRoomEvent", a);
+    discardRoomKey = (...a: Parameters<CryptoPort["discardRoomKey"]>) => this.call("discardRoomKey", a);
+    async setRefusedUsers(userIds: readonly string[]): Promise<Result<null>> {
+        const copy = Array.isArray(userIds) ? [...userIds] : userIds;
+        const run = this.refuseTurn.then(async () => {
+            const r = await this.call("setRefusedUsers", [copy]);
+            if (r.ok) {
+                this.refusedEpoch += 1;
+                this.lastRefusedUsers = copy;
+            }
+            return r;
+        });
+        this.refuseTurn = run.then(
+            () => undefined,
+            () => undefined,
+        );
+        return run;
+    }
     decryptRoomEvent = (...a: Parameters<CryptoPort["decryptRoomEvent"]>) => this.call("decryptRoomEvent", a);
     userDevices = (...a: Parameters<CryptoPort["userDevices"]>) => this.call("userDevices", a);
     identityState = (...a: Parameters<CryptoPort["identityState"]>) => this.call("identityState", a);
@@ -585,11 +668,47 @@ export class CryptoWorkerClient implements CryptoPort {
     takeEvents = () => this.call("takeEvents", []);
 }
 
+const CRYPTO_ERROR_CODES = new Set<string>(
+    Object.keys({
+        "module-stopped": true,
+        "not-open": true,
+        "already-open": true,
+        "store-in-use": true,
+        "invalid-argument": true,
+        "sync-in-flight": true,
+        "sync-out-of-order": true,
+        "sync-failed": true,
+        "sync-unprocessable": true,
+        "transport-failed": true,
+        "room-not-encrypted": true,
+        "room-unsupported": true,
+        "identity-needs-acknowledgement": true,
+        "own-identity-not-ready": true,
+        "room-key-not-shared": true,
+        "claims-did-not-settle": true,
+        "retirement-not-needed": true,
+        "keys-waiting-for-upload": true,
+        "unknown-verification": true,
+        "verification-step-refused": true,
+        "identity-exists": true,
+        "unknown-identity": true,
+        "recipient-refused": true,
+        "storage-failed": true,
+        "store-deleted": true,
+        "store-unavailable": true,
+        "store-incomplete": true,
+        "wrong-passphrase": true,
+        "read-only": true,
+        "protocol-mismatch": true,
+        internal: true,
+    } satisfies Record<CryptoErrorCode, true>),
+);
+
 /** A `Result`'s shape: a success carries a value that is not `undefined` (JSON has none), a failure a typed error. */
 export function isResult(x: unknown): x is Result<unknown> {
     if (!isObject(x)) return false;
     if (x.ok === true) return "value" in x && x.value !== undefined;
-    return x.ok === false && isObject(x.error) && isString(x.error.code) && isString(x.error.message);
+    return x.ok === false && isObject(x.error) && isString(x.error.code) && CRYPTO_ERROR_CODES.has(x.error.code) && isString(x.error.message);
 }
 
 export { withStoreLocks, storeWriterLockName, storeAliveLockName, type StoreLocksOptions } from "./store-locks.ts";

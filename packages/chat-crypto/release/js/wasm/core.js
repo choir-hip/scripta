@@ -299,6 +299,26 @@ export class WasmCore {
         // The checked call only: upstream's encryptRoomEvent traps where this one rejects.
         return this.call("encryptRoomEventChecked", () => this.b.encryptRoomEventChecked(this.m, room, t, content));
     }
+    async discardRoomKey(roomId) {
+        const id = v.roomId(roomId);
+        await this.call("invalidateGroupSession", async () => {
+            const room = new this.b.RoomId(id);
+            let stopped = false;
+            try {
+                await this.m.invalidateGroupSession(room);
+            }
+            catch (e) {
+                const name = typeof e === "object" && e !== null ? String(e.name ?? "") : "";
+                if (name === "ModuleStoppedError" || isRuntimeError(e))
+                    stopped = true;
+                throw e;
+            }
+            finally {
+                if (!stopped && !moduleStopped(this.b))
+                    room.free?.();
+            }
+        });
+    }
     async decryptRoomEvent(roomId, event) {
         const room = v.roomId(roomId);
         v.jsonObject(JSON.parse(event), "event");

@@ -67,6 +67,8 @@ export interface DriverOptions {
     readonly now?: () => number;
     /** The room algorithm this core speaks (default: the hybrid one); every other is unsupported. */
     readonly roomAlgorithm?: string;
+    /** Optional predicate refusing listed users from `prepareRoom` and `encryptRoomEvent`. */
+    readonly refuseUsers?: (userId: string) => boolean;
 }
 interface OwnIdentityRecord {
     readonly master: string;
@@ -220,6 +222,9 @@ export declare class CryptoDriver implements CryptoPort {
     private crossSigningSnapshot;
     private events;
     private dropped;
+    private openRefusePattern;
+    private openRefusedUsers;
+    private dynamicRefusedUsers;
     constructor(options: DriverOptions);
     /** Signature uploads the request loop did not send while the identity was not accepted (a count, for tests and logs). */
     discardedSignatures: number;
@@ -452,6 +457,11 @@ export declare class CryptoDriver implements CryptoPort {
     private unsupportedMark;
     roomSupport(roomId: string): Promise<Result<RoomSupport>>;
     protected roomSupportNow(core: CryptoCore, room: string): Promise<RoomSupport>;
+    protected isRefusedUser(userId: string): boolean;
+    /** Refuses any recipient list containing a disallowed user before any query, claim, or share. Never includes user ids in the message. */
+    protected checkRefusedUsers(users: readonly string[]): CryptoError | null;
+    setRefusedUsers(userIds: readonly string[]): Promise<Result<null>>;
+    discardRoomKey(roomId: string): Promise<Result<null>>;
     prepareRoom(roomId: string, members: readonly string[]): Promise<Result<PrepareOutcome>>;
     /** One share or encryption at a time per room: two at once would each share a session and race the claims. */
     protected inRoom<T>(room: string, fn: () => Promise<T>): Promise<T>;

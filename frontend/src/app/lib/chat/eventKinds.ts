@@ -232,6 +232,7 @@ export function decryptErrorAction(error: CryptoError): DecryptErrorAction {
         case "verification-step-refused":
         case "identity-exists":
         case "unknown-identity":
+        case "recipient-refused":
         case "internal":
             return "error";
         default: {
