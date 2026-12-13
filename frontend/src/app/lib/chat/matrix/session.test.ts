@@ -1147,6 +1147,32 @@ describe("request() and the session's own endpoints", () => {
         expect(await s.session.request({ name: "versions" }, null)).toMatchObject({ ok: false, code: "logged-out" });
         expect(s.hs.seen).toHaveLength(before);
     });
+
+    it("refuses agent-grant-state for any state key other than the signed-in user id", async () => {
+        const unauth = setup();
+        expect(await unauth.session.request({ name: "agent-grant-state", roomId: "!r:hs.example", stateKey: "@bob:hs.example" }, "{}")).toMatchObject({
+            ok: false,
+            code: "not-signed-in",
+        });
+        expect(unauth.hs.seen).toHaveLength(0);
+
+        const s = await started();
+        const path = `/_matrix/client/v3/rooms/!r%3Ahs.example/state/x.agent.grant/${encodeURIComponent(USER)}`;
+        s.hs.on("PUT", path, () => ({ json: { event_id: "$ev" } }));
+        const before = s.hs.seen.length;
+        for (const stateKey of ["@bob:hs.example", "", "alice", "!r:hs.example"]) {
+            expect(await s.session.request({ name: "agent-grant-state", roomId: "!r:hs.example", stateKey }, "{}")).toMatchObject({
+                ok: false,
+                code: "invalid-argument",
+                argument: "stateKey",
+            });
+        }
+        expect(s.hs.seen).toHaveLength(before);
+        expect(await s.session.request({ name: "agent-grant-state", roomId: "!r:hs.example", stateKey: USER }, '{"v":1,"agents":[]}')).toMatchObject({
+            ok: true,
+        });
+        expect(s.hs.seen.at(-1)).toMatchObject({ method: "PUT", path });
+    });
 });
 
 describe("one deadline for the whole sign-in (the bridge call and /login together)", () => {

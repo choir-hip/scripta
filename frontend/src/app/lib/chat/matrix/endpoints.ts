@@ -10,6 +10,7 @@
 // completes interactive auth.
 
 import type { HomeserverBase } from "./baseUrl";
+import { isUserId } from "./validate";
 
 export type Endpoint =
     | { readonly name: "versions" }
@@ -35,6 +36,8 @@ export type Endpoint =
     | { readonly name: "messages"; readonly roomId: string; readonly query: Readonly<Record<string, string>> }
     | { readonly name: "members"; readonly roomId: string; readonly query: Readonly<Record<string, string>> }
     | { readonly name: "room-encryption-state"; readonly roomId: string }
+    /** State send, strictly pinned to `x.agent.grant` and the sender's own user id. */
+    | { readonly name: "agent-grant-state"; readonly roomId: string; readonly stateKey: string }
     | { readonly name: "read-markers"; readonly roomId: string }
     | { readonly name: "direct-rooms"; readonly userId: string }
     | { readonly name: "profile"; readonly userId: string }
@@ -87,13 +90,14 @@ export const ENDPOINTS: { readonly [N in EndpointName]: Spec } = {
     messages: { method: "GET", auth: true, maxResponse: 16 * MiB },
     members: { method: "GET", auth: true, maxResponse: 16 * MiB },
     "room-encryption-state": { method: "GET", auth: true, maxResponse: MiB },
+    "agent-grant-state": { method: "PUT", auth: true, maxResponse: MiB },
     "read-markers": { method: "POST", auth: true, maxResponse: MiB },
     "direct-rooms": { method: "PUT", auth: true, maxResponse: MiB },
     profile: { method: "GET", auth: true, maxResponse: MiB },
     devices: { method: "GET", auth: true, maxResponse: 4 * MiB },
 };
 
-type Field = "roomId" | "eventType" | "txnId" | "userId" | "query";
+type Field = "roomId" | "eventType" | "txnId" | "userId" | "stateKey" | "query";
 
 /** The fields each endpoint carries besides its name: what `snapshotEndpoint` copies. */
 const FIELDS: { readonly [N in EndpointName]: readonly Field[] } = {
@@ -119,6 +123,7 @@ const FIELDS: { readonly [N in EndpointName]: readonly Field[] } = {
     messages: ["roomId", "query"],
     members: ["roomId", "query"],
     "room-encryption-state": ["roomId"],
+    "agent-grant-state": ["roomId", "stateKey"],
     "read-markers": ["roomId"],
     "direct-rooms": ["userId"],
     profile: ["userId"],
@@ -210,6 +215,12 @@ function segments(e: Endpoint): readonly string[] {
             return ["v3", "rooms", e.roomId, "members"];
         case "room-encryption-state":
             return ["v3", "rooms", e.roomId, "state", "m.room.encryption"];
+        case "agent-grant-state": {
+            // Pinned to `x.agent.grant` and a valid Matrix user id as state key.
+            const stateKey = e.stateKey;
+            if (!isUserId(stateKey)) throw new TypeError("agent grant state key must be a user id");
+            return ["v3", "rooms", e.roomId, "state", "x.agent.grant", stateKey];
+        }
         case "read-markers":
             return ["v3", "rooms", e.roomId, "read_markers"];
         case "direct-rooms":
@@ -237,8 +248,12 @@ function encodeSegment(segment: string): string {
  * endpoint or an identifier that cannot be a path segment; callers validate
  * identifiers first, so a throw here is a bug.
  */
-export function endpointUrl(base: HomeserverBase, e: Endpoint): string {
-    const path = segments(e).map(encodeSegment).join("/");
+export function endpointUrl(base: HomeserverBase, e: Endpoint, senderUserId?: string): string {
+    const segs = segments(e);
+    if (e.name === "agent-grant-state" && senderUserId !== undefined && segs[5] !== senderUserId) {
+        throw new TypeError("agent grant state key must match sender user id");
+    }
+    const path = segs.map(encodeSegment).join("/");
     const query = "query" in e ? new URLSearchParams(Object.entries(e.query)).toString() : "";
     const url = `${base}/_matrix/client/${path}${query ? `?${query}` : ""}`;
     // A belt over the braces: the parsed URL is the one built.

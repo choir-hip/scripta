@@ -46,6 +46,7 @@ The layer can request these and nothing else. Paths are below
 | `messages` | GET `v3/rooms/{roomId}/messages` | yes | 16 MiB |
 | `members` | GET `v3/rooms/{roomId}/members` | yes | 16 MiB |
 | `roomEncryption` | GET `v3/rooms/{roomId}/state/m.room.encryption` | yes | 1 MiB |
+| `setAgentGrant` | PUT `v3/rooms/{roomId}/state/x.agent.grant/{own id}` | yes | 1 MiB |
 | `sendEncrypted` | PUT `v3/rooms/{roomId}/send/m.room.encrypted/{txnId}` | yes | 64 MiB |
 | `setReadMarkers` | POST `v3/rooms/{roomId}/read_markers` | yes | 1 MiB |
 | `setDirectRooms` | PUT `v3/user/{own id}/account_data/m.direct` | yes | 1 MiB |
@@ -62,7 +63,9 @@ typing, public read receipts, `keys/changes`, the admin API, and anything
 that completes interactive auth.
 
 **Only encrypted room events are sent.** The `room-send` endpoint takes the
-event type `m.room.encrypted` only (in its type and at run time).
+event type `m.room.encrypted` only (in its type and at run time). The only
+state send in the allowlist is `agent-grant-state` (`setAgentGrant`), which is
+pinned to `x.agent.grant` and the signed-in session's own user id as state key.
 The crypto port's `room-message` kind is refused (`unencrypted-refused`,
 not retryable): the binding emits it only for an in-room verification flow,
 whose content is a plaintext `m.key.verification.*` event that matrix-rust-sdk
