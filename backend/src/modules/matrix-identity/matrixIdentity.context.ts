@@ -12,7 +12,7 @@ import {
   type HomeserverAdmin,
   type HomeserverFailure,
 } from "./matrixIdentity.homeserver";
-import type { MatrixAccountRow } from "./matrixIdentity.shared";
+import { isPersonLocalpart, type MatrixAccountRow } from "./matrixIdentity.shared";
 import { dbAccountStore, type AccountStore, type StoreResult } from "./matrixIdentity.store";
 
 /** The bridge's configuration, or null while it is switched off or not fully configured (inert). */
@@ -154,7 +154,12 @@ export async function activeAccountOf(bridgeState: Bridge, userId: string): Prom
     return failure("conflict", "Chat cannot be set up for this account. Contact your administrator.", "chat_identity_blocked");
   }
   if (row.state !== "active") return failure("forbidden", "Chat is closed for this account.", "chat_account_closed");
-  if (row.owner_user_id !== userId || row.server_name !== bridgeState.config.serverName) {
+  if (
+    row.kind !== "person" ||
+    row.owner_user_id !== userId ||
+    row.server_name !== bridgeState.config.serverName ||
+    !isPersonLocalpart(row.localpart)
+  ) {
     return internalFailure(new Error("matrix account row does not belong to the caller"));
   }
   return ok(row);

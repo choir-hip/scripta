@@ -24,7 +24,7 @@ import type { Db } from "../../lib/db";
 import { getOrgRole } from "../../lib/access";
 import { failure, internalFailure, ok, type ServiceResult } from "../../lib/serviceResult";
 import { bridge, UNAVAILABLE, type BridgeOverrides } from "./matrixIdentity.context";
-import { matrixUserId } from "./matrixIdentity.shared";
+import { isPersonLocalpart, matrixUserId } from "./matrixIdentity.shared";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const CONTACTS_DEFAULT_LIMIT = 50;
@@ -104,7 +104,9 @@ export async function resolveColleagues(
   const accounts = await b.store.findActiveForOwners(memberIds, b.config.serverName);
   if (!accounts.ok) return internalFailure(accounts.error);
   const accountByOwner = new Map(
-    accounts.data.filter((row) => row.owner_user_id !== null).map((row) => [row.owner_user_id as string, row]),
+    accounts.data
+      .filter((row) => row.owner_user_id !== null && row.kind === "person" && isPersonLocalpart(row.localpart))
+      .map((row) => [row.owner_user_id as string, row]),
   );
   const withChat = memberIds.filter((id) => accountByOwner.has(id));
   if (withChat.length === 0) return ok({ contacts: [], next_cursor: null });

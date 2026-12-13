@@ -6,8 +6,16 @@
 // home" a database fact, not a check in code.
 import type { Db } from "../../lib/db";
 import {
+  AGENT_DELIVERY_CREDENTIALS_TABLE,
+  AGENT_PRINCIPALS_TABLE,
+  AGENT_PRINCIPAL_COLUMNS,
+  AGENT_THREAD_GRANTS_TABLE,
   MATRIX_ACCOUNTS_TABLE,
   MATRIX_ACCOUNT_COLUMNS,
+  type AgentGrantRevokeReason,
+  type AgentPrincipalRow,
+  type AgentPrincipalState,
+  type AgentRuntime,
   type MatrixAccountRow,
 } from "./matrixIdentity.shared";
 import type { SealedResetSession, SealedSecret } from "./matrixIdentity.secrets";
@@ -20,6 +28,27 @@ export interface NewAccount {
   serverName: string;
   localpart: string;
   sealed: SealedSecret | null;
+}
+
+export interface NewAgentAccount {
+  id: string;
+  ownerUserId: string;
+  serverName: string;
+  localpart: string;
+}
+
+export interface NewAgentPrincipal {
+  id: string;
+  matrixAccountId: string;
+  ownerUserId: string;
+  runtime: AgentRuntime;
+}
+
+export interface RevokedAgentGrantSummary {
+  id: string;
+  principal_id: string;
+  owner_user_id: string;
+  room_id: string;
 }
 
 export interface AccountStore {
@@ -73,6 +102,23 @@ export interface AccountStore {
   insertSink(sink: { id: string; serverName: string; localpart: string; sealed: SealedSecret }): Promise<StoreResult<MatrixAccountRow | "duplicate">>;
   /** The sink is registered: provisioning -> active. */
   markSinkActive(id: string, now: Date): Promise<StoreResult<MatrixAccountRow | null>>;
+  /** Insert a `provisioning` agent row (`kind = 'agent'`); `duplicate` on localpart collision. */
+  insertAgentProvisioning(account: NewAgentAccount): Promise<StoreResult<MatrixAccountRow | "duplicate">>;
+  findAgentPrincipalById(principalId: string): Promise<StoreResult<AgentPrincipalRow | null>>;
+  findAgentPrincipalByAccountId(matrixAccountId: string): Promise<StoreResult<AgentPrincipalRow | null>>;
+  findAgentPrincipalsForOwner(
+    ownerUserId: string,
+    filter?: { runtime?: AgentRuntime; state?: AgentPrincipalState },
+  ): Promise<StoreResult<AgentPrincipalRow[]>>;
+  insertAgentPrincipal(principal: NewAgentPrincipal): Promise<StoreResult<AgentPrincipalRow | "duplicate">>;
+  revokeAgentPrincipal(principalId: string, reason: string, now: Date): Promise<StoreResult<AgentPrincipalRow | null>>;
+  revokeAgentPrincipalsForOwner(ownerUserId: string, reason: string, now: Date): Promise<StoreResult<AgentPrincipalRow[]>>;
+  revokeAgentGrants(
+    scope: { principalIds?: string[]; ownerUserId?: string },
+    reason: AgentGrantRevokeReason,
+    now: Date,
+  ): Promise<StoreResult<RevokedAgentGrantSummary[]>>;
+  revokeAgentDeliveryCredentials(principalIds: string[], now: Date): Promise<StoreResult<number>>;
 }
 
 const UNIQUE_VIOLATION = "23505";
@@ -326,6 +372,141 @@ export function dbAccountStore(db: Db): AccountStore {
         .maybeSingle();
       if (error) return { ok: false, error };
       return { ok: true, data: (data as MatrixAccountRow | null) ?? null };
+    },
+
+    async insertAgentProvisioning(account) {
+      const { data, error } = await table()
+        .insert({
+          id: account.id,
+          kind: "agent",
+          owner_user_id: account.ownerUserId,
+          server_name: account.serverName,
+          localpart: account.localpart,
+          state: "provisioning",
+        })
+        .select(MATRIX_ACCOUNT_COLUMNS)
+        .single();
+      if (error) {
+        if ((error as { code?: unknown }).code === UNIQUE_VIOLATION) return { ok: true, data: "duplicate" };
+        return { ok: false, error };
+      }
+      return { ok: true, data: data as MatrixAccountRow };
+    },
+
+    async findAgentPrincipalById(principalId) {
+      const { data, error } = await db
+        .from(AGENT_PRINCIPALS_TABLE)
+        .select(AGENT_PRINCIPAL_COLUMNS)
+        .eq("id", principalId)
+        .maybeSingle();
+      if (error) return { ok: false, error };
+      return { ok: true, data: (data as AgentPrincipalRow | null) ?? null };
+    },
+
+    async findAgentPrincipalByAccountId(matrixAccountId) {
+      const { data, error } = await db
+        .from(AGENT_PRINCIPALS_TABLE)
+        .select(AGENT_PRINCIPAL_COLUMNS)
+        .eq("matrix_account_id", matrixAccountId)
+        .maybeSingle();
+      if (error) return { ok: false, error };
+      return { ok: true, data: (data as AgentPrincipalRow | null) ?? null };
+    },
+
+    async findAgentPrincipalsForOwner(ownerUserId, filter) {
+      let query = db
+        .from(AGENT_PRINCIPALS_TABLE)
+        .select(AGENT_PRINCIPAL_COLUMNS)
+        .eq("owner_user_id", ownerUserId);
+      if (filter?.runtime) query = query.eq("runtime", filter.runtime);
+      if (filter?.state) query = query.eq("state", filter.state);
+      const { data, error } = await query.order("created_at", { ascending: true });
+      if (error) return { ok: false, error };
+      return { ok: true, data: (data ?? []) as AgentPrincipalRow[] };
+    },
+
+    async insertAgentPrincipal(principal) {
+      const { data, error } = await db
+        .from(AGENT_PRINCIPALS_TABLE)
+        .insert({
+          id: principal.id,
+          matrix_account_id: principal.matrixAccountId,
+          owner_user_id: principal.ownerUserId,
+          runtime: principal.runtime,
+          device_id: null,
+          state: "active",
+        })
+        .select(AGENT_PRINCIPAL_COLUMNS)
+        .single();
+      if (error) {
+        if ((error as { code?: unknown }).code === UNIQUE_VIOLATION) return { ok: true, data: "duplicate" };
+        return { ok: false, error };
+      }
+      return { ok: true, data: data as AgentPrincipalRow };
+    },
+
+    async revokeAgentPrincipal(principalId, reason, now) {
+      const { data, error } = await db
+        .from(AGENT_PRINCIPALS_TABLE)
+        .update({
+          state: "revoked",
+          revoked_at: now.toISOString(),
+          revoked_reason: reason,
+        })
+        .eq("id", principalId)
+        .eq("state", "active")
+        .select(AGENT_PRINCIPAL_COLUMNS)
+        .maybeSingle();
+      if (error) return { ok: false, error };
+      return { ok: true, data: (data as AgentPrincipalRow | null) ?? null };
+    },
+
+    async revokeAgentPrincipalsForOwner(ownerUserId, reason, now) {
+      const { data, error } = await db
+        .from(AGENT_PRINCIPALS_TABLE)
+        .update({
+          state: "revoked",
+          revoked_at: now.toISOString(),
+          revoked_reason: reason,
+        })
+        .eq("owner_user_id", ownerUserId)
+        .eq("state", "active")
+        .select(AGENT_PRINCIPAL_COLUMNS);
+      if (error) return { ok: false, error };
+      return { ok: true, data: (data ?? []) as AgentPrincipalRow[] };
+    },
+
+    async revokeAgentGrants(scope, reason, now) {
+      if (scope.principalIds && scope.principalIds.length === 0 && !scope.ownerUserId) {
+        return { ok: true, data: [] };
+      }
+      let query = db
+        .from(AGENT_THREAD_GRANTS_TABLE)
+        .update({
+          state: "revoked",
+          revoke_reason: reason,
+          revoked_at: now.toISOString(),
+        })
+        .in("state", ["pending", "active"]);
+      if (scope.ownerUserId) query = query.eq("owner_user_id", scope.ownerUserId);
+      if (scope.principalIds && scope.principalIds.length > 0) {
+        query = query.in("principal_id", scope.principalIds);
+      }
+      const { data, error } = await query.select("id, principal_id, owner_user_id, room_id");
+      if (error) return { ok: false, error };
+      return { ok: true, data: (data ?? []) as RevokedAgentGrantSummary[] };
+    },
+
+    async revokeAgentDeliveryCredentials(principalIds, now) {
+      if (principalIds.length === 0) return { ok: true, data: 0 };
+      const { data, error } = await db
+        .from(AGENT_DELIVERY_CREDENTIALS_TABLE)
+        .update({ revoked_at: now.toISOString() })
+        .in("principal_id", principalIds)
+        .is("revoked_at", null)
+        .select("id");
+      if (error) return { ok: false, error };
+      return { ok: true, data: (data ?? []).length };
     },
   };
 }

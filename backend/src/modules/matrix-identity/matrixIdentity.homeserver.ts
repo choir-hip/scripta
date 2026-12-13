@@ -87,7 +87,7 @@ export interface PublishedKeys {
 
 export interface HomeserverAdmin {
   /** Shared-secret registration of a non-admin account with a re-authentication-only password. */
-  registerUser(args: { localpart: string; password: string }): Promise<HomeserverResult<RegisteredUser>>;
+  registerUser(args: { localpart: string; password: string; displayname?: string }): Promise<HomeserverResult<RegisteredUser>>;
   /** Log out (and so delete) the device behind `accessToken`. */
   logout(accessToken: string): Promise<HomeserverResult<null>>;
   getUser(userId: string): Promise<HomeserverResult<HomeserverUser>>;
@@ -248,7 +248,7 @@ export function createHomeserverAdmin(options: HomeserverAdminOptions): Homeserv
   const userPath = (userId: string) => encodeURIComponent(userId);
 
   const client: HomeserverAdmin = {
-    async registerUser({ localpart, password }) {
+    async registerUser({ localpart, password, displayname }) {
       const nonceResult = await call("GET", "/_synapse/admin/v1/register");
       if (!nonceResult.ok) return nonceResult;
       const nonce = nonceResult.data.nonce;
@@ -259,6 +259,7 @@ export function createHomeserverAdmin(options: HomeserverAdminOptions): Homeserv
           username: localpart,
           password,
           admin: false,
+          ...(displayname !== undefined ? { displayname } : {}),
           mac: registrationMac({
             sharedSecret: options.registrationSharedSecret,
             nonce,

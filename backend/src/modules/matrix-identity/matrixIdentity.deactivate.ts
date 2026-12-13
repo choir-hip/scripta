@@ -29,11 +29,20 @@
 // (switched off, or rows on another server name), it fails, and the deletion
 // waits for an operator: it is delayed, never skipped.
 import type { Db } from "../../lib/db";
+import { recordAudit, type AuditEventInput } from "../../lib/audit";
 import { failure, internalFailure, ok, type ServiceResult } from "../../lib/serviceResult";
 import { bridge, describeFailure, readyMatrixIdentityConfig, type BridgeOverrides } from "./matrixIdentity.context";
 import { deleteEveryDevice } from "./matrixIdentity.devices";
-import { MATRIX_ACCOUNTS_TABLE, matrixUserId, type MatrixAccountRow } from "./matrixIdentity.shared";
-import { dbAccountStore } from "./matrixIdentity.store";
+import {
+  AGENT_GRANT_REVOKE_REASONS,
+  MATRIX_ACCOUNTS_TABLE,
+  isAgentLocalpart,
+  matrixUserId,
+  type AgentGrantRevokeReason,
+  type AgentPrincipalRow,
+  type MatrixAccountRow,
+} from "./matrixIdentity.shared";
+import { dbAccountStore, type AccountStore } from "./matrixIdentity.store";
 
 export interface CloseSummary {
   /** Rows closed by this call. */
@@ -42,7 +51,91 @@ export interface CloseSummary {
   alreadyClosed: number;
 }
 
+export interface DeactivateAgentPrincipalResult {
+  principal: AgentPrincipalRow;
+  revokedGrants: number;
+  revokedCredentials: number;
+  accountDeactivated: boolean;
+}
+
+export interface DeactivateAgentPrincipalsForOwnerResult {
+  deactivatedPrincipals: number;
+  revokedGrants: number;
+  revokedCredentials: number;
+  closedAccounts: number;
+}
+
 const MAX_ROUNDS = 5;
+const GRANT_REVOKE_REASON_SET = new Set<string>(AGENT_GRANT_REVOKE_REASONS);
+const defaultLog = (message: string, fields: Record<string, unknown>) =>
+  console.error(`[matrix-identity] ${message}`, fields);
+
+function toGrantRevokeReason(reason: string): AgentGrantRevokeReason {
+  return GRANT_REVOKE_REASON_SET.has(reason) ? (reason as AgentGrantRevokeReason) : "owner";
+}
+
+function makeAudit(db: Db, overrides: BridgeOverrides): (event: AuditEventInput) => Promise<void> {
+  return async (event) => {
+    try {
+      await (overrides.audit ?? ((e: AuditEventInput) => recordAudit(db, e)))(event);
+    } catch {
+      // recordAudit never throws; a test seam that throws must not break deactivation.
+    }
+  };
+}
+
+async function cascadeRevokeOwnerAgents(
+  store: AccountStore,
+  ownerUserId: string,
+  principalIds: string[],
+  reason: string,
+  now: Date,
+  audit: (event: AuditEventInput) => Promise<void>,
+): Promise<ServiceResult<{ revokedGrants: number; deactivatedPrincipals: number; revokedCredentials: number }>> {
+  const grantReason = toGrantRevokeReason(reason);
+  const grantsRes = await store.revokeAgentGrants({ ownerUserId }, grantReason, now);
+  if (!grantsRes.ok) return internalFailure(grantsRes.error);
+
+  const principalsRes = await store.revokeAgentPrincipalsForOwner(ownerUserId, reason, now);
+  if (!principalsRes.ok) return internalFailure(principalsRes.error);
+
+  const allPrincipalIds = [
+    ...new Set([...principalIds, ...principalsRes.data.map((p) => p.id)]),
+  ];
+  const credsRes = await store.revokeAgentDeliveryCredentials(allPrincipalIds, now);
+  if (!credsRes.ok) return internalFailure(credsRes.error);
+
+  for (const grant of grantsRes.data) {
+    await audit({
+      userId: ownerUserId,
+      action: "agent.grant.revoked",
+      surface: "agent-threads",
+      detail: {
+        grantId: grant.id,
+        principalId: grant.principal_id,
+        roomId: grant.room_id,
+        reason: grantReason,
+      },
+    });
+  }
+  for (const principal of principalsRes.data) {
+    await audit({
+      userId: ownerUserId,
+      action: "agent.principal.revoked",
+      surface: "agent-threads",
+      detail: {
+        principalId: principal.id,
+        reason,
+      },
+    });
+  }
+
+  return ok({
+    revokedGrants: grantsRes.data.length,
+    deactivatedPrincipals: principalsRes.data.length,
+    revokedCredentials: credsRes.data,
+  });
+}
 
 export async function closeMatrixAccountsForUser(
   db: Db,
@@ -54,9 +147,27 @@ export async function closeMatrixAccountsForUser(
   const store = overrides.store ?? dbAccountStore(db);
   const found = await store.findAllForOwner(userId);
   if (!found.ok) return internalFailure(found.error);
+  const principalsFound = await store.findAgentPrincipalsForOwner(userId);
+  if (!principalsFound.ok) return internalFailure(principalsFound.error);
+
   const open = found.data.filter((row) => row.state !== "deactivated");
   const summary: CloseSummary = { closed: 0, alreadyClosed: found.data.length - open.length };
-  if (open.length === 0) return ok(summary);
+
+  if (open.length === 0) {
+    if (principalsFound.data.length > 0) {
+      const now = (overrides.now ?? (() => new Date()))();
+      const cascaded = await cascadeRevokeOwnerAgents(
+        store,
+        userId,
+        principalsFound.data.map((p) => p.id),
+        "account-deleted",
+        now,
+        makeAudit(db, overrides),
+      );
+      if (!cascaded.ok) return cascaded;
+    }
+    return ok(summary);
+  }
 
   const config = overrides.config === undefined ? readyMatrixIdentityConfig() : overrides.config;
   const b = config ? bridge(db, { ...overrides, config, store }) : null;
@@ -76,11 +187,203 @@ export async function closeMatrixAccountsForUser(
         "chat_identity_unconfigured",
       );
     }
+  }
+
+  // Revoke agent grants, principals, and delivery credentials before closing
+  // Matrix accounts so no agent can mint tokens or deliver during deletion.
+  const cascaded = await cascadeRevokeOwnerAgents(
+    store,
+    userId,
+    principalsFound.data.map((p) => p.id),
+    "account-deleted",
+    b.now(),
+    b.audit,
+  );
+  if (!cascaded.ok) return cascaded;
+
+  for (const initial of open) {
     const closed = await closeRow(b, initial);
     if (!closed.ok) return closed;
     summary.closed += 1;
   }
   return ok(summary);
+}
+
+/**
+ * Revoke one agent principal, its live thread grants, and its delivery
+ * credentials, then deactivate its paired `kind = 'agent'` Matrix account
+ * on the homeserver best-effort following the bridge lifecycle state machine.
+ */
+export async function deactivateAgentPrincipal(
+  db: Db,
+  args: { principalId: string; reason?: string },
+  overrides: BridgeOverrides = {},
+): Promise<ServiceResult<DeactivateAgentPrincipalResult>> {
+  if (typeof args.principalId !== "string" || !args.principalId.trim()) {
+    return failure("validation", "principalId is required.", "invalid_principal_id");
+  }
+  const reason = args.reason === undefined ? "owner" : args.reason.trim();
+  if (!reason) {
+    return failure("validation", "reason must be a non-empty string.", "invalid_revoke_reason");
+  }
+
+  const store = overrides.store ?? dbAccountStore(db);
+  const now = (overrides.now ?? (() => new Date()))();
+  const audit = makeAudit(db, overrides);
+  const log = overrides.log ?? defaultLog;
+
+  const found = await store.findAgentPrincipalById(args.principalId);
+  if (!found.ok) return internalFailure(found.error);
+  const existing = found.data;
+  if (!existing) {
+    return failure("not_found", "Agent principal not found.", "agent_principal_not_found");
+  }
+
+  const grantReason = toGrantRevokeReason(reason);
+  const grantsRes = await store.revokeAgentGrants({ principalIds: [existing.id] }, grantReason, now);
+  if (!grantsRes.ok) return internalFailure(grantsRes.error);
+
+  const credsRes = await store.revokeAgentDeliveryCredentials([existing.id], now);
+  if (!credsRes.ok) return internalFailure(credsRes.error);
+
+  let updatedPrincipal = existing;
+  if (existing.state === "active") {
+    const revokedRes = await store.revokeAgentPrincipal(existing.id, reason, now);
+    if (!revokedRes.ok) return internalFailure(revokedRes.error);
+    if (revokedRes.data) {
+      updatedPrincipal = revokedRes.data;
+    } else {
+      const reread = await store.findAgentPrincipalById(existing.id);
+      if (!reread.ok) return internalFailure(reread.error);
+      if (reread.data) updatedPrincipal = reread.data;
+    }
+  }
+
+  for (const grant of grantsRes.data) {
+    await audit({
+      userId: existing.owner_user_id,
+      action: "agent.grant.revoked",
+      surface: "agent-threads",
+      detail: {
+        grantId: grant.id,
+        principalId: grant.principal_id,
+        roomId: grant.room_id,
+        reason: grantReason,
+      },
+    });
+  }
+  if (existing.state === "active" && updatedPrincipal.state === "revoked") {
+    await audit({
+      userId: existing.owner_user_id,
+      action: "agent.principal.revoked",
+      surface: "agent-threads",
+      detail: {
+        principalId: updatedPrincipal.id,
+        reason,
+      },
+    });
+  }
+
+  const accountFound = await store.findById(existing.matrix_account_id);
+  if (!accountFound.ok) return internalFailure(accountFound.error);
+  const account = accountFound.data;
+  let accountDeactivated = account?.state === "deactivated";
+
+  if (account && account.state !== "deactivated") {
+    if (account.kind !== "agent" || !isAgentLocalpart(account.localpart)) {
+      return internalFailure(new Error("agent principal is paired with a non-agent matrix account"));
+    }
+    const config = overrides.config === undefined ? readyMatrixIdentityConfig() : overrides.config;
+    const b = config ? bridge(db, { ...overrides, config, store }) : null;
+    if (b && account.server_name === b.config.serverName) {
+      const closed = await closeRow(b, account);
+      if (closed.ok) {
+        accountDeactivated = true;
+      } else {
+        log("agent principal matrix account deactivation deferred", {
+          principal_id: existing.id,
+          account_id: account.id,
+        });
+      }
+    }
+  }
+
+  return ok({
+    principal: updatedPrincipal,
+    revokedGrants: grantsRes.data.length,
+    revokedCredentials: credsRes.data,
+    accountDeactivated,
+  });
+}
+
+/**
+ * Revoke every agent principal, live thread grant, and delivery credential
+ * owned by `ownerUserId`, then deactivate their paired `kind = 'agent'` Matrix
+ * accounts on the homeserver best-effort.
+ */
+export async function deactivateAgentPrincipalsForOwner(
+  db: Db,
+  args: { ownerUserId: string; reason?: string },
+  overrides: BridgeOverrides = {},
+): Promise<ServiceResult<DeactivateAgentPrincipalsForOwnerResult>> {
+  if (typeof args.ownerUserId !== "string" || !args.ownerUserId.trim()) {
+    return failure("validation", "ownerUserId is required.", "invalid_owner_id");
+  }
+  const reason = args.reason === undefined ? "offboarding" : args.reason.trim();
+  if (!reason) {
+    return failure("validation", "reason must be a non-empty string.", "invalid_revoke_reason");
+  }
+
+  const store = overrides.store ?? dbAccountStore(db);
+  const now = (overrides.now ?? (() => new Date()))();
+  const audit = makeAudit(db, overrides);
+  const log = overrides.log ?? defaultLog;
+
+  const principalsFound = await store.findAgentPrincipalsForOwner(args.ownerUserId);
+  if (!principalsFound.ok) return internalFailure(principalsFound.error);
+
+  const cascaded = await cascadeRevokeOwnerAgents(
+    store,
+    args.ownerUserId,
+    principalsFound.data.map((p) => p.id),
+    reason,
+    now,
+    audit,
+  );
+  if (!cascaded.ok) return cascaded;
+
+  let closedAccounts = 0;
+  const config = overrides.config === undefined ? readyMatrixIdentityConfig() : overrides.config;
+  const b = config ? bridge(db, { ...overrides, config, store }) : null;
+
+  if (b) {
+    for (const principal of principalsFound.data) {
+      const accountFound = await store.findById(principal.matrix_account_id);
+      if (!accountFound.ok) return internalFailure(accountFound.error);
+      const account = accountFound.data;
+      if (!account || account.state === "deactivated") continue;
+      if (account.kind !== "agent" || !isAgentLocalpart(account.localpart)) {
+        return internalFailure(new Error("agent principal is paired with a non-agent matrix account"));
+      }
+      if (account.server_name !== b.config.serverName) continue;
+      const closed = await closeRow(b, account);
+      if (closed.ok) {
+        closedAccounts += 1;
+      } else {
+        log("agent principal matrix account deactivation deferred", {
+          principal_id: principal.id,
+          account_id: account.id,
+        });
+      }
+    }
+  }
+
+  return ok({
+    deactivatedPrincipals: cascaded.data.deactivatedPrincipals,
+    revokedGrants: cascaded.data.revokedGrants,
+    revokedCredentials: cascaded.data.revokedCredentials,
+    closedAccounts,
+  });
 }
 
 async function closeRow(
