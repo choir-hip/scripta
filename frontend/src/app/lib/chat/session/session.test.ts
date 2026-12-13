@@ -1891,4 +1891,80 @@ describe("edge cases, races, and error branches", () => {
         await Promise.all([rm9, st9]);
         expect(phase(s9)).toBe("idle");
     });
+
+    it("queued signOut() and stop() are not overwritten when owned.ended fires before prior settles", async () => {
+        // 1) signOut() queued while rig.session.start() is pending; owned.ended fires ("lost") before it settles
+        const h1 = makeHarness();
+        await h1.seed(A, "DEV1");
+        let resolveStart1!: (v: unknown) => void;
+        h1.deps = {
+            ...h1.deps,
+            createMatrixSession: ({ deviceId }) => ({
+                userId: A,
+                deviceId,
+                start: vi.fn().mockImplementationOnce(() => new Promise((r) => (resolveStart1 = r))).mockResolvedValue(ok({ userId: A, deviceId })) as never,
+                logout: vi.fn(async () => ok(null)),
+                leftovers: vi.fn(async () => ok([])),
+                abortAll: vi.fn(),
+            }),
+        };
+        const s1 = h1.createSession();
+        const up1 = s1.start();
+        await vi.waitFor(() => expect(resolveStart1).toBeDefined());
+        const so1 = s1.signOut();
+        h1.owned[0].state = "ended";
+        h1.owned[0].endWith("stolen");
+        await Promise.resolve();
+        resolveStart1(failure("aborted", true));
+        await Promise.all([up1, so1]);
+        expect(phase(s1)).toBe("signed-out");
+        expect(await h1.records.read()).toEqual({ ok: true, value: null });
+        expect(h1.ownership.takeOverAndDestroy).toHaveBeenCalledTimes(1);
+
+        // 2) stop() queued while rig.session.start() is pending; remoteSignOut + owned.ended fires before it settles
+        const h2 = makeHarness();
+        await h2.seed(A, "DEV1");
+        let resolveStart2!: (v: unknown) => void;
+        h2.deps = {
+            ...h2.deps,
+            createMatrixSession: ({ deviceId }) => ({
+                userId: A,
+                deviceId,
+                start: vi.fn().mockImplementationOnce(() => new Promise((r) => (resolveStart2 = r))).mockResolvedValue(ok({ userId: A, deviceId })) as never,
+                logout: vi.fn(async () => ok(null)),
+                leftovers: vi.fn(async () => ok([])),
+                abortAll: vi.fn(),
+            }),
+        };
+        const s2 = h2.createSession();
+        const up2 = s2.start();
+        await vi.waitFor(() => expect(resolveStart2).toBeDefined());
+        const st2 = s2.stop();
+        h2.openCalls[0].handOver!({ id: "r", reason: "sign-out" });
+        h2.owned[0].endWith("handed-over");
+        await Promise.resolve();
+        resolveStart2(failure("aborted", true));
+        await Promise.all([up2, st2]);
+        expect(phase(s2)).toBe("idle");
+
+        // 3) #halt and #expire route unexpected teardown throws to #crash instead of rejecting
+        const h3 = makeHarness();
+        const s3 = h3.createSession();
+        await s3.start();
+        h3.sessions[0].abortAll.mockImplementationOnce(() => {
+            throw new Error("halt boom");
+        });
+        await s3.stop();
+        expect(state(s3)).toMatchObject({ phase: "failed", notice: "something-went-wrong" });
+
+        const h4 = makeHarness();
+        const s4 = h4.createSession();
+        s4.setAppUser("u1");
+        await vi.waitFor(() => expect(phase(s4)).toBe("ready"));
+        h4.sessions[0].abortAll.mockImplementationOnce(() => {
+            throw new Error("expire boom");
+        });
+        s4.setAppUser(null);
+        await vi.waitFor(() => expect(state(s4)).toMatchObject({ phase: "failed", notice: "something-went-wrong" }));
+    });
 });

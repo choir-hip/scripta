@@ -44,6 +44,8 @@ const QUIET = new Set<ChatSessionState["phase"]>(["idle", "chat-off", "unsupport
 
 /** What one bring-up holds. Swapped out whole (`#rig = null`) the moment it is torn down, which is how late events know to stand down. */
 interface Rig {
+    gen: number;
+    expired: boolean;
     readonly record: DeviceRecord;
     readonly storeName: string;
     readonly session: MatrixSessionLike;
@@ -218,7 +220,7 @@ export class ChatSession {
             await prior.catch(swallow);
             await this.#teardown();
             this.#set(gen, state);
-        })();
+        })().catch((e) => this.#crash(gen, e));
         return this.#running;
     }
 
@@ -234,13 +236,17 @@ export class ChatSession {
         const gen = ++this.#gen;
         const prior = this.#running;
         this.#active = false;
+        if (this.#rig) {
+            this.#rig.gen = gen;
+            this.#rig.expired = true;
+        }
         this.#running = (async () => {
             await prior.catch(swallow);
             const rig = this.#rig;
             await rig?.client?.stop().catch(swallow);
             rig?.session.abortAll();
             this.#set(gen, { phase: "expired", notice: "session-expired" });
-        })();
+        })().catch((e) => this.#crash(gen, e));
         return this.#running;
     }
 
@@ -316,6 +322,8 @@ export class ChatSession {
             session = d.createMatrixSession({ deviceId: record.deviceId });
         }
         const rig: Rig = {
+            gen,
+            expired: false,
             record,
             storeName: chatStoreName(record.userId, record.deviceId),
             session,
@@ -665,12 +673,12 @@ export class ChatSession {
     }
 
     async #ended(rig: Rig, end: OwnershipEnd): Promise<void> {
-        if (this.#rig !== rig) return;
+        if (this.#rig !== rig || rig.gen !== this.#gen) return;
         const remoteSignOut = this.#remoteSignOut;
         this.#remoteSignOut = false;
         // Our own close and destroy, and a page that is going away, need nothing.
         if (end === "closed" || end === "destroyed" || end === "context-ending") return;
-        const wasExpired = this.#snap.state.phase === "expired";
+        const wasExpired = rig.expired || this.#snap.state.phase === "expired";
         const gen = ++this.#gen;
         this.#active = false;
         this.#rig = null;
@@ -687,7 +695,11 @@ export class ChatSession {
                 if (gen === this.#gen) this.#publish({ state: { phase: "signed-out" }, notice: null, cleanup: "none" });
                 return;
             }
-            if (wasExpired) return;
+            if (wasExpired) {
+                /* v8 ignore next -- covers lock loss before queued #expire() publishes */
+                if (this.#snap.state.phase !== "expired") this.#set(gen, { phase: "expired", notice: "session-expired" });
+                return;
+            }
             if (end === "failed") return this.#fail(gen, "something-went-wrong");
             const holder = end === "handed-over" ? "other-tab" : end === "hand-over-failed" ? "nobody" : "unknown";
             this.#set(gen, { phase: "elsewhere", holder, notice: end === "hand-over-failed" ? "closed-here" : "open-elsewhere" });
@@ -714,6 +726,8 @@ export class ChatSession {
         this.#publish({ state: { phase: "signing-out" } });
         this.#running = (async () => {
             await prior.catch(swallow);
+            /* v8 ignore next -- defensive guard; no active transition preempts signing-out */
+            if (gen !== this.#gen) return;
             await this.#signOutRun(gen);
         })().catch((e) => this.#crash(gen, e));
         return this.#running;
