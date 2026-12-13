@@ -112,6 +112,28 @@ export function publicationUrl(
     return `${baseUrl.protocol}//${token}.${baseUrl.host}${basePath}/`;
 }
 
+export function parsePublicationUrl(
+    config: Extract<PublishingConfig, { enabled: true }>,
+    rawUrl: string,
+): { token: string; path: string; prefix: string; urlStyle: "subdomain" | "path" } | null {
+    if (typeof rawUrl !== "string") return null;
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return null;
+    let parsed: URL;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        return null;
+    }
+    if (parsed.username || parsed.password) return null;
+    if (parsed.protocol !== config.baseUrl.protocol) return null;
+    if (parsed.port !== config.baseUrl.port) return null;
+    if (config.style === "path" && parsed.origin !== config.baseUrl.origin) return null;
+    const hit = tokenFromRequest(config, parsed.host, parsed.pathname);
+    if (!hit) return null;
+    return { ...hit, urlStyle: config.style };
+}
+
 /**
  * The token a content request names, and the path inside the publication,
  * or null when the request is not for a publication.
@@ -475,13 +497,7 @@ const FRAME_SOURCES = [
     "https://w.soundcloud.com",
 ];
 
-/**
- * A published page runs as an ordinary page on its own origin; the content
- * origin is what isolates it from the app. It may load media, styles, fonts
- * and scripts over https and frame the players above. It cannot submit forms
- * (no phishing pages), embed plugins, or be framed itself.
- */
-export const SITE_CSP = [
+const SITE_CSP_BASE_DIRECTIVES = [
     "default-src 'self' https: data: blob:",
     "script-src 'self' 'unsafe-inline' https:",
     "style-src 'self' 'unsafe-inline' https:",
@@ -493,8 +509,36 @@ export const SITE_CSP = [
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'none'",
-    "frame-ancestors 'none'",
-].join("; ");
+] as const;
+
+/**
+ * The app's own origin for CSP `frame-ancestors`, derived strictly from
+ * `FRONTEND_URL` (http: or https: only). Fails closed to `'none'` when unset,
+ * malformed, or any other scheme, and never emits `'self'` or `*`.
+ */
+export function siteFrameAncestors(env: NodeJS.ProcessEnv = process.env): string {
+    const raw = env.FRONTEND_URL?.trim();
+    if (!raw) return "'none'";
+    try {
+        const url = new URL(raw);
+        if (url.protocol !== "https:" && url.protocol !== "http:") return "'none'";
+        if (!url.origin || url.origin === "null") return "'none'";
+        return url.origin;
+    } catch {
+        return "'none'";
+    }
+}
+
+/**
+ * A published page runs as an ordinary page on its own origin; the content
+ * origin is what isolates it from the app. It may load media, styles, fonts
+ * and scripts over https and frame the players above. It cannot submit forms
+ * (no phishing pages), embed plugins, or be framed outside the app's own
+ * origin.
+ */
+export function siteCsp(env: NodeJS.ProcessEnv = process.env): string {
+    return [...SITE_CSP_BASE_DIRECTIVES, `frame-ancestors ${siteFrameAncestors(env)}`].join("; ");
+}
 
 /** The service's own pages (password, not found): no script at all. */
 export const PAGE_CSP =

@@ -147,9 +147,20 @@ describe("publishing an HTML article", () => {
         expect(page.headers["content-type"]).toBe("text/html; charset=utf-8");
         expect(page.headers["content-security-policy"]).toContain("frame-src https://www.youtube-nocookie.com");
         expect(page.headers["content-security-policy"]).toContain("form-action 'none'");
+        expect(page.headers["content-security-policy"]).toContain("frame-ancestors http://app.test");
+        expect(page.headers["content-security-policy"]).not.toContain("frame-ancestors 'none'");
+        expect(page.headers["x-frame-options"]).toBeUndefined();
         expect(page.headers["x-robots-tag"]).toBe("noindex, nofollow");
         expect(page.headers["referrer-policy"]).toBe("no-referrer");
         expect(page.text).toContain('<iframe referrerpolicy="strict-origin-when-cross-origin" src="https://www.youtube-nocookie.com/embed/abc">');
+
+        // Without a valid FRONTEND_URL, site pages fail closed to frame-ancestors 'none'.
+        const savedFrontendUrl = process.env.FRONTEND_URL;
+        delete process.env.FRONTEND_URL;
+        const closedPage = await request(publicationContentApp).get("/").set("Host", host);
+        expect(closedPage.status).toBe(200);
+        expect(closedPage.headers["content-security-policy"]).toContain("frame-ancestors 'none'");
+        process.env.FRONTEND_URL = savedFrontendUrl;
 
         const image = await request(publicationContentApp).get("/site-plan.png").set("Host", host);
         expect(image.status).toBe(200);
@@ -159,6 +170,8 @@ describe("publishing an HTML article", () => {
 
         const missing = await request(publicationContentApp).get("/missing.jpg").set("Host", host);
         expect(missing.status).toBe(404);
+        expect(missing.headers["content-security-policy"]).toContain("frame-ancestors 'none'");
+        expect(missing.headers["x-frame-options"]).toBe("DENY");
 
         // The copy is frozen: changing the document does not change the link.
         state.objects.set("documents/u1/article/Field notes.html", Buffer.from("<p>edited</p>"));
@@ -265,6 +278,8 @@ describe("password links", () => {
         const locked = await request(publicationContentApp).get("/").set("Host", host);
         expect(locked.status).toBe(401);
         expect(locked.headers["cache-control"]).toBe("no-store");
+        expect(locked.headers["content-security-policy"]).toContain("frame-ancestors 'none'");
+        expect(locked.headers["x-frame-options"]).toBe("DENY");
         expect(locked.text).toContain('action="/__unlock"');
         expect(locked.text).not.toContain("Field notes");
         const lockedImage = await request(publicationContentApp).get("/site-plan.png").set("Host", host);

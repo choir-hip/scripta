@@ -22,7 +22,6 @@ import {
     MEMBER_COOKIE,
     MEMBER_TTL_SECONDS,
     PAGE_CSP,
-    SITE_CSP,
     UNLOCK_COOKIE,
     UNLOCK_TTL_SECONDS,
     createPublication,
@@ -39,6 +38,7 @@ import {
     redeemSignInGrant,
     safeInnerPath,
     signInUrl,
+    siteCsp,
     publishingConfigView,
     revokePublication,
     tokenFromRequest,
@@ -298,7 +298,7 @@ publicationContentRouter.get(/.*/, asyncRoute(async (req, res) => {
     // Pages and SVG run script, so they carry the published-page policy.
     // PDFs and media carry none: a policy on a PDF can blank the browser's
     // own viewer, and they run nothing of ours.
-    if (/^text\/html|^image\/svg\+xml/.test(file.content_type)) res.setHeader("Content-Security-Policy", SITE_CSP);
+    if (/^text\/html|^image\/svg\+xml/.test(file.content_type)) res.setHeader("Content-Security-Policy", siteCsp());
     if (file.content_type === "application/pdf")
         res.setHeader("Content-Disposition", `inline; filename*=UTF-8''${encodeURIComponent(file.path)}`);
 
@@ -361,6 +361,7 @@ function sendPage(res: Response, status: number, title: string, body: string): v
     res.status(status);
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.setHeader("Content-Security-Policy", PAGE_CSP);
+    res.setHeader("X-Frame-Options", "DENY");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("X-Robots-Tag", "noindex, nofollow");
     res.setHeader("Referrer-Policy", "no-referrer");

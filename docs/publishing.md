@@ -104,11 +104,13 @@ memory in the backend process, so a restart clears it.
 
 ### Headers on a published page
 
-- **Pages and SVG.** They carry a content-security policy:
+- **Pages and SVG.** They carry `SITE_CSP` (`siteCsp()`):
   - `https:` is allowed for scripts, styles, images, media, fonts and `fetch`.
   - Frames are allowed only from the video and audio players named above.
   - `form-action 'none'`: forms cannot submit, so a published page cannot collect passwords.
-  - `object-src 'none'` and `frame-ancestors 'none'`.
+  - `object-src 'none'`.
+  - `frame-ancestors` allows only the app's own origin (`FRONTEND_URL`, failing closed to `'none'` when unset, invalid, or non-`http:`/`https:`). `X-Frame-Options` is omitted on site pages so the app can frame them in a sandboxed iframe.
+- **Service pages (password prompt, not-found, rate-limited).** They carry `PAGE_CSP` (`frame-ancestors 'none'`) and `X-Frame-Options: DENY` so they can never be framed.
 - **On every response:**
   - `X-Robots-Tag: noindex, nofollow`;
   - `nosniff`;

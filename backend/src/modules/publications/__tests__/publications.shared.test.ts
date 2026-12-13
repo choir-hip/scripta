@@ -1,14 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
+    PAGE_CSP,
     TOKEN_RE,
     hashPassword,
     hashToken,
     linkTokenEntropyBits,
     newLegacyToken,
     newToken,
+    parsePublicationUrl,
     publicationUrl,
     publishingConfig,
     sealToken,
+    siteCsp,
+    siteFrameAncestors,
     tokenFromRequest,
     unlockCookieValid,
     unlockCookieValue,
@@ -201,5 +205,145 @@ describe("passwords and unlock cookies", () => {
         expect(unlockCookieValid(row, `${value}x`, now)).toBe(false);
         expect(unlockCookieValid(row, "garbage", now)).toBe(false);
         expect(unlockCookieValid(row, undefined, now)).toBe(false);
+    });
+});
+
+describe("CSP policies", () => {
+    const BASELINE_SITE_CSP_DIRECTIVES = [
+        "default-src 'self' https: data: blob:",
+        "script-src 'self' 'unsafe-inline' https:",
+        "style-src 'self' 'unsafe-inline' https:",
+        "img-src 'self' https: data: blob:",
+        "media-src 'self' https: data: blob:",
+        "font-src 'self' https: data:",
+        "connect-src 'self' https:",
+        "frame-src https://www.youtube-nocookie.com https://www.youtube.com https://player.vimeo.com https://open.spotify.com https://w.soundcloud.com",
+        "object-src 'none'",
+        "base-uri 'self'",
+        "form-action 'none'",
+        "frame-ancestors 'none'",
+    ];
+
+    const BASELINE_PAGE_CSP =
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+
+    it("changes only frame-ancestors on site pages to the app origin and leaves PAGE_CSP untouched", () => {
+        const policy = siteCsp({ FRONTEND_URL: "https://app.example.com" } as NodeJS.ProcessEnv);
+        const directives = policy.split("; ");
+        expect(directives).toHaveLength(BASELINE_SITE_CSP_DIRECTIVES.length);
+
+        const diffs = directives
+            .map((directive, idx) => ({
+                idx,
+                before: BASELINE_SITE_CSP_DIRECTIVES[idx],
+                after: directive,
+            }))
+            .filter((entry) => entry.before !== entry.after);
+
+        expect(diffs).toEqual([
+            {
+                idx: BASELINE_SITE_CSP_DIRECTIVES.length - 1,
+                before: "frame-ancestors 'none'",
+                after: "frame-ancestors https://app.example.com",
+            },
+        ]);
+        expect(PAGE_CSP).toBe(BASELINE_PAGE_CSP);
+        expect(PAGE_CSP).toContain("frame-ancestors 'none'");
+    });
+
+    it("derives frame-ancestors strictly from FRONTEND_URL origin and fails closed to 'none'", () => {
+        expect(siteFrameAncestors({ FRONTEND_URL: "https://app.example.com/chat?x=1#frag" } as NodeJS.ProcessEnv)).toBe(
+            "https://app.example.com",
+        );
+        expect(siteFrameAncestors({ FRONTEND_URL: "http://localhost:3000/" } as NodeJS.ProcessEnv)).toBe(
+            "http://localhost:3000",
+        );
+        expect(siteFrameAncestors({ FRONTEND_URL: "https://user:pass@app.example.com:8443/sub" } as NodeJS.ProcessEnv)).toBe(
+            "https://app.example.com:8443",
+        );
+
+        for (const bad of [
+            undefined,
+            "",
+            "   ",
+            "not a url",
+            "*",
+            "'self'",
+            "ftp://app.example.com",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "null",
+        ]) {
+            const envArg = (bad === undefined ? {} : { FRONTEND_URL: bad }) as NodeJS.ProcessEnv;
+            expect(siteFrameAncestors(envArg)).toBe("'none'");
+            expect(siteCsp(envArg)).toContain("frame-ancestors 'none'");
+            expect(siteCsp(envArg)).not.toContain("frame-ancestors 'self'");
+            expect(siteCsp(envArg)).not.toContain("frame-ancestors *");
+        }
+    });
+});
+
+describe("parsePublicationUrl", () => {
+    const token = "34-chapeau-1207-shiso-calabaza-3981-mango-602";
+
+    it("parses valid subdomain URLs and refuses wrong origin, scheme, port, userinfo, or style mismatch", () => {
+        const config = enabled();
+        expect(parsePublicationUrl(config, `https://${token}.pub.example.com/`)).toEqual({
+            token,
+            path: "",
+            prefix: "/",
+            urlStyle: "subdomain",
+        });
+        expect(parsePublicationUrl(config, `https://${token}.pub.example.com/img/a.png`)).toEqual({
+            token,
+            path: "img/a.png",
+            prefix: "/",
+            urlStyle: "subdomain",
+        });
+        expect(parsePublicationUrl(config, `https://${token}.pub.example.com:443/`)).toMatchObject({ token });
+
+        for (const bad of [
+            "",
+            "not-a-url",
+            `http://${token}.pub.example.com/`,
+            `https://${token}.pub.example.com:8443/`,
+            `https://user:pass@${token}.pub.example.com/`,
+            `https://${token}.evil.com/`,
+            `https://sub.${token}.pub.example.com/`,
+            `https://pub.example.com/${token}/`,
+            "https://app.example.com/documents/123",
+        ]) {
+            expect(parsePublicationUrl(config, bad)).toBeNull();
+        }
+    });
+
+    it("parses valid path URLs and refuses host or basePath mismatches", () => {
+        const config = enabled({
+            PUBLICATION_URL_STYLE: "path",
+            PUBLICATION_BASE_URL: "http://localhost:3002/p/",
+        });
+        expect(parsePublicationUrl(config, `http://localhost:3002/p/${token}/`)).toEqual({
+            token,
+            path: "",
+            prefix: `/p/${token}/`,
+            urlStyle: "path",
+        });
+        expect(parsePublicationUrl(config, `http://localhost:3002/p/${token}/chart.png`)).toEqual({
+            token,
+            path: "chart.png",
+            prefix: `/p/${token}/`,
+            urlStyle: "path",
+        });
+
+        for (const bad of [
+            `https://localhost:3002/p/${token}/`,
+            `http://localhost:3003/p/${token}/`,
+            `http://evil.example.com/p/${token}/`,
+            `http://${token}.localhost:3002/`,
+            `http://localhost:3002/other/${token}/`,
+            `http://user@localhost:3002/p/${token}/`,
+        ]) {
+            expect(parsePublicationUrl(config, bad)).toBeNull();
+        }
     });
 });
