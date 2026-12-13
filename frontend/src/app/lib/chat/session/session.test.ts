@@ -45,6 +45,20 @@ describe("first run on a device", () => {
         expect(h.clients[0].start).toHaveBeenCalledTimes(1);
     });
 
+    it("exposes matrixSession() and identity() only while holding an active rig", async () => {
+        const s = h.createSession();
+        expect(s.matrixSession()).toBeNull();
+        expect(s.identity()).toBeNull();
+
+        await s.start();
+        expect(s.matrixSession()).toBe(h.sessions[0]);
+        expect(s.identity()).toEqual({ userId: A, deviceId: "DEV1" });
+
+        await s.stop();
+        expect(s.matrixSession()).toBeNull();
+        expect(s.identity()).toBeNull();
+    });
+
     it("sends an identity this device made but the server never took again, without asking", async () => {
         h.identityAnswers.push(identity("needs-bootstrap", "unaccepted"));
         const s = h.createSession();

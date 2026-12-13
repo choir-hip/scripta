@@ -43,7 +43,10 @@ export function useChatSession(options: { enabled: boolean; appUserId: string | 
         if (!session) return;
         return () => {
             if (session.getSnapshot().state.phase === "signing-out") {
-                void session.signOut().finally(() => void session.stop());
+                void session
+                    .signOut()
+                    .finally(() => void session.stop())
+                    .catch(() => undefined);
                 return;
             }
             void session.stop();

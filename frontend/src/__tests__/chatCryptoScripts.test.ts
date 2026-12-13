@@ -508,6 +508,39 @@ describe("check-chat-crypto-unloaded", () => {
         expect(findCryptoInBuild(next)).toEqual([
             { file: "static/chunks/chat-live.js", marker: "chat_crypto_test_double" },
         ]);
+
+        // 4) Nested static chunk/media paths containing `/` are followed through expandReachable.
+        rmSync(join(next, "static", "chunks", "worker-boot.js"));
+        rmSync(join(next, "static", "chunks", "worker-wasm.js"));
+        rmSync(join(next, "static", "media", "crypto.worker.123.ts"));
+        rmSync(join(next, "static", "media", "matrix_sdk_crypto_wasm_bg.123.wasm"));
+        mkdirSync(join(next, "static", "chunks", "nested"), { recursive: true });
+        mkdirSync(join(next, "static", "media", "nested"), { recursive: true });
+        writeFileSync(
+            join(next, "static", "chunks", "chat-live.js"),
+            'Symbol.for("chat-crypto.forbid-test-doubles"); new Worker("/_next/static/chunks/nested/worker-boot.js");',
+        );
+        writeFileSync(
+            join(next, "static", "chunks", "nested", "worker-boot.js"),
+            '"/_next/static/media/nested/crypto.worker.123.ts"; "/_next/static/media/nested/matrix_sdk_crypto_wasm_bg.123.wasm";',
+        );
+        writeFileSync(join(next, "static", "media", "nested", "crypto.worker.123.ts"), "");
+        writeFileSync(join(next, "static", "media", "nested", "matrix_sdk_crypto_wasm_bg.123.wasm"), "\0asm");
+        expect(findCryptoInBuild(next)).toEqual([]);
+
+        // 5) Fails closed when react-loadable-manifest has no lazy /chat seeds (even if clientModules lists the chunk).
+        writeFileSync(join(next, "server", "app", "(pages)", "chat", "page", "react-loadable-manifest.json"), "{}");
+        writeFileSync(join(next, "server", "app", "(pages)", "chat", "[roomId]", "page", "react-loadable-manifest.json"), "{}");
+        writeFileSync(
+            join(next, "server", "app", "(pages)", "chat", "page_client-reference-manifest.js"),
+            'globalThis.__RSC_MANIFEST["/(pages)/chat/page"] = ' +
+                JSON.stringify({
+                    clientModules: { chatLive: { chunks: ["/_next/static/chunks/chat-live.js"] } },
+                    entryJSFiles: { "[project]/src/app/(pages)/chat/page": ["static/chunks/root.js", "static/chunks/chat-entry.js"] },
+                }) +
+                ";",
+        );
+        expect(findCryptoInBuild(next).length).toBeGreaterThan(0);
     });
 
     it("refuses a folder that is not a build", () => {

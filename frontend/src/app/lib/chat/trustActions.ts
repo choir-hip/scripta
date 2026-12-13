@@ -136,24 +136,13 @@ function mapVerificationState(state: VerificationState): VerificationView {
 }
 
 /**
- * Pure reducer mapping a `CryptoPort` `VerificationState` into the S5 emoji
- * verification UI state machine. Guards against stale `flowId`s and backward
- * phase regressions when `prev` (or `options.activeFlowId`) is supplied.
- * QR phases are treated as ready without QR UI (H2).
+ * Pure reducer merging a `VerificationView` against the previous view,
+ * guarding against stale `flowId`s and backward phase regressions.
  */
-export function reduceVerificationState(
-    state: VerificationState | null,
+export function reduceVerificationView(
+    mapped: VerificationView,
     prev?: VerificationView | null,
-    options?: ReduceVerificationOptions,
 ): VerificationView {
-    if (state === null) return IDLE_VERIFICATION_VIEW;
-
-    if (options?.activeFlowId !== undefined && state.flowId !== options.activeFlowId) {
-        return prev ?? IDLE_VERIFICATION_VIEW;
-    }
-
-    const mapped = mapVerificationState(state);
-
     if (!prev || prev.flowId === null) {
         return mapped;
     }
@@ -182,6 +171,26 @@ export function reduceVerificationState(
     }
 
     return mapped;
+}
+
+/**
+ * Pure reducer mapping a `CryptoPort` `VerificationState` into the S5 emoji
+ * verification UI state machine. Guards against stale `flowId`s and backward
+ * phase regressions when `prev` (or `options.activeFlowId`) is supplied.
+ * QR phases are treated as ready without QR UI (H2).
+ */
+export function reduceVerificationState(
+    state: VerificationState | null,
+    prev?: VerificationView | null,
+    options?: ReduceVerificationOptions,
+): VerificationView {
+    if (state === null) return IDLE_VERIFICATION_VIEW;
+
+    if (options?.activeFlowId !== undefined && state.flowId !== options.activeFlowId) {
+        return prev ?? IDLE_VERIFICATION_VIEW;
+    }
+
+    return reduceVerificationView(mapVerificationState(state), prev);
 }
 
 /** Formats a base64 safety key into space-separated 4-character groups for comparison. */

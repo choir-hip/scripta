@@ -46,7 +46,7 @@ const ALLOWED_CHAT_ROUTE_KEYS = new Set([
 const ALLOWED_CHAT_MANIFEST_RE =
     /^server\/app\/\(pages\)\/chat(\/\[roomId\])?\/page(_client-reference-manifest\.js|\/(react-loadable-manifest|build-manifest)\.json)$/;
 
-const STATIC_REF_RE = /(?:\/_next\/)?(static\/(?:chunks|media)\/[A-Za-z0-9._-]+)/g;
+const STATIC_REF_RE = /(?:\/_next\/)?(static\/(?:chunks|media)\/[A-Za-z0-9._/-]+)/g;
 
 function normalizeStaticPath(ref) {
     if (typeof ref !== "string") return null;
@@ -128,7 +128,6 @@ function collectRouteReachability(nextDir) {
     const nonChatSeeds = new Set();
     const chatSyncSeeds = new Set();
     const chatLazySeeds = new Set();
-    const chatClientModuleSeeds = new Set();
 
     const topManifest = join(nextDir, "build-manifest.json");
     if (existsSync(topManifest)) {
@@ -153,7 +152,7 @@ function collectRouteReachability(nextDir) {
                 if (!manifest) continue;
                 if (manifest.clientModules && typeof manifest.clientModules === "object") {
                     for (const mod of Object.values(manifest.clientModules)) {
-                        addRefs(isChatRoute ? chatClientModuleSeeds : nonChatSeeds, mod?.chunks);
+                        if (!isChatRoute) addRefs(nonChatSeeds, mod?.chunks);
                     }
                 }
                 if (manifest.entryJSFiles && typeof manifest.entryJSFiles === "object") {
@@ -187,11 +186,9 @@ function collectRouteReachability(nextDir) {
 
     const allNonChatSeeds = new Set([...rootSet, ...nonChatSeeds]);
     const nonChatReachable = expandReachable(nextDir, allNonChatSeeds);
-    const chatAllowedSeeds =
-        chatLazySeeds.size > 0
-            ? chatLazySeeds
-            : new Set([...chatClientModuleSeeds].filter((c) => !nonChatReachable.has(c)));
-    const chatAllowedReachable = expandReachable(nextDir, chatAllowedSeeds);
+    // Fail closed when react-loadable-manifest has no lazy /chat seeds: never
+    // fall back to eager clientModules, which would allow eager crypto bundles.
+    const chatAllowedReachable = expandReachable(nextDir, chatLazySeeds);
 
     return { nonChatReachable, chatSyncSeeds, chatAllowedReachable };
 }

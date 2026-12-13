@@ -17,6 +17,7 @@ import {
     createTrustActions,
     IDLE_VERIFICATION_VIEW,
     reduceVerificationState,
+    reduceVerificationView,
     type DeviceActionFailureReason,
     type ManagedDevice,
     type VerificationView,
@@ -33,6 +34,7 @@ import type { IdentityChangeModalItem } from "./IdentityChangeModal";
 import type {
     ChatRoomActions,
     ChatSessionGateState,
+    ChatWorkspaceClient,
     GateErrorCode,
     MemberIdentityStatus,
 } from "./types";
@@ -84,6 +86,7 @@ export interface LiveChatGateResult {
 
 interface ScopedVerificationState {
     readonly scope: string | null;
+    readonly client: ChatWorkspaceClient | null;
     readonly open: boolean;
     readonly view: VerificationView;
     readonly incoming: VerificationView | null;
@@ -95,6 +98,7 @@ interface ScopedVerificationState {
 
 const EMPTY_VERIFICATION_STATE: ScopedVerificationState = {
     scope: null,
+    client: null,
     open: false,
     view: IDLE_VERIFICATION_VIEW,
     incoming: null,
@@ -106,6 +110,7 @@ const EMPTY_VERIFICATION_STATE: ScopedVerificationState = {
 
 interface ScopedDevicesState {
     readonly scope: string | null;
+    readonly client: ChatWorkspaceClient | null;
     readonly open: boolean;
     readonly loading: boolean;
     readonly thisDevice: ManagedDevice | null;
@@ -120,6 +125,7 @@ interface ScopedDevicesState {
 
 const EMPTY_DEVICES_STATE: ScopedDevicesState = {
     scope: null,
+    client: null,
     open: false,
     loading: false,
     thisDevice: null,
@@ -134,6 +140,7 @@ const EMPTY_DEVICES_STATE: ScopedDevicesState = {
 
 interface ScopedIdentityState {
     readonly scope: string | null;
+    readonly client: ChatWorkspaceClient | null;
     readonly map: Readonly<Record<string, IdentityState>>;
     readonly roomsVersion: number;
     readonly modalOpen: boolean;
@@ -143,6 +150,7 @@ interface ScopedIdentityState {
 
 const EMPTY_IDENTITY_STATE: ScopedIdentityState = {
     scope: null,
+    client: null,
     map: {},
     roomsVersion: 0,
     modalOpen: false,
@@ -259,9 +267,11 @@ export function useLiveChatGate({
     const identity = inSession ? session?.identity() ?? null : null;
     const ownUserId = identity?.userId ?? null;
     const ownDeviceId = identity?.deviceId ?? null;
+
+    const [sessionGen, setSessionGen] = useState(0);
     const sessionScope =
         inSession && ownUserId && ownDeviceId
-            ? `${ownUserId}:${ownDeviceId}`
+            ? `${sessionGen}:${ownUserId}:${ownDeviceId}`
             : null;
 
     const [dismissedNoticeKeys, setDismissedNoticeKeys] = useState<ReadonlySet<string>>(
@@ -276,21 +286,34 @@ export function useLiveChatGate({
     const [rawIdentity, setRawIdentity] = useState<ScopedIdentityState>(
         EMPTY_IDENTITY_STATE,
     );
-    const [helpModalScope, setHelpModalScope] = useState<string | null>(null);
+    const [helpModalScope, setHelpModalScope] = useState<{
+        readonly scope: string;
+        readonly client: ChatWorkspaceClient | null;
+    } | null>(null);
 
     const verificationState =
-        sessionScope !== null && rawVerification.scope === sessionScope
+        sessionScope !== null &&
+        rawVerification.scope === sessionScope &&
+        rawVerification.client === activeClient
             ? rawVerification
             : EMPTY_VERIFICATION_STATE;
     const devicesState =
-        sessionScope !== null && rawDevices.scope === sessionScope
+        sessionScope !== null &&
+        rawDevices.scope === sessionScope &&
+        rawDevices.client === activeClient
             ? rawDevices
             : EMPTY_DEVICES_STATE;
     const identityState =
-        sessionScope !== null && rawIdentity.scope === sessionScope
+        sessionScope !== null &&
+        rawIdentity.scope === sessionScope &&
+        rawIdentity.client === activeClient
             ? rawIdentity
             : EMPTY_IDENTITY_STATE;
-    const helpModalOpen = sessionScope !== null && helpModalScope === sessionScope;
+    const helpModalOpen =
+        sessionScope !== null &&
+        helpModalScope !== null &&
+        helpModalScope.scope === sessionScope &&
+        helpModalScope.client === activeClient;
 
     const updateVerification = useCallback(
         (
@@ -299,13 +322,17 @@ export function useLiveChatGate({
             if (!sessionScope) return;
             setRawVerification((prev) => {
                 const base =
-                    prev.scope === sessionScope
+                    prev.scope === sessionScope && prev.client === activeClient
                         ? prev
-                        : { ...EMPTY_VERIFICATION_STATE, scope: sessionScope };
+                        : {
+                              ...EMPTY_VERIFICATION_STATE,
+                              scope: sessionScope,
+                              client: activeClient,
+                          };
                 return updater(base);
             });
         },
-        [sessionScope],
+        [sessionScope, activeClient],
     );
 
     const updateDevices = useCallback(
@@ -313,13 +340,17 @@ export function useLiveChatGate({
             if (!sessionScope) return;
             setRawDevices((prev) => {
                 const base =
-                    prev.scope === sessionScope
+                    prev.scope === sessionScope && prev.client === activeClient
                         ? prev
-                        : { ...EMPTY_DEVICES_STATE, scope: sessionScope };
+                        : {
+                              ...EMPTY_DEVICES_STATE,
+                              scope: sessionScope,
+                              client: activeClient,
+                          };
                 return updater(base);
             });
         },
-        [sessionScope],
+        [sessionScope, activeClient],
     );
 
     const updateIdentity = useCallback(
@@ -327,38 +358,86 @@ export function useLiveChatGate({
             if (!sessionScope) return;
             setRawIdentity((prev) => {
                 const base =
-                    prev.scope === sessionScope
+                    prev.scope === sessionScope && prev.client === activeClient
                         ? prev
-                        : { ...EMPTY_IDENTITY_STATE, scope: sessionScope };
+                        : {
+                              ...EMPTY_IDENTITY_STATE,
+                              scope: sessionScope,
+                              client: activeClient,
+                          };
                 return updater(base);
             });
         },
-        [sessionScope],
+        [sessionScope, activeClient],
     );
 
-    const verificationViewRef = useRef<VerificationView>(verificationState.view);
-    const verificationModalOpenRef = useRef<boolean>(verificationState.open);
-    const devicesModalOpenRef = useRef<boolean>(devicesState.open);
+    const sessionGenRef = useRef(0);
+    const prevSessionKeyRef = useRef({
+        inSession,
+        activeClient,
+        ownUserId,
+        ownDeviceId,
+        session,
+    });
+    const verificationViewRef = useRef<VerificationView>(IDLE_VERIFICATION_VIEW);
+    const verificationModalOpenRef = useRef<boolean>(false);
+    const devicesModalOpenRef = useRef<boolean>(false);
     const phaseRef = useRef(phase);
     const fetchedIdentityUsersRef = useRef<Set<string>>(new Set());
+    const verificationQueueRef = useRef<Promise<void>>(Promise.resolve());
+    const verificationRequestEpochRef = useRef(0);
     const devicesEpochRef = useRef(0);
     const identityModalEpochRef = useRef(0);
-
-    useEffect(() => {
-        verificationViewRef.current = verificationState.view;
-    }, [verificationState.view]);
-
-    useEffect(() => {
-        verificationModalOpenRef.current = verificationState.open;
-    }, [verificationState.open]);
-
-    useEffect(() => {
-        devicesModalOpenRef.current = devicesState.open;
-    }, [devicesState.open]);
+    const acknowledgingUsersRef = useRef<Set<string>>(new Set());
 
     useEffect(() => {
         phaseRef.current = phase;
     }, [phase]);
+
+    useEffect(() => {
+        const prev = prevSessionKeyRef.current;
+        const leftSession = prev.inSession && !inSession;
+        const switchedClientOrIdentity =
+            prev.activeClient !== activeClient ||
+            prev.ownUserId !== ownUserId ||
+            prev.ownDeviceId !== ownDeviceId ||
+            prev.session !== session;
+
+        if (!leftSession && !switchedClientOrIdentity) {
+            return;
+        }
+
+        prevSessionKeyRef.current = {
+            inSession,
+            activeClient,
+            ownUserId,
+            ownDeviceId,
+            session,
+        };
+
+        const shouldBump =
+            leftSession || (prev.inSession && switchedClientOrIdentity);
+        if (shouldBump) {
+            const nextGen = sessionGenRef.current + 1;
+            sessionGenRef.current = nextGen;
+            setSessionGen(nextGen);
+        }
+
+        setRawVerification(EMPTY_VERIFICATION_STATE);
+        setRawDevices(EMPTY_DEVICES_STATE);
+        setRawIdentity(EMPTY_IDENTITY_STATE);
+        setHelpModalScope(null);
+
+        verificationViewRef.current = IDLE_VERIFICATION_VIEW;
+        verificationModalOpenRef.current = false;
+        devicesModalOpenRef.current = false;
+        fetchedIdentityUsersRef.current.clear();
+        verificationQueueRef.current = Promise.resolve();
+        verificationRequestEpochRef.current += 1;
+        devicesEpochRef.current += 1;
+        identityModalEpochRef.current += 1;
+        acknowledgingUsersRef.current.clear();
+    }, [inSession, activeClient, ownUserId, ownDeviceId, session]);
 
     useEffect(() => {
         if (phase === "chat-off") {
@@ -414,10 +493,11 @@ export function useLiveChatGate({
 
     const refreshUserIdentity = useCallback(
         async (userId: string) => {
+            const gen = sessionGenRef.current;
             const port = session?.cryptoPort();
             if (!port) return;
             const res = await port.identityState(userId);
-            if (!res.ok) return;
+            if (sessionGenRef.current !== gen || !res.ok) return;
             updateIdentity((prev) => ({
                 ...prev,
                 map: { ...prev.map, [userId]: res.value },
@@ -429,6 +509,7 @@ export function useLiveChatGate({
     const applyDeviceFetch = useCallback(
         async (showLoading: boolean) => {
             if (!trustActions) return;
+            const gen = sessionGenRef.current;
             const epoch = ++devicesEpochRef.current;
             if (showLoading) {
                 updateDevices((prev) => ({
@@ -442,7 +523,12 @@ export function useLiveChatGate({
                 trustActions.loadDevices(),
                 trustActions.loadPrekeyHealth(),
             ]);
-            if (epoch !== devicesEpochRef.current) return;
+            if (
+                sessionGenRef.current !== gen ||
+                epoch !== devicesEpochRef.current
+            ) {
+                return;
+            }
             updateDevices((prev) => ({
                 ...prev,
                 loading: false,
@@ -480,13 +566,21 @@ export function useLiveChatGate({
         ) {
             return;
         }
+        const gen = sessionGenRef.current;
+        if (sessionGen !== gen) return;
         let cancelled = false;
         const epoch = ++devicesEpochRef.current;
         void Promise.all([
             trustActions.loadDevices(),
             trustActions.loadPrekeyHealth(),
         ]).then(([devRes, prekeyRes]) => {
-            if (cancelled || epoch !== devicesEpochRef.current) return;
+            if (
+                cancelled ||
+                sessionGenRef.current !== gen ||
+                epoch !== devicesEpochRef.current
+            ) {
+                return;
+            }
             updateDevices((prev) => ({
                 ...prev,
                 loading: false,
@@ -515,6 +609,7 @@ export function useLiveChatGate({
         lockReason,
         trustActions,
         sessionScope,
+        sessionGen,
         devicesState.loaded,
         updateDevices,
     ]);
@@ -522,34 +617,48 @@ export function useLiveChatGate({
     // Sync identity states for joined room members, verifications, and live crypto events.
     useEffect(() => {
         if (!activeClient || !session || !trustActions || !sessionScope) return;
+        const gen = sessionGenRef.current;
+        if (sessionGen !== gen) return;
         let cancelled = false;
         fetchedIdentityUsersRef.current.clear();
+        const inFlightIdentityUsers = new Set<string>();
 
         const syncRoomIdentities = () => {
+            if (cancelled || sessionGenRef.current !== gen) return;
             const port = session.cryptoPort();
             if (!port) return;
-            const missing: string[] = [];
+            const missing = new Set<string>();
             for (const room of activeClient.rooms()) {
                 if (room.membership !== "join") continue;
                 for (const member of activeClient.members(room.roomId)) {
                     if (member.membership !== "join") continue;
-                    if (!fetchedIdentityUsersRef.current.has(member.userId)) {
-                        fetchedIdentityUsersRef.current.add(member.userId);
-                        missing.push(member.userId);
+                    if (
+                        !fetchedIdentityUsersRef.current.has(member.userId) &&
+                        !inFlightIdentityUsers.has(member.userId)
+                    ) {
+                        inFlightIdentityUsers.add(member.userId);
+                        missing.add(member.userId);
                     }
                 }
             }
-            if (missing.length === 0) return;
+            if (missing.size === 0) return;
             void Promise.all(
-                missing.map(async (uid) => {
-                    const res = await port.identityState(uid);
-                    return res.ok ? ([uid, res.value] as const) : null;
+                [...missing].map(async (uid) => {
+                    try {
+                        const res = await port.identityState(uid);
+                        return res.ok ? ([uid, res.value] as const) : null;
+                    } finally {
+                        inFlightIdentityUsers.delete(uid);
+                    }
                 }),
             ).then((results) => {
-                if (cancelled) return;
+                if (cancelled || sessionGenRef.current !== gen) return;
                 const patch: Record<string, IdentityState> = {};
                 for (const entry of results) {
-                    if (entry) patch[entry[0]] = entry[1];
+                    if (entry) {
+                        fetchedIdentityUsersRef.current.add(entry[0]);
+                        patch[entry[0]] = entry[1];
+                    }
                 }
                 if (Object.keys(patch).length > 0) {
                     updateIdentity((prev) => ({
@@ -561,43 +670,73 @@ export function useLiveChatGate({
         };
 
         const handleVerificationState = async (state: VerificationState) => {
-            if (cancelled) return;
+            if (cancelled || sessionGenRef.current !== gen) return;
             if (state.phase === "incoming") {
                 const view = reduceVerificationState(state);
-                updateVerification((prev) => {
-                    const autoOpen =
-                        phaseRef.current === "ready" &&
-                        !verificationModalOpenRef.current;
-                    return {
-                        ...prev,
-                        incoming: view,
-                        ...(autoOpen
-                            ? {
-                                  open: true,
-                                  view,
-                                  error: null,
-                                  targetDisplayName: view.ownDevice
-                                      ? null
-                                      : lookupMemberDisplayName(view.otherUserId),
-                              }
-                            : {}),
-                    };
-                });
+                const autoOpen =
+                    !verificationModalOpenRef.current &&
+                    (phaseRef.current === "ready" ||
+                        (phaseRef.current === "locked" && view.ownDevice));
+                if (autoOpen) {
+                    verificationViewRef.current = view;
+                    verificationModalOpenRef.current = true;
+                }
+                updateVerification((prev) => ({
+                    ...prev,
+                    incoming: view,
+                    ...(autoOpen
+                        ? {
+                              open: true,
+                              view,
+                              error: null,
+                              targetDisplayName: view.ownDevice
+                                  ? null
+                                  : lookupMemberDisplayName(view.otherUserId),
+                          }
+                        : {}),
+                }));
                 return;
             }
 
             const synced = await trustActions.syncVerificationEvent(state, {
                 currentView: verificationViewRef.current,
             });
-            if (cancelled) return;
+            if (cancelled || sessionGenRef.current !== gen) return;
             if (!synced.ok) {
-                updateVerification((prev) => ({ ...prev, error: synced.message }));
+                const cur = verificationViewRef.current;
+                const alreadyAdvanced =
+                    cur.flowId === state.flowId &&
+                    (cur.phase === "showing-emojis" ||
+                        cur.phase === "waiting-confirm" ||
+                        cur.phase === "done" ||
+                        cur.phase === "cancelled");
+                if (!alreadyAdvanced) {
+                    updateVerification((prev) => ({ ...prev, error: synced.message }));
+                }
                 return;
             }
-            const nextView = synced.value;
+            const prevView = verificationViewRef.current;
+            const nextView = reduceVerificationView(synced.value, prevView);
+            const autoOpenLockedEmoji =
+                phaseRef.current === "locked" &&
+                nextView.ownDevice &&
+                nextView.phase === "showing-emojis" &&
+                prevView.phase !== "showing-emojis" &&
+                !verificationModalOpenRef.current;
+            verificationViewRef.current = nextView;
+            if (autoOpenLockedEmoji) {
+                verificationModalOpenRef.current = true;
+            }
             updateVerification((prev) => ({
                 ...prev,
                 view: nextView,
+                ...(autoOpenLockedEmoji
+                    ? {
+                          open: true,
+                          error: null,
+                          targetDisplayName: null,
+                      }
+                    : {}),
                 incoming:
                     prev.incoming?.flowId === nextView.flowId &&
                     nextView.phase !== "incoming"
@@ -616,7 +755,7 @@ export function useLiveChatGate({
         syncRoomIdentities();
 
         void trustActions.listVerifications().then((res) => {
-            if (cancelled || !res.ok) return;
+            if (cancelled || sessionGenRef.current !== gen || !res.ok) return;
             const active = res.value.find(
                 (v) =>
                     v.phase !== "idle" &&
@@ -626,17 +765,64 @@ export function useLiveChatGate({
             );
             const incoming = res.value.find((v) => v.phase === "incoming") ?? null;
             if (active || incoming) {
+                const prevView = verificationViewRef.current;
+                const nextActive =
+                    active && prevView.flowId === null
+                        ? reduceVerificationView(active, prevView)
+                        : null;
+                const autoOpenLockedEmoji =
+                    phaseRef.current === "locked" &&
+                    nextActive !== null &&
+                    nextActive.ownDevice &&
+                    nextActive.phase === "showing-emojis" &&
+                    !verificationModalOpenRef.current;
+                const autoOpenIncoming =
+                    !nextActive &&
+                    incoming !== null &&
+                    !verificationModalOpenRef.current &&
+                    (phaseRef.current === "ready" ||
+                        (phaseRef.current === "locked" && incoming.ownDevice));
+
+                if (autoOpenIncoming && incoming) {
+                    verificationViewRef.current = incoming;
+                    verificationModalOpenRef.current = true;
+                } else if (nextActive) {
+                    verificationViewRef.current = nextActive;
+                    if (autoOpenLockedEmoji) {
+                        verificationModalOpenRef.current = true;
+                    }
+                }
+
                 updateVerification((prev) => ({
                     ...prev,
                     view:
-                        active && prev.view.flowId === null ? active : prev.view,
+                        autoOpenIncoming && incoming
+                            ? incoming
+                            : nextActive && prev.view.flowId === null
+                              ? nextActive
+                              : prev.view,
                     incoming: incoming ?? prev.incoming,
+                    ...(autoOpenIncoming && incoming
+                        ? {
+                              open: true,
+                              error: null,
+                              targetDisplayName: incoming.ownDevice
+                                  ? null
+                                  : lookupMemberDisplayName(incoming.otherUserId),
+                          }
+                        : autoOpenLockedEmoji
+                          ? {
+                                open: true,
+                                error: null,
+                                targetDisplayName: null,
+                            }
+                          : {}),
                 }));
             }
         });
 
         void trustActions.loadPrekeyHealth().then((res) => {
-            if (!cancelled && res.ok) {
+            if (!cancelled && sessionGenRef.current === gen && res.ok) {
                 updateDevices((prev) => ({
                     ...prev,
                     prekeyAttention: res.value.attentionRequired,
@@ -645,7 +831,7 @@ export function useLiveChatGate({
         });
 
         const unsubscribe = activeClient.subscribe((event: ChatEvent) => {
-            if (cancelled) return;
+            if (cancelled || sessionGenRef.current !== gen) return;
             if (event.type === "rooms" || event.type === "timeline") {
                 updateIdentity((prev) => ({
                     ...prev,
@@ -660,7 +846,15 @@ export function useLiveChatGate({
             } else if (event.type === "crypto-events") {
                 for (const ce of event.events) {
                     if (ce.type === "verification") {
-                        void handleVerificationState(ce.state);
+                        const state = ce.state;
+                        verificationQueueRef.current = verificationQueueRef.current
+                            .then(() => {
+                                const run = handleVerificationState(state);
+                                return state.phase === "sas-incoming"
+                                    ? Promise.resolve()
+                                    : run;
+                            })
+                            .catch(() => undefined);
                     } else if (ce.type === "identity-changed") {
                         updateIdentity((prev) => ({
                             ...prev,
@@ -673,7 +867,11 @@ export function useLiveChatGate({
                         }));
                     } else if (ce.type === "prekeys-retired") {
                         void trustActions.loadPrekeyHealth().then((res) => {
-                            if (!cancelled && res.ok) {
+                            if (
+                                !cancelled &&
+                                sessionGenRef.current === gen &&
+                                res.ok
+                            ) {
                                 updateDevices((prev) => ({
                                     ...prev,
                                     prekeyAttention: res.value.attentionRequired,
@@ -694,6 +892,7 @@ export function useLiveChatGate({
         session,
         trustActions,
         sessionScope,
+        sessionGen,
         lookupMemberDisplayName,
         refreshUserIdentity,
         applyDeviceFetch,
@@ -763,15 +962,27 @@ export function useLiveChatGate({
     const startVerificationFlow = useCallback(
         async (userId: string, deviceId: string | null, displayName: string | null) => {
             if (!trustActions) return;
+            const gen = sessionGenRef.current;
+            const reqEpoch = ++verificationRequestEpochRef.current;
+            devicesModalOpenRef.current = false;
+            verificationModalOpenRef.current = true;
+            verificationViewRef.current = IDLE_VERIFICATION_VIEW;
             updateDevices((prev) => ({ ...prev, open: false }));
             updateVerification((prev) => ({
                 ...prev,
                 open: true,
+                view: IDLE_VERIFICATION_VIEW,
                 targetDisplayName: displayName,
                 error: null,
                 busy: true,
             }));
             const res = await trustActions.startVerification(userId, deviceId);
+            if (
+                sessionGenRef.current !== gen ||
+                verificationRequestEpochRef.current !== reqEpoch
+            ) {
+                return;
+            }
             if (!res.ok) {
                 updateVerification((prev) => ({
                     ...prev,
@@ -780,12 +991,17 @@ export function useLiveChatGate({
                 }));
                 return;
             }
+            const nextView = reduceVerificationView(
+                res.value,
+                verificationViewRef.current,
+            );
+            verificationViewRef.current = nextView;
             updateVerification((prev) => ({
                 ...prev,
                 busy: false,
-                view: res.value,
+                view: nextView,
                 incoming:
-                    prev.incoming?.flowId === res.value.flowId
+                    prev.incoming?.flowId === nextView.flowId
                         ? null
                         : prev.incoming,
             }));
@@ -798,33 +1014,48 @@ export function useLiveChatGate({
             op: () => ReturnType<NonNullable<typeof trustActions>["acceptVerification"]>,
             options?: { readonly closeOnCancel?: boolean },
         ) => {
+            const gen = sessionGenRef.current;
+            const startView = verificationViewRef.current;
             updateVerification((prev) => ({ ...prev, error: null, busy: true }));
             const res = await op();
+            if (sessionGenRef.current !== gen) return;
             if (!res.ok) {
+                const cur = verificationViewRef.current;
+                const superseded =
+                    cur.flowId !== startView.flowId ||
+                    cur.phase !== startView.phase;
                 updateVerification((prev) => ({
                     ...prev,
                     busy: false,
-                    error: res.message,
+                    ...(superseded ? {} : { error: res.message }),
                 }));
                 return;
+            }
+            const nextView = reduceVerificationView(
+                res.value,
+                verificationViewRef.current,
+            );
+            const shouldClose = Boolean(
+                options?.closeOnCancel && nextView.phase === "cancelled",
+            );
+            verificationViewRef.current = nextView;
+            if (shouldClose) {
+                verificationModalOpenRef.current = false;
             }
             updateVerification((prev) => ({
                 ...prev,
                 busy: false,
-                view: res.value,
+                view: nextView,
                 incoming:
-                    prev.incoming?.flowId === res.value.flowId
+                    prev.incoming?.flowId === nextView.flowId
                         ? null
                         : prev.incoming,
-                open:
-                    options?.closeOnCancel && res.value.phase === "cancelled"
-                        ? false
-                        : prev.open,
+                open: shouldClose ? false : prev.open,
             }));
-            if (res.value.phase === "done") {
-                if (!res.value.ownDevice && res.value.otherUserId) {
-                    void refreshUserIdentity(res.value.otherUserId);
-                } else if (res.value.ownDevice && devicesModalOpenRef.current) {
+            if (nextView.phase === "done") {
+                if (!nextView.ownDevice && nextView.otherUserId) {
+                    void refreshUserIdentity(nextView.otherUserId);
+                } else if (nextView.ownDevice && devicesModalOpenRef.current) {
                     void applyDeviceFetch(false);
                 }
             }
@@ -833,6 +1064,7 @@ export function useLiveChatGate({
     );
 
     const openDevicesModal = useCallback(() => {
+        devicesModalOpenRef.current = true;
         updateDevices((prev) => ({ ...prev, open: true }));
         void applyDeviceFetch(true);
     }, [updateDevices, applyDeviceFetch]);
@@ -840,8 +1072,15 @@ export function useLiveChatGate({
     const handleRemoveDevice = useCallback(
         async (deviceId: string) => {
             if (!trustActions) return;
-            updateDevices((prev) => ({ ...prev, removingDeviceId: deviceId }));
+            const gen = sessionGenRef.current;
+            updateDevices((prev) => ({
+                ...prev,
+                removingDeviceId: deviceId,
+                error: null,
+                errorReason: null,
+            }));
             const res = await trustActions.removeDevice(deviceId);
+            if (sessionGenRef.current !== gen) return;
             if (!res.ok) {
                 updateDevices((prev) => ({
                     ...prev,
@@ -859,8 +1098,15 @@ export function useLiveChatGate({
 
     const handleRemoveAllDevices = useCallback(async () => {
         if (!trustActions) return;
-        updateDevices((prev) => ({ ...prev, removingAll: true }));
+        const gen = sessionGenRef.current;
+        updateDevices((prev) => ({
+            ...prev,
+            removingAll: true,
+            error: null,
+            errorReason: null,
+        }));
         const res = await trustActions.removeAllDevices();
+        if (sessionGenRef.current !== gen) return;
         if (!res.ok) {
             updateDevices((prev) => ({
                 ...prev,
@@ -870,6 +1116,7 @@ export function useLiveChatGate({
             }));
             return;
         }
+        devicesModalOpenRef.current = false;
         updateDevices((prev) => ({ ...prev, removingAll: false, open: false }));
         actions.signOut();
     }, [trustActions, updateDevices, actions]);
@@ -877,6 +1124,7 @@ export function useLiveChatGate({
     const openIdentityChangeModal = useCallback(
         async (_roomId: string, userIds: readonly string[]) => {
             if (!trustActions) return;
+            const gen = sessionGenRef.current;
             const unique = [...new Set(userIds)];
             const epoch = ++identityModalEpochRef.current;
             updateIdentity((prev) => ({
@@ -902,7 +1150,12 @@ export function useLiveChatGate({
                     } satisfies IdentityChangeModalItem;
                 }),
             );
-            if (epoch !== identityModalEpochRef.current) return;
+            if (
+                sessionGenRef.current !== gen ||
+                epoch !== identityModalEpochRef.current
+            ) {
+                return;
+            }
             updateIdentity((prev) => ({ ...prev, items: loaded }));
         },
         [trustActions, lookupMemberDisplayName, updateIdentity],
@@ -930,40 +1183,55 @@ export function useLiveChatGate({
 
     const acknowledgeIdentityUser = useCallback(
         async (userId: string, verifyAfter: boolean) => {
-            if (!trustActions) return;
-            updateIdentity((prev) => ({ ...prev, acceptingUserId: userId }));
-            const res = await trustActions.acknowledgeIdentityChange(userId);
-            if (!res.ok) {
-                updateIdentity((prev) => ({
-                    ...prev,
-                    acceptingUserId: null,
-                    items: prev.items.map((item) =>
-                        item.userId === userId
-                            ? { ...item, error: res.message }
-                            : item,
-                    ),
-                }));
+            if (!trustActions || acknowledgingUsersRef.current.has(userId)) {
                 return;
             }
-            await refreshUserIdentity(userId);
-            retryFailedIdentitySends(userId);
-            updateIdentity((prev) => {
-                const nextItems = prev.items.filter(
-                    (item) => item.userId !== userId,
-                );
-                return {
-                    ...prev,
-                    acceptingUserId: null,
-                    items: nextItems,
-                    modalOpen: verifyAfter || nextItems.length === 0 ? false : prev.modalOpen,
-                };
-            });
-            if (verifyAfter) {
-                await startVerificationFlow(
-                    userId,
-                    null,
-                    lookupMemberDisplayName(userId),
-                );
+            const gen = sessionGenRef.current;
+            acknowledgingUsersRef.current.add(userId);
+            try {
+                updateIdentity((prev) => ({ ...prev, acceptingUserId: userId }));
+                const res = await trustActions.acknowledgeIdentityChange(userId);
+                if (sessionGenRef.current !== gen) return;
+                if (!res.ok) {
+                    updateIdentity((prev) => ({
+                        ...prev,
+                        acceptingUserId: null,
+                        items: prev.items.map((item) =>
+                            item.userId === userId
+                                ? { ...item, error: res.message }
+                                : item,
+                        ),
+                    }));
+                    return;
+                }
+                await refreshUserIdentity(userId);
+                if (sessionGenRef.current !== gen) return;
+                retryFailedIdentitySends(userId);
+                updateIdentity((prev) => {
+                    const nextItems = prev.items.filter(
+                        (item) => item.userId !== userId,
+                    );
+                    return {
+                        ...prev,
+                        acceptingUserId: null,
+                        items: nextItems,
+                        modalOpen:
+                            verifyAfter || nextItems.length === 0
+                                ? false
+                                : prev.modalOpen,
+                    };
+                });
+                if (verifyAfter) {
+                    await startVerificationFlow(
+                        userId,
+                        null,
+                        lookupMemberDisplayName(userId),
+                    );
+                }
+            } finally {
+                if (sessionGenRef.current === gen) {
+                    acknowledgingUsersRef.current.delete(userId);
+                }
             }
         },
         [
@@ -1045,17 +1313,6 @@ export function useLiveChatGate({
                         onShowDevices: openDevicesModal,
                     };
                 }
-                const noOther = hasNoOtherApprovedDevice(
-                    devicesState.loaded,
-                    devicesState.otherDevices,
-                );
-                if (noOther) {
-                    return {
-                        status: "locked",
-                        reason: "no-other-device",
-                        onShowDevices: openDevicesModal,
-                    };
-                }
                 const v = verificationState.view;
                 const incoming = verificationState.incoming;
                 const activeOwnFlow =
@@ -1064,6 +1321,17 @@ export function useLiveChatGate({
                     (v.phase === "ready" ||
                         v.phase === "showing-emojis" ||
                         v.phase === "waiting-confirm");
+                const noOther = hasNoOtherApprovedDevice(
+                    devicesState.loaded,
+                    devicesState.otherDevices,
+                );
+                if (noOther && !incoming && !activeOwnFlow) {
+                    return {
+                        status: "locked",
+                        reason: "no-other-device",
+                        onShowDevices: openDevicesModal,
+                    };
+                }
                 return {
                     status: "locked",
                     reason: "verify-this-device",
@@ -1075,11 +1343,17 @@ export function useLiveChatGate({
                         ? () => {
                               const fid = incoming.flowId;
                               if (!fid || !trustActions) return;
+                              const targetDisplayName = incoming.ownDevice
+                                  ? null
+                                  : lookupMemberDisplayName(incoming.otherUserId);
+                              verificationViewRef.current = incoming;
+                              verificationModalOpenRef.current = true;
                               updateVerification((prev) => ({
                                   ...prev,
                                   open: true,
                                   view: incoming,
-                                  targetDisplayName: null,
+                                  error: null,
+                                  targetDisplayName,
                               }));
                               void runVerificationModalStep(() =>
                                   trustActions.acceptVerification(fid),
@@ -1087,11 +1361,13 @@ export function useLiveChatGate({
                           }
                         : undefined,
                     onOpenVerification: activeOwnFlow
-                        ? () =>
+                        ? () => {
+                              verificationModalOpenRef.current = true;
                               updateVerification((prev) => ({
                                   ...prev,
                                   open: true,
-                              }))
+                              }));
+                          }
                         : undefined,
                     onShowDevices: openDevicesModal,
                 };
@@ -1130,7 +1406,13 @@ export function useLiveChatGate({
                         ),
                     roomActions,
                     onShowDevices: openDevicesModal,
-                    onShowHelp: () => setHelpModalScope(sessionScope),
+                    onShowHelp: sessionScope
+                        ? () =>
+                              setHelpModalScope({
+                                  scope: sessionScope,
+                                  client: activeClient,
+                              })
+                        : undefined,
                 };
             }
         }
@@ -1156,6 +1438,7 @@ export function useLiveChatGate({
         openIdentityChangeModal,
         lookupMemberDisplayName,
         roomActions,
+        activeClient,
     ]);
 
     const effectiveMayNeedRestart =
@@ -1172,8 +1455,10 @@ export function useLiveChatGate({
             busy: verificationState.busy,
             error: verificationState.error,
             verificationMayNeedRestart: effectiveMayNeedRestart,
-            onClose: () =>
-                updateVerification((prev) => ({ ...prev, open: false })),
+            onClose: () => {
+                verificationModalOpenRef.current = false;
+                updateVerification((prev) => ({ ...prev, open: false }));
+            },
             onAcceptRequest: (flowId) =>
                 trustActions
                     ? runVerificationModalStep(() =>
@@ -1221,7 +1506,10 @@ export function useLiveChatGate({
         },
         devicesModal: {
             open: inSession && devicesState.open,
-            onClose: () => updateDevices((prev) => ({ ...prev, open: false })),
+            onClose: () => {
+                devicesModalOpenRef.current = false;
+                updateDevices((prev) => ({ ...prev, open: false }));
+            },
             loading: devicesState.loading,
             thisDevice: devicesState.thisDevice,
             otherDevices: devicesState.otherDevices,

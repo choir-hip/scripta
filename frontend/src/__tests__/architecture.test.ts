@@ -453,7 +453,6 @@ const RELEASE_DIR = realpathSync(join(REPO, "packages/chat-crypto/release"));
 /** Release files to read as other text, or to add (absolute path -> text): the rule's tests plant a re-export with it. */
 type Overlay = Record<string, string>;
 const PROTOCOL_FILE = realpathSync(join(RELEASE_DIR, "js/worker-protocol/index.js"));
-const LOCK_NAMES = new Set(["serveCryptoPort", "withStoreLocks"]);
 
 /** The release file (real path) a file in the release resolves `spec` to, the way a bundler would: extension or folder index added. */
 function releaseFileAt(path: string, overlay: Overlay = {}): string | null {

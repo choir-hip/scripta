@@ -519,4 +519,570 @@ describe("useLiveChatGate", () => {
         expect(removeAllMatrixDevices).toHaveBeenCalledTimes(1);
         expect(session.signOut).toHaveBeenCalledTimes(1);
     });
+
+    it("clears scoped state and re-runs loadDevices across locked -> elsewhere -> locked with the same userId:deviceId", async () => {
+        const user = userEvent.setup();
+        const port = createMockCryptoPort();
+        port.userDevices.mockResolvedValue(
+            ok([
+                { userId: "@alice:home.example", deviceId: "THISDEV", displayName: "Web browser", signedByOwner: false, verified: false, blacklisted: false, isThisDevice: true },
+                { userId: "@alice:home.example", deviceId: "OTHERDEV", displayName: "Work laptop", signedByOwner: true, verified: true, blacklisted: false, isThisDevice: false },
+            ]),
+        );
+
+        const client = new FakeChatWorkspaceClient();
+        const session = createFakeChatSession(port);
+        render(<LiveHarness session={session} />);
+
+        act(() => {
+            session.emit({
+                state: { phase: "locked", reason: "approve-this-browser", client: client as never, newDevice: false },
+                notice: null,
+                cleanup: "none",
+            });
+        });
+
+        expect(await screen.findByText("Approve this browser from another device of yours")).toBeInTheDocument();
+        await waitFor(() => expect(fetchMatrixDevices).toHaveBeenCalledTimes(1));
+
+        await user.click(screen.getByRole("button", { name: "Show my devices" }));
+        expect(await screen.findByText("Work laptop")).toBeInTheDocument();
+
+        // Transition to elsewhere, then back to locked with the exact same client and userId:deviceId.
+        act(() => {
+            session.emit({
+                state: { phase: "elsewhere", holder: "other-tab", notice: "open-elsewhere" },
+                notice: null,
+                cleanup: "none",
+            });
+        });
+        expect(screen.getByText("Chat is open in another tab")).toBeInTheDocument();
+        expect(screen.queryByText("Work laptop")).toBeNull();
+
+        vi.mocked(fetchMatrixDevices).mockResolvedValueOnce(
+            matrixOk({ devices: [{ deviceId: "THISDEV", displayName: "Web browser", lastSeenTs: 1_700_000_000_000 }] }),
+        );
+        vi.mocked(listMatrixDevices).mockResolvedValueOnce([
+            { device_id: "THISDEV", display_name: "Web browser", last_seen_at: "2026-12-01T00:00:00Z" },
+        ]);
+        port.userDevices.mockResolvedValueOnce(
+            ok([{ userId: "@alice:home.example", deviceId: "THISDEV", displayName: "Web browser", signedByOwner: false, verified: false, blacklisted: false, isThisDevice: true }]),
+        );
+
+        act(() => {
+            session.emit({
+                state: { phase: "locked", reason: "approve-this-browser", client: client as never, newDevice: false },
+                notice: null,
+                cleanup: "none",
+            });
+        });
+
+        await waitFor(() => expect(fetchMatrixDevices).toHaveBeenCalledTimes(3));
+        expect(await screen.findByText("No other approved device available")).toBeInTheDocument();
+        // Stale DevicesModal must remain closed.
+        expect(screen.queryByText("No other devices")).toBeNull();
+    });
+
+    it("guards in-flight removeAllDevices and acknowledgeIdentityUser against session expiry so late resolutions never affect a newer session", async () => {
+        const user = userEvent.setup();
+        const port = createMockCryptoPort();
+        port.identityState.mockImplementation(async (uid: string) => {
+            if (uid === "@bob:other.example") {
+                return ok({
+                    kind: "changed" as const,
+                    userId: "@bob:other.example",
+                    masterKey: "NEWKEY1234",
+                    previousMasterKey: "OLDKEY5678",
+                    was: "verified" as const,
+                });
+            }
+            return ok({ kind: "own" as const, userId: uid, masterKey: "ALICEKEY", verified: true });
+        });
+
+        let resolveRemoveAll!: (v: { removed: number }) => void;
+        vi.mocked(removeAllMatrixDevices).mockImplementationOnce(
+            () => new Promise((r) => (resolveRemoveAll = r)),
+        );
+
+        let resolveAck!: (v: CryptoResult<{ action: "withdrawn"; syncWithinMs: number }>) => void;
+        port.acknowledgeIdentityChange.mockImplementationOnce(
+            () => new Promise((r) => (resolveAck = r)),
+        );
+
+        const client1 = new FakeChatWorkspaceClient();
+        client1.setRooms([
+            makeRoom({ roomId: "!group:home.example", name: "Room 1", directWith: null, joinedCount: 2 }),
+        ]);
+        client1.setMembers("!group:home.example", [
+            { userId: "@alice:home.example", membership: "join", displayName: "Alice", powerLevel: 100 },
+            { userId: "@bob:other.example", membership: "join", displayName: "Bob", powerLevel: 0 },
+        ]);
+        client1.setTimeline("!group:home.example", [
+            {
+                key: "local:retry-1",
+                eventId: null,
+                txnId: "retry-1",
+                sender: "@alice:home.example",
+                ts: null,
+                state: {
+                    s: "failed",
+                    failure: { code: "identity-needs-acknowledgement", users: ["@bob:other.example"] },
+                    text: "Paused msg",
+                },
+            },
+        ]);
+
+        const client2 = new FakeChatWorkspaceClient();
+        const session = createFakeChatSession(port);
+        render(<LiveHarness session={session} initialRoomId="!group:home.example" />);
+
+        act(() => {
+            session.emit({
+                state: { phase: "ready", client: client1 as never, newDevice: false },
+                notice: null,
+                cleanup: "none",
+            });
+        });
+
+        // 1) Start removeAllDevices, expire session, start new session, then resolve stale removeAllDevices.
+        await user.click(screen.getByRole("button", { name: "Chat options" }));
+        await user.click(await screen.findByText("Devices"));
+        await user.click(await screen.findByRole("button", { name: "Sign out of chat everywhere" }));
+        await user.click(screen.getByRole("button", { name: "Sign out everywhere" }));
+        await waitFor(() => expect(resolveRemoveAll).toBeDefined());
+
+        // Also start acknowledgeIdentityUser on client1 after closing devices or directly while in client1?
+        // Expire first to verify removeAllDevices guard, then test acknowledgeIdentityUser on a new session.
+        act(() => {
+            session.emit({ state: { phase: "expired", notice: "session-expired" }, notice: null, cleanup: "none" });
+        });
+        act(() => {
+            session.emit({
+                state: { phase: "ready", client: client1 as never, newDevice: false },
+                notice: null,
+                cleanup: "none",
+            });
+        });
+
+        await act(async () => {
+            resolveRemoveAll({ removed: 2 });
+            await Promise.resolve();
+        });
+        expect(session.signOut).not.toHaveBeenCalled();
+
+        // 2) Start acknowledgeIdentityUser (with rapid double-click guard) in client1, expire, enter client2, then resolve stale ack.
+        await user.click(await screen.findByRole("button", { name: "Accept and verify again" }));
+        expect(await screen.findByText("Security key changed")).toBeInTheDocument();
+        const ackBtns = screen.getAllByRole("button", { name: "Accept and verify again" });
+        const modalAckBtn = ackBtns[ackBtns.length - 1];
+        await user.click(modalAckBtn);
+        await user.click(modalAckBtn);
+        expect(port.acknowledgeIdentityChange).toHaveBeenCalledTimes(1);
+        await waitFor(() => expect(resolveAck).toBeDefined());
+
+        act(() => {
+            session.emit({ state: { phase: "expired", notice: "session-expired" }, notice: null, cleanup: "none" });
+        });
+        act(() => {
+            session.emit({
+                state: { phase: "ready", client: client2 as never, newDevice: false },
+                notice: null,
+                cleanup: "none",
+            });
+        });
+
+        await act(async () => {
+            resolveAck(ok({ action: "withdrawn", syncWithinMs: 0 }));
+            await Promise.resolve();
+        });
+
+        expect(client1.retriedSends).toEqual([]);
+        expect(client2.retriedSends).toEqual([]);
+        expect(port.startVerification).not.toHaveBeenCalled();
+        expect(screen.queryByText("Verify contact")).toBeNull();
+    });
+
+    it("serializes back-to-back ready + sas-incoming events and never lets a slower acceptSas/startSas overwrite emoji or cancelled", async () => {
+        const user = userEvent.setup();
+        const port = createMockCryptoPort();
+        const baseState: VerificationState = {
+            flowId: "own-race-1",
+            otherUserId: "@alice:home.example",
+            otherDeviceId: "OTHERDEV",
+            ownDevice: true,
+            weStarted: true,
+            phase: "requested",
+            emoji: null,
+            qrCode: null,
+            cancelReason: null,
+        };
+        port.startVerification.mockResolvedValueOnce(ok(baseState));
+
+        let resolveAcceptSas!: (v: CryptoResult<VerificationState>) => void;
+        port.acceptSas.mockImplementationOnce(
+            () => new Promise((r) => (resolveAcceptSas = r)),
+        );
+
+        const client = new FakeChatWorkspaceClient();
+        const session = createFakeChatSession(port);
+        render(<LiveHarness session={session} />);
+
+        act(() => {
+            session.emit({
+                state: { phase: "locked", reason: "approve-this-browser", client: client as never, newDevice: false },
+                notice: null,
+                cleanup: "none",
+            });
+        });
+
+        await user.click(await screen.findByRole("button", { name: "Verify this browser" }));
+        expect(await screen.findByText("Waiting for the other device to accept…")).toBeInTheDocument();
+
+        // Back-to-back ready + sas-incoming in one crypto-events batch.
+        act(() => {
+            client.emit({
+                type: "crypto-events",
+                events: [
+                    { type: "verification", state: { ...baseState, phase: "ready" } },
+                    { type: "verification", state: { ...baseState, phase: "sas-incoming" } },
+                ],
+            });
+        });
+
+        await waitFor(() => expect(port.acceptSas).toHaveBeenCalledWith("own-race-1"));
+        expect(resolveAcceptSas).toBeDefined();
+
+        // Emoji arrives while acceptSas is still pending.
+        act(() => {
+            client.emit({
+                type: "crypto-events",
+                events: [{ type: "verification", state: { ...baseState, phase: "emoji", emoji: [...SEVEN_EMOJI] } }],
+            });
+        });
+        expect(await screen.findByText("Dog")).toBeInTheDocument();
+
+        // Slower acceptSas resolves with sas-started (ready) — must NOT regress showing-emojis.
+        await act(async () => {
+            resolveAcceptSas(ok({ ...baseState, phase: "sas-started" }));
+            await Promise.resolve();
+        });
+        expect(screen.getByText("Dog")).toBeInTheDocument();
+        expect(screen.queryByText("Preparing emoji comparison…")).toBeNull();
+
+        // Second race: slower startSas via modal button vs live cancelled event.
+        const cancelFlowState: VerificationState = {
+            ...baseState,
+            flowId: "own-race-2",
+            phase: "ready",
+        };
+        port.cancelVerification.mockResolvedValueOnce(
+            ok({ ...baseState, phase: "cancelled", cancelReason: "m.user" }),
+        );
+        await user.click(screen.getByRole("button", { name: "Cancel" }));
+        expect(await screen.findByText("Verification cancelled")).toBeInTheDocument();
+
+        port.startVerification.mockResolvedValueOnce(ok(cancelFlowState));
+        let resolveStartSas!: (v: CryptoResult<VerificationState>) => void;
+        port.startSas.mockImplementationOnce(
+            () => new Promise((r) => (resolveStartSas = r)),
+        );
+
+        await user.click(screen.getByRole("button", { name: "Start again" }));
+        expect(await screen.findByRole("button", { name: "Compare emoji" })).toBeInTheDocument();
+        await user.click(screen.getByRole("button", { name: "Compare emoji" }));
+        await waitFor(() => expect(resolveStartSas).toBeDefined());
+
+        act(() => {
+            client.emit({
+                type: "crypto-events",
+                events: [{ type: "verification", state: { ...cancelFlowState, phase: "cancelled", cancelReason: "m.user" } }],
+            });
+        });
+        expect(await screen.findByText("Verification cancelled")).toBeInTheDocument();
+
+        await act(async () => {
+            resolveStartSas(ok({ ...cancelFlowState, phase: "sas-started" }));
+            await Promise.resolve();
+        });
+        expect(screen.getByText("Verification cancelled")).toBeInTheDocument();
+        expect(screen.queryByText("Preparing emoji comparison…")).toBeNull();
+    });
+
+    it("surfaces VerificationModal on locked screen for auto-started showing-emojis and incoming own-device verification even after no-other-device was cached", async () => {
+        const user = userEvent.setup();
+        const port = createMockCryptoPort();
+        vi.mocked(fetchMatrixDevices).mockResolvedValue(
+            matrixOk({ devices: [{ deviceId: "THISDEV", displayName: "Web browser", lastSeenTs: 1_700_000_000_000 }] }),
+        );
+        vi.mocked(listMatrixDevices).mockResolvedValue([
+            { device_id: "THISDEV", display_name: "Web browser", last_seen_at: "2026-12-01T00:00:00Z" },
+        ]);
+        port.userDevices.mockResolvedValue(
+            ok([{ userId: "@alice:home.example", deviceId: "THISDEV", displayName: "Web browser", signedByOwner: false, verified: false, blacklisted: false, isThisDevice: true }]),
+        );
+
+        const client = new FakeChatWorkspaceClient();
+        const session = createFakeChatSession(port);
+        render(<LiveHarness session={session} />);
+
+        act(() => {
+            session.emit({
+                state: { phase: "locked", reason: "approve-this-browser", client: client as never, newDevice: true },
+                notice: null,
+                cleanup: "none",
+            });
+        });
+
+        expect(await screen.findByText("No other approved device available")).toBeInTheDocument();
+
+        // 1) Auto-started own-device verification enters showing-emojis while locked -> auto-opens VerificationModal.
+        const autoFlow: VerificationState = {
+            flowId: "auto-own-1",
+            otherUserId: "@alice:home.example",
+            otherDeviceId: "OTHER2",
+            ownDevice: true,
+            weStarted: true,
+            phase: "requested",
+            emoji: null,
+            qrCode: null,
+            cancelReason: null,
+        };
+        act(() => {
+            client.emit({
+                type: "crypto-events",
+                events: [
+                    { type: "verification", state: autoFlow },
+                    { type: "verification", state: { ...autoFlow, phase: "ready" } },
+                    { type: "verification", state: { ...autoFlow, phase: "emoji", emoji: [...SEVEN_EMOJI] } },
+                ],
+            });
+        });
+
+        expect(await screen.findByText("Dog")).toBeInTheDocument();
+        await user.click(screen.getAllByRole("button", { name: "Close" }).at(-1)!);
+        // Even though devicesState cached no-other-device, onOpenVerification is exposed.
+        expect(screen.getByRole("button", { name: "Compare verification emoji" })).toBeInTheDocument();
+        await user.click(screen.getByRole("button", { name: "Compare verification emoji" }));
+        expect(await screen.findByText("Dog")).toBeInTheDocument();
+
+        // Cancel autoFlow to test incoming own-device verification while locked.
+        port.cancelVerification.mockResolvedValueOnce(ok({ ...autoFlow, phase: "cancelled", cancelReason: "m.user" }));
+        await user.click(screen.getByRole("button", { name: "Cancel" }));
+        expect(await screen.findByText("Verification cancelled")).toBeInTheDocument();
+        await user.click(screen.getAllByRole("button", { name: "Close" }).at(-1)!);
+
+        // 2) Incoming own-device verification arrives while locked -> auto-opens VerificationModal and exposes Accept incoming verification.
+        act(() => {
+            client.emit({
+                type: "crypto-events",
+                events: [
+                    {
+                        type: "verification",
+                        state: {
+                            flowId: "inc-own-1",
+                            otherUserId: "@alice:home.example",
+                            otherDeviceId: "OTHER2",
+                            ownDevice: true,
+                            weStarted: false,
+                            phase: "incoming",
+                            emoji: null,
+                            qrCode: null,
+                            cancelReason: null,
+                        },
+                    },
+                ],
+            });
+        });
+
+        expect(
+            await screen.findByText("Another browser or device on your account is asking to be verified."),
+        ).toBeInTheDocument();
+        await user.click(screen.getAllByRole("button", { name: "Close" }).at(-1)!);
+        expect(screen.getByRole("button", { name: "Accept incoming verification" })).toBeInTheDocument();
+    });
+
+    it("resets VerificationModal immediately in startVerificationFlow so Contact B never flashes or retains Contact A's completed/cancelled view", async () => {
+        const user = userEvent.setup();
+        const port = createMockCryptoPort();
+        port.identityState.mockImplementation(async (uid: string) =>
+            ok({ kind: "unknown" as const, userId: uid }),
+        );
+        port.userDevices.mockImplementation(async (uid: string) =>
+            ok([
+                {
+                    userId: uid,
+                    deviceId: uid === "@bob:other.example" ? "BOBDEV" : "CAROLDEV",
+                    displayName: "Browser",
+                    signedByOwner: true,
+                    verified: false,
+                    blacklisted: false,
+                    isThisDevice: false,
+                },
+            ]),
+        );
+
+        const bobStart: VerificationState = {
+            flowId: "bob-flow",
+            otherUserId: "@bob:other.example",
+            otherDeviceId: "BOBDEV",
+            ownDevice: false,
+            weStarted: true,
+            phase: "requested",
+            emoji: null,
+            qrCode: null,
+            cancelReason: null,
+        };
+        let resolveCarolStart!: (v: CryptoResult<VerificationState>) => void;
+        port.startVerification
+            .mockResolvedValueOnce(ok(bobStart))
+            .mockImplementationOnce(() => new Promise((r) => (resolveCarolStart = r)));
+        port.confirmSas.mockResolvedValueOnce(ok({ ...bobStart, phase: "done" }));
+
+        const client = new FakeChatWorkspaceClient();
+        client.setRooms([
+            makeRoom({ roomId: "!group:home.example", name: "Group", directWith: null, joinedCount: 3 }),
+        ]);
+        client.setMembers("!group:home.example", [
+            { userId: "@alice:home.example", membership: "join", displayName: "Alice", powerLevel: 100 },
+            { userId: "@bob:other.example", membership: "join", displayName: "Bob", powerLevel: 0 },
+            { userId: "@carol:other.example", membership: "join", displayName: "Carol", powerLevel: 0 },
+        ]);
+
+        const session = createFakeChatSession(port);
+        render(<LiveHarness session={session} initialRoomId="!group:home.example" />);
+
+        act(() => {
+            session.emit({
+                state: { phase: "ready", client: client as never, newDevice: false },
+                notice: null,
+                cleanup: "none",
+            });
+        });
+
+        await user.click(screen.getByRole("button", { name: "Members" }));
+        const verifyBtns = await screen.findAllByRole("button", { name: "Verify" });
+        await user.click(verifyBtns[0]);
+        expect(await screen.findByText("Waiting for the other device to accept…")).toBeInTheDocument();
+
+        act(() => {
+            client.emit({
+                type: "crypto-events",
+                events: [{ type: "verification", state: { ...bobStart, phase: "emoji", emoji: [...SEVEN_EMOJI] } }],
+            });
+        });
+        await user.click(await screen.findByRole("button", { name: "They match" }));
+        expect(await screen.findByText("Verification complete")).toBeInTheDocument();
+        await user.click(screen.getByRole("button", { name: "Done" }));
+
+        // Start verification for Carol while Bob's "Verification complete" was the prior view.
+        const verifyBtns2 = screen.getAllByRole("button", { name: "Verify" });
+        await user.click(verifyBtns2[1]);
+        await waitFor(() => expect(resolveCarolStart).toBeDefined());
+
+        // During loading, Bob's "Verification complete" must NEVER flash.
+        expect(screen.queryByText("Verification complete")).toBeNull();
+        expect(screen.getByText("No verification is in progress right now.")).toBeInTheDocument();
+
+        // When Carol's startVerification fails, Bob's view must STILL not show; error must show.
+        await act(async () => {
+            resolveCarolStart({
+                ok: false,
+                error: { code: "transport-failed", message: "net", retryable: true, request: null },
+            });
+            await Promise.resolve();
+        });
+        expect(screen.queryByText("Verification complete")).toBeNull();
+        expect(screen.getByText("Couldn't reach the server. Try again.")).toBeInTheDocument();
+
+        // Now verify Bob -> cancel Bob -> start Carol (slow) -> Carol must never flash "Verification cancelled".
+        await user.click(screen.getAllByRole("button", { name: "Close" }).at(-1)!);
+        const bobCancelFlow: VerificationState = { ...bobStart, flowId: "bob-flow-cancel" };
+        port.startVerification.mockResolvedValueOnce(ok(bobCancelFlow));
+        port.cancelVerification.mockResolvedValueOnce(
+            ok({ ...bobCancelFlow, phase: "cancelled", cancelReason: "m.user" }),
+        );
+        await user.click(screen.getAllByRole("button", { name: "Verify" })[0]);
+        expect(await screen.findByText("Waiting for the other device to accept…")).toBeInTheDocument();
+        await user.click(screen.getByRole("button", { name: "Cancel verification" }));
+        expect(await screen.findByText("Verification cancelled")).toBeInTheDocument();
+        await user.click(screen.getAllByRole("button", { name: "Close" }).at(-1)!);
+
+        let resolveCarolStart2!: (v: CryptoResult<VerificationState>) => void;
+        port.startVerification.mockImplementationOnce(
+            () => new Promise((r) => (resolveCarolStart2 = r)),
+        );
+        await user.click(screen.getAllByRole("button", { name: "Verify" })[1]);
+        await waitFor(() => expect(resolveCarolStart2).toBeDefined());
+        expect(screen.queryByText("Verification cancelled")).toBeNull();
+
+        await act(async () => {
+            resolveCarolStart2({
+                ok: false,
+                error: { code: "transport-failed", message: "net", retryable: true, request: null },
+            });
+            await Promise.resolve();
+        });
+        expect(screen.queryByText("Verification cancelled")).toBeNull();
+        expect(screen.getByText("Couldn't reach the server. Try again.")).toBeInTheDocument();
+    });
+
+    it("retries member identityState after transient errors and clears device errors on retry", async () => {
+        const user = userEvent.setup();
+        const port = createMockCryptoPort();
+        port.identityState
+            .mockResolvedValueOnce({ ok: false, error: { code: "transport-failed", message: "net", retryable: true, request: null } })
+            .mockResolvedValue(ok({ kind: "verified" as const, userId: "@bob:other.example", masterKey: "BOBKEY" }));
+
+        const client = new FakeChatWorkspaceClient();
+        client.setRooms([
+            makeRoom({ roomId: "!dm:home.example", name: null, directWith: "@bob:other.example", joinedCount: 2 }),
+        ]);
+        client.setMembers("!dm:home.example", [
+            { userId: "@alice:home.example", membership: "join", displayName: "Alice", powerLevel: 100 },
+            { userId: "@bob:other.example", membership: "join", displayName: "Bob", powerLevel: 0 },
+        ]);
+
+        const session = createFakeChatSession(port);
+        render(<LiveHarness session={session} initialRoomId="!dm:home.example" />);
+
+        act(() => {
+            session.emit({
+                state: { phase: "ready", client: client as never, newDevice: false },
+                notice: null,
+                cleanup: "none",
+            });
+        });
+
+        await waitFor(() => expect(port.identityState).toHaveBeenCalledWith("@bob:other.example"));
+
+        // Transient error did NOT permanently cache @bob:other.example; next rooms event retries and succeeds.
+        act(() => {
+            client.emit({ type: "rooms" });
+        });
+        await waitFor(() => expect(port.identityState).toHaveBeenCalledTimes(3));
+
+        // Device removal error is cleared when starting a retry.
+        await user.click(screen.getByRole("button", { name: "Chat options" }));
+        await user.click(await screen.findByText("Devices"));
+        expect(await screen.findByText("Work laptop")).toBeInTheDocument();
+
+        vi.mocked(removeMatrixDevice).mockRejectedValueOnce(new Error("boom"));
+        await user.click(screen.getByRole("button", { name: "Remove" }));
+        await user.click(screen.getAllByRole("button", { name: "Remove" }).at(-1)!);
+        expect(await screen.findByText("Couldn't remove that device. Try again.")).toBeInTheDocument();
+
+        let resolveRetry!: () => void;
+        vi.mocked(removeMatrixDevice).mockImplementationOnce(
+            () => new Promise<void>((r) => (resolveRetry = r)),
+        );
+        await user.click(screen.getByRole("button", { name: "Remove" }));
+        await user.click(screen.getAllByRole("button", { name: "Remove" }).at(-1)!);
+        await waitFor(() => expect(resolveRetry).toBeDefined());
+        expect(screen.queryByText("Couldn't remove that device. Try again.")).toBeNull();
+
+        await act(async () => {
+            resolveRetry();
+            await Promise.resolve();
+        });
+    });
 });
