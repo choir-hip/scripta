@@ -1,17 +1,21 @@
 "use client";
 
 import { Info } from "lucide-react";
+import { cn } from "@/app/lib/utils";
 import { textButtonUIClassName } from "@/shared/ui/TextButtonUI.styles";
 
 /**
  * Browser sealed-storage threat-model guidance (§C.1, §B.5) and open-source
  * licence links (§E.5) for chat device settings.
  */
-export function ChatHelpNotice() {
+export function ChatHelpNotice({ className }: { className?: string } = {}) {
     return (
         <section
             aria-label="Browser storage and licences"
-            className="space-y-3 border-t border-gray-200 pt-4 text-xs text-gray-600"
+            className={cn(
+                "space-y-3 border-t border-gray-200 pt-4 text-xs text-gray-600",
+                className,
+            )}
         >
             <div className="flex items-start gap-2">
                 <Info

@@ -117,6 +117,9 @@ export type GateErrorCode =
     | "store-deleted"
     | "bridge-unavailable"
     | "sync-stopped"
+    | "device-removed"
+    | "account-unavailable"
+    | "sign-out-incomplete"
     | "unknown";
 
 export interface ChatReadySession {
@@ -127,6 +130,8 @@ export interface ChatReadySession {
     readonly onDismissNewDeviceNotice?: () => void;
     /** Rooms with unaccepted key changes blocking sending (C6 seam). */
     readonly identityChangedUsers?: Readonly<Record<string, readonly string[]>>;
+    /** Users whose identity changed after previously being verified (C6 seam). */
+    readonly identityChangedVerifiedUsers?: readonly string[];
     /** Per-user verification status for the member list (C6 seam). */
     readonly memberIdentity?: Readonly<Record<string, MemberIdentityStatus>>;
     readonly onAcceptIdentityChange?: (
@@ -137,6 +142,7 @@ export interface ChatReadySession {
         roomId: string,
         userIds: readonly string[],
     ) => void;
+    readonly onVerifyMember?: (userId: string) => void;
     /** C5 room/invite action seams. */
     readonly roomActions?: ChatRoomActions;
     readonly onAcceptInvite?: (
@@ -150,8 +156,9 @@ export interface ChatReadySession {
     ) => void | Promise<RoomActionResult | void>;
     readonly onInviteMember?: (roomId: string) => void;
     readonly onNewChat?: () => void;
-    /** C6 device management seam. */
+    /** C6 device management & help seam. */
     readonly onShowDevices?: () => void;
+    readonly onShowHelp?: () => void;
     /** S6 structured artifact embed resolver seam. */
     readonly resolveArtifactEmbed?: ArtifactEmbedResolver;
     /** Loading state for the initial room list before first sync completes. */
@@ -170,7 +177,12 @@ export type ChatSessionGateState =
     | {
           readonly status: "open-elsewhere";
           readonly takingOver?: boolean;
+          readonly message?: string;
           readonly onTakeOver: () => void;
+      }
+    | {
+          readonly status: "signed-out";
+          readonly onStart: () => void;
       }
     | {
           readonly status: "locked";

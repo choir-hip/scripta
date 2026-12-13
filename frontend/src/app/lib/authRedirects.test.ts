@@ -17,6 +17,10 @@ describe("safeAuthNext", () => {
             "/settings?emailChange=processed",
         );
         expect(safeAuthNext("/reset-password")).toBe("/reset-password");
+        expect(safeAuthNext("/chat")).toBe("/chat");
+        expect(safeAuthNext("/chat/%21room%3Ahome.example")).toBe(
+            "/chat/%21room%3Ahome.example",
+        );
     });
 
     it.each([

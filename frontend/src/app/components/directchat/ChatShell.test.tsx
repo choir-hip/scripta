@@ -717,4 +717,61 @@ describe("ChatShell", () => {
         window.dispatchEvent(afterLeaveEvent);
         expect(afterLeaveEvent.defaultPrevented).toBe(false);
     });
+
+    it("plumbs identityChangedVerifiedUsers, onVerifyMember, and onShowHelp through ChatShell", async () => {
+        const user = userEvent.setup();
+        const client = new FakeChatWorkspaceClient();
+        client.setRooms([
+            makeRoom({
+                roomId: "!group:home.example",
+                name: "Trust Room",
+                directWith: null,
+                joinedCount: 3,
+            }),
+        ]);
+        client.setMembers("!group:home.example", [
+            { userId: "@alice:home.example", membership: "join", displayName: "Alice", powerLevel: 100 },
+            { userId: "@bob:other.example", membership: "join", displayName: "Bob", powerLevel: 0 },
+            { userId: "@carol:other.example", membership: "join", displayName: "Carol", powerLevel: 0 },
+        ]);
+        client.setTimeline("!group:home.example", []);
+
+        const onAcceptIdentityChange = vi.fn();
+        const onShowIdentityDetails = vi.fn();
+        const onVerifyMember = vi.fn();
+        const onShowHelp = vi.fn();
+
+        render(
+            <ChatShell
+                session={{
+                    status: "ready",
+                    ownUserId: "@alice:home.example",
+                    client,
+                    identityChangedUsers: { "!group:home.example": ["@bob:other.example"] },
+                    identityChangedVerifiedUsers: ["@bob:other.example"],
+                    memberIdentity: {
+                        "@alice:home.example": "verified",
+                        "@bob:other.example": "changed",
+                        "@carol:other.example": "unverified",
+                    },
+                    onAcceptIdentityChange,
+                    onShowIdentityDetails,
+                    onVerifyMember,
+                    onShowHelp,
+                }}
+                initialRoomId="!group:home.example"
+            />,
+        );
+
+        await user.click(screen.getByRole("button", { name: "Accept and verify again" }));
+        expect(onAcceptIdentityChange).toHaveBeenCalledWith("!group:home.example", ["@bob:other.example"]);
+
+        await user.click(screen.getByRole("button", { name: "Members" }));
+        await user.click(screen.getByRole("button", { name: "Verify" }));
+        expect(onVerifyMember).toHaveBeenCalledWith("@carol:other.example");
+
+        await user.click(screen.getByRole("button", { name: "Chat options" }));
+        await user.click(await screen.findByText("Browser storage & licences"));
+        expect(onShowHelp).toHaveBeenCalledTimes(1);
+    });
 });

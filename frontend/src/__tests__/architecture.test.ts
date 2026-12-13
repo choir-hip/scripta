@@ -23,10 +23,12 @@
 //   4. The browser crypto release (docs/chat-client.md) reaches the app only
 //      as the hash-checked copy in src/vendor/chat-crypto/: that folder is
 //      ignored by git, the Dockerfile copies the release where the copy
-//      script reads it, only the worker entry imports the copy at run time
-//      (other production files may import its types), no production file
-//      imports packages/chat-crypto or the package by name, nothing starts
-//      the worker yet, and no test double is in the copy or imported by
+//      script reads it, only the worker entry imports the binding/WASM at run
+//      time, only browserPlatform.ts imports the owner lock/worker-protocol
+//      and spawns crypto.worker.ts, only LiveChatGate.tsx imports
+//      browserPlatform.ts, and only ChatRouteEntry.tsx dynamically loads
+//      LiveChatGate.tsx. No production file imports packages/chat-crypto or
+//      the package by name, and no test double is in the copy or imported by
 //      production code.
 //
 // Test files may import shared fixtures and add-in sources from outside
@@ -178,10 +180,19 @@ describe("frontend build boundaries", () => {
 
 const VENDOR = "src/vendor/chat-crypto";
 const WORKER_ENTRY = "src/app/lib/chat/crypto.worker.ts";
+const WORKER_CLIENT = "src/app/lib/chat/browserPlatform.ts";
+const CHAT_LIVE_GATE = "src/app/components/directchat/LiveChatGate.tsx";
+const CHAT_ROUTE_ENTRY = "src/app/(pages)/chat/ChatRouteEntry.tsx";
+
+const WORKER_CLIENT_ALLOWED_VENDOR = new Set([
+    `${VENDOR}/js/index.js`,
+    `${VENDOR}/js/worker-protocol/index.js`,
+]);
 
 interface ImportUse {
     spec: string;
     typeOnly: boolean;
+    dynamic?: boolean;
     /** import(), require() or new URL() with an argument that is not one plain string: its source text. */
     computed?: boolean;
 }
@@ -211,8 +222,9 @@ function moduleUses(fileName: string, source: string): ImportUse[] {
             (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "URL") ||
             (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "require")
         ) {
+            const isDynamicImport = ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword;
             const first = node.arguments?.[0];
-            if (first && ts.isStringLiteralLike(first)) uses.push({ spec: first.text, typeOnly: false });
+            if (first && ts.isStringLiteralLike(first)) uses.push({ spec: first.text, typeOnly: false, ...(isDynamicImport ? { dynamic: true } : {}) });
             // A template with substitutions, a concatenation, a variable: the
             // bundler may still resolve it (a template's static prefix becomes a
             // context of every matching file), so its text is judged instead.
@@ -258,16 +270,22 @@ function cryptoImportViolations(files: { rel: string; source: string }[]): strin
     const out: string[] = [];
     for (const { rel, source } of files) {
         if (under(rel, VENDOR)) continue; // the copy's own files import each other
-        for (const { spec, typeOnly, computed } of moduleUses(rel, source)) {
+        for (const { spec, typeOnly, dynamic, computed } of moduleUses(rel, source)) {
             if (computed) {
-                if (/vendor\/chat-crypto|chat-crypto|crypto\.worker|hybrid-crypto-wasm/.test(spec)) {
+                if (/vendor\/chat-crypto|chat-crypto|crypto\.worker|hybrid-crypto-wasm|browserPlatform|LiveChatGate/.test(spec)) {
                     out.push(`${rel} -> ${spec}: a computed import of the crypto release or its worker; name the module with one plain string`);
                 }
                 continue;
             }
             const at = landsAt(rel, spec);
-            if (under(at, VENDOR) && !typeOnly && rel !== WORKER_ENTRY) {
-                out.push(`${rel} -> ${spec}: only ${WORKER_ENTRY} may import the vendored release at run time`);
+            if (under(at, VENDOR) && !typeOnly) {
+                if (rel === WORKER_CLIENT) {
+                    if (!WORKER_CLIENT_ALLOWED_VENDOR.has(at!)) {
+                        out.push(`${rel} -> ${spec}: ${WORKER_CLIENT} may import only js/index.js and js/worker-protocol/index.js`);
+                    }
+                } else if (rel !== WORKER_ENTRY) {
+                    out.push(`${rel} -> ${spec}: only ${WORKER_ENTRY} may import the vendored release at run time`);
+                }
             }
             if (at?.startsWith("../packages/chat-crypto") || /(^|\/)packages\/chat-crypto(\/|$)/.test(spec)) {
                 out.push(`${rel} -> ${spec}: production code takes the release from ${VENDOR}, never from packages/chat-crypto`);
@@ -278,8 +296,16 @@ function cryptoImportViolations(files: { rel: string; source: string }[]): strin
             if (/chat-crypto\/(js\/|src\/)?testing(\/|$)|(^|\/)testing\/fake-|fake-core/.test(spec) || (under(at, VENDOR) && /\/testing(\/|$)/.test(at!))) {
                 out.push(`${rel} -> ${spec}: a test double in production code`);
             }
-            if (/crypto\.worker/.test(spec) && rel !== WORKER_ENTRY) {
-                out.push(`${rel} -> ${spec}: nothing starts the crypto worker yet (docs/chat-client.md)`);
+            if (/crypto\.worker/.test(spec) && rel !== WORKER_ENTRY && rel !== WORKER_CLIENT) {
+                out.push(`${rel} -> ${spec}: only ${WORKER_CLIENT} may spawn the crypto worker`);
+            }
+            if ((at === "src/app/lib/chat/browserPlatform" || at === WORKER_CLIENT) && !typeOnly && rel !== CHAT_LIVE_GATE) {
+                out.push(`${rel} -> ${spec}: only ${CHAT_LIVE_GATE} may import ${WORKER_CLIENT}`);
+            }
+            if ((at === "src/app/components/directchat/LiveChatGate" || at === CHAT_LIVE_GATE) && !typeOnly) {
+                if (rel !== CHAT_ROUTE_ENTRY || !dynamic) {
+                    out.push(`${rel} -> ${spec}: only ${CHAT_ROUTE_ENTRY} may dynamically load ${CHAT_LIVE_GATE}`);
+                }
             }
         }
         if (rel === WORKER_ENTRY) out.push(...evalUses(rel, source));
@@ -730,9 +756,16 @@ describe("the browser crypto release (rule 4)", () => {
         // A test double.
         expect(sample(WORKER_ENTRY, 'import { FakeCrypto } from "@/vendor/chat-crypto/js/testing/index.js";').length).toBeGreaterThan(0);
         expect(sample(WORKER_ENTRY, "new FakeCrypto({ transport });")).toHaveLength(1);
-        // Starting the worker.
+        // Starting the worker outside browserPlatform.ts, importing binding/wasm into browserPlatform.ts, or statically importing LiveChatGate.
         expect(sample("src/app/(pages)/x/page.tsx", 'new Worker(new URL("@/app/lib/chat/crypto.worker.ts", import.meta.url));')).toHaveLength(1);
         expect(sample("src/app/lib/chat/x.ts", 'new Worker(new URL("./crypto.worker.ts", import.meta.url), { type: "module" });')).toHaveLength(1);
+        expect(sample(WORKER_CLIENT, 'import { WasmCrypto } from "@/vendor/chat-crypto/js/wasm/index.js";')).toHaveLength(1);
+        expect(sample(WORKER_CLIENT, 'import * as binding from "@/vendor/chat-crypto/binding/index";')).toHaveLength(1);
+        expect(sample("src/app/(pages)/assistant/page.tsx", 'import { createBrowserChatSession } from "@/app/lib/chat/browserPlatform";')).toHaveLength(1);
+        expect(sample("src/app/(pages)/assistant/page.tsx", 'import { LiveChatGate } from "@/app/components/directchat/LiveChatGate";')).toHaveLength(1);
+        expect(sample(CHAT_ROUTE_ENTRY, 'import { LiveChatGate } from "@/app/components/directchat/LiveChatGate";')).toHaveLength(1);
+        expect(sample(CHAT_ROUTE_ENTRY, 'const m = await import("@/app/components/directchat/LiveChatGate");')).toEqual([]);
+        expect(sample(CHAT_LIVE_GATE, 'import { createBrowserChatSession } from "@/app/lib/chat/browserPlatform";')).toEqual([]);
         // A computed import, in any file, the worker entry's included.
         expect(sample("src/app/lib/chat/x.ts", "const m = await import(`@/vendor/chat-crypto/js/${leaf}`);")).toHaveLength(1);
         expect(sample(WORKER_ENTRY, 'const m = await import("@/vendor/chat-crypto/js/" + leaf);')).toHaveLength(1);
