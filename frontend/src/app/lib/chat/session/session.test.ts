@@ -2002,8 +2002,7 @@ describe("edge cases, races, and error branches", () => {
         const rig2Client = h5.clients[0];
         const rig2Session = h5.sessions[0];
         resolveStart5(failure("aborted", true));
-        await Promise.resolve();
-        await Promise.resolve();
+        await new Promise((r) => setTimeout(r, 0));
         expect(phase(s5)).toBe("ready");
         expect(rig2Client.stop).not.toHaveBeenCalled();
         expect(rig2Session.abortAll).not.toHaveBeenCalled();
@@ -2032,8 +2031,7 @@ describe("edge cases, races, and error branches", () => {
         h6.owned[0].endWith("handed-over");
         await vi.waitFor(() => expect(phase(s6)).toBe("signed-out"));
         resolveStart6(failure("aborted", true));
-        await Promise.resolve();
-        await Promise.resolve();
+        await new Promise((r) => setTimeout(r, 0));
         expect(phase(s6)).toBe("signed-out");
     });
 });
