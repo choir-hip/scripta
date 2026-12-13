@@ -17,7 +17,7 @@ build if one does (below).
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `CHAT_CLIENT_ENABLED` | off | The web app's half of the chat's switch; the backend's `MATRIX_IDENTITY_ENABLED` (reported by `GET /matrix/account`) is the other, and the chat shows only when both are on. Only `true` (any case) turns it on. Read by the Next server at request time, like the public pages' settings (`docs/public-pages.md`), so switching it needs a restart, not a rebuild; a page that reads it calls `connection()` first. Compose passes it to the frontend (`docker-compose.yml`). **Nothing reads it yet**: the reader is `chatClientEnabled()` in `frontend/src/app/lib/chat/clientFlag.ts`, for the package that adds the chat's route. |
+| `CHAT_CLIENT_ENABLED` | off | The web app's half of the chat's switch; the backend's `MATRIX_IDENTITY_ENABLED` (reported by `GET /matrix/account`) is the other, and the chat shows only when both are on. It is on only for the value `true`, in any letter case, with whitespace around it ignored (`TRUE` and ` True ` are on; `1`, `yes` or `true1` are off), the same rule as `PUBLIC_SITE_ENABLED`. It is read by a computed key, so Next does not inline it into the build; nothing marks the module server-only, because the `server-only` package is not a dependency of the web app (in a browser bundle the key is absent, so it reads off). Read by the Next server at request time, like the public pages' settings (`docs/public-pages.md`), so switching it needs a restart, not a rebuild; a page that reads it calls `connection()` first. Compose passes it to the frontend (`docker-compose.yml`). **Nothing reads it yet**: the reader is `chatClientEnabled()` in `frontend/src/app/lib/chat/clientFlag.ts`, for the package that adds the chat's route. |
 
 ## The copy step
 
@@ -31,9 +31,22 @@ reads `packages/chat-crypto/release/release-manifest.json` and refuses (exit
 - the release holds a file the manifest does not list;
 - a manifest path is not a plain relative path inside the release (`..`,
   absolute, empty or `.` segments, a backslash);
-- anything in the release is a symbolic link, or not a regular file;
-- the manifest is not format 2, does not record a clean build, lists a test
-  double (`js/testing/`), or does not list the three notices.
+- anything in the release is a symbolic link, or not a regular file (a FIFO,
+  a device), the release folder and the manifest included;
+- the manifest is larger than 1 MiB or lists more than 2,000 files (the
+  real one is about 10 KB and 48 files), has a key twice in one object
+  (`JSON.parse` would keep only the last), lists one file twice under
+  names differing only in letter case or Unicode form (one file on macOS),
+  lists itself, is not format 2, does not record a clean build, lists a
+  test double (`js/testing/`, in any case), or does not list the three
+  notices.
+
+It writes only inside the web app's folder (`frontend/`): a target outside
+it, or reached through a symbolic link at or below it (the target or any
+folder on the way), is refused before anything is written, and containment
+is checked on real paths, so the release reached through a link still
+counts as the release. Links above `frontend/` (macOS's `/var`, a linked
+home folder) are allowed.
 
 Before checking, it removes its earlier copy, so a release that fails leaves
 nothing for `next dev` to serve. It then writes, from the bytes it hashed:
@@ -63,6 +76,13 @@ check: a changed, missing or extra file fails the image build.
 `npm run typecheck`, `npm run test:coverage` and `npm run build` each check
 the release first, so a tampered release fails all three. The Docker images
 job checks it again inside the image.
+
+The step trusts the manifest: a commit that changes a release file **and**
+its manifest entry passes it. What stops such a commit from deploying is
+`CI`'s job "Crypto release reproduces" (`docs/ci.md`): whenever the release
+or anything it is built from changed since the last green commit on `main`,
+it rebuilds the release from cold in the pinned container and fails unless
+every byte is the same.
 
 ## When `packages/chat-crypto/src` changes
 
@@ -130,19 +150,56 @@ threads.
   when any browser asset of the build (`.next/static/`) carries the worker
   (`chat-crypto.forbid-test-doubles`, the realm flag `forbidTestDoubles()`
   sets), the binding (`matrix_sdk_crypto_wasm`) or the worker entry's name
-  (`crypto.worker`), or when any file of the build, server files included,
+  (`crypto.worker`) or the worker protocol (three of its own error
+  messages, one shared and one from each of its two halves, since it
+  carries none of the other markers), or when any file of the build,
+  server files included,
   carries the test double (`chat_crypto_test_double`, `x.test-double`,
-  `FakeCrypto`). The smoke script's build is its control: with the harness
-  route the worker is found.
+  `FakeCrypto`). On a finding it also removes the build (everything in
+  `.next` but Next's cache), so `next start` cannot serve it. The smoke
+  script's build is its control: with the harness route the worker is
+  found.
 - **The architecture test** (`frontend/src/__tests__/architecture.test.ts`,
   rule 4) fails when a production file other than the worker entry imports
   the vendored release at run time (a type-only import is allowed), names
   `crypto.worker` in an import or `new URL(...)`, imports
   `packages/chat-crypto` by a path or the package by name
-  (`chat-crypto`, `hybrid-crypto-wasm`), imports or names a test double;
-  when the copy is tracked or not ignored; when the Dockerfile stops
-  copying the release before the build; and when the release or its copy
-  has a `testing` entry. Each rule has a sample that must fail.
+  (`chat-crypto`, `hybrid-crypto-wasm`), imports or names a test double,
+  or computes an `import()`, `require()` or `new URL()` argument (a
+  template with substitutions, a concatenation) whose text names the
+  release, the package or the worker. A split string
+  (`"@/vendor/chat-" + "crypto/…"`) hides from that text check, and
+  Turbopack still bundles it, so any `import()`, `require()` or
+  `new URL(x, import.meta.url)` in production code under `src/` must name
+  its module with one string literal, `import x = require()`,
+  `module.require` and `createRequire` are refused by name, and `require`
+  may be used only by calling it directly (Turbopack also bundled `const r = require; r("…")`
+  and `(require)("…")` in a probe build). Two call sites that load a
+  run-time URL on purpose are allowed, each as one `import()` with its
+  exact argument and a `turbopackIgnore: true` comment
+  (`browserModels.phonon.ts`, `vad.worker.ts`); any other computed load
+  in those files fails. It also fails when the copy is tracked or not
+  ignored; when the Dockerfile stops copying the release before the build;
+  when the release, its manifest or its copy has a `testing` entry; and,
+  once the release's worker-protocol entry exports `withStoreLocks` (or
+  re-exports anything with `export *`), when the worker entry serves any
+  port that is not wrapped: every call of the imported `serveCryptoPort`
+  must take an inline factory whose returned expression is directly a call
+  of the imported `withStoreLocks`. Every import specifier is resolved to
+  its file in the release (a query, `./`, a missing extension or a
+  folder's index land on the same file), every name bound to either export
+  in any import statement counts, each is followed by symbol, and
+  `serveCryptoPort` may not be used any other way. The protocol may be
+  reached only by a static named import of its own file: a namespace,
+  default or dynamic import of it fails, as does any value import (named,
+  default, namespace, dynamic or for its effects) from another release
+  module that loads it, through any chain of imports or re-exports, under
+  any name (only types may come from such a module). The worker entry
+  exports nothing and uses no `import x = require()`. A release module
+  that loads by a computed name, or names a relative path with no file,
+  counts as loading the protocol. At all times, the worker entry may not
+  name `eval` or the `Function` constructor. Each rule has a
+  sample in the test that must fail, and does.
 - **At run time**, the smoke script records that `/login` requests no worker,
   crypto or `.wasm` file.
 
@@ -173,6 +230,19 @@ The session lifecycle and the UI packages (C3, C4):
    build's manifests and allow the worker markers there only; do not drop
    the check. Keep the test-double markers banned everywhere.
 4. Link the three notices from the chat's help (`/licences/chat-crypto/…`).
+5. **The cross-tab owner lock** (S3.7e) is on `main` and in the checked-in
+   release. The worker entry serves the port **through** the package's
+   worker-side wrapper, `withStoreLocks` from the worker-protocol entry, in
+   the package's documented shape,
+   `serveCryptoPort(self, (transport) => withStoreLocks(new WasmCrypto({ binding, transport })))`,
+   and never serves an unwrapped port: two tabs would otherwise both open
+   one store in full mode. Rule 4 enforces that shape on every
+   `serveCryptoPort` call in `crypto.worker.ts`, and the package itself
+   refuses to open a persistent store in a worker through an unwrapped
+   port. Still to do with the session lifecycle: the device secret's
+   wrapper inside `withStoreLocks` (`packages/chat-crypto/README.md`), and
+   widening rule 4 so the session module may import `openOwned` from the
+   release's main entry.
 
 ## The browser smoke check (opt-in, local)
 
@@ -191,8 +261,15 @@ passphrase, asks `health`, closes and destroys it, all through
 `testDoublesForbidden()` is true in the production bundle without a call (so
 `FakeCrypto`'s constructor refuses: the release has no `testing` entry to
 import it from at all) and that no file of the build carries the test
-double. It removes the route and the build it made (`.next`, except Next's
-cache) on every way out, and stops the server it started by its process
-group. Run `npm run build` again before `next start` afterwards. A browser
+double. When it ends, fails, or is stopped with Ctrl-C or SIGTERM, it
+removes the route and the build it made (`.next`, except Next's cache) and
+stops the server it started, by its process group. Two limits: a signal
+during `next build` is handled only once the build process has exited (the
+script waits on it synchronously), and a SIGKILL removes nothing. A
+leftover route is then caught three ways: the script refuses to start while
+`src/app/chat-crypto-smoke/` exists, the architecture test fails on the
+route's value import of the release and its `crypto.worker` URL, and
+`postbuild` fails (and removes) any normal build that contains it. Run
+`npm run build` again before `next start` afterwards. A browser
 test of the real chat flow belongs to the acceptance package (C7), as a
 separate non-gating workflow (design section F).
