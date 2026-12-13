@@ -246,6 +246,14 @@ describe("rooms", () => {
             initial_state: STATE,
             power_level_content_override: {
                 events: {
+                    "m.room.name": 50,
+                    "m.room.power_levels": 100,
+                    "m.room.history_visibility": 100,
+                    "m.room.canonical_alias": 50,
+                    "m.room.avatar": 50,
+                    "m.room.tombstone": 100,
+                    "m.room.server_acl": 100,
+                    "m.room.encryption": 100,
                     "x.agent.grant": 0,
                     "x.agent.principal": 0,
                 },
@@ -266,6 +274,14 @@ describe("rooms", () => {
             initial_state: STATE,
             power_level_content_override: {
                 events: {
+                    "m.room.name": 50,
+                    "m.room.power_levels": 100,
+                    "m.room.history_visibility": 100,
+                    "m.room.canonical_alias": 50,
+                    "m.room.avatar": 50,
+                    "m.room.tombstone": 100,
+                    "m.room.server_acl": 100,
+                    "m.room.encryption": 100,
                     "x.agent.grant": 50,
                     "x.agent.principal": 0,
                 },
@@ -277,6 +293,14 @@ describe("rooms", () => {
             is_direct: false,
             power_level_content_override: {
                 events: {
+                    "m.room.name": 50,
+                    "m.room.power_levels": 100,
+                    "m.room.history_visibility": 100,
+                    "m.room.canonical_alias": 50,
+                    "m.room.avatar": 50,
+                    "m.room.tombstone": 100,
+                    "m.room.server_acl": 100,
+                    "m.room.encryption": 100,
                     "x.agent.grant": 50,
                     "x.agent.principal": 0,
                 },
@@ -501,6 +525,13 @@ describe("rooms", () => {
         hs.once("PUT", path, () => ({ json: { event_id: "bad" } }));
         expect(await api.setAgentGrant(session, { roomId: ROOM, agents: [agent1] })).toMatchObject({ code: "bad-response" });
 
+        hs.once("PUT", path, () => ({ json: {} }));
+        expect(await api.setAgentGrant(session, { roomId: ROOM, agents: [agent1] })).toMatchObject({ code: "bad-response" });
+
+        const ac = new AbortController();
+        ac.abort();
+        expect(await api.setAgentGrant(session, { roomId: ROOM, agents: [agent1] }, { signal: ac.signal })).toMatchObject({ code: "aborted" });
+
         hs.once("PUT", path, () => ({ status: 403, json: { errcode: "M_FORBIDDEN" } }));
         expect(await api.setAgentGrant(session, { roomId: ROOM, agents: [agent1] })).toMatchObject({ code: "forbidden" });
     });
@@ -529,6 +560,17 @@ describe("rooms", () => {
             },
         });
         expect(await api.setAgentGrant(session, { roomId: ROOM, agents: throwingAgents })).toMatchObject({ code: "invalid-argument", argument: "agents" });
+        const lyingLength = new Proxy(["@a1:hs.example"], {
+            get(target, key, receiver) {
+                if (key === Symbol.iterator) {
+                    return function* () {
+                        for (let i = 0; i < 9; i++) yield `@a${i}:hs.example`;
+                    };
+                }
+                return Reflect.get(target, key, receiver);
+            },
+        });
+        expect(await api.setAgentGrant(session, { roomId: ROOM, agents: lyingLength })).toMatchObject({ code: "invalid-argument", argument: "agents" });
         expect(hs.seen).toHaveLength(before);
 
         expect(await api.setAgentGrant(notSignedIn(), { roomId: ROOM, agents: [] })).toMatchObject({ code: "not-signed-in" });

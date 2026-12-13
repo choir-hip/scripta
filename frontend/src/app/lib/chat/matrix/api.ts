@@ -187,8 +187,19 @@ export function createRoom(session: MatrixSession, args: CreateRoomArgs, options
             state("m.room.guest_access", { guest_access: "forbidden" }),
             state("m.room.join_rules", { join_rule: "invite" }),
         ],
+        // Matrix merges power_level_content_override at the top level: providing
+        // `events` replaces the preset's stock events map, so keep all 8 stock
+        // entries alongside the two agent state types (S6 §B.4).
         power_level_content_override: {
             events: {
+                "m.room.name": 50,
+                "m.room.power_levels": 100,
+                "m.room.history_visibility": 100,
+                "m.room.canonical_alias": 50,
+                "m.room.avatar": 50,
+                "m.room.tombstone": 100,
+                "m.room.server_acl": 100,
+                "m.room.encryption": 100,
                 "x.agent.grant": a.kind === "direct" ? 0 : 50,
                 "x.agent.principal": 0,
             },
@@ -397,7 +408,7 @@ export function setAgentGrant(
     if (!isRoomId(a.roomId)) return Promise.resolve(invalid("roomId"));
     let agents: unknown[];
     try {
-        if (!Array.isArray(a.agents)) return Promise.resolve(invalid("agents"));
+        if (!Array.isArray(a.agents) || a.agents.length > MAX_AGENT_GRANT_AGENTS) return Promise.resolve(invalid("agents"));
         agents = [...a.agents];
     } catch {
         return Promise.resolve(invalid("agents"));
