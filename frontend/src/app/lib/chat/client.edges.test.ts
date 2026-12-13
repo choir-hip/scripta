@@ -173,7 +173,7 @@ describe("the outbox and the queue", () => {
         await put({ txnId: "t-echoed", roomId: ROOM, seq: 3, content });
 
         const h2 = await harness({ store, port: h.port });
-        await started(h2, syncBody("s2", {}));
+        await started(h2, syncBody("s2", {}), [1000]);
         await h2.until(() => sends(h2).length === 2 && store.outbox.size === 0, "both sent");
         expect(sends(h2).map((s) => decodeURIComponent(s.path.slice(s.path.lastIndexOf("/") + 1)))).toEqual(["t-a", "t-b"]);
         await h2.client.stop();

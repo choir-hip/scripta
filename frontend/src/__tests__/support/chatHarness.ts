@@ -126,6 +126,15 @@ export interface Harness {
     /** Answers for the next room-send requests; with none left, the server accepts with a new event id. */
     readonly sends: SyncScript[];
     until(condition: () => boolean, what?: string): Promise<void>;
+    /**
+     * `until` for a test that pushes an instant, empty answer (the client
+     * waits after it even with a new token) while the wait is not the topic.
+     * The test STATES each wait it expects (`waits`, in ms, in order): the
+     * clock moves to one millisecond short of it (no request may go out),
+     * then past it; any other wait, a longer one (nothing runs), a shorter
+     * one, or a missing one fails. Never derived from the client's formula.
+     */
+    through(condition: () => boolean, what: string, waits: readonly number[]): Promise<void>;
     /** Runs everything that can run now (no clock advance), until nothing more happens. */
     idle(): Promise<void>;
     /** Every sync request, as `{ since, filter, timeout }`. */
@@ -232,6 +241,7 @@ export async function harness(options: HarnessOptions = {}): Promise<Harness> {
         if (runaway !== null) throw new Error(`a loop that never settles: ${runaway}, and still not ${what}`);
         if (++rounds > ROUND_LIMIT) throw new Error(`a loop that never settles: more than ${ROUND_LIMIT} rounds of waiting in this test, and still not ${what}`);
     };
+    let waitsPassed = 0;
     const h: Harness = {
         hs,
         clock,
@@ -253,6 +263,29 @@ export async function harness(options: HarnessOptions = {}): Promise<Harness> {
                 await flush();
                 if (!condition() && progress() === before) throw new Error(`nothing left to run, and still not ${what}`);
             }
+        },
+        async through(condition, what, waits) {
+            let used = 0;
+            for (;;) {
+                if (condition()) break;
+                bounded(what);
+                const before = progress();
+                await flush();
+                if (condition()) break;
+                if (progress() !== before) continue;
+                const logged = logs.filter((l) => l.event === "sync-no-progress");
+                if (logged.length === waitsPassed) throw new Error(`nothing left to run, and still not ${what}`);
+                if (used >= waits.length) throw new Error(`the client waited (no-progress wait ${logged[logged.length - 1].count}) and the test expected no more waits, still not ${what}`);
+                waitsPassed = logged.length;
+                // The wait the test states, exactly: not a moment short (the next request must not go out), then over.
+                const requests = hs.to(SYNC).length;
+                clock.advance(waits[used] - 1);
+                await flush();
+                if (hs.to(SYNC).length !== requests) throw new Error(`the wait ended before the ${waits[used]} ms the test expected`);
+                clock.advance(1);
+                used += 1;
+            }
+            expect(used, `the waits the test expected before ${what}`).toBe(waits.length);
         },
         async idle() {
             for (;;) {
@@ -325,11 +358,11 @@ export function initialRoom(next = "s1", timeline: unknown[] = []): Reply {
 }
 
 /** Starts the client and waits until the first sync is stored and decrypted. */
-export async function started(h: Harness, first: SyncScript = initialRoom()): Promise<void> {
+export async function started(h: Harness, first: SyncScript = initialRoom(), waits: readonly number[] = []): Promise<void> {
     h.syncs.push(first);
     expect(await h.client.start()).toEqual({ ok: true });
     await h.until(() => h.client.status().phase === "live" && h.syncs.length === 0, "live");
-    await h.until(() => h.hs.to(SYNC).length >= 2 || h.client.status().phase !== "live", "polling again");
+    await h.through(() => h.hs.to(SYNC).length >= 2 || h.client.status().phase !== "live", "polling again", waits);
 }
 
 export function texts(h: Harness, roomId = ROOM): Array<string | null> {

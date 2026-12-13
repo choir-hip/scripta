@@ -32,10 +32,11 @@ installPlaintextScan();
 
 const states = (h: Harness, roomId = ROOM): EventState[] => (h.client.timeline(roomId)?.entries ?? []).map((e) => e.state);
 
-async function next(h: Harness, body: ReturnType<typeof syncBody>) {
+/** Pushes the next answer and waits for it to be handled; `waits`: the no-progress waits the client makes after it (an empty, instant answer), in ms. */
+async function next(h: Harness, body: ReturnType<typeof syncBody>, waits: readonly number[] = []) {
     const count = h.port.callsOf("receiveSync").length;
     h.syncs.push(body);
-    await h.until(() => h.port.callsOf("receiveSync").length > count && h.client.status().phase === "live" && h.hs.to("/_matrix/client/v3/sync").length > count + 1, "the next sync handled");
+    await h.through(() => h.port.callsOf("receiveSync").length > count && h.client.status().phase === "live" && h.hs.to("/_matrix/client/v3/sync").length > count + 1, "the next sync handled", waits);
 }
 
 describe("room keys arriving later", () => {
@@ -44,7 +45,7 @@ describe("room keys arriving later", () => {
         const e = encrypted(h.port, { body: "later" });
         await started(h, initialRoom("s1", [e]));
         expect(states(h)).toEqual([{ s: "undecryptable", reason: "missing-key", withheldCode: null, retry: "waiting", syncsWaited: 0 }]);
-        await next(h, syncBody("s2", {}));
+        await next(h, syncBody("s2", {}), [1000]);
         expect(states(h)[0]).toMatchObject({ s: "undecryptable", syncsWaited: 1 });
         expect(h.port.callsOf("decryptRoomEvent")).toHaveLength(1);
         h.port.deliverKey(ROOM, (e.content as { session_id: string }).session_id);
@@ -82,7 +83,8 @@ describe("room keys arriving later", () => {
         const h = await harness();
         await started(h);
         h.port.nextOutput = { droppedToDevice: { tooLarge: 1, malformed: 2, refused: 0, trapped: 0, details: [{ sender: BOB, type: "x", reason: "malformed" }] } };
-        await next(h, syncBody("s2", {}));
+        // The server sent three to-device events and the port kept none of them: still progress (no wait).
+        await next(h, syncBody("s2", {}, { to_device: { events: [{ sender: BOB, type: "x", content: {} }, { sender: BOB, type: "x", content: {} }, 7] } }));
         expect(h.logs).toContainEqual({ event: "to-device-dropped", code: null, count: 3 });
         expect(h.client.status().verificationMayNeedRestart).toBe(false);
         await h.client.stop();
@@ -104,7 +106,7 @@ describe("room keys arriving later", () => {
         const h = await harness();
         await started(h);
         h.port.errors.takeEvents = [portError({ code: "internal" })];
-        await next(h, syncBody("s2", {}));
+        await next(h, syncBody("s2", {}), [1000]);
         expect(h.logs).toContainEqual({ event: "take-events-failed", code: "internal", count: null });
         h.port.errors.takeEvents = [portError({ code: "module-stopped", restartRealm: true })];
         h.syncs.push(syncBody("s3", {}));

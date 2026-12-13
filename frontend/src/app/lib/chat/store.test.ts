@@ -372,6 +372,20 @@ describe("IndexedDB", () => {
         expect(await later.reopen()).toEqual({ ok: false, code: "deleted" });
     });
 
+    it("the instance id: a second tab's first open adopts the id already there, never writes its own; both tabs' reopens find the same database", async () => {
+        const name = clientStoreName(USER);
+        const { idb, store: tabA } = make();
+        expect((await tabA.load()).ok).toBe(true);
+        const id = idb.records(name, "meta").find((r) => typeof r === "string");
+        expect(typeof id).toBe("string");
+        const tabB = new IndexedDbClientStore(USER, idb.asFactory());
+        expect((await tabB.load()).ok).toBe(true);
+        expect(idb.databases.get(name)?.stores.get("meta")?.get("instance")).toBe(id);
+        idb.closeAll();
+        expect(await tabA.reopen()).toEqual({ ok: true, value: null });
+        expect(await tabB.reopen()).toEqual({ ok: true, value: null });
+    });
+
     it("another tab's upgrade while a write is in flight: the write still lands (as IndexedDB finishes it); later calls answer closed", async () => {
         const { idb, store } = make();
         await store.load();

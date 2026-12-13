@@ -334,7 +334,7 @@ describe("every receiveSync error → the documented action", () => {
         await started(h);
         h.port.nextOutput = { followUpError: portError({ code: "transport-failed", retryable: true, request: "keys-query" }) };
         h.syncs.push(syncBody("s2", {}));
-        await h.until(() => h.syncRequests().some((r) => r.since === "s2"), "next poll");
+        await h.through(() => h.syncRequests().some((r) => r.since === "s2"), "next poll", [1000]);
         expect(h.logs).toContainEqual({ event: "sync-follow-up", code: "transport-failed", count: null });
         await h.client.stop();
     });
@@ -613,7 +613,7 @@ describe("the position never advances before receiveSync answered ok, and a kill
         expect(await h.client.stop()).toBeUndefined();
         h.syncs.push(syncBody("s2", {}));
         expect(await h.client.start()).toEqual({ ok: true });
-        await h.until(() => h.syncRequests().some((r) => r.since === "s2"), "from s2");
+        await h.through(() => h.syncRequests().some((r) => r.since === "s2"), "from s2", [1000]);
         expect(h.syncRequests().filter((r) => r.since === "s1").length).toBe(2);
         await h.client.stop();
     });
