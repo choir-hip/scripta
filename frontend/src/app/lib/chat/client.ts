@@ -16,7 +16,7 @@
 // - No join, no mention, no media, presence or typing call exists here.
 
 import type { ChatCryptoPort, CryptoError, CryptoErrorCode, DecryptOutcome, SyncInput, SyncOutput } from "./cryptoPortTypes";
-import { classify, classifySender, decryptErrorAction, failClosed, filterAgentRecipients, outcomeState, shieldFor, type SenderClassifier } from "./eventKinds";
+import { classify, classifySender, decryptErrorAction, failClosed, filterAgentRecipients, isAgentUser, outcomeState, shieldFor, type SenderClassifier } from "./eventKinds";
 import { isCryptoStop, sendErrorAction, sendTransportAction, syncErrorAction, transportAction, type SyncErrorAction } from "./decisions";
 import * as api from "./matrix/api";
 import { own, sleep, systemClock, type Clock, type JsonObject } from "./matrix/http";
@@ -38,7 +38,7 @@ import type {
     TimelineEntry,
     TimelineView,
 } from "./model";
-import { encryptionContent, isObject, LIMITS, readPage, recipients, reduceSync, roomAgentState, type Reduced, type RoomRecord, type StoredEvent, type StoredMember } from "./roomState";
+import { encryptionContent, isConfirmedAgentOwner, isObject, LIMITS, readPage, recipients, reduceSync, roomAgentState, type Reduced, type RoomRecord, type StoredEvent, type StoredMember } from "./roomState";
 import { emptyMeta, type ClientStore, type Meta, type OutboxRecord } from "./store";
 
 export interface ChatClientOptions {
@@ -1075,8 +1075,8 @@ export class ChatClient {
         for (const e of r.window) {
             if (e.ts !== null) lastActivityTs = Math.max(lastActivityTs ?? 0, e.ts);
             if (e.eventId === r.fullyRead) local = 0;
-            const s = this.#states.get(e.eventId);
-            if (e.sender !== this.#ownUserId && s?.s === "decrypted" && s.content.kind === "text" && s.senderKind === "human" && e.eventId !== r.fullyRead) local += 1;
+            const s = this.#stateOf(e, r);
+            if (e.sender !== this.#ownUserId && s.s === "decrypted" && s.content.kind === "text" && s.senderKind === "human" && e.eventId !== r.fullyRead) local += 1;
         }
         return {
             roomId: r.roomId,
@@ -1098,8 +1098,13 @@ export class ChatClient {
 
     /** Joined human recipients for `roomId`: always drops every user classified as an agent before and after custom filters (§C.4 Layer 1). */
     #recipientsFor(roomId: string, cached: Readonly<Record<string, StoredMember>>): string[] {
-        const agentState = roomAgentState(this.#rooms.get(roomId)!);
-        const customFiltered = this.#filterRecipients(roomId, recipients(cached));
+        const room = this.#rooms.get(roomId);
+        /* v8 ignore next -- defensive: recipientCache entries are pruned when a room leaves #rooms */
+        if (!room) return [];
+        const agentState = roomAgentState(room);
+        const joined = recipients(cached);
+        const joinedSet = new Set(joined);
+        const customFiltered = this.#filterRecipients(roomId, joined).filter((userId) => joinedSet.has(userId));
         return filterAgentRecipients(customFiltered, agentState).filter(
             (userId) => this.#classify(userId, "recipient-check", agentState) !== "agent",
         );
@@ -1122,17 +1127,45 @@ export class ChatClient {
         if (r === undefined) return null;
         const older = this.#older.get(roomId);
         const stored = [...(older?.events ?? []), ...r.window];
-        const entries: TimelineEntry[] = stored.map((e) => ({ key: e.eventId, eventId: e.eventId, txnId: e.txnId, sender: e.sender, ts: e.ts, state: this.#stateOf(e) }));
+        const entries: TimelineEntry[] = stored.map((e) => ({ key: e.eventId, eventId: e.eventId, txnId: e.txnId, sender: e.sender, ts: e.ts, state: this.#stateOf(e, r) }));
         for (const m of [...(this.#sent.get(roomId) ?? []), ...(this.#queues.get(roomId) ?? [])]) {
             if (!m.echoed) entries.push({ key: m.key, eventId: m.eventId, txnId: m.txnId, sender: this.#ownUserId, ts: null, state: m.state });
         }
         return { roomId, entries, hasOlder: this.#olderToken(r) !== null };
     }
 
-    #stateOf(e: StoredEvent): EventState {
+    #stateOf(e: StoredEvent, room: RoomRecord): EventState {
         switch (e.k) {
-            case "encrypted":
-                return this.#states.get(e.eventId) ?? { s: "encrypted" };
+            case "encrypted": {
+                const state = this.#states.get(e.eventId);
+                if (state === undefined) return { s: "encrypted" };
+                if (state.s !== "decrypted") return state;
+                const agentState = roomAgentState(room);
+                if (state.content.kind === "embed") {
+                    const principal = Object.hasOwn(agentState.principals, e.sender)
+                        ? agentState.principals[e.sender]
+                        : undefined;
+                    if (
+                        principal !== undefined &&
+                        (principal.owner !== state.content.embed.agent_attribution.on_behalf_of ||
+                            principal.runtime !== state.content.embed.agent_attribution.runtime)
+                    ) {
+                        return { ...state, content: { kind: "agent-refused", reason: "invalid-attribution" } };
+                    }
+                    const ownerConfirmed = isConfirmedAgentOwner(
+                        agentState,
+                        e.sender,
+                        state.content.embed.agent_attribution.on_behalf_of,
+                    );
+                    return ownerConfirmed === state.content.ownerConfirmed
+                        ? state
+                        : { ...state, content: { ...state.content, ownerConfirmed } };
+                }
+                if (state.senderKind === "human" && isAgentUser(e.sender, agentState)) {
+                    return { ...state, senderKind: "agent", content: { kind: "agent-refused", reason: "wrong-type" } };
+                }
+                return state;
+            }
             case "plaintext":
                 return { s: "hidden-plaintext" };
             case "member":

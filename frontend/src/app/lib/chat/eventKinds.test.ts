@@ -24,6 +24,7 @@ import { deriveRoomAgentState } from "./roomState";
 
 const AGENT = "@aaaaaaaaaaaaaaaaaaaaa:hs.example";
 const FOREIGN_AGENT = "@a234567abcdef234567ab:foreign.example:8448";
+const IPV6_AGENT = "@a234567abcdef234567ab:[2001:db8::1]:8448";
 const HUMAN = "@p234567abcdef234567ab:hs.example";
 const OWNER = "@owner:hs.example";
 const OTHER_OWNER = "@other:hs.example";
@@ -66,6 +67,7 @@ describe("senderKind classifier and recipient filter", () => {
     it("matches ^a[a-z2-7]{20}$ on any homeserver and rejects invalid user ids or non-agent localparts", () => {
         expect(isAgentLocalpart(AGENT)).toBe(true);
         expect(isAgentLocalpart(FOREIGN_AGENT)).toBe(true);
+        expect(isAgentLocalpart(IPV6_AGENT)).toBe(true);
         expect(isAgentLocalpart(HUMAN)).toBe(false);
         expect(isAgentLocalpart("@a12345678901234567890:hs.example")).toBe(false);
         expect(isAgentLocalpart("@a:hs.example")).toBe(false);
@@ -87,6 +89,7 @@ describe("senderKind classifier and recipient filter", () => {
         expect(classifySender("not-a-user", "D", state)).toBe("unknown");
         expect(classifySender(AGENT, "D", state)).toBe("agent");
         expect(classifySender(FOREIGN_AGENT, "D")).toBe("agent");
+        expect(classifySender(IPV6_AGENT, "D")).toBe("agent");
         expect(classifySender(namedAgent, "D", state)).toBe("agent");
         expect(classifySender(grantedOnly, "D", state)).toBe("agent");
         expect(classifySender(HUMAN, "D", state)).toBe("human");
@@ -101,7 +104,7 @@ describe("senderKind classifier and recipient filter", () => {
             { [principalOnly]: { owner: OWNER, runtime: "computer" } },
             { [OWNER]: { m: "join", n: null } },
         );
-        expect(filterAgentRecipients([HUMAN, OWNER, AGENT, FOREIGN_AGENT, principalOnly, grantOnly], state)).toEqual([HUMAN, OWNER]);
+        expect(filterAgentRecipients([HUMAN, OWNER, AGENT, FOREIGN_AGENT, IPV6_AGENT, principalOnly, grantOnly], state)).toEqual([HUMAN, OWNER]);
     });
 });
 
@@ -160,6 +163,11 @@ describe("classify", () => {
             { [AGENT]: { owner: OTHER_OWNER, runtime: "private-agent" } },
             { [OTHER_OWNER]: { m: "join", n: "Other" }, [OWNER]: { m: "join", n: "Owner" } },
         );
+        const mismatchRuntimeState = deriveRoomAgentState(
+            { [OWNER]: [AGENT] },
+            { [AGENT]: { owner: OWNER, runtime: "computer" } },
+            { [OWNER]: { m: "join", n: "Owner" } },
+        );
 
         const embed = validEmbed();
         expect(classify("x.artifact.embed", embed, "agent", { sender: AGENT, trust: "unverified", roomAgentState: confirmedState })).toEqual({
@@ -186,10 +194,18 @@ describe("classify", () => {
             kind: "agent-refused",
             reason: "invalid-attribution",
         });
+        expect(classify("x.artifact.embed", embed, "agent", { sender: AGENT, trust: "unverified", roomAgentState: mismatchRuntimeState })).toEqual({
+            kind: "agent-refused",
+            reason: "invalid-attribution",
+        });
     });
 
     it("refuses untrusted agent devices and invalid embed schemas", () => {
         const embed = validEmbed();
+        expect(classify("x.artifact.embed", embed, "agent", { sender: AGENT })).toEqual({
+            kind: "agent-refused",
+            reason: "unknown-device",
+        });
         for (const trust of ["identity-changed", "unsigned-device", "unknown-device", "insecure-source"] as const) {
             expect(classify("x.artifact.embed", embed, "agent", { sender: AGENT, trust })).toEqual({
                 kind: "agent-refused",
@@ -283,6 +299,15 @@ describe("the sender classifier fails closed", () => {
         expect(lenient(HUMAN, "")).toBe("unknown");
         expect(lenient("bad-user", "D")).toBe("unknown");
         expect(lenient(AGENT, "D")).toBe("agent");
+        const namedAgent = "@custom-bot:hs.example";
+        const grantedOnly = "@granted-bot:hs.example";
+        const state = deriveRoomAgentState(
+            { [OWNER]: [grantedOnly] },
+            { [namedAgent]: { owner: OWNER, runtime: "private-agent" } },
+            { [OWNER]: { m: "join", n: "Owner" } },
+        );
+        expect(lenient(namedAgent, "D", state)).toBe("agent");
+        expect(lenient(grantedOnly, "D", state)).toBe("agent");
         expect(lenient(HUMAN, "D")).toBe("human");
         expect(failClosed(() => "agent")(HUMAN, "D")).toBe("agent");
         expect(failClosed(() => "robot" as never)(HUMAN, "D")).toBe("unknown");

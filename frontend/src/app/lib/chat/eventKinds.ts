@@ -105,8 +105,8 @@ export function classify(
         if (type !== ARTIFACT_EMBED_EVENT_TYPE) {
             return { kind: "agent-refused", reason: "wrong-type" };
         }
-        if (options.trust !== undefined && options.trust !== "verified" && options.trust !== "unverified") {
-            return { kind: "agent-refused", reason: options.trust };
+        if (options.trust !== "verified" && options.trust !== "unverified") {
+            return { kind: "agent-refused", reason: options.trust ?? "unknown-device" };
         }
         const validated = validateArtifactEmbed(content, {
             sender: options.sender,
@@ -119,7 +119,11 @@ export function classify(
         const senderId = options.sender ?? embed.agent_attribution.principal;
         const agentState = options.roomAgentState ?? null;
         const principal = agentState !== null ? (own(agentState.principals as JsonObject, senderId) as StoredAgentPrincipal | undefined) : undefined;
-        if (principal !== undefined && principal.owner !== embed.agent_attribution.on_behalf_of) {
+        if (
+            principal !== undefined &&
+            (principal.owner !== embed.agent_attribution.on_behalf_of ||
+                principal.runtime !== embed.agent_attribution.runtime)
+        ) {
             return { kind: "agent-refused", reason: "invalid-attribution" };
         }
         const ownerConfirmed = agentState !== null && isConfirmedAgentOwner(agentState, senderId, embed.agent_attribution.on_behalf_of);

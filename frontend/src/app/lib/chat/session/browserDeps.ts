@@ -33,7 +33,8 @@ export function browserSessionDeps(platform: { readonly ownership: OwnershipApi;
         transportFor: (session) => createCryptoTransport(session as MatrixSession),
         createClient: ({ session, crypto: port, userId }) => {
             const store = new IndexedDbClientStore(userId, indexedDB);
-            return { client: new ChatClient({ session: session as MatrixSession, crypto: port, store }), reopenStore: async () => (await store.reopen()).ok };
+            const ownOrigin = typeof window !== "undefined" ? window.location.origin : null;
+            return { client: new ChatClient({ session: session as MatrixSession, crypto: port, store, ownOrigin }), reopenStore: async () => (await store.reopen()).ok };
         },
         destroyClientStore: async (userId) => {
             await new IndexedDbClientStore(userId, indexedDB).destroy();

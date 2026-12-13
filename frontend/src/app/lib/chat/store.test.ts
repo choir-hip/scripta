@@ -118,6 +118,22 @@ describe("what is read back is checked", () => {
         expect(checkSnapshot(meta({ since: null, filterId: null }), [], []).meta.since).toBeNull();
     });
 
+    it("v1 -> v2 upgrade: schema 1 snapshot with rooms missing agentGrants/agentPrincipals resets rooms and since while preserving valid outbox", () => {
+        const v1Meta = { schema: 1, since: "s-v1", filterId: "f-v1", filterLimit: 15, direct: [[R1, USER]] };
+        const v1Room = JSON.parse(JSON.stringify(room(R1))) as Record<string, unknown>;
+        delete v1Room.agentGrants;
+        delete v1Room.agentPrincipals;
+        expect(checkRoom(v1Room)).toBeNull();
+
+        const keptOutbox = outbox("t-keep", 1);
+        const snap = checkSnapshot(v1Meta, [v1Room], [keptOutbox]);
+        expect(snap).toEqual({
+            meta: { ...emptyMeta(), schema: STORE_SCHEMA_VERSION, since: null, filterLimit: DEFAULT_FILTER_LIMIT },
+            rooms: [],
+            outbox: [keptOutbox],
+        });
+    });
+
     it.each<[string, (r: Record<string, unknown>) => void]>([
         ["not an object", () => undefined],
         ["room id", (r) => (r.roomId = "x")],

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { getMatrixAccount, createMatrixSession, removeMatrixDevice, clientInstances, storeInstances } = vi.hoisted(() => ({
@@ -80,14 +81,21 @@ describe("browserSessionDeps", () => {
         const transport = deps.transportFor(session);
         expect(typeof transport.send).toBe("function");
 
+        vi.stubGlobal("window", { location: { origin: "https://app.example.com" } });
+
         const handle = deps.createClient({ session, crypto: {} as never, userId: "@alice:hs.test" });
         expect(clientInstances).toHaveLength(1);
+        expect(clientInstances[0].options).toMatchObject({ ownOrigin: "https://app.example.com" });
         expect(storeInstances).toHaveLength(1);
         expect(await handle.reopenStore()).toBe(true);
         storeInstances[0].reopen.mockResolvedValueOnce({ ok: false, code: "deleted" });
         expect(await handle.reopenStore()).toBe(false);
 
+        vi.stubGlobal("window", undefined);
+        deps.createClient({ session, crypto: {} as never, userId: "@alice:hs.test" });
+        expect(clientInstances[1].options).toMatchObject({ ownOrigin: null });
+
         await deps.destroyClientStore("@alice:hs.test");
-        expect(storeInstances[1].destroy).toHaveBeenCalledTimes(1);
+        expect(storeInstances[2].destroy).toHaveBeenCalledTimes(1);
     });
 });

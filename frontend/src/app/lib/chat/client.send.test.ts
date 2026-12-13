@@ -216,10 +216,17 @@ describe("one message", () => {
         expect(h1.port.holdersOf(JSON.parse(sends(h1)[0].body as string))).toEqual([USER, BOB]);
         await h1.client.stop();
 
-        // Case 2: custom filterRecipients that tries to keep everyone or re-inject an agent cannot bypass exclusion
+        // Case 2: custom filterRecipients that tries to keep everyone, re-inject an agent, or inject unjoined/malformed ids cannot bypass exclusion
         const h2 = await harness({
             members: () => membersReply,
-            client: { filterRecipients: (_room, users) => [...users, "@abbbbbbbbbbbbbbbbbbbb:hs.example"] },
+            client: {
+                filterRecipients: (_room, users) => [
+                    ...users,
+                    "@abbbbbbbbbbbbbbbbbbbb:hs.example",
+                    "@carol-unjoined:hs.example",
+                    "not-a-user",
+                ],
+            },
         });
         await started(h2, syncBody("s1", {
             join: {
