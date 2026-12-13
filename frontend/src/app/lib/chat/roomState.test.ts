@@ -5,14 +5,21 @@
 import { describe, expect, it } from "vitest";
 import type { JsonObject } from "./matrix/http";
 import {
+    AGENT_GRANT_EVENT_TYPE,
+    AGENT_PRINCIPAL_EVENT_TYPE,
+    deriveRoomAgentState,
     emptyRoom,
+    emptyRoomAgentState,
     encryptionContent,
+    isConfirmedAgentOwner,
     isMembership,
     LIMITS,
+    MAX_AGENT_GRANT_AGENTS,
     nextEncryption,
     readPage,
     recipients,
     reduceSync,
+    roomAgentState,
     storedEvent,
     trimWindow,
     type RoomRecord,
@@ -428,5 +435,147 @@ describe("pages, m.direct and recipients", () => {
     it("isMembership", () => {
         expect(["join", "invite", "leave", "ban", "knock"].every(isMembership)).toBe(true);
         expect(isMembership("joined")).toBe(false);
+    });
+});
+
+describe("x.agent.grant and x.agent.principal state reducer", () => {
+    const AGENT = "@aaaaaaaaaaaaaaaaaaaaa:hs.example";
+    const AGENT2 = "@abbbbbbbbbbbbbbbbbbbb:hs.example";
+
+    it("parses valid grants and principals, enforces sender === state_key, and computes ownerConfirmed", () => {
+        const r1 = reduce(
+            joinedRoom({
+                state: {
+                    events: [
+                        st("m.room.member", { membership: "join" }, BOB),
+                        st(AGENT_GRANT_EVENT_TYPE, { v: 1, agents: [AGENT] }, BOB, { sender: BOB }),
+                        st(AGENT_PRINCIPAL_EVENT_TYPE, { v: 1, owner: BOB, runtime: "private-agent" }, AGENT, { sender: AGENT }),
+                    ],
+                },
+            }),
+        );
+        const rec1 = room(r1);
+        expect(rec1.agentGrants).toEqual({ [BOB]: [AGENT] });
+        expect(rec1.agentPrincipals).toEqual({ [AGENT]: { owner: BOB, runtime: "private-agent" } });
+        const state1 = roomAgentState(rec1);
+        expect(state1.knownAgents).toEqual([AGENT]);
+        expect(state1.agents[AGENT]).toEqual({
+            agentUserId: AGENT,
+            ownerUserId: BOB,
+            runtime: "private-agent",
+            ownerConfirmed: true,
+        });
+        expect(isConfirmedAgentOwner(state1, AGENT, BOB)).toBe(true);
+        expect(isConfirmedAgentOwner(state1, AGENT, ME)).toBe(false);
+
+        // Owner leaves -> ownerConfirmed becomes false.
+        const r2 = reduce(
+            joinedRoom({ timeline: { events: [{ ...st("m.room.member", { membership: "leave" }, BOB), origin_server_ts: 10 }] } }),
+            { before: r1.rooms },
+        );
+        expect(isConfirmedAgentOwner(roomAgentState(room(r2)), AGENT, BOB)).toBe(false);
+
+        // Owner rejoins, then revokes grant via empty agents array -> grant deleted and ownerConfirmed false.
+        const r3 = reduce(
+            joinedRoom({
+                state: {
+                    events: [
+                        st("m.room.member", { membership: "join" }, BOB),
+                        st(AGENT_GRANT_EVENT_TYPE, { v: 1, agents: [] }, BOB, { sender: BOB }),
+                    ],
+                },
+            }),
+            { before: r2.rooms },
+        );
+        expect(room(r3).agentGrants).toEqual({});
+        expect(isConfirmedAgentOwner(roomAgentState(room(r3)), AGENT, BOB)).toBe(false);
+    });
+
+    it("handles grant-only and computer runtime principals", () => {
+        const r = reduce(
+            joinedRoom({
+                state: {
+                    events: [
+                        st("m.room.member", { membership: "join" }, ME),
+                        st(AGENT_GRANT_EVENT_TYPE, { v: 1, agents: [AGENT, AGENT2] }, ME, { sender: ME }),
+                        st(AGENT_PRINCIPAL_EVENT_TYPE, { v: 1, owner: ME, runtime: "computer" }, AGENT2, { sender: AGENT2 }),
+                    ],
+                },
+            }),
+        );
+        const state = roomAgentState(room(r));
+        expect(state.agents[AGENT]).toEqual({
+            agentUserId: AGENT,
+            ownerUserId: null,
+            runtime: null,
+            ownerConfirmed: false,
+        });
+        expect(state.agents[AGENT2]).toEqual({
+            agentUserId: AGENT2,
+            ownerUserId: ME,
+            runtime: "computer",
+            ownerConfirmed: true,
+        });
+    });
+
+    it("ignores spoofed state_key !== sender and malformed x.agent.grant / x.agent.principal events", () => {
+        const tooMany = Array.from({ length: MAX_AGENT_GRANT_AGENTS + 1 }, (_, i) => `@a${String(i).padStart(20, "a")}:hs.example`);
+        const r = reduce(
+            joinedRoom({
+                state: {
+                    events: [
+                        // Spoofed senders / bad state keys
+                        st(AGENT_GRANT_EVENT_TYPE, { v: 1, agents: [AGENT] }, ME, { sender: BOB }),
+                        st(AGENT_GRANT_EVENT_TYPE, { v: 1, agents: [AGENT] }, "not-a-user", { sender: "not-a-user" }),
+                        st(AGENT_GRANT_EVENT_TYPE, { v: 1, agents: [AGENT] }, BOB, { sender: "not-a-user" }),
+                        // Malformed grant contents
+                        st(AGENT_GRANT_EVENT_TYPE, null, BOB, { sender: BOB }),
+                        st(AGENT_GRANT_EVENT_TYPE, { v: 2, agents: [AGENT] }, BOB, { sender: BOB }),
+                        st(AGENT_GRANT_EVENT_TYPE, { v: 1, agents: "not-array" }, BOB, { sender: BOB }),
+                        st(AGENT_GRANT_EVENT_TYPE, { v: 1, agents: tooMany }, BOB, { sender: BOB }),
+                        st(AGENT_GRANT_EVENT_TYPE, { v: 1, agents: ["bad-id"] }, BOB, { sender: BOB }),
+                        st(AGENT_GRANT_EVENT_TYPE, { v: 1, agents: [AGENT, AGENT] }, BOB, { sender: BOB }),
+                        // Spoofed / malformed principal events
+                        st(AGENT_PRINCIPAL_EVENT_TYPE, { v: 1, owner: BOB, runtime: "private-agent" }, AGENT, { sender: BOB }),
+                        st(AGENT_PRINCIPAL_EVENT_TYPE, { v: 1, owner: BOB, runtime: "private-agent" }, "not-a-user", { sender: "not-a-user" }),
+                        st(AGENT_PRINCIPAL_EVENT_TYPE, { v: 1, owner: BOB, runtime: "private-agent" }, AGENT, { sender: "not-a-user" }),
+                        st(AGENT_PRINCIPAL_EVENT_TYPE, "bad", AGENT, { sender: AGENT }),
+                        st(AGENT_PRINCIPAL_EVENT_TYPE, { v: 2, owner: BOB, runtime: "private-agent" }, AGENT, { sender: AGENT }),
+                        st(AGENT_PRINCIPAL_EVENT_TYPE, { v: 1, owner: "bad", runtime: "private-agent" }, AGENT, { sender: AGENT }),
+                        st(AGENT_PRINCIPAL_EVENT_TYPE, { v: 1, owner: BOB, runtime: "browser" }, AGENT, { sender: AGENT }),
+                    ],
+                },
+            }),
+        );
+        expect(room(r).agentGrants).toEqual({});
+        expect(room(r).agentPrincipals).toEqual({});
+        expect(deriveRoomAgentState({}, {}, {})).toEqual(emptyRoomAgentState());
+    });
+
+    it("enforces member cap on new agentGrants and agentPrincipals while allowing updates to existing keys", () => {
+        const agentGrants: Record<string, readonly string[]> = {};
+        const agentPrincipals: Record<string, { readonly owner: string; readonly runtime: "private-agent" }> = {};
+        for (let i = 0; i < LIMITS.members; i += 1) {
+            agentGrants[`@u${i}:hs.example`] = [AGENT];
+            agentPrincipals[`@ag${i}:hs.example`] = { owner: BOB, runtime: "private-agent" };
+        }
+        const before = new Map([[R, { ...emptyRoom(R, "join"), agentGrants, agentPrincipals }]]);
+        const r = reduce(
+            joinedRoom({
+                state: {
+                    events: [
+                        st(AGENT_GRANT_EVENT_TYPE, { v: 1, agents: [AGENT] }, "@newowner:hs.example", { sender: "@newowner:hs.example" }),
+                        st(AGENT_GRANT_EVENT_TYPE, { v: 1, agents: [AGENT2] }, "@u0:hs.example", { sender: "@u0:hs.example" }),
+                        st(AGENT_PRINCIPAL_EVENT_TYPE, { v: 1, owner: BOB, runtime: "computer" }, "@newagent:hs.example", { sender: "@newagent:hs.example" }),
+                        st(AGENT_PRINCIPAL_EVENT_TYPE, { v: 1, owner: ME, runtime: "computer" }, "@ag0:hs.example", { sender: "@ag0:hs.example" }),
+                    ],
+                },
+            }),
+            { before },
+        );
+        expect(room(r).agentGrants["@newowner:hs.example"]).toBeUndefined();
+        expect(room(r).agentGrants["@u0:hs.example"]).toEqual([AGENT2]);
+        expect(room(r).agentPrincipals["@newagent:hs.example"]).toBeUndefined();
+        expect(room(r).agentPrincipals["@ag0:hs.example"]).toEqual({ owner: ME, runtime: "computer" });
     });
 });

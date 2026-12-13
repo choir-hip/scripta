@@ -99,6 +99,7 @@ interface Plain {
     readonly sessionId: string;
     readonly index: number;
     readonly sender: string;
+    readonly deviceId: string | null;
 }
 
 interface Deferred {
@@ -320,14 +321,14 @@ export class PortDouble implements ChatCryptoPort {
     }
 
     /** Ciphertext content for a message (another member's when `own` is false; its key is not here until `deliverKey`). */
-    encryptAs(roomId: string, sender: string, type: string, content: Record<string, unknown>, own = false, sessionId: string | null = null): Record<string, unknown> {
+    encryptAs(roomId: string, sender: string, type: string, content: Record<string, unknown>, own = false, sessionId: string | null = null, deviceId: string | null = "D"): Record<string, unknown> {
         const key = sessionId === null ? `${roomId}|${sender}` : `${roomId}|${sender}|${sessionId}`;
         const session = this.#sessions.get(key) ?? { id: sessionId ?? `sess-${this.#sessions.size + 1}`, index: 0 };
         this.#sessions.set(key, { ...session, index: session.index + 1 });
         const ciphertext = `opaque-${++this.#counter}`;
-        this.#plain.set(ciphertext, { roomId, type, content: JSON.parse(JSON.stringify(content)) as Record<string, unknown>, sessionId: session.id, index: session.index, sender });
+        this.#plain.set(ciphertext, { roomId, type, content: JSON.parse(JSON.stringify(content)) as Record<string, unknown>, sessionId: session.id, index: session.index, sender, deviceId });
         if (own) this.#keysHere.add(session.id);
-        return { algorithm: HYBRID, ciphertext, session_id: session.id, sender_key: "k", device_id: "D" };
+        return { algorithm: HYBRID, ciphertext, session_id: session.id, sender_key: "k", device_id: deviceId ?? "D" };
     }
 
     /** The room key of `sessionId` arrives: reported in the next sync's `roomKeys`, decryptable from then on. */
@@ -370,7 +371,7 @@ export class PortDouble implements ChatCryptoPort {
                 kind: "decrypted",
                 eventId: event.event_id,
                 sender: plain.sender === "@self" ? String((input.event as { sender: string }).sender) : plain.sender,
-                senderDevice: "D",
+                senderDevice: plain.deviceId,
                 type: plain.type,
                 content: plain.content,
                 trust: this.trust,

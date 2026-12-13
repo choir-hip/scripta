@@ -13,6 +13,7 @@ import {
 import { failure } from "./matrix/result";
 import { MatrixSession } from "./matrix/session";
 import type { RoomSummary } from "./model";
+import { emptyRoomAgentState } from "./roomState";
 import {
     acceptRoomInvite,
     createDirectMessage,
@@ -100,6 +101,7 @@ function summary(overrides: Partial<RoomSummary> = {}): RoomSummary {
         unread: { serverHint: null, serverHighlightHint: null, local: 0 },
         lastActivityTs: null,
         historyVisibility: "joined",
+        agents: emptyRoomAgentState(),
         ...overrides,
     };
 }

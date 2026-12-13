@@ -16,7 +16,7 @@
 // - No join, no mention, no media, presence or typing call exists here.
 
 import type { ChatCryptoPort, CryptoError, CryptoErrorCode, DecryptOutcome, SyncInput, SyncOutput } from "./cryptoPortTypes";
-import { classify, decryptErrorAction, failClosed, humanWhenDeviceKnown, outcomeState, shieldFor, type SenderClassifier } from "./eventKinds";
+import { classify, classifySender, decryptErrorAction, failClosed, filterAgentRecipients, outcomeState, shieldFor, type SenderClassifier } from "./eventKinds";
 import { isCryptoStop, sendErrorAction, sendTransportAction, syncErrorAction, transportAction, type SyncErrorAction } from "./decisions";
 import * as api from "./matrix/api";
 import { own, sleep, systemClock, type Clock, type JsonObject } from "./matrix/http";
@@ -38,7 +38,7 @@ import type {
     TimelineEntry,
     TimelineView,
 } from "./model";
-import { encryptionContent, isObject, LIMITS, readPage, recipients, reduceSync, type Reduced, type RoomRecord, type StoredEvent, type StoredMember } from "./roomState";
+import { encryptionContent, isObject, LIMITS, readPage, recipients, reduceSync, roomAgentState, type Reduced, type RoomRecord, type StoredEvent, type StoredMember } from "./roomState";
 import { emptyMeta, type ClientStore, type Meta, type OutboxRecord } from "./store";
 
 export interface ChatClientOptions {
@@ -49,10 +49,12 @@ export interface ChatClientOptions {
     /** A number in [0, 1): the backoff's jitter. */
     readonly random?: () => number;
     readonly log?: ChatLogger;
-    /** S6's seam: human or agent per sender device. S5: every known device is a human's. A null device is never human (enforced). */
+    /** S6's seam: human or agent per sender device. A null/empty device is never human, and known agents stay agents (enforced). */
     readonly classifySender?: SenderClassifier;
-    /** S6's seam: the recipients of a room's messages, filtered (agent devices out of human room keys). S5: unchanged. */
+    /** S6's seam: custom recipient filter, composed with always-on agent exclusion. */
     readonly filterRecipients?: (roomId: string, members: readonly string[]) => readonly string[];
+    /** This app's own origin (`window.location.origin` / `FRONTEND_URL`), for `own-origin-url` embed checks. */
+    readonly ownOrigin?: string | null;
     readonly tuning?: Partial<Tuning>;
 }
 
@@ -235,6 +237,7 @@ export class ChatClient {
     readonly #log: ChatLogger;
     readonly #classify: SenderClassifier;
     readonly #filterRecipients: (roomId: string, members: readonly string[]) => readonly string[];
+    readonly #ownOrigin: string | null;
     readonly #t: Tuning;
     readonly #listeners = new Set<ChatListener>();
 
@@ -314,8 +317,9 @@ export class ChatClient {
         this.#clock = options.clock ?? systemClock;
         this.#random = options.random ?? Math.random;
         this.#log = options.log ?? (() => undefined);
-        this.#classify = failClosed(options.classifySender ?? humanWhenDeviceKnown);
+        this.#classify = failClosed(options.classifySender ?? classifySender);
         this.#filterRecipients = options.filterRecipients ?? ((_roomId, members) => members);
+        this.#ownOrigin = options.ownOrigin ?? null;
         this.#t = { ...DEFAULT_TUNING, ...options.tuning };
     }
 
@@ -988,7 +992,9 @@ export class ChatClient {
      * the first copy comes back later, it takes the place again.
      */
     #decrypted(roomId: string, e: StoredEvent, outcome: DecryptOutcome): void {
-        const state = outcomeState(outcome, this.#classify);
+        const room = this.#rooms.get(roomId);
+        const agentState = room !== undefined ? roomAgentState(room) : null;
+        const state = outcomeState(outcome, this.#classify, { roomAgentState: agentState, ownOrigin: this.#ownOrigin });
         if (!("replay" in state)) {
             this.#states.set(e.eventId, state);
             if (outcome.kind === "decrypted") {
@@ -1018,10 +1024,15 @@ export class ChatClient {
             return;
         }
         // The first copy is not loaded: this copy shows, marked. The port names no device for it: never a person's message (fail closed).
-        const senderKind = this.#classify(e.sender, null);
+        const senderKind = this.#classify(e.sender, null, agentState);
         this.#states.set(e.eventId, {
             s: "decrypted",
-            content: classify(replay.earlierCopy.type, replay.earlierCopy.content, senderKind),
+            content: classify(replay.earlierCopy.type, replay.earlierCopy.content, senderKind, {
+                sender: e.sender,
+                ownOrigin: this.#ownOrigin,
+                roomAgentState: agentState,
+                trust: replay.earlierCopy.trust,
+            }),
             senderKind,
             trust: replay.earlierCopy.trust,
             shield: shieldFor(replay.earlierCopy.trust),
@@ -1081,7 +1092,17 @@ export class ChatClient {
             unread: { serverHint: r.notifications, serverHighlightHint: r.highlights, local },
             lastActivityTs,
             historyVisibility: r.historyVisibility,
+            agents: roomAgentState(r),
         };
+    }
+
+    /** Joined human recipients for `roomId`: always drops every user classified as an agent before and after custom filters (§C.4 Layer 1). */
+    #recipientsFor(roomId: string, cached: Readonly<Record<string, StoredMember>>): string[] {
+        const agentState = roomAgentState(this.#rooms.get(roomId)!);
+        const customFiltered = this.#filterRecipients(roomId, recipients(cached));
+        return filterAgentRecipients(customFiltered, agentState).filter(
+            (userId) => this.#classify(userId, "recipient-check", agentState) !== "agent",
+        );
     }
 
     /** The members this client knows (lazy-loaded: those the sync named), with their power level. */
@@ -1381,7 +1402,7 @@ export class ChatClient {
                 if (!listed.ok) return this.#sendFailed(m, listed.failure, gen);
                 continue;
             }
-            const current = [...this.#filterRecipients(m.roomId, recipients(cached))];
+            const current = this.#recipientsFor(m.roomId, cached);
             if (members !== null && sameMembers(members, current)) break;
             if (rounds.shares++ >= this.#t.recipientRounds) return this.#unsettled(m);
             members = current;
@@ -1455,7 +1476,7 @@ export class ChatClient {
                         if (!listed.ok) return this.#sendFailed(m, listed.failure, gen);
                         continue;
                     }
-                    current = sameMembers([...this.#filterRecipients(m.roomId, recipients(cached))], m.recipients);
+                    current = sameMembers(this.#recipientsFor(m.roomId, cached), m.recipients);
                 } else {
                     current = false;
                 }

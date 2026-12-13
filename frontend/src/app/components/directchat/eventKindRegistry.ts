@@ -1,4 +1,4 @@
-import type { ContentKind, SenderKind, TimelineEntry } from "@/app/lib/chat/model";
+import type { AgentRefusalReason, ContentKind, SenderKind, TimelineEntry } from "@/app/lib/chat/model";
 import {
     ARTIFACT_KINDS,
     type ArtifactEmbedPayload,
@@ -95,6 +95,8 @@ export type ResolvedDecryptedRender =
 
 const AGENT_PROSE_REFUSAL_TEXT =
     "Agent chat messages are refused: agents may only share structured artifacts.";
+
+const AGENT_REFUSED_TEXT = "An agent sent something this app doesn't show.";
 
 const UNKNOWN_SENDER_REFUSAL_TEXT =
     "This message couldn't be linked to a verified sender device and isn't shown.";
@@ -193,6 +195,60 @@ export function artifactKindLabel(kind: ArtifactKind): string {
     }
 }
 
+function renderAgentRefusedKind(
+    senderKind: SenderKind,
+    reason: AgentRefusalReason,
+): ResolvedDecryptedRender {
+    if (senderKind === "unknown" || reason === "unknown-sender") {
+        return {
+            kind: "unknown-sender-refused",
+            reason: UNKNOWN_SENDER_REFUSAL_TEXT,
+        };
+    }
+    return {
+        kind: "agent-prose-refused",
+        reason: AGENT_REFUSED_TEXT,
+    };
+}
+
+function renderEmbedKind(
+    content: Extract<ContentKind, { kind: "embed" }>,
+    senderKind: SenderKind,
+): ResolvedDecryptedRender {
+    if (senderKind === "unknown") {
+        return {
+            kind: "unknown-sender-refused",
+            reason: UNKNOWN_SENDER_REFUSAL_TEXT,
+        };
+    }
+    if (senderKind !== "agent") {
+        return {
+            kind: "agent-prose-refused",
+            reason: AGENT_REFUSED_TEXT,
+        };
+    }
+    const { embed, ownerConfirmed } = content;
+    let host = "";
+    try {
+        host = new URL(embed.url).hostname;
+    } catch {
+        host = "";
+    }
+    return {
+        kind: "agent-artifact",
+        payload: {
+            artifactKind: embed.kind,
+            title: embed.title ?? host,
+            url: embed.url,
+            agentAttribution: ownerConfirmed
+                ? `Agent of ${embed.agent_attribution.on_behalf_of}`
+                : "An agent (owner not confirmed)",
+            version: embed.version.n !== null ? String(embed.version.n) : null,
+            mimeType: embed.mime_type,
+        },
+    };
+}
+
 /**
  * UI event-kind registry (design D.7): resolves a decrypted timeline entry
  * onto its concrete renderer descriptor, keyed by `ContentKind.kind` and
@@ -207,6 +263,10 @@ export function resolveDecryptedRender(
     switch (content.kind) {
         case "text":
             return renderTextKind(content, senderKind);
+        case "embed":
+            return renderEmbedKind(content, senderKind);
+        case "agent-refused":
+            return renderAgentRefusedKind(senderKind, content.reason);
         case "agent-content":
             return renderAgentContentKind(
                 entry,

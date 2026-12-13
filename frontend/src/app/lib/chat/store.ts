@@ -18,10 +18,10 @@
 import { own, type JsonObject } from "./matrix/http";
 import { isCount, isEventId, isRoomId, isToken, isTxnId, isUserId } from "./matrix/validate";
 import type { StoreErrorCode } from "./model";
-import { isMembership, isObject, LIMITS, type RoomRecord, type StoredEvent } from "./roomState";
+import { isMembership, isObject, LIMITS, MAX_AGENT_GRANT_AGENTS, type RoomRecord, type StoredEvent } from "./roomState";
 
 /** The record format. A store written in another version is read as empty (the client syncs from the start). */
-export const STORE_SCHEMA_VERSION = 1;
+export const STORE_SCHEMA_VERSION = 2;
 /** The IndexedDB version: object stores only. Record formats change with `STORE_SCHEMA_VERSION`. */
 const IDB_VERSION = 1;
 
@@ -101,6 +101,22 @@ function checkEvent(raw: unknown): raw is StoredEvent {
 
 const ENCRYPTION_STATUSES = new Set(["none", "pending", "hybrid", "unsupported"]);
 
+function checkGrantEntry([owner, list]: [string, unknown]): boolean {
+    return (
+        isUserId(owner) &&
+        Array.isArray(list) &&
+        list.length <= MAX_AGENT_GRANT_AGENTS &&
+        list.every(isUserId) &&
+        new Set(list).size === list.length
+    );
+}
+
+function checkPrincipalEntry([agent, p]: [string, unknown]): boolean {
+    if (!isUserId(agent) || !isObject(p)) return false;
+    const runtime = own(p, "runtime");
+    return isUserId(own(p, "owner")) && (runtime === "private-agent" || runtime === "computer");
+}
+
 /** A room record read back, or null when it is not one this version wrote. */
 export function checkRoom(raw: unknown): RoomRecord | null {
     if (!isObject(raw)) return null;
@@ -110,6 +126,8 @@ export function checkRoom(raw: unknown): RoomRecord | null {
     if (!isObject(enc) || !ENCRYPTION_STATUSES.has((enc as Record<string, unknown>).status as string)) return null;
     const members = r.members;
     if (!isObject(members) || !Object.entries(members).every(([u, m]) => isUserId(u) && isObject(m) && isMembership((m as Record<string, unknown>).m))) return null;
+    if (!isObject(r.agentGrants) || !Object.entries(r.agentGrants).every(checkGrantEntry)) return null;
+    if (!isObject(r.agentPrincipals) || !Object.entries(r.agentPrincipals).every(checkPrincipalEntry)) return null;
     if (!Array.isArray(r.window) || r.window.length > LIMITS.window || !r.window.every(checkEvent)) return null;
     if (!Array.isArray(r.heroes) || !r.heroes.every(isUserId)) return null;
     const textOrNull = (v: unknown) => v === null || typeof v === "string";

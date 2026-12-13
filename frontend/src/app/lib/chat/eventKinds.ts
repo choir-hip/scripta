@@ -1,36 +1,66 @@
-// The event-kind registry (design D.7) and the mapping of every decryption
-// outcome onto the state the UI renders (design D.5).
+// The event-kind registry (design D.7, extended by S6 C.5/D.1-D.5) and the
+// mapping of every decryption outcome onto the state the UI renders.
 //
-// This module decides what KIND a decrypted event is. In S5 exactly one kind
-// renders as a human message: `m.room.message` with `msgtype: "m.text"` from
-// a sender classified `human`. Anything that claims to come from an agent
-// (an `agent_attribution` field, a notice, an artifact or embed type) or
-// whose sender is classified `agent` is `agent-content`, which the S5 UI
-// refuses to render as prose. Every other type is `unsupported`. S6 replaces
-// the sender classifier and gives `agent-content` its renderer.
+// In S6, only `m.room.message` with `msgtype: "m.text"` from a `human` sender
+// renders as a human message. Agent senders may only produce validated
+// `x.artifact.embed` items (`embed`); every other agent event type, untrusted
+// agent embed, attribution mismatch, human claim of agency, or unknown-sender
+// event fails closed to `agent-refused` with a closed reason code and zero
+// refused event strings.
 
 import type { CryptoError, DecryptOutcome, SenderTrust, Shield } from "./cryptoPortTypes";
+import { ARTIFACT_EMBED_EVENT_TYPE, validateArtifactEmbed } from "./embeds/validateEmbed";
 import { own, type JsonObject } from "./matrix/http";
-import type { ContentKind, EventState, SenderKind } from "./model";
-import { isObject } from "./roomState";
+import { isUserId } from "./matrix/validate";
+import type { ContentKind, EventState, RoomAgentState, SenderKind } from "./model";
+import { isConfirmedAgentOwner, isObject, type StoredAgentPrincipal } from "./roomState";
+
+export const AGENT_LOCALPART_RE = /^a[a-z2-7]{20}$/;
 
 /**
- * Decides whether a sender's device is a human's or an agent's. S5: every
- * known device is a human's; S6 supplies its own. A null device id (the port
- * could not name the device) must never answer `human`: the client enforces
- * it whatever the classifier says (fail closed).
+ * Decides whether a sender's device is a human's or an agent's. A null or
+ * empty device id (or an invalid user id) must never answer `human`:
+ * `failClosed` enforces it whatever the classifier says.
  */
-export type SenderClassifier = (userId: string, deviceId: string | null) => SenderKind;
+export type SenderClassifier = (userId: string, deviceId: string | null, roomAgentState?: RoomAgentState | null) => SenderKind;
 
-export const humanWhenDeviceKnown: SenderClassifier = (_userId, deviceId) => (deviceId === null ? "unknown" : "human");
+export function isAgentLocalpart(userId: string): boolean {
+    if (!isUserId(userId)) return false;
+    const colon = userId.indexOf(":");
+    return AGENT_LOCALPART_RE.test(userId.slice(1, colon));
+}
 
-/** A classifier with the fail-closed rule applied: no device, no human. */
-export function failClosed(classify: SenderClassifier): SenderClassifier {
-    return (userId, deviceId) => {
-        if (deviceId === null) return "unknown";
-        const kind = classify(userId, deviceId);
+export function isAgentUser(userId: string, roomAgentState?: RoomAgentState | null): boolean {
+    if (isAgentLocalpart(userId)) return true;
+    if (roomAgentState === undefined || roomAgentState === null) return false;
+    if (own(roomAgentState.principals as JsonObject, userId) !== undefined) return true;
+    for (const agents of Object.values(roomAgentState.grants)) {
+        if (agents.includes(userId)) return true;
+    }
+    return false;
+}
+
+export const classifySender: SenderClassifier = (userId, deviceId, roomAgentState) => {
+    if (typeof deviceId !== "string" || deviceId.length === 0 || !isUserId(userId)) return "unknown";
+    return isAgentUser(userId, roomAgentState) ? "agent" : "human";
+};
+
+export const humanWhenDeviceKnown: SenderClassifier = (_userId, deviceId) =>
+    typeof deviceId !== "string" || deviceId.length === 0 ? "unknown" : "human";
+
+/** A classifier with the fail-closed rule applied: no device, no human; known agents stay agents. */
+export function failClosed(classifyFn: SenderClassifier): SenderClassifier {
+    return (userId, deviceId, roomAgentState) => {
+        if (typeof deviceId !== "string" || deviceId.length === 0 || !isUserId(userId)) return "unknown";
+        if (isAgentUser(userId, roomAgentState)) return "agent";
+        const kind = classifyFn(userId, deviceId, roomAgentState);
         return kind === "human" || kind === "agent" ? kind : "unknown";
     };
+}
+
+/** Drops every user classified as an agent from a room's recipient list (§C.4 Layer 1). */
+export function filterAgentRecipients(members: readonly string[], roomAgentState?: RoomAgentState | null): string[] {
+    return members.filter((userId) => !isAgentUser(userId, roomAgentState));
 }
 
 /**
@@ -57,9 +87,48 @@ export function claimsAgent(type: string, content: Readonly<Record<string, unkno
     return own(content as JsonObject, "msgtype") === "m.notice";
 }
 
+export interface ClassifyOptions {
+    readonly sender?: string;
+    readonly ownOrigin?: string | null;
+    readonly roomAgentState?: RoomAgentState | null;
+    readonly trust?: SenderTrust;
+}
+
 /** The kind of a decrypted event. */
-export function classify(type: string, content: Readonly<Record<string, unknown>>, senderKind: SenderKind): ContentKind {
-    if (senderKind !== "human" || claimsAgent(type, content)) return { kind: "agent-content", type };
+export function classify(
+    type: string,
+    content: Readonly<Record<string, unknown>>,
+    senderKind: SenderKind,
+    options: ClassifyOptions = {},
+): ContentKind {
+    if (senderKind === "agent") {
+        if (type !== ARTIFACT_EMBED_EVENT_TYPE) {
+            return { kind: "agent-refused", reason: "wrong-type" };
+        }
+        if (options.trust !== undefined && options.trust !== "verified" && options.trust !== "unverified") {
+            return { kind: "agent-refused", reason: options.trust };
+        }
+        const validated = validateArtifactEmbed(content, {
+            sender: options.sender,
+            ownOrigin: options.ownOrigin,
+        });
+        if (!validated.ok) {
+            return { kind: "agent-refused", reason: validated.reason };
+        }
+        const embed = validated.value;
+        const senderId = options.sender ?? embed.agent_attribution.principal;
+        const agentState = options.roomAgentState ?? null;
+        const principal = agentState !== null ? (own(agentState.principals as JsonObject, senderId) as StoredAgentPrincipal | undefined) : undefined;
+        if (principal !== undefined && principal.owner !== embed.agent_attribution.on_behalf_of) {
+            return { kind: "agent-refused", reason: "invalid-attribution" };
+        }
+        const ownerConfirmed = agentState !== null && isConfirmedAgentOwner(agentState, senderId, embed.agent_attribution.on_behalf_of);
+        return { kind: "embed", embed, ownerConfirmed };
+    }
+    if (senderKind !== "human") {
+        return { kind: "agent-refused", reason: "unknown-sender" };
+    }
+    if (claimsAgent(type, content)) return { kind: "agent-refused", reason: "claims-agent" };
     if (type !== "m.room.message") return { kind: "unsupported", type };
     const relates = own(content as JsonObject, "m.relates_to");
     if (isObject(relates) && own(relates, "rel_type") === "m.replace") return { kind: "unsupported", type: "m.replace" };
@@ -68,18 +137,32 @@ export function classify(type: string, content: Readonly<Record<string, unknown>
     return { kind: "text", body: displayable(body) };
 }
 
+export interface OutcomeStateOptions {
+    readonly roomAgentState?: RoomAgentState | null;
+    readonly ownOrigin?: string | null;
+}
+
 /**
  * The state of a decrypted event, or of a replay (which the caller resolves
  * against the copy it already holds: see `client.ts`). `undecryptable` keeps
  * the reason; only `missing-key` waits for a key.
  */
-export function outcomeState(outcome: DecryptOutcome, classifySender: SenderClassifier): EventState | { readonly replay: Extract<DecryptOutcome, { kind: "replay" }> } {
+export function outcomeState(
+    outcome: DecryptOutcome,
+    classifyFn: SenderClassifier = classifySender,
+    options: OutcomeStateOptions = {},
+): EventState | { readonly replay: Extract<DecryptOutcome, { kind: "replay" }> } {
     switch (outcome.kind) {
         case "decrypted": {
-            const senderKind = classifySender(outcome.sender, outcome.senderDevice);
+            const senderKind = failClosed(classifyFn)(outcome.sender, outcome.senderDevice, options.roomAgentState);
             return {
                 s: "decrypted",
-                content: classify(outcome.type, outcome.content, senderKind),
+                content: classify(outcome.type, outcome.content, senderKind, {
+                    sender: outcome.sender,
+                    ownOrigin: options.ownOrigin,
+                    roomAgentState: options.roomAgentState,
+                    trust: outcome.trust,
+                }),
                 senderKind,
                 trust: outcome.trust,
                 shield: outcome.shieldStrict,

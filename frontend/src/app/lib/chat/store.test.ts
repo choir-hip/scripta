@@ -131,6 +131,17 @@ describe("what is read back is checked", () => {
         ["member id", (r) => (r.members = { bad: { m: "join", n: null } })],
         ["member record", (r) => (r.members = { [USER]: "join" })],
         ["member membership", (r) => (r.members = { [USER]: { m: "x", n: null } })],
+        ["agentGrants", (r) => (r.agentGrants = [])],
+        ["agentGrants owner", (r) => (r.agentGrants = { bad: ["@a:hs"] })],
+        ["agentGrants list", (r) => (r.agentGrants = { [USER]: "bad" })],
+        ["agentGrants length", (r) => (r.agentGrants = { [USER]: Array.from({ length: 9 }, (_, i) => `@a${i}:hs`) })],
+        ["agentGrants entry", (r) => (r.agentGrants = { [USER]: ["bad"] })],
+        ["agentGrants duplicates", (r) => (r.agentGrants = { [USER]: ["@a:hs", "@a:hs"] })],
+        ["agentPrincipals", (r) => (r.agentPrincipals = [])],
+        ["agentPrincipals key", (r) => (r.agentPrincipals = { bad: { owner: USER, runtime: "private-agent" } })],
+        ["agentPrincipals record", (r) => (r.agentPrincipals = { ["@a:hs"]: "bad" })],
+        ["agentPrincipals owner", (r) => (r.agentPrincipals = { ["@a:hs"]: { owner: "bad", runtime: "private-agent" } })],
+        ["agentPrincipals runtime", (r) => (r.agentPrincipals = { ["@a:hs"]: { owner: USER, runtime: "vm" } })],
         ["window", (r) => (r.window = {})],
         ["window bound", (r) => (r.window = Array.from({ length: 201 }, (_, i) => ({ k: "plaintext", eventId: `$${i}:hs`, sender: USER, ts: null, txnId: null, before: null })))],
         ["heroes", (r) => (r.heroes = ["bad"])],
@@ -153,7 +164,13 @@ describe("what is read back is checked", () => {
 
     it("good room records pass, with every optional field set or null", () => {
         expect(checkRoom(room(R1))).not.toBeNull();
-        expect(checkRoom(room(R1, { power: null, invite: { inviter: USER, inviterDisplayName: "A", isDirect: true }, encryption: { status: "none", algorithm: null, content: null } }))).not.toBeNull();
+        expect(checkRoom(room(R1, {
+            agentGrants: { [USER]: ["@aaaaaaaaaaaaaaaaaaaaa:hs.example"] },
+            agentPrincipals: { "@aaaaaaaaaaaaaaaaaaaaa:hs.example": { owner: USER, runtime: "computer" } },
+            power: null,
+            invite: { inviter: USER, inviterDisplayName: "A", isDirect: true },
+            encryption: { status: "none", algorithm: null, content: null },
+        }))).not.toBeNull();
         expect(checkRoom(room(R1, { invite: { inviter: null, inviterDisplayName: null, isDirect: false } }))).not.toBeNull();
     });
 

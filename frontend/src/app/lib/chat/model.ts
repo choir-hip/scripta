@@ -3,6 +3,7 @@
 // a dedicated worker. Decrypted content appears only in `TimelineEntry`
 // values held in memory (client.ts); nothing here is written to storage.
 
+import type { ArtifactEmbedContent, ArtifactEmbedRefusalReason, ArtifactEmbedRuntime } from "@mike/contracts";
 import type { CryptoErrorCode, CryptoEvent, ClientToDeviceEvent, OwnIdentityNotReadyReason, SenderTrust, Shield, UndecryptableReason } from "./cryptoPortTypes";
 import type { FailureCode } from "./matrix/result";
 
@@ -50,6 +51,20 @@ export interface UnreadState {
     readonly local: number;
 }
 
+export interface RoomAgentAttribution {
+    readonly agentUserId: string;
+    readonly ownerUserId: string | null;
+    readonly runtime: ArtifactEmbedRuntime | null;
+    readonly ownerConfirmed: boolean;
+}
+
+export interface RoomAgentState {
+    readonly grants: Readonly<Record<string, readonly string[]>>;
+    readonly principals: Readonly<Record<string, { readonly owner: string; readonly runtime: ArtifactEmbedRuntime }>>;
+    readonly knownAgents: readonly string[];
+    readonly agents: Readonly<Record<string, RoomAgentAttribution>>;
+}
+
 export interface RoomSummary {
     readonly roomId: string;
     readonly membership: Membership;
@@ -66,19 +81,30 @@ export interface RoomSummary {
     readonly unread: UnreadState;
     readonly lastActivityTs: number | null;
     readonly historyVisibility: string | null;
+    readonly agents: RoomAgentState;
 }
 
 // ---------------------------------------------------------------- events in a timeline
 
+export type TrustRefusalReason = Exclude<SenderTrust, "verified" | "unverified">;
+
+export type AgentRefusalReason =
+    | ArtifactEmbedRefusalReason
+    | TrustRefusalReason
+    | "unknown-sender";
+
 /**
- * The kinds a decrypted event can be (the event-kind registry, design D.7).
- * In S5 only `text` from a `human` sender renders as a human message.
- * Everything that claims to come from an agent, or carries an embed type,
- * is `agent-content`, which the S5 UI refuses to render as prose; S6 fills
- * it in. Any other type is `unsupported` ("can't be shown here yet").
+ * The kinds a decrypted event can be (the event-kind registry, design D.7,
+ * extended by S6 D.5). Only `text` from a `human` sender renders as a human
+ * message. Agent senders may only produce validated `embed` items; every
+ * other agent event, untrusted embed, human agency claim, or unknown-sender
+ * event fails closed to `agent-refused` with a closed reason code and zero
+ * event text.
  */
 export type ContentKind =
     | { readonly kind: "text"; readonly body: string }
+    | { readonly kind: "embed"; readonly embed: ArtifactEmbedContent; readonly ownerConfirmed: boolean }
+    | { readonly kind: "agent-refused"; readonly reason: AgentRefusalReason }
     | { readonly kind: "agent-content"; readonly type: string }
     | { readonly kind: "unsupported"; readonly type: string };
 

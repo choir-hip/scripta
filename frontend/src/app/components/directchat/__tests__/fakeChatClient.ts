@@ -8,6 +8,7 @@ import type {
     TimelineEntry,
     TimelineView,
 } from "@/app/lib/chat/model";
+import { emptyRoomAgentState } from "@/app/lib/chat/roomState";
 import type { ChatWorkspaceClient } from "../types";
 
 export const DEFAULT_SYNC_STATUS: SyncStatus = {
@@ -38,6 +39,7 @@ export function makeRoom(overrides: Partial<RoomSummary> = {}): RoomSummary {
         unread: { serverHint: null, serverHighlightHint: null, local: 0 },
         lastActivityTs: 1_700_000_000_000,
         historyVisibility: "joined",
+        agents: emptyRoomAgentState(),
         ...overrides,
     };
 }
