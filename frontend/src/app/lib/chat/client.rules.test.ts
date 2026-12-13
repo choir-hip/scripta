@@ -208,12 +208,18 @@ describe("a sync that made no progress", () => {
         h.syncs.push(syncBody("s1", {}));
         await waitsFor(4_000);
         expect(h.logs.filter((l) => l.event === "sync-no-progress").map((l) => l.count)).toEqual([1, 2, 3]);
-        // Progress: asked again at once; the next no-progress waits 1 s again.
+        expect(h.syncRequests().map((r) => r.since)).toEqual([null, "s1", "s1", "s1", "s1"]);
+        // Progress (an answer with something in it): asked again at once; the next no-progress waits 1 s again.
         const before = count();
-        h.syncs.push(syncBody("s2", {}));
+        h.syncs.push(syncBody("s2", { join: { [ROOM]: joined({ timeline: [memberEvent(DAVE, "join")] }) } }));
         await h.until(() => count() === before + 1, "asked at once after progress");
         h.syncs.push(syncBody("s2", {}));
         await waitsFor(1_000);
+        // An empty answer with a new token is no progress either: it waits, and the wait goes on doubling.
+        h.syncs.push(syncBody("s3", {}));
+        await waitsFor(2_000);
+        h.syncs.push(syncBody("s4", {}));
+        await waitsFor(4_000);
         await h.client.stop();
     });
 
@@ -404,7 +410,7 @@ describe("what a reload keeps", () => {
         // The next load keeps the position: no initial sync again.
         h.syncs.push(syncBody("s3", {}));
         await h.client.start();
-        await h.until(() => h.syncRequests().some((r) => r.since === "s3"), "incremental");
+        await h.through(() => h.syncRequests().some((r) => r.since === "s3"), "incremental");
         expect(h.syncRequests().at(-2)?.since).toBe("s2");
         await h.client.stop();
     });
@@ -441,7 +447,7 @@ describe("backoff, reachability and the start-over ladder", () => {
         expect(h.client.status().cannotReach).toBe(false);
         // One failure after the success: the first again (no "can't reach", the first delay).
         h.syncs.push({ status: 500, json: {} });
-        await h.until(() => h.client.status().phase === "backing-off", "backing off again");
+        await h.through(() => h.client.status().phase === "backing-off", "backing off again");
         const s = h.client.status();
         expect(s.cannotReach).toBe(false);
         expect(s.backoff?.failures).toBe(1);
@@ -456,7 +462,7 @@ describe("backoff, reachability and the start-over ladder", () => {
         h.syncs.push(refused, refused, initialRoom("s5"));
         await h.until(() => h.syncRequests().some((r) => r.since === "s5"), "polling from s5");
         h.syncs.push(refused, initialRoom("s6"));
-        await h.until(() => h.syncRequests().some((r) => r.since === "s6"), "polling from s6");
+        await h.through(() => h.syncRequests().some((r) => r.since === "s6"), "polling from s6");
         expect(h.client.status().phase).toBe("live");
         await h.client.stop();
     });
@@ -471,7 +477,7 @@ describe("backoff, reachability and the start-over ladder", () => {
         await h.client.stop();
         h.syncs.push(syncBody("s6", {}));
         await h.client.start();
-        await h.until(() => h.syncRequests().some((r) => r.since === "s6"), "polling from s6");
+        await h.through(() => h.syncRequests().some((r) => r.since === "s6"), "polling from s6");
         expect(h.syncRequests().at(-2)).toMatchObject({ since: "s5", filter: "filter-1" });
         await h.client.stop();
     });
@@ -861,7 +867,7 @@ describe("a leave that lands while the room key is being shared wins", () => {
         sendOk(h, "nobody left");
         await h.until(() => h.port.callsOf("prepareRoom").length === 1, "key share held");
         h.syncs.push(syncBody("s2", {}));
-        await h.until(() => h.syncRequests().some((r) => r.since === "s2"), "a sync applied meanwhile");
+        await h.through(() => h.syncRequests().some((r) => r.since === "s2"), "a sync applied meanwhile");
         release();
         await h.until(() => own(h)[0]?.s === "sent", "sent");
         expect(h.port.callsOf("prepareRoom")).toHaveLength(1);
@@ -991,7 +997,7 @@ describe("the member list and the sync stream agree: /members as of the applied 
         expect(h.logs).toContainEqual({ event: "members-at-refused", code: "refused", count: null });
         // A sync applied while it is out: its answer's position is unknown: discarded.
         h.syncs.push(syncBody("s2", {}));
-        await h.until(() => h.syncRequests().some((r) => r.since === "s2"), "a sync applied");
+        await h.through(() => h.syncRequests().some((r) => r.since === "s2"), "a sync applied");
         answer();
         await h.idle();
         expect(h.port.callsOf("prepareRoom")).toHaveLength(0);
@@ -1014,7 +1020,7 @@ describe("the member list and the sync stream agree: /members as of the applied 
         sendOk(h, "waits for the next sync");
         await h.until(() => h.hs.to(membersPath).length === 2, "asked without at");
         h.syncs.push(syncBody("s2", {}));
-        await h.until(() => h.syncRequests().some((r) => r.since === "s2"), "a sync applied");
+        await h.through(() => h.syncRequests().some((r) => r.since === "s2"), "a sync applied");
         answer();
         await h.idle();
         await h.client.stop();
@@ -1048,7 +1054,7 @@ describe("the member list and the sync stream agree: /members as of the applied 
         await h.client.stop();
         h.syncs.push(syncBody("s2", {}));
         await h.client.start();
-        await h.until(() => h.syncRequests().some((r) => r.since === "s2"), "live");
+        await h.through(() => h.syncRequests().some((r) => r.since === "s2"), "live");
         sendOk(h, "second run");
         await h.until(() => own(h).every((s) => s.s === "sent"), "sent");
         expect(h.hs.to(membersPath).map((s) => s.query.get("at"))).toEqual(["s1", "s2"]);
@@ -1150,6 +1156,266 @@ describe("a message is encrypted once, whatever stops it", () => {
         // Every request carried the one ciphertext, under the one transaction id.
         expect(new Set(sends(h).map((s) => s.body)).size).toBe(1);
         expect(new Set(sends(h).map((s) => s.path)).size).toBe(1);
+        await h.client.stop();
+    });
+});
+
+// ---------------------------------------------------------------- third review
+
+describe("a leave applied while the port encrypts: the ciphertext is checked before it is stored", () => {
+    const threeMembers = () => membersReply([USER, "join"], [BOB, "join"], [ERIN, "join"]);
+
+    it("the leaver's ciphertext is discarded, never stored or sent; made again after a rotated share", async () => {
+        const h = await harness({ members: threeMembers });
+        await started(h);
+        const release = h.port.hold("encryptRoomEvent");
+        sendOk(h, "erin left while encrypting");
+        await h.until(() => h.port.callsOf("encryptRoomEvent").length === 1, "encrypt held");
+        h.syncs.push(syncBody("s2", { join: { [ROOM]: joined({ timeline: [memberEvent(ERIN, "leave")] }) } }));
+        await h.until(() => h.client.members(ROOM).some((m) => m.userId === ERIN && m.membership === "leave"), "leave applied");
+        h.port.markLeft(ROOM, ERIN);
+        release();
+        await h.until(() => own(h)[0]?.s === "sent", "sent");
+        expect(h.logs).toContainEqual({ event: "ciphertext-discarded", code: null, count: null });
+        expect(h.port.callsOf("prepareRoom").map((c) => c[1])).toEqual([[USER, BOB, ERIN], [USER, BOB]]);
+        expect(h.port.callsOf("encryptRoomEvent")).toHaveLength(2);
+        expect(h.port.holdersOf(putBodies(h)[0])).toEqual([USER, BOB]);
+        // Only the second ciphertext (a rotated key) reached the store.
+        const [first, second] = h.port.encrypted.map((e) => e.sessionId);
+        expect(first).not.toBe(second);
+        expect(h.writes.some((w) => w.includes(first))).toBe(false);
+        expect(h.writes.some((w) => w.includes(second))).toBe(true);
+        expect(h.port.violations).toEqual([]);
+        await h.client.stop();
+    });
+
+    it("control: nothing changes while the port encrypts: one encrypt, stored and sent as made", async () => {
+        const h = await harness({ members: threeMembers });
+        await started(h);
+        const release = h.port.hold("encryptRoomEvent");
+        sendOk(h, "nobody left");
+        await h.until(() => h.port.callsOf("encryptRoomEvent").length === 1, "encrypt held");
+        h.syncs.push(syncBody("s2", { join: { [ROOM]: joined({ timeline: [memberEvent(BOB, "join")] }) } }));
+        await h.until(() => h.syncRequests().some((r) => r.since === "s2"), "a sync applied meanwhile");
+        release();
+        await h.until(() => own(h)[0]?.s === "sent", "sent");
+        expect(h.port.callsOf("encryptRoomEvent")).toHaveLength(1);
+        expect(h.logs.some((l) => l.event === "ciphertext-discarded")).toBe(false);
+        await h.client.stop();
+    });
+
+    it("a gap while the port encrypts: the list is fetched again and checked; the same members: stored as made", async () => {
+        const h = await harness();
+        await started(h);
+        const release = h.port.hold("encryptRoomEvent");
+        sendOk(h, "a gap while encrypting");
+        await h.until(() => h.port.callsOf("encryptRoomEvent").length === 1, "encrypt held");
+        h.syncs.push(syncBody("s2", { join: { [ROOM]: joined({ timeline: [], limited: true, prevBatch: "p7" }) } }));
+        await h.until(() => h.syncRequests().some((r) => r.since === "s2"), "gap applied");
+        release();
+        await h.until(() => own(h)[0]?.s === "sent", "sent");
+        expect(h.hs.to(membersPath)).toHaveLength(2);
+        expect(h.port.callsOf("encryptRoomEvent")).toHaveLength(1);
+        await h.client.stop();
+    });
+
+    it("a leave at every encrypt: bounded (recipientRounds), then recipients-changing, nothing stored or sent", async () => {
+        const h = await harness({ tuning: { recipientRounds: 2 } });
+        await started(h);
+        const encrypt = h.port.encryptRoomEvent.bind(h.port);
+        let n = 0;
+        h.port.encryptRoomEvent = async (input) => {
+            n += 1;
+            const user = `@j${n}:hs.example`;
+            h.syncs.push(syncBody(`e${n}`, { join: { [ROOM]: joined({ timeline: [memberEvent(user, "join")] }) } }));
+            await h.until(() => h.client.members(ROOM).some((m) => m.userId === user), "the change applied");
+            return encrypt(input);
+        };
+        sendOk(h, "members change at every encrypt");
+        await h.until(() => own(h)[0]?.s === "failed", "failed");
+        expect(own(h)[0]).toMatchObject({ failure: { code: "recipients-changing" } });
+        expect(n).toBe(2);
+        expect(sends(h)).toHaveLength(0);
+        expect(h.writes.some((w) => w.includes("ciphertext"))).toBe(false);
+        await h.client.stop();
+    });
+});
+
+describe("the check after encrypting, at its other turns", () => {
+    const gapDuringEncrypt = async (h: Harness) => {
+        const release = h.port.hold("encryptRoomEvent");
+        sendOk(h, "checked after encrypting");
+        await h.until(() => h.port.callsOf("encryptRoomEvent").length === 1, "encrypt held");
+        h.syncs.push(syncBody("s2", { join: { [ROOM]: joined({ timeline: [], limited: true, prevBatch: "p7" }) } }));
+        await h.until(() => h.syncRequests().some((r) => r.since === "s2"), "gap applied");
+        release();
+    };
+
+    it("the room left while the port encrypts: the ciphertext is discarded, the message fails room-gone, nothing stored or sent", async () => {
+        const h = await harness();
+        await started(h);
+        const release = h.port.hold("encryptRoomEvent");
+        sendOk(h, "to a room left meanwhile");
+        await h.until(() => h.port.callsOf("encryptRoomEvent").length === 1, "encrypt held");
+        h.syncs.push(syncBody("s2", { leave: { [ROOM]: joined({ state: [memberEvent(USER, "leave")] }) } }));
+        await h.until(() => h.client.room(ROOM) === null, "left");
+        release();
+        await h.until(() => h.logs.some((l) => l.event === "ciphertext-discarded") && h.client.status().unsentAtRisk === 1, "discarded");
+        await h.idle();
+        expect(h.port.callsOf("encryptRoomEvent")).toHaveLength(1);
+        expect(sends(h)).toHaveLength(0);
+        expect(h.store.outbox.size).toBe(0);
+        await h.client.stop();
+    });
+
+    it("stopped while the list is fetched again after encrypting: the restart checks the kept ciphertext, and sends it without encrypting again", async () => {
+        const h = await harness();
+        await started(h);
+        h.hs.once("GET", membersPath, () => membersReply([USER, "join"], [BOB, "join"]));
+        h.hs.once("GET", membersPath, () => new Promise(() => undefined));
+        await gapDuringEncrypt(h);
+        await h.until(() => h.hs.to(membersPath).length === 2, "fetched again");
+        await h.client.stop();
+        expect(h.store.outbox.size).toBe(0);
+        h.syncs.push(syncBody("s3", { join: { [ROOM]: joined({ timeline: [memberEvent(BOB, "join")] }) } }));
+        await h.client.start();
+        await h.until(() => own(h)[0]?.s === "sent", "sent after the restart");
+        expect(h.hs.to(membersPath)).toHaveLength(3);
+        expect(h.port.callsOf("encryptRoomEvent")).toHaveLength(1);
+        await h.client.stop();
+    });
+
+    it("the room left while the list is fetched again after encrypting: discarded, room-gone, nothing stored or sent", async () => {
+        let answer: () => void = () => undefined;
+        let calls = 0;
+        const h = await harness({ members: () => (++calls === 2 ? new Promise((r) => (answer = () => r(membersReply([USER, "join"], [BOB, "join"])))) : membersReply([USER, "join"], [BOB, "join"])) });
+        await started(h);
+        await gapDuringEncrypt(h);
+        await h.until(() => h.hs.to(membersPath).length === 2, "fetched again");
+        h.syncs.push(syncBody("s3", { leave: { [ROOM]: joined({ state: [memberEvent(USER, "leave")] }) } }));
+        await h.until(() => h.client.room(ROOM) === null, "left");
+        answer();
+        await h.until(() => h.logs.some((l) => l.event === "ciphertext-discarded") && h.client.status().unsentAtRisk === 1, "discarded");
+        await h.idle();
+        expect(h.store.outbox.size).toBe(0);
+        expect(sends(h)).toHaveLength(0);
+        // Back in the room: the message shows as failed (room-gone).
+        h.syncs.push(syncBody("s4", { join: { [ROOM]: joined({ state: [encryptionEvent(), memberEvent(USER, "join")] }) } }));
+        await h.until(() => h.client.room(ROOM) !== null && own(h).length === 1, "back");
+        expect(own(h)[0]).toMatchObject({ s: "failed", failure: { code: "room-gone" } });
+        await h.client.stop();
+    });
+
+    it("the fetch after encrypting counts against recipientRounds: past it, recipients-changing, nothing stored", async () => {
+        const h = await harness({ tuning: { recipientRounds: 1 } });
+        await started(h);
+        await gapDuringEncrypt(h);
+        await h.until(() => own(h)[0]?.s === "failed", "failed");
+        expect(own(h)[0]).toMatchObject({ failure: { code: "recipients-changing" } });
+        expect(h.hs.to(membersPath)).toHaveLength(1);
+        expect(h.store.outbox.size).toBe(0);
+        await h.client.stop();
+    });
+
+    it("the fetch after encrypting failing: the send waits and retries, never storing the unchecked ciphertext first", async () => {
+        let calls = 0;
+        const h = await harness({ members: () => (++calls === 2 ? { status: 500, json: {} } : membersReply([USER, "join"], [BOB, "join"])) });
+        await started(h);
+        await gapDuringEncrypt(h);
+        await h.until(() => (own(h)[0] as { phase?: string }).phase === "waiting", "the fetch failed");
+        expect(h.store.outbox.size).toBe(0);
+        h.clock.advance(60_000);
+        await h.until(() => own(h)[0]?.s === "sent", "sent");
+        expect(h.hs.to(membersPath)).toHaveLength(3);
+        expect(h.port.callsOf("encryptRoomEvent")).toHaveLength(1);
+        await h.client.stop();
+    });
+});
+
+describe("a busy room on a server that refuses at: the member-list requests are bounded", () => {
+    it("every answer overlapped by a sync: asked recipientRounds times in all, then recipients-changing", async () => {
+        let n = 0;
+        let h: Harness | null = null;
+        h = await harness({
+            tuning: { recipientRounds: 3 },
+            members: async (seen) => {
+                if (seen.query.get("at") !== null) return { status: 400, json: { errcode: "M_INVALID_PARAM" } };
+                n += 1;
+                const x = h as Harness;
+                x.syncs.push(syncBody(`b${n}`, { join: { [ROOM]: joined({ timeline: [memberEvent(BOB, "join")] }) } }));
+                await x.until(() => x.syncRequests().some((r) => r.since === `b${n}`), "a sync while it is out");
+                return membersReply([USER, "join"], [BOB, "join"]);
+            },
+        });
+        await started(h);
+        sendOk(h, "busy room");
+        // The room stays busy: a sync with something in it after every answer too.
+        for (let i = 0; own(h)[0]?.s !== "failed" && i < 10; i += 1) {
+            h.syncs.push(syncBody(`t${i}`, { join: { [ROOM]: joined({ timeline: [memberEvent(BOB, "join")] }) } }));
+            await h.idle();
+        }
+        expect(own(h)[0]).toMatchObject({ failure: { code: "recipients-changing" } });
+        expect(h.hs.to(membersPath)).toHaveLength(3);
+        expect(h.port.callsOf("prepareRoom")).toHaveLength(0);
+        await h.client.stop();
+    });
+});
+
+describe("an empty answer is no progress whatever its token", () => {
+    it("fifty instant empty answers, each with a new token: one request per wait, never a burst", async () => {
+        const h = await harness();
+        await started(h);
+        for (let i = 2; i < 52; i += 1) h.syncs.push(syncBody(`s${i}`, {}));
+        const n = h.syncRequests().length;
+        await h.until(() => h.logs.some((l) => l.event === "sync-no-progress"), "a wait");
+        await h.idle();
+        expect(h.syncRequests()).toHaveLength(n);
+        h.clock.advance(1_000);
+        await h.until(() => h.logs.filter((l) => l.event === "sync-no-progress").length === 2, "the second wait");
+        await h.idle();
+        expect(h.syncRequests()).toHaveLength(n + 1);
+        h.clock.advance(1_999);
+        await h.idle();
+        expect(h.syncRequests()).toHaveLength(n + 1);
+        await h.client.stop();
+    });
+
+    it("the store: a new token is committed (the port has taken it); the same token with nothing in it is not", async () => {
+        const h = await harness();
+        await started(h);
+        const commits = () => h.writes.length;
+        const before = commits();
+        h.syncs.push(syncBody("s1", {}));
+        await h.until(() => h.logs.some((l) => l.event === "sync-no-progress"), "same token, empty");
+        await h.idle();
+        expect(commits()).toBe(before);
+        h.clock.advance(1_000);
+        h.syncs.push(syncBody("s2", {}));
+        await h.until(() => h.logs.filter((l) => l.event === "sync-no-progress").length === 2, "new token, empty");
+        await h.idle();
+        expect(commits()).toBe(before + 1);
+        await h.client.stop();
+    });
+});
+
+describe("the at fallback lasts the run only", () => {
+    it("a server that refused at in one run is asked with at again after a restart", async () => {
+        let refuse = true;
+        const h = await harness({
+            members: (seen) => (refuse && seen.query.get("at") !== null ? { status: 400, json: { errcode: "M_INVALID_PARAM" } } : membersReply([USER, "join"], [BOB, "join"])),
+        });
+        await started(h);
+        sendOk(h, "first run");
+        await h.until(() => own(h)[0]?.s === "sent", "sent");
+        expect(h.hs.to(membersPath).map((s) => s.query.get("at"))).toEqual(["s1", null]);
+        await h.client.stop();
+        refuse = false;
+        h.syncs.push(syncBody("s2", { join: { [ROOM]: joined({ timeline: [memberEvent(BOB, "join")] }) } }));
+        await h.client.start();
+        await h.until(() => h.syncRequests().some((r) => r.since === "s2"), "live");
+        sendOk(h, "second run");
+        await h.until(() => own(h).every((s) => s.s === "sent"), "sent");
+        expect(h.hs.to(membersPath).map((s) => s.query.get("at"))).toEqual(["s1", null, "s2"]);
         await h.client.stop();
     });
 });

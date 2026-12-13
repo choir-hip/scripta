@@ -126,6 +126,12 @@ export interface Harness {
     /** Answers for the next room-send requests; with none left, the server accepts with a new event id. */
     readonly sends: SyncScript[];
     until(condition: () => boolean, what?: string): Promise<void>;
+    /**
+     * `until`, also moving the clock past each no-progress wait the client
+     * logged (an instant, empty answer waits even with a new token): for
+     * tests about something else that push such answers.
+     */
+    through(condition: () => boolean, what?: string): Promise<void>;
     /** Runs everything that can run now (no clock advance), until nothing more happens. */
     idle(): Promise<void>;
     /** Every sync request, as `{ since, filter, timeout }`. */
@@ -232,6 +238,7 @@ export async function harness(options: HarnessOptions = {}): Promise<Harness> {
         if (runaway !== null) throw new Error(`a loop that never settles: ${runaway}, and still not ${what}`);
         if (++rounds > ROUND_LIMIT) throw new Error(`a loop that never settles: more than ${ROUND_LIMIT} rounds of waiting in this test, and still not ${what}`);
     };
+    let waitsPassed = 0;
     const h: Harness = {
         hs,
         clock,
@@ -252,6 +259,20 @@ export async function harness(options: HarnessOptions = {}): Promise<Harness> {
                 const before = progress();
                 await flush();
                 if (!condition() && progress() === before) throw new Error(`nothing left to run, and still not ${what}`);
+            }
+        },
+        async through(condition, what = "the condition") {
+            for (;;) {
+                if (condition()) return;
+                bounded(what);
+                const before = progress();
+                await flush();
+                if (condition() || progress() !== before) continue;
+                const waits = logs.filter((l) => l.event === "sync-no-progress");
+                if (waits.length === waitsPassed) throw new Error(`nothing left to run, and still not ${what}`);
+                waitsPassed = waits.length;
+                const count = waits[waits.length - 1].count ?? 1;
+                clock.advance(Math.min(options.tuning?.pollTimeoutMs ?? 30_000, (options.tuning?.idleMinMs ?? 1_000) * 2 ** (count - 1)));
             }
         },
         async idle() {
@@ -329,7 +350,7 @@ export async function started(h: Harness, first: SyncScript = initialRoom()): Pr
     h.syncs.push(first);
     expect(await h.client.start()).toEqual({ ok: true });
     await h.until(() => h.client.status().phase === "live" && h.syncs.length === 0, "live");
-    await h.until(() => h.hs.to(SYNC).length >= 2 || h.client.status().phase !== "live", "polling again");
+    await h.through(() => h.hs.to(SYNC).length >= 2 || h.client.status().phase !== "live", "polling again");
 }
 
 export function texts(h: Harness, roomId = ROOM): Array<string | null> {

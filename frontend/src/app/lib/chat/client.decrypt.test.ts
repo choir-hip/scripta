@@ -35,7 +35,7 @@ const states = (h: Harness, roomId = ROOM): EventState[] => (h.client.timeline(r
 async function next(h: Harness, body: ReturnType<typeof syncBody>) {
     const count = h.port.callsOf("receiveSync").length;
     h.syncs.push(body);
-    await h.until(() => h.port.callsOf("receiveSync").length > count && h.client.status().phase === "live" && h.hs.to("/_matrix/client/v3/sync").length > count + 1, "the next sync handled");
+    await h.through(() => h.port.callsOf("receiveSync").length > count && h.client.status().phase === "live" && h.hs.to("/_matrix/client/v3/sync").length > count + 1, "the next sync handled");
 }
 
 describe("room keys arriving later", () => {
