@@ -1,5 +1,17 @@
+import type {
+  AgentDeliveryCredentialSummary,
+  AgentDeliveryState as ContractAgentDeliveryState,
+  AgentDeliverySummary,
+  ArtifactEmbedContent,
+  DeliverEmbedResponse,
+} from "@mike/contracts";
 import type { AuditEventInput } from "../../lib/audit";
+import type { Db } from "../../lib/db";
 import type { ServiceResult } from "../../lib/serviceResult";
+import type { resolveOwnLivePublicationByUrl } from "../publications/publications.service";
+
+export const AGENT_EMBED_DELIVERY_JOB = "agent_threads.deliver_embed" as const;
+export const DEFAULT_PRINCIPAL_MAX_PER_DAY = 200;
 
 export const EMBED_KINDS = [
   "document",
@@ -34,7 +46,7 @@ export const AGENT_GRANT_REVOKE_REASONS = [
 export type AgentGrantRevokeReason = (typeof AGENT_GRANT_REVOKE_REASONS)[number];
 
 export const AGENT_DELIVERY_STATES = ["queued", "sent", "refused", "failed"] as const;
-export type AgentDeliveryState = (typeof AGENT_DELIVERY_STATES)[number];
+export type AgentDeliveryState = ContractAgentDeliveryState;
 
 export interface AgentPrincipalRow {
   id: string;
@@ -158,4 +170,85 @@ export interface AgentThreadGrantDeps {
   checkRoomMembership?: RoomMembershipChecker;
   getOwnerAccount?: OwnerAccountLookup;
   audit?: (event: AuditEventInput) => Promise<void>;
+}
+
+export interface CreateAgentDeliveryCredentialInput {
+  ownerUserId: string;
+  principalId: unknown;
+  label?: unknown;
+}
+
+export interface CreateAgentDeliveryCredentialResult {
+  credential: AgentDeliveryCredentialSummary;
+  token: string;
+}
+
+export interface ListAgentDeliveryCredentialsInput {
+  ownerUserId: string;
+  principalId: unknown;
+}
+
+export interface RevokeAgentDeliveryCredentialInput {
+  ownerUserId: string;
+  principalId: unknown;
+  credentialId: unknown;
+}
+
+export interface AuthenticatedDeliveryCredential {
+  credentialId: string;
+  principalId: string;
+  ownerUserId: string;
+}
+
+export interface AgentDeliveryCredentialDeps {
+  now?: () => Date;
+  audit?: (event: AuditEventInput) => Promise<void>;
+}
+
+export interface DeliverEmbedInput {
+  grantId: unknown;
+  txnId: unknown;
+  kind: unknown;
+  url: unknown;
+  title?: unknown;
+  mimeType?: unknown;
+  sizeBytes?: unknown;
+  callerPrincipalId?: string;
+  callerOwnerUserId?: string;
+}
+
+export type DeliverEmbedResult = DeliverEmbedResponse;
+
+export interface ListAgentGrantDeliveriesInput {
+  ownerUserId: string;
+  grantId: unknown;
+  limit?: unknown;
+}
+
+export type AgentDeliveryView = AgentDeliverySummary;
+
+export interface AgentEmbedDeliveryJobPayload {
+  deliveryId: string;
+  grantId: string;
+  principalId: string;
+  roomId: string;
+  txnId: string;
+  embed: ArtifactEmbedContent;
+}
+
+export interface AgentDeliveryDeps {
+  now?: () => Date;
+  env?: NodeJS.ProcessEnv;
+  audit?: (event: AuditEventInput) => Promise<void>;
+  enqueueJob?: (
+    db: Db,
+    input: {
+      kind: string;
+      payload: Record<string, unknown>;
+      dedupeKey?: string;
+      maxAttempts?: number;
+    },
+  ) => Promise<{ id: string | null; deduped: boolean }>;
+  resolvePublication?: typeof resolveOwnLivePublicationByUrl;
+  resolveOwnerMatrixUserId?: (ownerUserId: string) => Promise<string | null>;
 }

@@ -1181,6 +1181,64 @@ export type ArtifactEmbedRefusalReason =
   | "wrong-type"
   | "claims-agent";
 
+// ── Agent thread delivery API & credentials (S6 Package G2) ──
+
+export type AgentDeliveryState = "queued" | "sent" | "refused" | "failed";
+
+/** Typed delivery request for POST /agent-threads/deliver (never a generic event send). */
+export interface DeliverEmbedRequest {
+  grantId: string;
+  txnId: string;
+  kind: ArtifactEmbedKind;
+  url: string;
+  title?: string | null;
+  mimeType?: string | null;
+  sizeBytes?: number | null;
+}
+
+export interface DeliverEmbedResponse {
+  deliveryId: string;
+  state: AgentDeliveryState;
+  eventId: string | null;
+  refusalCode: string | null;
+  duplicate: boolean;
+}
+
+/** Content-free delivery record returned to the grant owner (never contains URL or title). */
+export interface AgentDeliverySummary {
+  id: string;
+  grantId: string;
+  principalId: string;
+  txnId: string;
+  kind: ArtifactEmbedKind;
+  urlHost: string;
+  state: AgentDeliveryState;
+  refusalCode: string | null;
+  eventId: string | null;
+  createdAt: string;
+  completedAt: string | null;
+}
+
+export interface CreateAgentDeliveryCredentialRequest {
+  label?: string | null;
+}
+
+/** Metadata for a principal's external-runtime delivery credential (never exposes secret hash). */
+export interface AgentDeliveryCredentialSummary {
+  id: string;
+  principalId: string;
+  label: string | null;
+  createdAt: string;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+}
+
+/** POST /agent-threads/principals/:principalId/credentials returns the bearer token once. */
+export interface CreateAgentDeliveryCredentialResponse {
+  credential: AgentDeliveryCredentialSummary;
+  token: string;
+}
+
 // ── Safety moderation (S8b: reports, blocks, Terms of Use acceptance) ──
 
 export type SafetyReportTargetKind = "message" | "user" | "embed";

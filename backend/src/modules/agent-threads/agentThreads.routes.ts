@@ -1,11 +1,15 @@
 // HTTP layer for the agent-threads module, mounted at /agent-threads.
 //
-//   GET    /agent-threads/grants           list caller's thread grants
-//   POST   /agent-threads/grants           mint a pending write-only thread grant
-//   DELETE /agent-threads/grants/:grantId  revoke caller's own grant (reason: owner)
+//   GET    /agent-threads/grants                                      list caller's thread grants
+//   POST   /agent-threads/grants                                      mint a pending write-only thread grant
+//   DELETE /agent-threads/grants/:grantId                             revoke caller's own grant (reason: owner)
+//   GET    /agent-threads/grants/:grantId/deliveries                  list content-free delivery statuses
+//   POST   /agent-threads/principals/:principalId/credentials         mint one external-runtime bearer token
+//   GET    /agent-threads/principals/:principalId/credentials         list credential metadata (never secret)
+//   DELETE /agent-threads/principals/:principalId/credentials/:id     revoke a delivery credential
+//   POST   /agent-threads/deliver                                     external-runtime typed DeliverEmbed (bearer)
 //
-// Inert while off (404 agent_threads_unavailable). Requires an authenticated
-// caller (requireAuth) and MFA when enrolled. Never queries the database
+// Inert while off (404 agent_threads_unavailable). Never queries the database
 // directly and never leaks internal error messages.
 
 import { Router, type NextFunction, type Request, type Response } from "express";
@@ -15,13 +19,36 @@ import { asyncRoute, routerErrorHandler } from "../../middleware/asyncRoute";
 import { createDb } from "../../lib/db";
 import { sendServiceFailure } from "../../lib/serviceResult";
 import {
+  DELIVERY_RATE_LIMIT_CODES,
   agentThreadsEnabled,
+  authenticateDeliveryCredential,
+  createAgentDeliveryCredential,
   createAgentThreadGrant,
+  deliverEmbed,
+  listAgentDeliveryCredentials,
+  listAgentGrantDeliveries,
   listAgentThreadGrants,
+  revokeAgentDeliveryCredential,
   revokeAgentThreadGrant,
 } from "./agentThreads.service";
 
 export const agentThreadsRouter = Router();
+
+const DELIVER_ALLOWED_KEYS = new Set<string>([
+  "grantId",
+  "grant_id",
+  "txnId",
+  "txn_id",
+  "kind",
+  "url",
+  "title",
+  "mimeType",
+  "mime_type",
+  "sizeBytes",
+  "size_bytes",
+]);
+
+const CREDENTIAL_ALLOWED_KEYS = new Set<string>(["label"]);
 
 function noStore(_req: Request, res: Response, next: NextFunction): void {
   res.setHeader("Cache-Control", "no-store");
@@ -52,6 +79,32 @@ function perAccount(name: string, windowMs: number, max: number) {
 
 const grantsReadLimiter = perAccount("grants-read", 60_000, 60);
 const grantsWriteLimiter = perAccount("grants-write", 60_000, 30);
+const deliverLimiter = rateLimit({
+  windowMs: 60_000,
+  max: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { detail: "Too many requests. Please try again later." },
+});
+
+function isPlainJsonObject(raw: unknown): raw is Record<string, unknown> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const proto = Object.getPrototypeOf(raw);
+  return proto === Object.prototype || proto === null;
+}
+
+function pickAlias(
+  body: Record<string, unknown>,
+  camel: string,
+  snake: string,
+): { ok: true; value: unknown } | { ok: false } {
+  const hasCamel = Object.prototype.hasOwnProperty.call(body, camel);
+  const hasSnake = Object.prototype.hasOwnProperty.call(body, snake);
+  if (hasCamel && hasSnake && body[camel] !== body[snake]) {
+    return { ok: false };
+  }
+  return { ok: true, value: hasCamel ? body[camel] : body[snake] };
+}
 
 agentThreadsRouter.get(
   "/grants",
@@ -87,24 +140,23 @@ agentThreadsRouter.post(
   requireMfaIfEnrolled,
   asyncRoute(async (req, res) => {
     const rawBody = req.body as unknown;
-    if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+    if (!isPlainJsonObject(rawBody)) {
       return void res.status(400).json({
         code: "invalid_request",
         detail: "Request body must be a JSON object.",
       });
     }
-    const body = rawBody as Record<string, unknown>;
     const pick = (camel: string, snake: string): unknown =>
-      body[camel] !== undefined ? body[camel] : body[snake];
+      rawBody[camel] !== undefined ? rawBody[camel] : rawBody[snake];
     const result = await createAgentThreadGrant(createDb(), {
       ownerUserId: res.locals.userId as string,
       principalId: pick("principalId", "principal_id"),
       roomId: pick("roomId", "room_id"),
-      label: body.label,
-      kinds: body.kinds,
+      label: rawBody.label,
+      kinds: rawBody.kinds,
       maxPerHour: pick("maxPerHour", "max_per_hour"),
       maxPerDay: pick("maxPerDay", "max_per_day"),
-      standing: body.standing,
+      standing: rawBody.standing,
       expiresInDays: pick("expiresInDays", "expires_in_days"),
     });
     if (!result.ok) return void sendServiceFailure(res, result);
@@ -127,6 +179,173 @@ agentThreadsRouter.delete(
     });
     if (!result.ok) return void sendServiceFailure(res, result);
     res.json({ grant: result.data });
+  }),
+);
+
+agentThreadsRouter.get(
+  "/grants/:grantId/deliveries",
+  noStore,
+  requireAuth,
+  requireEnabled,
+  grantsReadLimiter,
+  requireMfaIfEnrolled,
+  asyncRoute(async (req, res) => {
+    const rawLimit = req.query.limit;
+    const limit = rawLimit === undefined || rawLimit === "" ? undefined : rawLimit;
+    const result = await listAgentGrantDeliveries(createDb(), {
+      ownerUserId: res.locals.userId as string,
+      grantId: req.params.grantId,
+      limit,
+    });
+    if (!result.ok) return void sendServiceFailure(res, result);
+    res.json({ deliveries: result.data });
+  }),
+);
+
+agentThreadsRouter.post(
+  "/principals/:principalId/credentials",
+  noStore,
+  requireAuth,
+  requireEnabled,
+  grantsWriteLimiter,
+  requireMfaIfEnrolled,
+  asyncRoute(async (req, res) => {
+    const rawBody = req.body as unknown;
+    let label: unknown = undefined;
+    if (rawBody !== undefined) {
+      if (!isPlainJsonObject(rawBody)) {
+        return void res.status(400).json({
+          code: "invalid_request",
+          detail: "Request body must be a JSON object.",
+        });
+      }
+      for (const key of Object.keys(rawBody)) {
+        if (!CREDENTIAL_ALLOWED_KEYS.has(key)) {
+          return void res.status(400).json({
+            code: "invalid_request",
+            detail: "Request body contains unsupported fields.",
+          });
+        }
+      }
+      label = rawBody.label;
+    }
+
+    const result = await createAgentDeliveryCredential(createDb(), {
+      ownerUserId: res.locals.userId as string,
+      principalId: req.params.principalId,
+      label,
+    });
+    if (!result.ok) return void sendServiceFailure(res, result);
+    res.status(201).json(result.data);
+  }),
+);
+
+agentThreadsRouter.get(
+  "/principals/:principalId/credentials",
+  noStore,
+  requireAuth,
+  requireEnabled,
+  grantsReadLimiter,
+  requireMfaIfEnrolled,
+  asyncRoute(async (req, res) => {
+    const result = await listAgentDeliveryCredentials(createDb(), {
+      ownerUserId: res.locals.userId as string,
+      principalId: req.params.principalId,
+    });
+    if (!result.ok) return void sendServiceFailure(res, result);
+    res.json({ credentials: result.data });
+  }),
+);
+
+agentThreadsRouter.delete(
+  "/principals/:principalId/credentials/:credentialId",
+  noStore,
+  requireAuth,
+  requireEnabled,
+  grantsWriteLimiter,
+  requireMfaIfEnrolled,
+  asyncRoute(async (req, res) => {
+    const result = await revokeAgentDeliveryCredential(createDb(), {
+      ownerUserId: res.locals.userId as string,
+      principalId: req.params.principalId,
+      credentialId: req.params.credentialId,
+    });
+    if (!result.ok) return void sendServiceFailure(res, result);
+    res.json({ credential: result.data });
+  }),
+);
+
+agentThreadsRouter.post(
+  "/deliver",
+  noStore,
+  requireEnabled,
+  deliverLimiter,
+  asyncRoute(async (req, res) => {
+    const authHeader = req.headers.authorization ?? "";
+    const bearerMatch = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
+    const rawToken = bearerMatch ? bearerMatch[1]! : "";
+    if (!rawToken) {
+      return void res.status(401).json({
+        code: "delivery_credential_required",
+        detail: "Bearer delivery credential is required.",
+      });
+    }
+
+    const db = createDb();
+    const authRes = await authenticateDeliveryCredential(db, rawToken);
+    if (!authRes.ok) return void sendServiceFailure(res, authRes);
+    if (!authRes.data) {
+      return void res.status(401).json({
+        code: "delivery_credential_invalid",
+        detail: "Delivery credential is invalid or revoked.",
+      });
+    }
+
+    const rawBody = req.body as unknown;
+    if (!isPlainJsonObject(rawBody)) {
+      return void res.status(400).json({
+        code: "invalid_deliver_embed",
+        detail: "Request body must be a typed DeliverEmbed JSON object.",
+      });
+    }
+    for (const key of Object.keys(rawBody)) {
+      if (!DELIVER_ALLOWED_KEYS.has(key)) {
+        return void res.status(400).json({
+          code: "invalid_deliver_embed",
+          detail: "Request body contains unsupported fields.",
+        });
+      }
+    }
+
+    const grantIdPick = pickAlias(rawBody, "grantId", "grant_id");
+    const txnIdPick = pickAlias(rawBody, "txnId", "txn_id");
+    const mimeTypePick = pickAlias(rawBody, "mimeType", "mime_type");
+    const sizeBytesPick = pickAlias(rawBody, "sizeBytes", "size_bytes");
+    if (!grantIdPick.ok || !txnIdPick.ok || !mimeTypePick.ok || !sizeBytesPick.ok) {
+      return void res.status(400).json({
+        code: "invalid_deliver_embed",
+        detail: "Request body contains conflicting duplicate fields.",
+      });
+    }
+
+    const result = await deliverEmbed(db, {
+      grantId: grantIdPick.value,
+      txnId: txnIdPick.value,
+      kind: rawBody.kind,
+      url: rawBody.url,
+      title: rawBody.title,
+      mimeType: mimeTypePick.value,
+      sizeBytes: sizeBytesPick.value,
+      callerPrincipalId: authRes.data.principalId,
+    });
+    if (!result.ok) {
+      if (result.kind !== "error" && result.code && DELIVERY_RATE_LIMIT_CODES.has(result.code)) {
+        return void res.status(429).json({ code: result.code, detail: result.detail });
+      }
+      return void sendServiceFailure(res, result);
+    }
+
+    res.status(result.data.duplicate ? 200 : 202).json(result.data);
   }),
 );
 

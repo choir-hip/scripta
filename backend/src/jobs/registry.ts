@@ -8,6 +8,11 @@ import { handleRlmDeepRun } from "../modules/diligence/diligence.service";
 import { handleAutoCitationCheckJob, handleCitationCheckJob } from "../modules/citations/citations.service";
 import { handleStorageCleanup } from "../lib/dbq/storageCleanup";
 import { closeDueIdentityReset, IDENTITY_RESET_CLOSE_JOB } from "../modules/matrix-identity/matrixIdentity.service";
+import {
+  AGENT_EMBED_DELIVERY_JOB,
+  handleAgentEmbedDelivery,
+  markAgentEmbedDeliveryFailed,
+} from "../modules/agent-threads/agentThreads.service";
 import { type DbJobHandlers } from "../lib/dbq/types";
 import { type DbJobFailureHook } from "../lib/dbq/runner";
 
@@ -26,6 +31,7 @@ export const DB_JOB_HANDLERS: DbJobHandlers = {
   "citations.verify": handleCitationCheckJob,
   "citations.auto_check": handleAutoCitationCheckJob,
   [IDENTITY_RESET_CLOSE_JOB]: (db, job) => closeDueIdentityReset(db, job),
+  [AGENT_EMBED_DELIVERY_JOB]: (db, job) => handleAgentEmbedDelivery(db, job),
 };
 /**
  * Kinds that run only in the API process. A memory review forks the chat's
@@ -39,6 +45,7 @@ export const DB_JOB_FAILURE_HOOKS: Record<string, DbJobFailureHook> = {
   "conversion.convert": markConversionFailed,
   "extraction.extract": markExtractionJobFailed,
   "memory.consolidate": markMemoryConsolidationFailed,
+  [AGENT_EMBED_DELIVERY_JOB]: (db, job) => markAgentEmbedDeliveryFailed(db, job),
 };
 export {
   handleChatTurnAudit,

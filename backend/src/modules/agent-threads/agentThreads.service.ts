@@ -8,6 +8,9 @@
 //   agentThreads.matrixClient.ts— strict allowlist agent Matrix client (S6 G1)
 //   agentThreads.sync.ts        — restricted sync, invite/join/revocation lifecycle (S6 G1)
 //   agentThreads.gateway.ts     — agent gateway runtime & encrypted embed delivery (S6 G1)
+//   agentThreads.credentials.ts — external-runtime delivery credentials (S6 G2)
+//   agentThreads.deliveries.ts  — typed DeliverEmbed service & content-free listing (S6 G2)
+//   agentThreads.jobs.ts        — durable-queue delivery job handler & failure hook (S6 G2)
 //   agentThreads.routes.ts      — HTTP layer mounted at /agent-threads
 
 export {
@@ -29,16 +32,22 @@ export {
 } from "./agentThreads.grants";
 export {
   AGENT_DELIVERY_STATES,
+  AGENT_EMBED_DELIVERY_JOB,
   AGENT_GRANT_REVOKE_REASONS,
   AGENT_GRANT_STATES,
   AGENT_PRINCIPAL_STATES,
   AGENT_RUNTIMES,
+  DEFAULT_PRINCIPAL_MAX_PER_DAY,
   EMBED_KINDS,
 } from "./agentThreads.types";
 export type {
+  AgentDeliveryCredentialDeps,
   AgentDeliveryCredentialRow,
+  AgentDeliveryDeps,
   AgentDeliveryRow,
   AgentDeliveryState,
+  AgentDeliveryView,
+  AgentEmbedDeliveryJobPayload,
   AgentGrantRevokeReason,
   AgentGrantState,
   AgentPrincipalRow,
@@ -46,10 +55,18 @@ export type {
   AgentRuntime,
   AgentThreadGrantDeps,
   AgentThreadGrantRow,
+  AuthenticatedDeliveryCredential,
+  CreateAgentDeliveryCredentialInput,
+  CreateAgentDeliveryCredentialResult,
   CreateAgentThreadGrantInput,
+  DeliverEmbedInput,
+  DeliverEmbedResult,
   EmbedKind,
+  ListAgentDeliveryCredentialsInput,
+  ListAgentGrantDeliveriesInput,
   ListAgentThreadGrantsInput,
   OwnerAccountLookup,
+  RevokeAgentDeliveryCredentialInput,
   RevokeAgentThreadGrantInput,
   RevokeGrantsForOwnerInput,
   RevokeGrantsForOwnerResult,
@@ -158,3 +175,29 @@ export type {
   DeliverEncryptedEmbedInput,
   DeliverEncryptedEmbedResult,
 } from "./agentThreads.gateway";
+export {
+  DELIVERY_CREDENTIAL_PREFIX,
+  authenticateDeliveryCredential,
+  createAgentDeliveryCredential,
+  listAgentDeliveryCredentials,
+  revokeAgentDeliveryCredential,
+} from "./agentThreads.credentials";
+export {
+  DELIVERY_RATE_LIMIT_CODES,
+  deliverEmbed,
+  isContentOriginUrl,
+  listAgentGrantDeliveries,
+  normalizeOwnOrigin,
+} from "./agentThreads.deliveries";
+export {
+  AgentDeliveryRetryableError,
+  createDeliverEncryptedEmbedRunner,
+  createGatewayDeliveryRunner,
+  handleAgentEmbedDelivery,
+  markAgentEmbedDeliveryFailed,
+} from "./agentThreads.jobs";
+export type {
+  AgentEmbedDeliveryJobDeps,
+  DeliverEmbedJobRunner,
+  GatewayDeliveryResult,
+} from "./agentThreads.jobs";

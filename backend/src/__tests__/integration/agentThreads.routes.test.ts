@@ -5,6 +5,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import request from "supertest";
 import type { Db } from "../../lib/db";
 import type {
+  AgentDeliveryCredentialRow,
+  AgentDeliveryRow,
   AgentPrincipalRow,
   AgentThreadGrantRow,
 } from "../../modules/agent-threads/agentThreads.types";
@@ -84,6 +86,10 @@ import { app } from "../../app";
 interface Store {
   agent_principals: AgentPrincipalRow[];
   agent_thread_grants: AgentThreadGrantRow[];
+  agent_delivery_credentials: AgentDeliveryCredentialRow[];
+  agent_deliveries: AgentDeliveryRow[];
+  matrix_accounts: Row[];
+  db_jobs: Row[];
   audit_events: Row[];
   failTable: string | null;
 }
@@ -98,11 +104,14 @@ function makeInMemoryDb(store: Store): Db {
     private updatePatch: Row = {};
     private predicates: Array<(r: Row) => boolean> = [];
     private orderBy: { col: string; ascending: boolean } | null = null;
+    private limitCount: number | null = null;
+    private selectedCols = "*";
     private mode: "many" | "single" | "maybeSingle" = "many";
 
-    constructor(private readonly table: "agent_principals" | "agent_thread_grants" | "audit_events") {}
+    constructor(private readonly table: keyof Omit<Store, "failTable"> & string) {}
 
-    select(_cols?: string) {
+    select(cols = "*") {
+      this.selectedCols = cols;
       return this;
     }
 
@@ -129,13 +138,28 @@ function makeInMemoryDb(store: Store): Db {
       return this;
     }
 
+    gte(col: string, val: string) {
+      this.predicates.push((r) => typeof r[col] === "string" && (r[col] as string) >= val);
+      return this;
+    }
+
     lte(col: string, val: string) {
       this.predicates.push((r) => typeof r[col] === "string" && (r[col] as string) <= val);
       return this;
     }
 
+    is(col: string, val: unknown) {
+      this.predicates.push((r) => r[col] === val);
+      return this;
+    }
+
     order(col: string, opts?: { ascending?: boolean }) {
       this.orderBy = { col, ascending: opts?.ascending ?? true };
+      return this;
+    }
+
+    limit(n: number) {
+      this.limitCount = n;
       return this;
     }
 
@@ -156,6 +180,19 @@ function makeInMemoryDb(store: Store): Db {
       return this.exec().then(onfulfilled, onrejected);
     }
 
+    private project(row: Row): Row {
+      if (this.selectedCols.trim() === "*") return { ...row };
+      const cols = this.selectedCols
+        .split(",")
+        .map((c) => c.trim())
+        .filter(Boolean);
+      const out: Row = {};
+      for (const c of cols) {
+        out[c] = row[c];
+      }
+      return out;
+    }
+
     private async exec() {
       if (store.failTable === this.table) {
         return {
@@ -171,7 +208,7 @@ function makeInMemoryDb(store: Store): Db {
       let rows: Row[] = [];
 
       if (this.op === "select") {
-        rows = list.filter(matches).map((r) => ({ ...r }));
+        rows = list.filter(matches).map((r) => this.project(r));
         if (this.orderBy) {
           const { col, ascending } = this.orderBy;
           rows.sort((a, b) => {
@@ -179,6 +216,9 @@ function makeInMemoryDb(store: Store): Db {
             const bv = String(b[col] ?? "");
             return ascending ? av.localeCompare(bv) : bv.localeCompare(av);
           });
+        }
+        if (this.limitCount !== null) {
+          rows = rows.slice(0, this.limitCount);
         }
       } else if (this.op === "insert") {
         for (const r of this.insertRows) {
@@ -199,22 +239,38 @@ function makeInMemoryDb(store: Store): Db {
               };
             }
           }
+          if (this.table === "agent_deliveries") {
+            const dup = store.agent_deliveries.some(
+              (d) => d.grant_id === r.grant_id && d.txn_id === r.txn_id,
+            );
+            if (dup) {
+              return {
+                data: null,
+                error: { code: "23505", message: "duplicate key", details: null, hint: null },
+                count: null,
+                status: 409,
+                statusText: "Conflict",
+              };
+            }
+          }
           const created: Row = {
             id: crypto.randomUUID(),
             created_at: new Date().toISOString(),
             activated_at: null,
             revoked_at: null,
             revoke_reason: null,
+            last_used_at: null,
+            completed_at: null,
             ...r,
           };
           list.push(created);
-          rows.push({ ...created });
+          rows.push(this.project(created));
         }
       } else if (this.op === "update") {
         for (let i = 0; i < list.length; i++) {
           if (matches(list[i])) {
             list[i] = { ...list[i], ...this.updatePatch };
-            rows.push({ ...list[i] });
+            rows.push(this.project(list[i]));
           }
         }
       }
@@ -231,7 +287,7 @@ function makeInMemoryDb(store: Store): Db {
 
   return {
     from(table: string) {
-      return new Query(table as "agent_principals" | "agent_thread_grants" | "audit_events");
+      return new Query(table as keyof Omit<Store, "failTable"> & string);
     },
   } as unknown as Db;
 }
@@ -246,6 +302,8 @@ const PRINCIPAL_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
 const PRINCIPAL_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1";
 const MATRIX_A = "@pabcdefghijklmnopqrst:home-a.test";
 const MATRIX_B = "@pbcdefghijklmnopqrstuv:home-a.test";
+const AGENT_MATRIX_A = "@aaaaaaaaaaaaaaaaaaaaa:home-a.test";
+const AGENT_MATRIX_B = "@abbbbbbbbbbbbbbbbbbbb:home-a.test";
 const ROOM_1 = "!room1:home-a.test";
 const ROOM_2 = "!room2:home-a.test";
 
@@ -301,6 +359,7 @@ function enableAll() {
   vi.stubEnv("MATRIX_LOGIN_JWT_PRIVATE_KEY", PRIVATE_PEM);
   vi.stubEnv("MATRIX_LOGIN_JWT_ISSUER", "chat-identity/home-a");
   vi.stubEnv("MATRIX_REAUTH_ENCRYPTION_SECRET", "reauth-encryption-secret-0123456789abcdef");
+  vi.stubEnv("FRONTEND_URL", "https://app.example.test");
 }
 
 beforeEach(() => {
@@ -330,6 +389,43 @@ beforeEach(() => {
       },
     ],
     agent_thread_grants: [],
+    agent_delivery_credentials: [],
+    agent_deliveries: [],
+    matrix_accounts: [
+      {
+        id: "33333333-3333-4333-8333-333333333331",
+        kind: "agent",
+        owner_user_id: OWNER_A,
+        server_name: "home-a.test",
+        localpart: AGENT_MATRIX_A.slice(1, AGENT_MATRIX_A.indexOf(":")),
+        state: "active",
+      },
+      {
+        id: "33333333-3333-4333-8333-333333333332",
+        kind: "agent",
+        owner_user_id: OWNER_B,
+        server_name: "home-a.test",
+        localpart: AGENT_MATRIX_B.slice(1, AGENT_MATRIX_B.indexOf(":")),
+        state: "active",
+      },
+      {
+        id: "44444444-4444-4444-8444-444444444441",
+        kind: "person",
+        owner_user_id: OWNER_A,
+        server_name: "home-a.test",
+        localpart: MATRIX_A.slice(1, MATRIX_A.indexOf(":")),
+        state: "active",
+      },
+      {
+        id: "44444444-4444-4444-8444-444444444442",
+        kind: "person",
+        owner_user_id: OWNER_B,
+        server_name: "home-a.test",
+        localpart: MATRIX_B.slice(1, MATRIX_B.indexOf(":")),
+        state: "active",
+      },
+    ],
+    db_jobs: [],
     audit_events: [],
     failTable: null,
   };
@@ -532,5 +628,264 @@ describe("/agent-threads HTTP routes", () => {
     expect(hsErrRes.status).toBe(500);
     expect(hsErrRes.body.code).toBe("internal_error");
     expect(JSON.stringify(hsErrRes.body)).not.toContain(SECRET_HS_LEAK);
+  });
+
+  it("gates G2 credential, deliver, and deliveries routes behind feature flags and auth/MFA", async () => {
+    const grantId = crypto.randomUUID();
+    const credId = crypto.randomUUID();
+
+    // Feature flag OFF -> 404 agent_threads_unavailable across all G2 routes.
+    expect((await request(app).post("/agent-threads/deliver").send({})).status).toBe(404);
+    expect(
+      (await request(app).get(`/agent-threads/grants/${grantId}/deliveries`).set("x-test-user", OWNER_A)).status,
+    ).toBe(404);
+    expect(
+      (await request(app).post(`/agent-threads/principals/${PRINCIPAL_A}/credentials`).set("x-test-user", OWNER_A))
+        .status,
+    ).toBe(404);
+    expect(
+      (await request(app).get(`/agent-threads/principals/${PRINCIPAL_A}/credentials`).set("x-test-user", OWNER_A))
+        .status,
+    ).toBe(404);
+    expect(
+      (
+        await request(app)
+          .delete(`/agent-threads/principals/${PRINCIPAL_A}/credentials/${credId}`)
+          .set("x-test-user", OWNER_A)
+      ).status,
+    ).toBe(404);
+
+    enableAll();
+
+    // Owner routes require session + MFA.
+    expect((await request(app).get(`/agent-threads/grants/${grantId}/deliveries`)).status).toBe(401);
+    expect((await request(app).post(`/agent-threads/principals/${PRINCIPAL_A}/credentials`).send({})).status).toBe(401);
+    expect(
+      (
+        await request(app)
+          .get(`/agent-threads/principals/${PRINCIPAL_A}/credentials`)
+          .set("x-test-user", OWNER_A)
+          .set("x-test-mfa", "required")
+      ).status,
+    ).toBe(403);
+
+    // Deliver route requires bearer token (no session auth).
+    expect((await request(app).post("/agent-threads/deliver").send({})).status).toBe(401);
+    expect(
+      (
+        await request(app)
+          .post("/agent-threads/deliver")
+          .set("authorization", "Bearer atc_invalid_credential_0123456789")
+          .send({})
+      ).status,
+    ).toBe(401);
+  });
+
+  it("mints/lists/revokes credentials, delivers via bearer token with idempotency/limits, and lists content-free statuses", async () => {
+    enableAll();
+
+    // 1. Mint, list, and verify foreign owner isolation on credentials.
+    const mintRes = await request(app)
+      .post(`/agent-threads/principals/${PRINCIPAL_A}/credentials`)
+      .set("x-test-user", OWNER_A)
+      .send({ label: "External Computer" });
+    expect(mintRes.status).toBe(201);
+    expect(mintRes.headers["cache-control"]).toBe("no-store");
+    const tokenA = mintRes.body.token as string;
+    const credA = mintRes.body.credential as { id: string; principalId: string; label: string };
+    expect(tokenA.startsWith("atc_")).toBe(true);
+    expect(credA.principalId).toBe(PRINCIPAL_A);
+
+    const listCredsRes = await request(app)
+      .get(`/agent-threads/principals/${PRINCIPAL_A}/credentials`)
+      .set("x-test-user", OWNER_A);
+    expect(listCredsRes.status).toBe(200);
+    expect(listCredsRes.body.credentials).toHaveLength(1);
+    expect(JSON.stringify(listCredsRes.body)).not.toContain(tokenA);
+    expect(JSON.stringify(listCredsRes.body)).not.toContain("secret_sha256");
+
+    // Foreign owner gets 404.
+    expect(
+      (await request(app).get(`/agent-threads/principals/${PRINCIPAL_A}/credentials`).set("x-test-user", OWNER_B))
+        .status,
+    ).toBe(404);
+
+    // Mint credential for PRINCIPAL_B (to test cross-principal grant isolation).
+    const mintBRes = await request(app)
+      .post(`/agent-threads/principals/${PRINCIPAL_B}/credentials`)
+      .set("x-test-user", OWNER_B)
+      .send({ label: "B Computer" });
+    expect(mintBRes.status).toBe(201);
+    const tokenB = mintBRes.body.token as string;
+
+    // 2. Create and activate a grant for PRINCIPAL_A.
+    const grantRes = await request(app)
+      .post("/agent-threads/grants")
+      .set("x-test-user", OWNER_A)
+      .send({
+        principalId: PRINCIPAL_A,
+        roomId: ROOM_1,
+        label: "Delivery Room",
+        maxPerHour: 2,
+        maxPerDay: 5,
+      });
+    expect(grantRes.status).toBe(201);
+    const grantId = grantRes.body.grant.id as string;
+    store.agent_thread_grants[0]!.state = "active";
+
+    // 3. Reject non-DeliverEmbed payloads (generic event type / prose body).
+    const genericMsg = await request(app)
+      .post("/agent-threads/deliver")
+      .set("authorization", `Bearer ${tokenA}`)
+      .send({
+        grantId,
+        txnId: "txn-bad-1",
+        type: "m.room.message",
+        body: "Hello room",
+      });
+    expect(genericMsg.status).toBe(400);
+    expect(genericMsg.body.code).toBe("invalid_deliver_embed");
+
+    // 4. Reject cross-principal credential (PRINCIPAL_B cannot deliver to PRINCIPAL_A's grant).
+    const crossPrincipal = await request(app)
+      .post("/agent-threads/deliver")
+      .set("authorization", `Bearer ${tokenB}`)
+      .send({
+        grantId,
+        txnId: "txn-cross-1",
+        kind: "external",
+        url: "https://example.org/doc.pdf",
+      });
+    expect(crossPrincipal.status).toBe(404);
+
+    // 5. Reject own-origin URL with 403.
+    const ownOriginRes = await request(app)
+      .post("/agent-threads/deliver")
+      .set("authorization", `Bearer ${tokenA}`)
+      .send({
+        grantId,
+        txnId: "txn-own-1",
+        kind: "external",
+        url: "https://app.example.test/chat/private-1",
+      });
+    expect(ownOriginRes.status).toBe(403);
+    expect(ownOriginRes.body.code).toBe("own_origin_not_allowed");
+
+    // 6. Valid delivery -> 202 queued + db_jobs row enqueued.
+    const okRes = await request(app)
+      .post("/agent-threads/deliver")
+      .set("authorization", `Bearer ${tokenA}`)
+      .send({
+        grantId,
+        txnId: "txn-ok-1",
+        kind: "external",
+        url: "https://example.org/brief.pdf?secret=1",
+        title: "External Brief",
+        mimeType: "application/pdf",
+      });
+    expect(okRes.status).toBe(202);
+    expect(okRes.body).toEqual({
+      deliveryId: expect.any(String),
+      state: "queued",
+      eventId: null,
+      refusalCode: null,
+      duplicate: false,
+    });
+    expect(store.db_jobs).toHaveLength(1);
+    expect(store.db_jobs[0]!.kind).toBe("agent_threads.deliver_embed");
+
+    // 7. Idempotent retry -> 200 duplicate: true, no new job.
+    const dupRes = await request(app)
+      .post("/agent-threads/deliver")
+      .set("authorization", `Bearer ${tokenA}`)
+      .send({
+        grantId,
+        txnId: "txn-ok-1",
+        kind: "external",
+        url: "https://example.org/brief.pdf?secret=1",
+        title: "External Brief",
+        mimeType: "application/pdf",
+      });
+    expect(dupRes.status).toBe(200);
+    expect(dupRes.body).toEqual({
+      deliveryId: okRes.body.deliveryId,
+      state: "queued",
+      eventId: null,
+      refusalCode: null,
+      duplicate: true,
+    });
+    expect(store.db_jobs).toHaveLength(1);
+
+    // 8. Conflicting txnId -> 409 txn_id_conflict.
+    const conflictRes = await request(app)
+      .post("/agent-threads/deliver")
+      .set("authorization", `Bearer ${tokenA}`)
+      .send({
+        grantId,
+        txnId: "txn-ok-1",
+        kind: "external",
+        url: "https://example.org/other.pdf",
+      });
+    expect(conflictRes.status).toBe(409);
+    expect(conflictRes.body.code).toBe("txn_id_conflict");
+
+    // 9. Second valid delivery hits hourly quota of 2 -> third gets 429.
+    const secondOk = await request(app)
+      .post("/agent-threads/deliver")
+      .set("authorization", `Bearer ${tokenA}`)
+      .send({
+        grantId,
+        txnId: "txn-ok-2",
+        kind: "external",
+        url: "https://example.org/second.pdf",
+      });
+    expect(secondOk.status).toBe(202);
+
+    const rateLimited = await request(app)
+      .post("/agent-threads/deliver")
+      .set("authorization", `Bearer ${tokenA}`)
+      .send({
+        grantId,
+        txnId: "txn-ok-3",
+        kind: "external",
+        url: "https://example.org/third.pdf",
+      });
+    expect(rateLimited.status).toBe(429);
+    expect(rateLimited.body.code).toBe("rate_limit_grant_hourly");
+
+    // 10. Owner reads content-free deliveries list (foreign owner gets 404).
+    const deliveriesOwner = await request(app)
+      .get(`/agent-threads/grants/${grantId}/deliveries`)
+      .set("x-test-user", OWNER_A);
+    expect(deliveriesOwner.status).toBe(200);
+    expect(deliveriesOwner.body.deliveries.length).toBeGreaterThanOrEqual(3);
+    expect(JSON.stringify(deliveriesOwner.body)).not.toContain("External Brief");
+    expect(JSON.stringify(deliveriesOwner.body)).not.toContain("secret=1");
+
+    expect(
+      (await request(app).get(`/agent-threads/grants/${grantId}/deliveries`).set("x-test-user", OWNER_B)).status,
+    ).toBe(404);
+    expect(
+      (await request(app).get(`/agent-threads/grants/${grantId}/deliveries?limit=0`).set("x-test-user", OWNER_A))
+        .status,
+    ).toBe(400);
+
+    // 11. Revoke credential -> subsequent /deliver gets 401.
+    const revCred = await request(app)
+      .delete(`/agent-threads/principals/${PRINCIPAL_A}/credentials/${credA.id}`)
+      .set("x-test-user", OWNER_A);
+    expect(revCred.status).toBe(200);
+    expect(revCred.body.credential.revokedAt).toEqual(expect.any(String));
+
+    const afterRevoke = await request(app)
+      .post("/agent-threads/deliver")
+      .set("authorization", `Bearer ${tokenA}`)
+      .send({
+        grantId,
+        txnId: "txn-after-revoke",
+        kind: "external",
+        url: "https://example.org/fourth.pdf",
+      });
+    expect(afterRevoke.status).toBe(401);
   });
 });
