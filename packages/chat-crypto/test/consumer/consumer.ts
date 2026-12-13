@@ -4,11 +4,11 @@
 // the real binding module (its generated types, `hybrid-crypto-wasm`, which
 // run.mjs links in) to WasmCrypto with no cast, as the web app's worker
 // does: a binding whose types drift from HybridBinding fails here.
-import { HYBRID_ROOM_ALGORITHM, forbidTestDoubles, type CryptoPort, type Result } from "chat-crypto";
+import { HYBRID_ROOM_ALGORITHM, forbidTestDoubles, openOwned, type CryptoPort, type OpenOwnedResult, type OwnershipEnd, type Result } from "chat-crypto";
 import { WasmCrypto, type HybridBinding } from "chat-crypto/wasm";
 import { FakeCrypto, testTransport } from "chat-crypto/testing";
 import * as binding from "hybrid-crypto-wasm";
-import { CryptoWorkerClient, PROTOCOL_VERSION, type SpawnedCryptoSide } from "chat-crypto/worker-protocol";
+import { CryptoWorkerClient, PROTOCOL_VERSION, withStoreLocks, type SpawnedCryptoSide } from "chat-crypto/worker-protocol";
 
 export const algorithm: string = HYBRID_ROOM_ALGORITHM;
 export const version: number = PROTOCOL_VERSION;
@@ -18,6 +18,39 @@ export function production(): void {
 export function ports(binding: HybridBinding, spawn: () => SpawnedCryptoSide): CryptoPort[] {
     const transport = testTransport({ send: async () => ({ ok: true as const, body: "{}" }) });
     return [new WasmCrypto({ binding, transport }), new FakeCrypto({ transport }), new CryptoWorkerClient({ spawn, transport })];
+}
+// The owner lock, as the web app uses it: the page's openOwned with a client made once the lock is held, the worker's withStoreLocks.
+export function owned(spawn: () => SpawnedCryptoSide): Promise<OpenOwnedResult> {
+    return openOwned({
+        params: { userId: "@u:x", deviceId: "D", storeName: "s", passphrase: "p" },
+        newClient: (guard) => new CryptoWorkerClient({ spawn, transport: guard(testTransport({ send: async () => ({ ok: true as const, body: "{}" }) })) }),
+        takeOver: { answerWithinMs: 1_000, releaseWithinMs: 30_000 },
+    });
+}
+export const ends: OwnershipEnd[] = ["closed", "destroyed", "handed-over", "hand-over-failed", "stolen", "context-ending", "failed"];
+// What the web client shows for each end: exhaustive, so a new end fails to compile here until the UI handles it.
+export function endMessage(end: OwnershipEnd): string {
+    switch (end) {
+        case "closed":
+        case "destroyed":
+            return "";
+        case "handed-over":
+        case "stolen":
+            return "Chat is open in another tab.";
+        case "hand-over-failed":
+            return "Chat could not move to the other tab. Open it here?";
+        case "context-ending":
+            return "";
+        case "failed":
+            return "Chat stopped in this tab. Reload to continue.";
+        default: {
+            const unhandled: never = end;
+            return unhandled;
+        }
+    }
+}
+export function served(port: CryptoPort): CryptoPort {
+    return withStoreLocks(port, { previousWriterWithinMs: 10_000 });
 }
 export async function health(port: CryptoPort): Promise<Result<unknown>> {
     return port.health();
