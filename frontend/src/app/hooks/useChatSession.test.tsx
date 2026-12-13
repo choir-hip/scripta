@@ -1,5 +1,7 @@
-import { act, render, screen } from "@testing-library/react";
+import { StrictMode } from "react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { makeHarness } from "@/__tests__/support/sessionHarness";
 import { useChatSession } from "./useChatSession";
 import type { ChatSession } from "@/app/lib/chat/session/session";
 import type { ChatSessionSnapshot } from "@/app/lib/chat/session/types";
@@ -96,5 +98,26 @@ describe("useChatSession", () => {
 
         unmount();
         expect(s.stop).toHaveBeenCalledTimes(1);
+    });
+
+    it("starts cleanly under React StrictMode with a real ChatSession", async () => {
+        const h = makeHarness();
+        const created: ChatSession[] = [];
+        const createSession = vi.fn(() => {
+            const s = h.createSession();
+            vi.spyOn(s, "setAppUser");
+            vi.spyOn(s, "stop");
+            created.push(s);
+            return s;
+        });
+        render(
+            <StrictMode>
+                <Harness enabled={true} appUserId="u1" createSession={createSession} />
+            </StrictMode>,
+        );
+        await waitFor(() => expect(screen.getByTestId("phase")).toHaveTextContent("ready"));
+        const active = created[0];
+        expect(active.setAppUser).toHaveBeenCalledTimes(2);
+        expect(active.stop).toHaveBeenCalledTimes(1);
     });
 });

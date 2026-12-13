@@ -471,20 +471,23 @@ describe("every store error (design C.5)", () => {
         expect(await h.record()).toEqual({ userId: A, deviceId: "DEV7" });
     });
 
-    it("store-unavailable in a running chat recreates the open store, deleting nothing, and fails after three", async () => {
+    it("store-unavailable in a running chat resets failure count after recovery, and fails after three consecutive failures", async () => {
         const s = h.createSession();
         await s.start();
         const signal = { kind: "crypto-unavailable", code: "store-unavailable" } as const;
-        h.clients[0].emit({ type: "session", signal });
-        await vi.waitFor(() => expect(h.owned[0].recreate).toHaveBeenCalledTimes(1));
-        await vi.waitFor(() => expect(h.clients[0].start).toHaveBeenCalledTimes(2));
-        h.clients[0].emit({ type: "session", signal });
-        await vi.waitFor(() => expect(h.owned[0].recreate).toHaveBeenCalledTimes(2));
-        await vi.waitFor(() => expect(h.clients[0].start).toHaveBeenCalledTimes(3));
+        // Three transient recoveries spread over the session succeed without exhausting STORE_ATTEMPTS.
+        for (let i = 1; i <= 3; i++) {
+            h.clients[0].emit({ type: "session", signal });
+            await vi.waitFor(() => expect(h.owned[0].recreate).toHaveBeenCalledTimes(i));
+            await vi.waitFor(() => expect(h.clients[0].start).toHaveBeenCalledTimes(i + 1));
+            expect(phase(s)).toBe("ready");
+        }
+        // Three consecutive store-unavailable failures during one recovery fail without destroying.
+        h.recreateAnswers.push(() => cryptoErr("store-unavailable"), () => cryptoErr("store-unavailable"));
         h.clients[0].emit({ type: "session", signal });
         await vi.waitFor(() => expect(state(s)).toMatchObject({ phase: "failed", notice: "storage-unavailable" }));
         expect(destroyCalls()).toBe(0);
-        expect(h.owned[0].recreate).toHaveBeenCalledTimes(2);
+        expect(h.owned[0].recreate).toHaveBeenCalledTimes(5);
     });
 
     it("a recreate that fails is that failure's own error: a deleted store resets", async () => {
@@ -1530,5 +1533,362 @@ describe("edge cases, races, and error branches", () => {
         h19.removeDevice.mockRejectedValue(Object.assign(new Error("fresh"), { status: 403, code: "recent_sign_in_required" }));
         await s19.signOut();
         expect(await h19.pending()).toEqual(["LATE1"]);
+    });
+
+    it("synchronous stop(); start(); and setAppUser(null); setAppUser(u1); restart instead of returning pending halt/expire", async () => {
+        // 1) Synchronous stop(); start(); while starting
+        const s1 = h.createSession();
+        void s1.start();
+        void s1.stop();
+        await s1.start();
+        expect(phase(s1)).toBe("ready");
+
+        // 2) Synchronous stop(); start(); while ready (with slow client.stop)
+        let resolveClientStop!: () => void;
+        h.clients[0].stop.mockImplementationOnce(() => new Promise<void>((r) => (resolveClientStop = r)));
+        const stopping = s1.stop();
+        const restarting = s1.start();
+        await vi.waitFor(() => expect(resolveClientStop).toBeDefined());
+        resolveClientStop();
+        await Promise.all([stopping, restarting]);
+        expect(phase(s1)).toBe("ready");
+
+        // 3) Synchronous setAppUser(null); setAppUser("u1"); while ready
+        const h2 = makeHarness();
+        const s2 = h2.createSession();
+        s2.setAppUser("u1");
+        await vi.waitFor(() => expect(phase(s2)).toBe("ready"));
+        let resolveExpireStop!: () => void;
+        h2.clients[0].stop.mockImplementationOnce(() => new Promise<void>((r) => (resolveExpireStop = r)));
+        s2.setAppUser(null);
+        s2.setAppUser("u1");
+        await vi.waitFor(() => expect(resolveExpireStop).toBeDefined());
+        resolveExpireStop();
+        await vi.waitFor(() => expect(phase(s2)).toBe("ready"));
+        expect(h2.openCalls).toHaveLength(2);
+    });
+
+    it("preserves elsewhere when #ended fires during rig.session.start() or reopenStore(), and lets stop() beat remoteSignOut", async () => {
+        // 1) #ended during #afterOpen (rig.session.start()) is not overwritten by failed
+        const h1 = makeHarness();
+        await h1.seed(A, "DEV7");
+        let resolveMatrixStart!: (v: unknown) => void;
+        h1.deps = {
+            ...h1.deps,
+            createMatrixSession: ({ deviceId }) => ({
+                userId: A,
+                deviceId,
+                start: () => new Promise((r) => (resolveMatrixStart = r)) as never,
+                logout: vi.fn(async () => ok(null)),
+                leftovers: vi.fn(async () => ok([])),
+                abortAll: vi.fn(),
+            }),
+        };
+        const s1 = h1.createSession();
+        const up1 = s1.start();
+        await vi.waitFor(() => expect(resolveMatrixStart).toBeDefined());
+        h1.owned[0].endWith("handed-over");
+        await vi.waitFor(() => expect(phase(s1)).toBe("elsewhere"));
+        resolveMatrixStart(failure("network", false));
+        await up1;
+        expect(state(s1)).toMatchObject({ phase: "elsewhere", holder: "other-tab", notice: "open-elsewhere" });
+
+        // 2) #ended during reopenStore() is not overwritten by failed
+        const h2 = makeHarness();
+        let resolveReopen!: (v: boolean) => void;
+        h2.deps.createClient = () => {
+            const c = new FakeClient();
+            h2.clients.push(c);
+            return { client: c as never, reopenStore: () => new Promise<boolean>((r) => (resolveReopen = r)) };
+        };
+        const s2 = h2.createSession();
+        await s2.start();
+        h2.clients[0].emit({ type: "session", signal: { kind: "client-store-unavailable", code: "closed" } });
+        await vi.waitFor(() => expect(resolveReopen).toBeDefined());
+        h2.owned[0].endWith("handed-over");
+        await vi.waitFor(() => expect(phase(s2)).toBe("elsewhere"));
+        resolveReopen(false);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(state(s2)).toMatchObject({ phase: "elsewhere", holder: "other-tab" });
+
+        // 3) stop() racing remoteSignOut inside #ended during client.stop() ends in idle (not signed-out)
+        const h3 = makeHarness();
+        const s3 = h3.createSession();
+        await s3.start();
+        let resolveRemoteStop!: () => void;
+        h3.clients[0].stop.mockImplementationOnce(() => new Promise<void>((r) => (resolveRemoteStop = r)));
+        h3.openCalls[0].handOver!({ id: "r", reason: "sign-out" });
+        h3.owned[0].endWith("handed-over");
+        await vi.waitFor(() => expect(resolveRemoteStop).toBeDefined());
+        const st3 = s3.stop();
+        resolveRemoteStop();
+        await st3;
+        expect(phase(s3)).toBe("idle");
+        expect(h3.sessions[0].logouts).toBe(0);
+        expect(h3.clients[0].destroy).not.toHaveBeenCalled();
+    });
+
+    it("routes #onSignal errors through #crash without unhandled rejections, and handles synchronous signals during client.start() without deadlocking", async () => {
+        // 1) reopenStore() throwing routes to #crash
+        const h1 = makeHarness();
+        h1.deps.createClient = () => {
+            const c = new FakeClient();
+            h1.clients.push(c);
+            return { client: c as never, reopenStore: async () => { throw new Error("reopen exploded"); } };
+        };
+        const s1 = h1.createSession();
+        await s1.start();
+        h1.clients[0].emit({ type: "session", signal: { kind: "client-store-unavailable", code: "closed" } });
+        await vi.waitFor(() => expect(state(s1)).toMatchObject({ phase: "failed", notice: "something-went-wrong" }));
+
+        // 2) records.clear() throwing inside #reset and #deviceEnded routes to #crash
+        const h2 = makeHarness();
+        const s2 = h2.createSession();
+        await s2.start();
+        h2.records.clear = async () => {
+            throw new Error("clear crashed");
+        };
+        h2.clients[0].emit({ type: "session", signal: { kind: "crypto-unavailable", code: "store-deleted" } });
+        await vi.waitFor(() => expect(state(s2)).toMatchObject({ phase: "failed", notice: "something-went-wrong" }));
+
+        const h3 = makeHarness();
+        const s3 = h3.createSession();
+        await s3.start();
+        h3.records.clear = async () => {
+            throw new Error("clear crashed");
+        };
+        h3.clients[0].emit({ type: "session", signal: { kind: "session-ended", code: "logged-out" } });
+        await vi.waitFor(() => expect(state(s3)).toMatchObject({ phase: "failed", notice: "something-went-wrong" }));
+
+        // 3) records.addPending() throwing inside client-store-unavailable:deleted routes to #crash
+        const h4 = makeHarness();
+        await h4.seed(A, "DEV7");
+        const s4 = h4.createSession();
+        await s4.start();
+        h4.sessions[0].logout.mockResolvedValueOnce(failure("network", false) as never);
+        h4.records.addPending = async () => {
+            throw new Error("pending crashed");
+        };
+        h4.clients[0].emit({ type: "session", signal: { kind: "client-store-unavailable", code: "deleted" } });
+        await vi.waitFor(() => expect(state(s4)).toMatchObject({ phase: "failed", notice: "something-went-wrong" }));
+
+        // 4) Synchronous client-store-unavailable emitted during client.start() does not deadlock #running
+        const h5 = makeHarness();
+        const c5 = new FakeClient();
+        c5.start.mockImplementationOnce(async () => {
+            c5.emit({ type: "session", signal: { kind: "client-store-unavailable", code: "deleted" } });
+            return { ok: false as const, code: "client-store" as const } as never;
+        });
+        h5.deps.createClient = () => ({ client: c5 as never, reopenStore: async () => true });
+        const s5 = h5.createSession();
+        await s5.start();
+        await vi.waitFor(() => expect(phase(s5)).toBe("signed-out"));
+
+        const h6 = makeHarness();
+        const c6 = new FakeClient();
+        c6.start.mockImplementationOnce(async () => {
+            c6.emit({ type: "session", signal: { kind: "client-store-unavailable", code: "closed" } });
+            return { ok: false as const, code: "client-store" as const } as never;
+        });
+        h6.deps.createClient = () => ({ client: c6 as never, reopenStore: async () => true });
+        const s6 = h6.createSession();
+        await s6.start();
+        await vi.waitFor(() => expect(state(s6)).toMatchObject({ phase: "failed", notice: "storage-unavailable" }));
+        await s6.stop();
+    });
+
+    it("serializes concurrent signOut()/start()/stop() during store-deleted and session-ended without racing destroyStore or records.clear", async () => {
+        // 1) signOut() during store-deleted destroy waits for destroy before running signOutRun and prevents #reset from clearing/restarting
+        const h1 = makeHarness();
+        const s1 = h1.createSession();
+        await s1.start();
+        let resolveDestroy1!: (v: unknown) => void;
+        const order1: string[] = [];
+        const origClear1 = h1.records.clear.bind(h1.records);
+        h1.records.clear = async () => {
+            order1.push("records:clear");
+            return origClear1();
+        };
+        h1.owned[0].destroy.mockImplementationOnce(
+            () =>
+                new Promise((r) => {
+                    order1.push("destroy:start");
+                    resolveDestroy1 = (v) => {
+                        order1.push("destroy:end");
+                        r(v);
+                    };
+                }) as never,
+        );
+        h1.clients[0].emit({ type: "session", signal: { kind: "crypto-unavailable", code: "store-deleted" } });
+        await vi.waitFor(() => expect(resolveDestroy1).toBeDefined());
+        const so1 = s1.signOut();
+        expect(order1).toEqual(["destroy:start"]);
+        resolveDestroy1({ ok: true, value: null });
+        await so1;
+        expect(phase(s1)).toBe("signed-out");
+        expect(order1).toEqual(["destroy:start", "destroy:end", "records:clear"]);
+        expect(h1.openCalls).toHaveLength(1);
+
+        // 2) start() and stop() during session-ended serialize cleanly without concurrent destroyStore/records.clear
+        const h2 = makeHarness();
+        const s2 = h2.createSession();
+        await s2.start();
+        let resolveDestroy2!: (v: unknown) => void;
+        const order2: string[] = [];
+        const origClear2 = h2.records.clear.bind(h2.records);
+        h2.records.clear = async () => {
+            order2.push("records:clear");
+            return origClear2();
+        };
+        h2.owned[0].destroy.mockImplementationOnce(
+            () =>
+                new Promise((r) => {
+                    order2.push("destroy:start");
+                    resolveDestroy2 = (v) => {
+                        order2.push("destroy:end");
+                        r(v);
+                    };
+                }) as never,
+        );
+        h2.clients[0].emit({ type: "session", signal: { kind: "session-ended", code: "logged-out" } });
+        await vi.waitFor(() => expect(resolveDestroy2).toBeDefined());
+        const restart2 = s2.start();
+        expect(h2.openCalls).toHaveLength(1);
+        resolveDestroy2({ ok: true, value: null });
+        await restart2;
+        expect(phase(s2)).toBe("ready");
+        expect(order2).toEqual(["destroy:start", "destroy:end"]);
+        expect(h2.openCalls).toHaveLength(2);
+    });
+
+    it("serializes removeOtherAccountData() against stop()/setAppUser(null), routes errors to #crash, and clears stale #remoteSignOut", async () => {
+        // 1) stop() during takeOverAndDestroy prevents re-starting afterwards
+        const h1 = makeHarness();
+        await h1.seed("@bob:hs.test", "BOBDEV");
+        let resolveDestroy1!: (v: unknown) => void;
+        h1.ownership.takeOverAndDestroy.mockImplementationOnce(() => new Promise((r) => (resolveDestroy1 = r)));
+        const s1 = h1.createSession();
+        await s1.start();
+        const rm1 = s1.removeOtherAccountData();
+        await vi.waitFor(() => expect(resolveDestroy1).toBeDefined());
+        const st1 = s1.stop();
+        resolveDestroy1({ status: "destroyed" });
+        await Promise.all([rm1, st1]);
+        expect(phase(s1)).toBe("idle");
+        expect(h1.openCalls).toHaveLength(0);
+
+        // 2) setAppUser(null) during takeOverAndDestroy prevents re-starting afterwards
+        const h2 = makeHarness();
+        await h2.seed("@bob:hs.test", "BOBDEV");
+        let resolveDestroy2!: (v: unknown) => void;
+        h2.ownership.takeOverAndDestroy.mockImplementationOnce(() => new Promise((r) => (resolveDestroy2 = r)));
+        const s2 = h2.createSession();
+        s2.setAppUser("u1");
+        await vi.waitFor(() => expect(phase(s2)).toBe("other-account"));
+        const rm2 = s2.removeOtherAccountData();
+        await vi.waitFor(() => expect(resolveDestroy2).toBeDefined());
+        s2.setAppUser(null);
+        resolveDestroy2({ status: "destroyed" });
+        await rm2;
+        await vi.waitFor(() => expect(phase(s2)).toBe("expired"));
+        expect(h2.openCalls).toHaveLength(0);
+
+        // 3) Error inside removeOtherAccountData() routes through #crash with no unhandled rejection
+        const h3 = makeHarness();
+        await h3.seed("@bob:hs.test", "BOBDEV");
+        const s3 = h3.createSession();
+        await s3.start();
+        h3.records.clear = async () => {
+            throw new Error("clear failed");
+        };
+        await expect(s3.removeOtherAccountData()).resolves.toBeUndefined();
+        expect(state(s3)).toMatchObject({ phase: "failed", notice: "something-went-wrong" });
+
+        // 4) Non-sign-out #decide clears #remoteSignOut, and stale handOver on a prior rig is ignored
+        const h4 = makeHarness();
+        const s4 = h4.createSession();
+        await s4.start();
+        h4.openCalls[0].handOver!({ id: "dead-so", reason: "sign-out" });
+        h4.openCalls[0].handOver!({ id: "take-over", reason: "use-here" });
+        h4.owned[0].endWith("handed-over");
+        await vi.waitFor(() => expect(phase(s4)).toBe("elsewhere"));
+        expect(h4.sessions[0].logouts).toBe(0);
+
+        await s4.useHere();
+        expect(phase(s4)).toBe("ready");
+        // Stale handOver from rig 0 does not arm remoteSignOut on rig 1.
+        h4.openCalls[0].handOver!({ id: "stale", reason: "sign-out" });
+        h4.owned[1].endWith("handed-over");
+        await vi.waitFor(() => expect(phase(s4)).toBe("elsewhere"));
+        expect(h4.sessions[1].logouts).toBe(0);
+
+        // 5) stop() interrupting sign-in-needed, store-deleted, and session-ended during client.stop()
+        for (const signal of [
+            { kind: "sign-in-needed", code: "renewal-failed" },
+            { kind: "crypto-unavailable", code: "store-deleted" },
+            { kind: "session-ended", code: "logged-out" },
+        ] as const) {
+            const h5 = makeHarness();
+            const s5 = h5.createSession();
+            await s5.start();
+            let resolveStop5!: () => void;
+            h5.clients[0].stop.mockImplementationOnce(() => new Promise<void>((r) => (resolveStop5 = r)));
+            h5.clients[0].emit({ type: "session", signal });
+            await vi.waitFor(() => expect(resolveStop5).toBeDefined());
+            const st5 = s5.stop();
+            resolveStop5();
+            await st5;
+            expect(phase(s5)).toBe("idle");
+        }
+
+        // 6) removeOtherAccountData() while signing-out, or interrupted during prior/read/clear
+        const h6 = makeHarness();
+        let resolveSo6!: (v: unknown) => void;
+        await h6.seed("@bob:hs.test", "BOBDEV");
+        const s6 = h6.createSession();
+        h6.ownership.takeOverAndDestroy.mockImplementationOnce(() => new Promise((r) => (resolveSo6 = r)));
+        const so6 = s6.signOut();
+        await vi.waitFor(() => expect(resolveSo6).toBeDefined());
+        const rmDuringSo = s6.removeOtherAccountData();
+        resolveSo6({ status: "destroyed" });
+        await Promise.all([so6, rmDuringSo]);
+        expect(phase(s6)).toBe("signed-out");
+
+        // Interrupted before prior finishes, during records.read(), and during records.clear()
+        const h7 = makeHarness();
+        let resolvePrior7!: (v: unknown) => void;
+        h7.openResults.push(() => new Promise((r) => (resolvePrior7 = r)) as never);
+        const s7 = h7.createSession();
+        const up7 = s7.start();
+        await vi.waitFor(() => expect(resolvePrior7).toBeDefined());
+        const rm7 = s7.removeOtherAccountData();
+        const st7 = s7.stop();
+        resolvePrior7({ status: "held", holder: "owner" });
+        await Promise.all([up7, rm7, st7]);
+        expect(phase(s7)).toBe("idle");
+
+        const h8 = makeHarness();
+        let resolveRead8!: (v: unknown) => void;
+        const s8 = h8.createSession();
+        h8.records.read = () => new Promise((r) => (resolveRead8 = r)) as never;
+        const rm8 = s8.removeOtherAccountData();
+        await vi.waitFor(() => expect(resolveRead8).toBeDefined());
+        const st8 = s8.stop();
+        resolveRead8({ ok: true, value: null });
+        await Promise.all([rm8, st8]);
+        expect(phase(s8)).toBe("idle");
+
+        const h9 = makeHarness();
+        await h9.seed("@bob:hs.test", "BOBDEV");
+        let resolveClear9!: (v: { ok: true; value: null }) => void;
+        const s9 = h9.createSession();
+        h9.records.clear = () => new Promise((r) => (resolveClear9 = r));
+        const rm9 = s9.removeOtherAccountData();
+        await vi.waitFor(() => expect(resolveClear9).toBeDefined());
+        const st9 = s9.stop();
+        resolveClear9({ ok: true, value: null });
+        await Promise.all([rm9, st9]);
+        expect(phase(s9)).toBe("idle");
     });
 });

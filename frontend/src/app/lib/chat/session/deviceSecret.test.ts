@@ -10,7 +10,7 @@ function fakePort(overrides: Partial<CryptoPort> = {}): CryptoPort {
     return {
         open: vi.fn(async (params) => ({
             ok: true as const,
-            value: { userId: params.userId, deviceId: params.deviceId, identityKeys: { ed25519: "e", curve25519: "c" }, mode: "full" as const },
+            value: { userId: params?.userId, deviceId: params?.deviceId, identityKeys: { ed25519: "e", curve25519: "c" }, mode: "full" as const },
         })),
         close: vi.fn(async () => ({ ok: true as const, value: null })),
         destroy: vi.fn(async () => ({ ok: true as const, value: null })),
@@ -69,7 +69,7 @@ describe("deviceSecret", () => {
         expect((inner.open as ReturnType<typeof vi.fn>).mock.calls[1][0].passphrase).toBe(secret);
     });
 
-    it("passes memory stores and empty store names through without touching IndexedDB", async () => {
+    it("passes memory stores, empty, and non-string store names through without touching IndexedDB", async () => {
         const idb = new FakeIndexedDb();
         const rng = deterministicRng();
         const inner = fakePort();
@@ -77,7 +77,10 @@ describe("deviceSecret", () => {
 
         await port.open(openParams({ storeName: null, passphrase: "ignored" }));
         await port.open(openParams({ storeName: "" }));
-        expect(inner.open).toHaveBeenCalledTimes(2);
+        await port.open(openParams({ storeName: undefined }));
+        await port.open(openParams({ storeName: 123 }));
+        await port.open(undefined as never);
+        expect(inner.open).toHaveBeenCalledTimes(5);
         expect(rng).not.toHaveBeenCalled();
         expect(idb.databases.size).toBe(0);
     });

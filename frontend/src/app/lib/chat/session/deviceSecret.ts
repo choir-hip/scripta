@@ -103,7 +103,7 @@ export function withDeviceSecret<P extends CryptoPort>(inner: P, deps: DeviceSec
     const wrapped = {
         open: async (params: Parameters<CryptoPort["open"]>[0]) => {
             // A memory store (or an invalid empty store name) has nothing to seal here.
-            if (params.storeName === null || params.storeName === "") return inner.open(params);
+            if (typeof params?.storeName !== "string" || params.storeName === "") return inner.open(params);
             if (params.passphrase !== null) {
                 return fail({ code: "invalid-argument", message: "the device secret is not the page's to give: pass null", argument: "passphrase" });
             }

@@ -63,6 +63,7 @@ export class ChatSession {
     readonly #listeners = new Set<() => void>();
     #snap: ChatSessionSnapshot = { state: { phase: "idle" }, notice: null, cleanup: "none" };
     #gen = 0;
+    #active = false;
     #running: Promise<void> = Promise.resolve();
     #rig: Rig | null = null;
     #appUserId: string | null = null;
@@ -97,6 +98,7 @@ export class ChatSession {
     /** Sets the state if this run is still the current one. */
     #set(gen: number, state: ChatSessionState, notice?: Notice | null): boolean {
         if (gen !== this.#gen) return false;
+        this.#active = state.phase === "starting" || state.phase === "locked" || state.phase === "ready";
         this.#publish(notice === undefined ? { state } : { state, notice });
         return true;
     }
@@ -132,8 +134,7 @@ export class ChatSession {
 
     /** Brings the chat up (a no-op while it is coming up or up). Also what "Try again" and "Set up again" call. */
     start(): Promise<void> {
-        const phase = this.#snap.state.phase;
-        if (phase === "starting" || phase === "ready" || phase === "locked" || phase === "signing-out") return this.#running;
+        if (this.#active || this.#snap.state.phase === "signing-out") return this.#running;
         return this.#relaunch(false);
     }
 
@@ -141,7 +142,7 @@ export class ChatSession {
     retry(): Promise<void> {
         const rig = this.#rig;
         const state = this.#snap.state;
-        if (state.phase === "locked" && state.reason === "setup-failed" && rig?.owned) {
+        if (this.#active && state.phase === "locked" && state.reason === "setup-failed" && rig?.owned) {
             const gen = this.#gen;
             rig.bootstrapped = false;
             return (this.#running = this.#running.then(() => this.#identity(gen, rig)).catch((e) => this.#crash(gen, e)));
@@ -165,17 +166,22 @@ export class ChatSession {
 
     // ------------------------------------------------------------ launching and halting
 
-    #relaunch(takeOver: boolean): Promise<void> {
+    #prepareStart(): void {
         this.#resets = 0;
         this.#reconnects = 0;
         if (this.#snap.notice !== null) this.#publish({ notice: null });
         this.#watchAuth();
+    }
+
+    #relaunch(takeOver: boolean): Promise<void> {
+        this.#prepareStart();
         return this.#launch(takeOver);
     }
 
     #launch(takeOver: boolean): Promise<void> {
         const gen = ++this.#gen;
         const prior = this.#running;
+        this.#active = true;
         this.#set(gen, { phase: "starting", step: "checking" });
         this.#running = (async () => {
             await prior.catch(swallow);
@@ -190,14 +196,24 @@ export class ChatSession {
     async #crash(gen: number, error: unknown): Promise<void> {
         this.#log("crashed", error instanceof Error ? error.name : null);
         if (gen !== this.#gen) return;
+        this.#active = false;
         await this.#teardown();
         this.#fail(gen, "something-went-wrong");
+    }
+
+    /** Tears down the current run, invalidates prior generations, and reports a failure. */
+    async #abortAndFail(notice: Notice, retryable = true): Promise<void> {
+        const nextGen = ++this.#gen;
+        this.#active = false;
+        await this.#teardown();
+        this.#fail(nextGen, notice, retryable);
     }
 
     /** Ends the current run and everything it holds, destroying nothing, and says `state`. */
     #halt(state: ChatSessionState): Promise<void> {
         const gen = ++this.#gen;
         const prior = this.#running;
+        this.#active = false;
         this.#running = (async () => {
             await prior.catch(swallow);
             await this.#teardown();
@@ -217,6 +233,7 @@ export class ChatSession {
         if (QUIET.has(this.#snap.state.phase)) return Promise.resolve();
         const gen = ++this.#gen;
         const prior = this.#running;
+        this.#active = false;
         this.#running = (async () => {
             await prior.catch(swallow);
             const rig = this.#rig;
@@ -358,7 +375,7 @@ export class ChatSession {
             // The page opens with a null passphrase: the worker makes, reads and deletes the device secret (deviceSecret.ts).
             params: { userId: rig.record.userId, deviceId: rig.record.deviceId, storeName: rig.storeName, passphrase: null },
             newClient: (guard) => d.makeCryptoClient(guard(d.transportFor(rig.session))),
-            handOver: (request) => this.#decide(request),
+            handOver: (request) => this.#decide(rig, request),
             ...(takeOver ? { takeOver: TAKE_OVER } : {}),
         });
         if (gen !== this.#gen) {
@@ -372,8 +389,7 @@ export class ChatSession {
                 if (result.info.mode !== "full") {
                     // A store the web never opens decrypt-only: not a state to run on.
                     this.#log("unexpected-open-mode", result.info.mode);
-                    await this.#teardown();
-                    return this.#fail(gen, "something-went-wrong");
+                    return this.#abortAndFail("something-went-wrong");
                 }
                 return this.#afterOpen(gen, rig);
             }
@@ -402,11 +418,10 @@ export class ChatSession {
     async #afterOpen(gen: number, rig: Rig): Promise<void> {
         this.#set(gen, { phase: "starting", step: "setting-up" });
         const started = await rig.session.start();
-        if (gen !== this.#gen) return;
+        if (gen !== this.#gen || this.#rig !== rig) return;
         if (!started.ok) return this.#matrixFailed(gen, started);
         if (started.value.userId !== rig.record.userId || started.value.deviceId !== rig.record.deviceId) {
-            await this.#teardown();
-            return this.#fail(gen, "something-went-wrong", false);
+            return this.#abortAndFail("something-went-wrong", false);
         }
         await this.#identity(gen, rig);
     }
@@ -474,6 +489,7 @@ export class ChatSession {
         if (gen !== this.#gen || this.#rig !== rig) return false;
         if (started.ok || started.code === "already-running") {
             this.#resets = 0;
+            rig.storeFailures = 0;
             return true;
         }
         if (started.code === "client-store") this.#fail(gen, "storage-unavailable");
@@ -483,40 +499,62 @@ export class ChatSession {
 
     #onClientEvent(gen: number, rig: Rig, event: ChatEvent): void {
         if (this.#rig !== rig || gen !== this.#gen) return;
-        if (event.type === "session") void this.#onSignal(gen, rig, event.signal);
+        if (event.type === "session") this.#enqueueSignal(gen, rig, event.signal);
         // The identity changes state as syncs and verifications land: locked becomes ready without a restart.
         if (event.type === "crypto-events") {
             for (const e of event.events) if (e.type === "own-cross-signing") this.#applyIdentity(gen, rig, e.state);
         }
     }
 
+    #enqueueSignal(gen: number, rig: Rig, signal: SessionSignal): void {
+        const prior = this.#running;
+        this.#running = (async () => {
+            await prior.catch(swallow);
+            if (gen !== this.#gen || this.#rig !== rig) return;
+            await this.#onSignal(gen, rig, signal);
+        })();
+    }
+
     // ------------------------------------------------------------ signals from the loop
 
     async #onSignal(gen: number, rig: Rig, signal: SessionSignal): Promise<void> {
-        switch (signal.kind) {
-            case "session-ended":
-                return this.#deviceEnded(gen, rig, signal.code);
-            case "sign-in-needed":
-                // The sign-in object and the crypto's transport are bound together: a new sign-in is a new bring-up (the unsent text in memory is lost).
-                if (++this.#reconnects > MAX_RECONNECTS) {
+        let runGen = gen;
+        try {
+            switch (signal.kind) {
+                case "session-ended":
+                    return await this.#deviceEnded(rig, signal.code);
+                case "sign-in-needed": {
+                    if (++this.#reconnects > MAX_RECONNECTS) return await this.#abortAndFail("cannot-reach");
+                    // The sign-in object and the crypto's transport are bound together: a new sign-in is a new bring-up (the unsent text in memory is lost).
+                    runGen = ++this.#gen;
+                    this.#active = true;
+                    this.#set(runGen, { phase: "starting", step: "checking" });
                     await this.#teardown();
-                    return this.#fail(gen, "cannot-reach");
+                    if (runGen !== this.#gen) return;
+                    return await this.#bringUp(runGen, false);
                 }
-                return void (await this.#launch(false));
-            case "crypto-unavailable":
-                return this.#cryptoError(gen, rig, signal.code, "running");
-            case "client-store-unavailable":
-                if (signal.code === "deleted") return void (await this.signOut());
-                if (signal.code === "closed" && rig.reopenStore && rig.client && (await rig.reopenStore())) {
-                    if (gen === this.#gen && this.#rig === rig) await rig.client.start();
-                    return;
+                case "crypto-unavailable":
+                    return await this.#cryptoError(gen, rig, signal.code, "running");
+                case "client-store-unavailable": {
+                    if (signal.code === "deleted") {
+                        runGen = ++this.#gen;
+                        this.#active = false;
+                        this.#publish({ state: { phase: "signing-out" } });
+                        return await this.#signOutRun(runGen);
+                    }
+                    if (signal.code === "closed" && this.#active && rig.reopenStore && rig.client && (await rig.reopenStore())) {
+                        if (gen === this.#gen && this.#rig === rig) await rig.client.start();
+                        return;
+                    }
+                    if (gen !== this.#gen || this.#rig !== rig) return;
+                    return await this.#abortAndFail("storage-unavailable");
                 }
-                await this.#teardown();
-                return this.#fail(gen, "storage-unavailable");
-            case "sync-stopped":
-                this.#log("sync-stopped", signal.reason);
-                await this.#teardown();
-                return this.#fail(gen, "something-went-wrong", false);
+                case "sync-stopped":
+                    this.#log("sync-stopped", signal.reason);
+                    return await this.#abortAndFail("something-went-wrong", false);
+            }
+        } catch (e) {
+            await this.#crash(runGen, e);
         }
     }
 
@@ -529,17 +567,15 @@ export class ChatSession {
         switch (code) {
             case "wrong-passphrase":
                 // A client bug, never a state of the store: nothing is destroyed.
-                await this.#teardown();
-                return this.#fail(gen, "cannot-open");
+                return this.#abortAndFail("cannot-open");
             case "store-incomplete":
-                return this.#reset(gen, rig, "reset-incomplete");
+                return this.#reset(rig, "reset-incomplete");
             case "store-deleted":
-                return this.#reset(gen, rig, "data-cleared");
+                return this.#reset(rig, "data-cleared");
             case "store-unavailable":
             case "module-stopped": {
                 if (++rig.storeFailures >= STORE_ATTEMPTS) {
-                    await this.#teardown();
-                    return this.#fail(gen, code === "module-stopped" ? "stopped" : "storage-unavailable");
+                    return this.#abortAndFail(code === "module-stopped" ? "stopped" : "storage-unavailable");
                 }
                 // Recoverable, deleting nothing: close and open again (the lock was let go), or the open store's own recreate.
                 if (from === "open" || !rig.owned) return this.#open(gen, rig, false);
@@ -558,11 +594,9 @@ export class ChatSession {
             case "not-open":
                 // A hand-over in progress, or the hold ended: the end is handled where it settles.
                 if (rig.owned && rig.owned.status() !== "owned") return;
-                await this.#teardown();
-                return this.#fail(gen, "something-went-wrong");
+                return this.#abortAndFail("something-went-wrong");
             default:
-                await this.#teardown();
-                return this.#fail(gen, "something-went-wrong");
+                return this.#abortAndFail("something-went-wrong");
         }
     }
 
@@ -572,46 +606,61 @@ export class ChatSession {
      * starts again as a new device. The person is told. Once per start: a
      * second reset in a row is a fault, not a state.
      */
-    async #reset(gen: number, rig: Rig, notice: Notice): Promise<void> {
+    async #reset(rig: Rig, notice: Notice): Promise<void> {
         const d = this.#d;
-        this.#set(gen, { phase: "starting", step: "resetting" });
+        const nextGen = ++this.#gen;
+        this.#set(nextGen, { phase: "starting", step: "resetting" });
+        this.#remoteSignOut = false;
         this.#rig = null;
         for (const f of rig.unsub.splice(0)) f();
-        await rig.client?.stop().catch(swallow);
-        rig.session.abortAll();
-        const gone = await this.#destroyStore(rig.storeName, rig.owned);
-        if (gen !== this.#gen) return;
-        if (!gone) return this.#fail(gen, "something-went-wrong");
-        await this.#endDevice(rig.session, rig.record);
-        await d.destroyClientStore(rig.record.userId).catch(swallow);
-        await d.records.clear();
-        if (gen !== this.#gen) return;
-        if (++this.#resets > 1) return this.#fail(gen, notice === "data-cleared" ? "data-cleared" : "something-went-wrong", false);
-        this.#publish({ notice });
-        await this.#bringUp(gen, false);
+        try {
+            await rig.client?.stop().catch(swallow);
+            rig.session.abortAll();
+            if (nextGen !== this.#gen) return;
+            const gone = await this.#destroyStore(rig.storeName, rig.owned);
+            if (nextGen !== this.#gen) return;
+            if (!gone) return this.#fail(nextGen, "something-went-wrong");
+            await this.#endDevice(rig.session, rig.record);
+            await d.destroyClientStore(rig.record.userId).catch(swallow);
+            await d.records.clear();
+            if (nextGen !== this.#gen) return;
+            if (++this.#resets > 1) return this.#fail(nextGen, notice === "data-cleared" ? "data-cleared" : "something-went-wrong", false);
+            this.#publish({ notice });
+            await this.#bringUp(nextGen, false);
+        } catch (e) {
+            await this.#crash(nextGen, e);
+        }
     }
 
     /** The server ended this device (`session-ended`): its data here is destroyed and the person is told. */
-    async #deviceEnded(gen: number, rig: Rig, code: "logged-out" | "session-mismatch"): Promise<void> {
+    async #deviceEnded(rig: Rig, code: "logged-out" | "session-mismatch"): Promise<void> {
+        const nextGen = ++this.#gen;
+        this.#active = false;
+        this.#remoteSignOut = false;
         this.#rig = null;
         for (const f of rig.unsub.splice(0)) f();
-        await rig.client?.stop().catch(swallow);
-        // The id of a device a sign-in left behind goes to the pending list; this device's own is already gone.
-        await this.#keepLeftovers(rig.session, rig.record.userId);
-        const gone = await this.#destroyStore(rig.storeName, rig.owned);
-        if (gen !== this.#gen) return;
-        if (!gone) return this.#fail(gen, "something-went-wrong");
-        await this.#d.destroyClientStore(rig.record.userId).catch(swallow);
-        await this.#d.records.clear();
-        if (code === "logged-out") this.#set(gen, { phase: "ended", notice: "device-removed" });
-        else this.#fail(gen, "something-went-wrong", false);
+        try {
+            await rig.client?.stop().catch(swallow);
+            // The id of a device a sign-in left behind goes to the pending list; this device's own is already gone.
+            await this.#keepLeftovers(rig.session, rig.record.userId);
+            if (nextGen !== this.#gen) return;
+            const gone = await this.#destroyStore(rig.storeName, rig.owned);
+            if (nextGen !== this.#gen) return;
+            if (!gone) return this.#fail(nextGen, "something-went-wrong");
+            await this.#d.destroyClientStore(rig.record.userId).catch(swallow);
+            await this.#d.records.clear();
+            if (code === "logged-out") this.#set(nextGen, { phase: "ended", notice: "device-removed" });
+            else this.#fail(nextGen, "something-went-wrong", false);
+        } catch (e) {
+            await this.#crash(nextGen, e);
+        }
     }
 
     // ------------------------------------------------------------ the owner lock's ends and hand-overs
 
     /** Another tab asks for the store. A sign-out there is a sign-out here too. */
-    #decide(request: HandOverRequest): boolean {
-        this.#remoteSignOut = request.reason === "sign-out";
+    #decide(rig: Rig, request: HandOverRequest): boolean {
+        if (this.#rig === rig) this.#remoteSignOut = request.reason === "sign-out";
         return true;
     }
 
@@ -621,28 +670,30 @@ export class ChatSession {
         this.#remoteSignOut = false;
         // Our own close and destroy, and a page that is going away, need nothing.
         if (end === "closed" || end === "destroyed" || end === "context-ending") return;
-        const gen = this.#gen;
+        const wasExpired = this.#snap.state.phase === "expired";
+        const gen = ++this.#gen;
+        this.#active = false;
         this.#rig = null;
         for (const f of rig.unsub.splice(0)) f();
-        await rig.client?.stop().catch(swallow);
-        rig.session.abortAll();
-        if (end === "handed-over" && remoteSignOut) {
-            // The tab that signs out takes the store and deletes it; the device's own sign-out needs this tab's token.
-            const signOutGen = ++this.#gen;
-            this.#publish({ state: { phase: "signing-out" } });
-            const run = (async () => {
+        if (end === "handed-over" && remoteSignOut) this.#publish({ state: { phase: "signing-out" } });
+        const run = (async () => {
+            await rig.client?.stop().catch(swallow);
+            rig.session.abortAll();
+            if (gen !== this.#gen) return;
+            if (end === "handed-over" && remoteSignOut) {
+                // The tab that signs out takes the store and deletes it; the device's own sign-out needs this tab's token.
                 await this.#endDevice(rig.session, rig.record);
                 await (rig.client ? rig.client.destroy() : this.#d.destroyClientStore(rig.record.userId)).catch(swallow);
-                if (signOutGen === this.#gen) this.#publish({ state: { phase: "signed-out" }, notice: null, cleanup: "none" });
-            })().catch((e) => this.#crash(signOutGen, e));
-            this.#running = run;
-            await run;
-            return;
-        }
-        if (this.#snap.state.phase === "expired") return;
-        if (end === "failed") return this.#fail(gen, "something-went-wrong");
-        const holder = end === "handed-over" ? "other-tab" : end === "hand-over-failed" ? "nobody" : "unknown";
-        this.#set(gen, { phase: "elsewhere", holder, notice: end === "hand-over-failed" ? "closed-here" : "open-elsewhere" });
+                if (gen === this.#gen) this.#publish({ state: { phase: "signed-out" }, notice: null, cleanup: "none" });
+                return;
+            }
+            if (wasExpired) return;
+            if (end === "failed") return this.#fail(gen, "something-went-wrong");
+            const holder = end === "handed-over" ? "other-tab" : end === "hand-over-failed" ? "nobody" : "unknown";
+            this.#set(gen, { phase: "elsewhere", holder, notice: end === "hand-over-failed" ? "closed-here" : "open-elsewhere" });
+        })().catch((e) => this.#crash(gen, e));
+        this.#running = run;
+        await run;
     }
 
     // ------------------------------------------------------------ sign-out
@@ -659,6 +710,7 @@ export class ChatSession {
         if (this.#snap.state.phase === "signing-out") return this.#running;
         const gen = ++this.#gen;
         const prior = this.#running;
+        this.#active = false;
         this.#publish({ state: { phase: "signing-out" } });
         this.#running = (async () => {
             await prior.catch(swallow);
@@ -718,21 +770,33 @@ export class ChatSession {
      * it (its store, its secret, its client store), writes its device down
      * for removal, and starts this account's chat.
      */
-    async removeOtherAccountData(): Promise<void> {
-        const d = this.#d;
-        const read = await d.records.read();
-        if (read.ok && read.value) {
-            const old = read.value;
-            const gone = await this.#destroyStore(chatStoreName(old.userId, old.deviceId), null);
-            if (!gone) {
-                this.#publish({ state: { phase: "failed", notice: "something-went-wrong", retryable: true } });
-                return;
+    removeOtherAccountData(): Promise<void> {
+        if (this.#snap.state.phase === "signing-out") return this.#running;
+        this.#prepareStart();
+        const gen = ++this.#gen;
+        const prior = this.#running;
+        this.#active = true;
+        this.#set(gen, { phase: "starting", step: "resetting" });
+        this.#running = (async () => {
+            await prior.catch(swallow);
+            if (gen !== this.#gen) return;
+            await this.#teardown();
+            const d = this.#d;
+            const read = await d.records.read();
+            if (gen !== this.#gen) return;
+            if (read.ok && read.value) {
+                const old = read.value;
+                const gone = await this.#destroyStore(chatStoreName(old.userId, old.deviceId), null);
+                if (gen !== this.#gen) return;
+                if (!gone) return this.#fail(gen, "something-went-wrong");
+                await d.destroyClientStore(old.userId).catch(swallow);
+                await d.records.addPending(old.userId, [old.deviceId]);
+                await d.records.clear();
+                if (gen !== this.#gen) return;
             }
-            await d.destroyClientStore(old.userId).catch(swallow);
-            await d.records.addPending(old.userId, [old.deviceId]);
-            await d.records.clear();
-        }
-        await this.start();
+            await this.#bringUp(gen, false);
+        })().catch((e) => this.#crash(gen, e));
+        return this.#running;
     }
 
     // ------------------------------------------------------------ devices and clean-up
@@ -782,7 +846,7 @@ export class ChatSession {
             this.#fail(gen, "account-unavailable", false);
         } else if (outcome === "device-ended") {
             const rig = this.#rig;
-            if (rig) await this.#deviceEnded(gen, rig, "logged-out");
+            if (rig) await this.#deviceEnded(rig, "logged-out");
             else this.#set(gen, { phase: "ended", notice: "device-removed" });
         } else {
             await this.#teardown();
