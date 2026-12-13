@@ -18,5 +18,9 @@
   {
     "key": "module:workspace",
     "reason": "Internal workstation-to-documents sync called by chat turns; it has no HTTP surface and no user-facing command."
+  },
+  {
+    "key": "module:agent-threads",
+    "reason": "Internal x.artifact.embed schema validator (S6 V1); has no HTTP surface or user-facing capability until the grant and delivery endpoints land."
   }
 ]

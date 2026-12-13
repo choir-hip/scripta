@@ -1122,3 +1122,61 @@ export interface MatrixContactsResolveResponse {
   contacts: MatrixContact[];
   next_cursor: string | null;
 }
+
+// ── Agent thread embeds (S6, x.artifact.embed) ──
+
+export type ArtifactEmbedKind =
+  | "document"
+  | "image"
+  | "video"
+  | "audio"
+  | "interactive_code"
+  | "external";
+
+export type ArtifactEmbedAccess = "open" | "gated" | null;
+
+export type ArtifactEmbedRuntime = "private-agent" | "computer";
+
+export type ArtifactEmbedVersion = {
+  readonly n: number | null;
+  readonly living: boolean;
+};
+
+export type ArtifactEmbedAttribution = {
+  readonly principal: string;
+  readonly on_behalf_of: string;
+  readonly runtime: ArtifactEmbedRuntime;
+};
+
+/** Closed wire payload of a decrypted `x.artifact.embed` room event. */
+export type ArtifactEmbedContent = {
+  readonly v: 1;
+  readonly kind: ArtifactEmbedKind;
+  readonly url: string;
+  readonly title: string | null;
+  readonly mime_type: string | null;
+  readonly version: ArtifactEmbedVersion;
+  readonly access: ArtifactEmbedAccess;
+  readonly size_bytes: number | null;
+  readonly agent_attribution: ArtifactEmbedAttribution;
+};
+
+/** Closed vocabulary of refusal reasons for `x.artifact.embed` classification and validation. */
+export type ArtifactEmbedRefusalReason =
+  | "unknown-version"
+  | "invalid-schema"
+  | "content-too-large"
+  | "extra-field"
+  | "missing-field"
+  | "invalid-kind"
+  | "invalid-url"
+  | "own-origin-url"
+  | "invalid-title"
+  | "invalid-mime-type"
+  | "invalid-version"
+  | "invalid-access"
+  | "invalid-size"
+  | "invalid-attribution"
+  | "principal-mismatch"
+  | "wrong-type"
+  | "claims-agent";

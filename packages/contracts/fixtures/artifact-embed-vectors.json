@@ -1,0 +1,1663 @@
+{
+  "description": "Shared accepted and refused test vectors for x.artifact.embed (S6 Package V1, D.1-D.4)",
+  "vectors": [
+    {
+      "name": "accepted-document-living-pdf",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://pub.content.example/d/abc123",
+        "title": "Quarterly Summary",
+        "mime_type": "application/pdf",
+        "version": { "n": 7, "living": true },
+        "access": "open",
+        "size_bytes": 482113,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "options": {
+        "sender": "@a0123456789abcdefghij:home.example",
+        "ownOrigin": "https://app.example.com"
+      },
+      "expected": { "ok": true }
+    },
+    {
+      "name": "accepted-document-frozen-markdown",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://pub.content.example/d/frozen-1",
+        "title": "Frozen Notes",
+        "mime_type": "text/markdown",
+        "version": { "n": 1, "living": false },
+        "access": "gated",
+        "size_bytes": 0,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": true }
+    },
+    {
+      "name": "accepted-document-plain-max-bounds",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://pub.content.example/d/max",
+        "title": "Max Bounds",
+        "mime_type": "text/plain",
+        "version": { "n": 2147483647, "living": false },
+        "access": null,
+        "size_bytes": 9007199254740991,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "computer"
+        }
+      },
+      "expected": { "ok": true }
+    },
+    {
+      "name": "accepted-document-html",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://pub.content.example/d/html",
+        "title": "Brief",
+        "mime_type": "text/html",
+        "version": { "n": 3, "living": true },
+        "access": "open",
+        "size_bytes": 2048,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": true }
+    },
+    {
+      "name": "accepted-image-png",
+      "content": {
+        "v": 1,
+        "kind": "image",
+        "url": "https://cdn.example.org/img/chart.png",
+        "title": "Revenue Chart",
+        "mime_type": "image/png",
+        "version": { "n": 2, "living": false },
+        "access": "open",
+        "size_bytes": 65536,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "computer"
+        }
+      },
+      "expected": { "ok": true }
+    },
+    {
+      "name": "accepted-image-avif-null-size",
+      "content": {
+        "v": 1,
+        "kind": "image",
+        "url": "https://cdn.example.org/img/photo.avif",
+        "title": null,
+        "mime_type": "image/avif",
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": true }
+    },
+    {
+      "name": "accepted-video-mp4",
+      "content": {
+        "v": 1,
+        "kind": "video",
+        "url": "https://media.example.org/clip.mp4",
+        "title": "Walkthrough",
+        "mime_type": "video/mp4",
+        "version": { "n": 1, "living": false },
+        "access": "open",
+        "size_bytes": 10485760,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": true }
+    },
+    {
+      "name": "accepted-audio-ogg-null-mime",
+      "content": {
+        "v": 1,
+        "kind": "audio",
+        "url": "https://media.example.org/recording.ogg",
+        "title": "Hearing Clip",
+        "mime_type": null,
+        "version": { "n": 1, "living": false },
+        "access": "gated",
+        "size_bytes": 123456,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": true }
+    },
+    {
+      "name": "accepted-interactive-code-html",
+      "content": {
+        "v": 1,
+        "kind": "interactive_code",
+        "url": "https://pub.content.example/app/viz",
+        "title": "Interactive Timeline",
+        "mime_type": "text/html",
+        "version": { "n": 4, "living": true },
+        "access": "open",
+        "size_bytes": 14000,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": true }
+    },
+    {
+      "name": "accepted-external-all-nulls",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/filing/2026-01?section=2",
+        "title": null,
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": true }
+    },
+    {
+      "name": "accepted-external-with-allowlisted-mime",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/report.pdf",
+        "title": "External Filing",
+        "mime_type": "application/pdf",
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": 50000,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "computer"
+        }
+      },
+      "expected": { "ok": true }
+    },
+    {
+      "name": "accepted-url-explicit-port-443",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org:443/path?a=1",
+        "title": "Port 443",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": true }
+    },
+    {
+      "name": "accepted-url-punycode-xn-host",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://xn--bcher-kva.example/doc/1",
+        "title": "Punycode Host",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": true }
+    },
+    {
+      "name": "accepted-url-max-2048-bytes",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "title": "Max URL",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": true }
+    },
+    {
+      "name": "accepted-title-max-80-code-points-with-surrogate-pair",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/doc",
+        "title": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA😀",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": true }
+    },
+    {
+      "name": "refused-null-content",
+      "content": null,
+      "expected": { "ok": false, "reason": "invalid-schema" }
+    },
+    {
+      "name": "refused-array-content",
+      "content": [],
+      "expected": { "ok": false, "reason": "invalid-schema" }
+    },
+    {
+      "name": "refused-primitive-content",
+      "content": "hello",
+      "expected": { "ok": false, "reason": "invalid-schema" }
+    },
+    {
+      "name": "refused-nesting-depth-gt-3",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/doc",
+        "title": "Deep",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        },
+        "extra": { "level2": { "level3": { "level4": 1 } } }
+      },
+      "expected": { "ok": false, "reason": "invalid-schema" }
+    },
+    {
+      "name": "refused-own-proto-key",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/doc",
+        "title": "Proto",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        },
+        "__proto__": { "body": "prose" }
+      },
+      "expected": { "ok": false, "reason": "invalid-schema" }
+    },
+    {
+      "name": "refused-content-too-large-4097-bytes",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/doc",
+        "title": "Too large",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        },
+        "padding": "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
+      },
+      "expected": { "ok": false, "reason": "content-too-large" }
+    },
+    {
+      "name": "refused-version-v2",
+      "content": {
+        "v": 2,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "Future",
+        "mime_type": null,
+        "version": { "n": 1, "living": false },
+        "access": "open",
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "unknown-version" }
+    },
+    {
+      "name": "refused-version-string",
+      "content": {
+        "v": "1",
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "String v",
+        "mime_type": null,
+        "version": { "n": 1, "living": false },
+        "access": "open",
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "unknown-version" }
+    },
+    {
+      "name": "refused-missing-top-level-key",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "mime_type": null,
+        "version": { "n": 1, "living": false },
+        "access": "open",
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "missing-field" }
+    },
+    {
+      "name": "refused-missing-v",
+      "content": {
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "No version",
+        "mime_type": null,
+        "version": { "n": 1, "living": false },
+        "access": "open",
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "missing-field" }
+    },
+    {
+      "name": "refused-missing-version-living",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "Missing living",
+        "mime_type": null,
+        "version": { "n": 1 },
+        "access": "open",
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "missing-field" }
+    },
+    {
+      "name": "refused-missing-attribution-runtime",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "Missing runtime",
+        "mime_type": null,
+        "version": { "n": 1, "living": false },
+        "access": "open",
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example"
+        }
+      },
+      "expected": { "ok": false, "reason": "missing-field" }
+    },
+    {
+      "name": "refused-extra-field-body",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "With body",
+        "mime_type": null,
+        "version": { "n": 1, "living": false },
+        "access": "open",
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        },
+        "body": "sneaky prose"
+      },
+      "expected": { "ok": false, "reason": "extra-field" }
+    },
+    {
+      "name": "refused-extra-field-msgtype",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "With msgtype",
+        "mime_type": null,
+        "version": { "n": 1, "living": false },
+        "access": "open",
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        },
+        "msgtype": "m.text"
+      },
+      "expected": { "ok": false, "reason": "extra-field" }
+    },
+    {
+      "name": "refused-extra-field-formatted-body",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "With formatted_body",
+        "mime_type": null,
+        "version": { "n": 1, "living": false },
+        "access": "open",
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        },
+        "formatted_body": "<p>sneaky</p>"
+      },
+      "expected": { "ok": false, "reason": "extra-field" }
+    },
+    {
+      "name": "refused-extra-field-m-relates-to",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "With m.relates_to",
+        "mime_type": null,
+        "version": { "n": 1, "living": false },
+        "access": "open",
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        },
+        "m.relates_to": { "rel_type": "m.replace" }
+      },
+      "expected": { "ok": false, "reason": "extra-field" }
+    },
+    {
+      "name": "refused-extra-field-m-mentions",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "With m.mentions",
+        "mime_type": null,
+        "version": { "n": 1, "living": false },
+        "access": "open",
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        },
+        "m.mentions": { "user_ids": [] }
+      },
+      "expected": { "ok": false, "reason": "extra-field" }
+    },
+    {
+      "name": "refused-extra-field-in-version",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "Extra in version",
+        "mime_type": null,
+        "version": { "n": 1, "living": false, "tag": "v1" },
+        "access": "open",
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "extra-field" }
+    },
+    {
+      "name": "refused-extra-field-in-attribution",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "Extra in attribution",
+        "mime_type": null,
+        "version": { "n": 1, "living": false },
+        "access": "open",
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent",
+          "thread_id": "secret"
+        }
+      },
+      "expected": { "ok": false, "reason": "extra-field" }
+    },
+    {
+      "name": "refused-invalid-kind",
+      "content": {
+        "v": 1,
+        "kind": "conversation",
+        "url": "https://example.org/doc",
+        "title": "Bad kind",
+        "mime_type": null,
+        "version": { "n": 1, "living": false },
+        "access": "open",
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-kind" }
+    },
+    {
+      "name": "refused-url-http",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "http://example.org/doc",
+        "title": "HTTP URL",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-url" }
+    },
+    {
+      "name": "refused-url-javascript",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "javascript:alert(1)",
+        "title": "JS URL",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-url" }
+    },
+    {
+      "name": "refused-url-data",
+      "content": {
+        "v": 1,
+        "kind": "image",
+        "url": "data:image/png;base64,AAAA",
+        "title": "Data URL",
+        "mime_type": "image/png",
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-url" }
+    },
+    {
+      "name": "refused-url-too-long-2049-bytes",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "title": "Too long URL",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-url" }
+    },
+    {
+      "name": "refused-url-non-ascii",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://bücher.example/doc",
+        "title": "Non-ASCII URL",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-url" }
+    },
+    {
+      "name": "refused-url-backslash",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org\\evil",
+        "title": "Backslash URL",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-url" }
+    },
+    {
+      "name": "refused-url-userinfo",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://user:pass@example.org/doc",
+        "title": "Userinfo URL",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-url" }
+    },
+    {
+      "name": "refused-url-bare-at-userinfo",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://@example.org/doc",
+        "title": "Bare @ URL",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-url" }
+    },
+    {
+      "name": "refused-url-fragment",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/doc#foo",
+        "title": "Fragment URL",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-url" }
+    },
+    {
+      "name": "refused-url-ipv4-literal",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://93.184.216.34/doc",
+        "title": "IPv4 URL",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-url" }
+    },
+    {
+      "name": "refused-url-ipv4-integer-form",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://2130706433/doc",
+        "title": "Integer IPv4 URL",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-url" }
+    },
+    {
+      "name": "refused-url-ipv6-literal",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://[2001:db8::1]/doc",
+        "title": "IPv6 URL",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-url" }
+    },
+    {
+      "name": "refused-url-single-label",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://intranet/doc",
+        "title": "Single label URL",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-url" }
+    },
+    {
+      "name": "refused-url-localhost",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://localhost/doc",
+        "title": "Localhost URL",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-url" }
+    },
+    {
+      "name": "refused-url-dot-localhost",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://app.localhost/doc",
+        "title": ".localhost URL",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-url" }
+    },
+    {
+      "name": "refused-url-dot-local",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://printer.local/doc",
+        "title": ".local URL",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-url" }
+    },
+    {
+      "name": "refused-url-dot-internal",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://metadata.internal/doc",
+        "title": ".internal URL",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-url" }
+    },
+    {
+      "name": "refused-url-non-443-port",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org:8443/doc",
+        "title": "Port 8443 URL",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-url" }
+    },
+    {
+      "name": "refused-url-empty-port",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org:/doc",
+        "title": "Empty port URL",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-url" }
+    },
+    {
+      "name": "refused-url-own-origin",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://app.example.com/chat/private-thread",
+        "title": "Private thread",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "options": { "ownOrigin": "https://app.example.com" },
+      "expected": { "ok": false, "reason": "own-origin-url" }
+    },
+    {
+      "name": "refused-url-own-origin-explicit-443",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://app.example.com:443/chat/private-thread",
+        "title": "Private thread",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "options": { "ownOrigin": "https://app.example.com/" },
+      "expected": { "ok": false, "reason": "own-origin-url" }
+    },
+    {
+      "name": "refused-title-empty",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/doc",
+        "title": "",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-title" }
+    },
+    {
+      "name": "refused-title-whitespace-only",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/doc",
+        "title": "   ",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-title" }
+    },
+    {
+      "name": "refused-title-leading-space",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/doc",
+        "title": " Report",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-title" }
+    },
+    {
+      "name": "refused-title-trailing-space",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/doc",
+        "title": "Report ",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-title" }
+    },
+    {
+      "name": "refused-title-too-long-81-code-points",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/doc",
+        "title": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-title" }
+    },
+    {
+      "name": "refused-title-non-nfc",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/doc",
+        "title": "Cafe\u0301",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-title" }
+    },
+    {
+      "name": "refused-title-newline",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/doc",
+        "title": "Line 1\nLine 2",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-title" }
+    },
+    {
+      "name": "refused-title-control-char",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/doc",
+        "title": "Bell\u0007Char",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-title" }
+    },
+    {
+      "name": "refused-title-line-separator",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/doc",
+        "title": "Line\u2028Separator",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-title" }
+    },
+    {
+      "name": "refused-title-paragraph-separator",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/doc",
+        "title": "Paragraph\u2029Separator",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-title" }
+    },
+    {
+      "name": "refused-title-bidi-rlo",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/doc",
+        "title": "Safe\u202Efdp.exe",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-title" }
+    },
+    {
+      "name": "refused-title-bidi-isolate",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/doc",
+        "title": "Isolate\u2066Text\u2069",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-title" }
+    },
+    {
+      "name": "refused-title-zwsp",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/doc",
+        "title": "Zero\u200BWidth",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-title" }
+    },
+    {
+      "name": "refused-title-word-joiner",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/doc",
+        "title": "Word\u2060Joiner",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-title" }
+    },
+    {
+      "name": "refused-title-bom",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/doc",
+        "title": "Bom\uFEFFChar",
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-title" }
+    },
+    {
+      "name": "refused-title-non-string",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/doc",
+        "title": 123,
+        "mime_type": null,
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-title" }
+    },
+    {
+      "name": "refused-mime-svg-image",
+      "content": {
+        "v": 1,
+        "kind": "image",
+        "url": "https://example.org/logo.svg",
+        "title": "SVG",
+        "mime_type": "image/svg+xml",
+        "version": { "n": 1, "living": false },
+        "access": "open",
+        "size_bytes": 100,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-mime-type" }
+    },
+    {
+      "name": "refused-mime-svg-external",
+      "content": {
+        "v": 1,
+        "kind": "external",
+        "url": "https://example.org/logo.svg",
+        "title": "SVG External",
+        "mime_type": "image/svg+xml",
+        "version": { "n": null, "living": false },
+        "access": null,
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-mime-type" }
+    },
+    {
+      "name": "refused-mime-wrong-for-kind",
+      "content": {
+        "v": 1,
+        "kind": "image",
+        "url": "https://example.org/file.pdf",
+        "title": "PDF as Image",
+        "mime_type": "application/pdf",
+        "version": { "n": 1, "living": false },
+        "access": "open",
+        "size_bytes": 100,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-mime-type" }
+    },
+    {
+      "name": "refused-version-not-object",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "Bad version",
+        "mime_type": "application/pdf",
+        "version": 7,
+        "access": "open",
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-version" }
+    },
+    {
+      "name": "refused-version-n-zero",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "Zero version",
+        "mime_type": "application/pdf",
+        "version": { "n": 0, "living": false },
+        "access": "open",
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-version" }
+    },
+    {
+      "name": "refused-version-n-float",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "Float version",
+        "mime_type": "application/pdf",
+        "version": { "n": 1.5, "living": false },
+        "access": "open",
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-version" }
+    },
+    {
+      "name": "refused-version-n-overflow",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "Overflow version",
+        "mime_type": "application/pdf",
+        "version": { "n": 2147483648, "living": false },
+        "access": "open",
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-version" }
+    },
+    {
+      "name": "refused-version-living-not-boolean",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "String living",
+        "mime_type": "application/pdf",
+        "version": { "n": 1, "living": "yes" },
+        "access": "open",
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-version" }
+    },
+    {
+      "name": "refused-access-invalid",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "Bad access",
+        "mime_type": "application/pdf",
+        "version": { "n": 1, "living": false },
+        "access": "public",
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-access" }
+    },
+    {
+      "name": "refused-size-negative",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "Negative size",
+        "mime_type": "application/pdf",
+        "version": { "n": 1, "living": false },
+        "access": "open",
+        "size_bytes": -1,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-size" }
+    },
+    {
+      "name": "refused-size-float",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "Float size",
+        "mime_type": "application/pdf",
+        "version": { "n": 1, "living": false },
+        "access": "open",
+        "size_bytes": 10.5,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-size" }
+    },
+    {
+      "name": "refused-size-unsafe-integer",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "Unsafe size",
+        "mime_type": "application/pdf",
+        "version": { "n": 1, "living": false },
+        "access": "open",
+        "size_bytes": 9007199254740992,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-size" }
+    },
+    {
+      "name": "refused-attribution-not-object",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "Bad attribution",
+        "mime_type": "application/pdf",
+        "version": { "n": 1, "living": false },
+        "access": "open",
+        "size_bytes": null,
+        "agent_attribution": "agent"
+      },
+      "expected": { "ok": false, "reason": "invalid-attribution" }
+    },
+    {
+      "name": "refused-attribution-invalid-principal",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "Bad principal",
+        "mime_type": "application/pdf",
+        "version": { "n": 1, "living": false },
+        "access": "open",
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "not-a-user-id",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-attribution" }
+    },
+    {
+      "name": "refused-attribution-invalid-on-behalf-of",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "Bad owner",
+        "mime_type": "application/pdf",
+        "version": { "n": 1, "living": false },
+        "access": "open",
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@alice",
+          "runtime": "private-agent"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-attribution" }
+    },
+    {
+      "name": "refused-attribution-invalid-runtime",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "Bad runtime",
+        "mime_type": "application/pdf",
+        "version": { "n": 1, "living": false },
+        "access": "open",
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "cloud"
+        }
+      },
+      "expected": { "ok": false, "reason": "invalid-attribution" }
+    },
+    {
+      "name": "refused-principal-mismatch",
+      "content": {
+        "v": 1,
+        "kind": "document",
+        "url": "https://example.org/doc",
+        "title": "Principal mismatch",
+        "mime_type": "application/pdf",
+        "version": { "n": 1, "living": false },
+        "access": "open",
+        "size_bytes": null,
+        "agent_attribution": {
+          "principal": "@a0123456789abcdefghij:home.example",
+          "on_behalf_of": "@p0123456789abcdefghij:home.example",
+          "runtime": "private-agent"
+        }
+      },
+      "options": { "sender": "@a99999999999999999999:home.example" },
+      "expected": { "ok": false, "reason": "principal-mismatch" }
+    }
+  ]
+}
