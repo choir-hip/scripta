@@ -434,7 +434,8 @@ describe("MessageItem and event-kind registry", () => {
             />,
         );
         expect(screen.getByText("Quarterly Report")).toBeInTheDocument();
-        expect(screen.getByText("Agent of @bob:partner-very-long-domain.example.org")).toBeInTheDocument();
+        expect(screen.getByText("Agent of Bob")).toBeInTheDocument();
+        expect(screen.getByText("Not verified")).toBeInTheDocument();
 
         rerender(
             <MessageItem
@@ -558,5 +559,125 @@ describe("MessageItem and event-kind registry", () => {
         expect(
             screen.getByText("This message couldn't be linked to a verified sender device and isn't shown."),
         ).toBeInTheDocument();
+    });
+
+    it.each<ArtifactKind>(ARTIFACT_KINDS)(
+        "wires S6 embed kind %s through MessageItem -> ArtifactEmbedCard in idle state with zero eager media/iframe",
+        (kind) => {
+            const agentId = "@aaaaaaaaaaaaaaaaaaaaa:home.example";
+            const { container } = render(
+                <MessageItem
+                    entry={makeEntry({
+                        sender: agentId,
+                        state: {
+                            s: "decrypted",
+                            content: {
+                                kind: "embed",
+                                ownerConfirmed: true,
+                                embed: {
+                                    v: 1,
+                                    kind,
+                                    url: "https://tok1.pub.example.com/item",
+                                    title: `Uniform ${kind}`,
+                                    mime_type:
+                                        kind === "document"
+                                            ? "application/pdf"
+                                            : kind === "image"
+                                              ? "image/png"
+                                              : kind === "video"
+                                                ? "video/mp4"
+                                                : kind === "audio"
+                                                  ? "audio/mpeg"
+                                                  : kind === "interactive_code"
+                                                    ? "text/html"
+                                                    : null,
+                                    version: { n: 4, living: true },
+                                    access: "open",
+                                    size_bytes: 4096,
+                                    agent_attribution: {
+                                        principal: agentId,
+                                        on_behalf_of: "@alice:home.example",
+                                        runtime: "private-agent",
+                                    },
+                                },
+                            },
+                            senderKind: "agent",
+                            trust: "verified",
+                            shield: { color: "none", code: null, message: null },
+                            caution: null,
+                        },
+                    })}
+                    ownUserId="@alice:home.example"
+                    members={MEMBERS}
+                    embedOriginConfig={{
+                        contentBaseUrl: "https://pub.example.com",
+                        contentUrlStyle: "subdomain",
+                    }}
+                />,
+            );
+
+            expect(container.querySelector("iframe,img,video,audio")).toBeNull();
+            expect(
+                container.querySelector(`[data-sender-kind="agent"][data-artifact-kind="${kind}"]`),
+            ).not.toBeNull();
+            expect(screen.getByText("Agent of Alice")).toBeInTheDocument();
+            expect(screen.getByText(`Uniform ${kind}`)).toBeInTheDocument();
+        },
+    );
+
+    it("loads sandboxed iframe through MessageItem only after clicking Load interactive content", async () => {
+        const user = userEvent.setup();
+        const agentId = "@aaaaaaaaaaaaaaaaaaaaa:home.example";
+        const { container } = render(
+            <MessageItem
+                entry={makeEntry({
+                    sender: agentId,
+                    state: {
+                        s: "decrypted",
+                        content: {
+                            kind: "embed",
+                            ownerConfirmed: true,
+                            embed: {
+                                v: 1,
+                                kind: "interactive_code",
+                                url: "https://tok1.xn--bcher-kva.example/app.html",
+                                title: "Interactive App",
+                                mime_type: "text/html",
+                                version: { n: 1, living: false },
+                                access: "open",
+                                size_bytes: 1024,
+                                agent_attribution: {
+                                    principal: agentId,
+                                    on_behalf_of: "@alice:home.example",
+                                    runtime: "private-agent",
+                                },
+                            },
+                        },
+                        senderKind: "agent",
+                        trust: "unverified",
+                        shield: { color: "red", code: "unverified", message: null },
+                        caution: null,
+                    },
+                })}
+                ownUserId="@alice:home.example"
+                members={MEMBERS}
+                embedOriginConfig={{
+                    contentBaseUrl: "https://xn--bcher-kva.example",
+                    contentUrlStyle: "subdomain",
+                }}
+            />,
+        );
+
+        expect(
+            screen.getByText("tok1.bücher.example (tok1.xn--bcher-kva.example)"),
+        ).toBeInTheDocument();
+        expect(container.querySelector("iframe")).toBeNull();
+
+        await user.click(screen.getByRole("button", { name: "Load interactive content" }));
+        const iframe = container.querySelector("iframe");
+        expect(iframe).not.toBeNull();
+        expect(iframe?.getAttribute("sandbox")).toBe("allow-scripts");
+        expect(iframe?.getAttribute("sandbox")).not.toContain("allow-same-origin");
+        expect(iframe?.getAttribute("referrerpolicy")).toBe("no-referrer");
     });
 });
