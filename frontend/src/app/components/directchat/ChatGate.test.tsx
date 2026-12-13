@@ -85,22 +85,82 @@ describe("ChatGate", () => {
         expect(screen.queryByRole("button", { name: /reset/i })).toBeNull();
     });
 
-    it("shows plain non-recovery wording on no-other-device lock screen", () => {
+    it("shows plain non-recovery wording, Show my devices, and /contact link on no-other-device lock screen without reset or QR", async () => {
+        const user = userEvent.setup();
+        const onShowDevices = vi.fn();
         render(
             <ChatGate
                 gate={{
                     status: "locked",
                     reason: "no-other-device",
-                    onShowDevices: vi.fn(),
+                    onShowDevices,
                 }}
             />,
         );
         expect(
-            screen.getByText(/Your past messages can't be recovered either\./),
+            screen.getByText(
+                "To use chat here, approve this browser from another device where your chat is open. If you no longer have any such device, your chat can't be recovered on this account. Your past messages can't be recovered either.",
+            ),
         ).toBeInTheDocument();
         expect(
             screen.getByText("Contact your administrator if you need a new account."),
         ).toBeInTheDocument();
+        const contactLink = screen.getByRole("link", {
+            name: "Contact your administrator",
+        });
+        expect(contactLink).toHaveAttribute("href", "/contact");
+        await user.click(
+            screen.getByRole("button", { name: "Show my devices" }),
+        );
+        expect(onShowDevices).toHaveBeenCalledTimes(1);
+        expect(screen.queryByRole("button", { name: /reset/i })).toBeNull();
+        expect(document.body.textContent).not.toMatch(/qr/i);
+    });
+
+    it("supports incoming/outgoing verification controls on verify-this-device lock screen", async () => {
+        const user = userEvent.setup();
+        const onStartVerification = vi.fn();
+        const onAcceptIncomingVerification = vi.fn();
+        const onOpenVerification = vi.fn();
+
+        const { rerender } = render(
+            <ChatGate
+                gate={{
+                    status: "locked",
+                    reason: "verify-this-device",
+                    onStartVerification,
+                    onAcceptIncomingVerification,
+                    verificationWaiting: true,
+                }}
+            />,
+        );
+
+        expect(
+            screen.getByRole("link", { name: "Contact your administrator" }),
+        ).toHaveAttribute("href", "/contact");
+        await user.click(
+            screen.getByRole("button", { name: "Accept incoming verification" }),
+        );
+        expect(onAcceptIncomingVerification).toHaveBeenCalledTimes(1);
+
+        await user.click(
+            screen.getByRole("button", { name: "Restart verification" }),
+        );
+        expect(onStartVerification).toHaveBeenCalledTimes(1);
+
+        rerender(
+            <ChatGate
+                gate={{
+                    status: "locked",
+                    reason: "verify-this-device",
+                    onOpenVerification,
+                }}
+            />,
+        );
+        await user.click(
+            screen.getByRole("button", { name: "Compare verification emoji" }),
+        );
+        expect(onOpenVerification).toHaveBeenCalledTimes(1);
     });
 
     it.each<[GateErrorCode, string]>([
