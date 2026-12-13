@@ -1673,7 +1673,8 @@ A native app can speak the same messages over its bridge, or implement
   client's member list filter and backed up at the port by `refuseUsers`
   (a predicate on `DriverOptions`/`WasmCryptoOptions`/`FakeCryptoOptions`,
   plus serializable `OpenParams.refuseUsers` `{ localpartPattern, userIds }`
-  and `setRefusedUsers(userIds)` across the worker boundary): `prepareRoom`
+  (where `localpartPattern` must be `^`-anchored with at most one
+  variable-length quantifier) and `setRefusedUsers(userIds)` across the worker boundary): `prepareRoom`
   and `encryptRoomEvent` return `recipient-refused` (with no user ids in the
   message) before any query, claim, or share, while `userDevices` and
   `identityState` stay allowed so the client can inspect agent devices and

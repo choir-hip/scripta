@@ -30,7 +30,7 @@
       },
       "packages/chat-crypto": {
         "files": 24,
-        "sha256": "64c5979a99266e971fa686ede65683f8b84a7ad1fe5a550d7ab1a34ecce0778e"
+        "sha256": "7264219a182c96bfae67fa08c85cb8439de0cf9d45d51b5d7c7b1386b4ea98bd"
       },
       "LICENSE": {
         "files": 1,
@@ -184,8 +184,8 @@
       "size": 45779
     },
     "js/port.d.ts": {
-      "sha256": "f6ccd113a5793bed66d04febe8923d403cd6a1d9135d3cb8021cf9fffd53e5ff",
-      "size": 37704
+      "sha256": "bcd15c0170f63498e178b797f77e28b8551740f34e943bf376ab32eb0d413ed0",
+      "size": 37858
     },
     "js/port.js": {
       "sha256": "9d37b5c301838e7c156bf6ee22631c5453892c69347b39795f5d9994539e9211",
@@ -228,8 +228,8 @@
       "size": 3936
     },
     "js/validate.js": {
-      "sha256": "6d4cb005e3b5f0e6cd807a2335c8c66f5e35c0f0da002e1cea6ba9de35abc378",
-      "size": 16777
+      "sha256": "4f91ccec8f8672209b9506e9188b63886cde4204ef13d5203002d38b42f49f16",
+      "size": 16902
     },
     "js/wasm/binding.d.ts": {
       "sha256": "75374b4696d33e62b0871a520db86cab5e9ebadfe406039d3e8fd510dadbd925",

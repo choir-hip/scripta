@@ -231,7 +231,7 @@ export function originTs(value) {
     return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 const SAFE_CLASS_SHORTHANDS = new Set(["d", "D", "w", "W", "s", "S"]);
-const MAX_VARIABLE_QUANTIFIERS = 3;
+const MAX_VARIABLE_QUANTIFIERS = 1;
 function assertSafeEscape(pattern, index, argument) {
     if (index >= pattern.length) {
         throw new InvalidArgument(argument, "ends with an incomplete escape");
@@ -253,19 +253,21 @@ function assertSafeEscape(pattern, index, argument) {
 }
 /**
  * Validates that `pattern` belongs to a flat linear-time subset of regular
- * expressions: optional leading `^`, optional trailing `$`, and a non-empty
+ * expressions: required leading `^`, optional trailing `$`, and a non-empty
  * sequence of single-character atoms (literals, safe escapes, non-nested
- * `[...]` classes) each with at most one bounded quantifier and no groups,
- * alternations, lookarounds, or backreferences.
+ * `[...]` classes) each with at most one bounded quantifier, at most one
+ * variable-length quantifier across the pattern, and no groups, alternations,
+ * lookarounds, or backreferences.
  */
 function compileLinearLocalpartPattern(pattern, argument) {
     if (CONTROL.test(pattern)) {
         throw new InvalidArgument(argument, "must not contain control characters");
     }
+    if (!pattern.startsWith("^")) {
+        throw new InvalidArgument(argument, "must start with ^");
+    }
     const len = pattern.length;
-    let i = 0;
-    if (pattern[i] === "^")
-        i += 1;
+    let i = 1;
     let atoms = 0;
     let variableQuantifiers = 0;
     while (i < len) {
@@ -353,7 +355,7 @@ function compileLinearLocalpartPattern(pattern, argument) {
             }
         }
         if (variableQuantifiers > MAX_VARIABLE_QUANTIFIERS) {
-            throw new InvalidArgument(argument, `at most ${MAX_VARIABLE_QUANTIFIERS} variable-length quantifiers are allowed`);
+            throw new InvalidArgument(argument, `at most ${MAX_VARIABLE_QUANTIFIERS} variable-length quantifier is allowed`);
         }
     }
     if (atoms === 0) {

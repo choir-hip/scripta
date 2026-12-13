@@ -164,7 +164,11 @@ export type CryptoErrorCode = CryptoError["code"];
 // ---------------------------------------------------------------- lifecycle
 
 export interface RefuseUsersConfig {
-    /** JavaScript regular expression pattern tested against a user id's localpart (between `@` and `:`). */
+    /**
+     * JavaScript regular expression pattern tested against a user id's localpart
+     * (between `@` and `:`). Must be `^`-anchored with at most one variable-length
+     * quantifier (and no groups, alternations, lookarounds, or backreferences).
+     */
     readonly localpartPattern?: string | null;
     /** Exact Matrix user ids to refuse. */
     readonly userIds?: readonly string[] | null;

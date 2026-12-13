@@ -3904,7 +3904,28 @@ describe("refuseUsers validation, fail-closed predicate, and setRefusedUsers iso
                 storage: memoryStorageFactory(),
                 recreateAfterStop: true,
             });
-        for (const bad of ["^(a+)+$", "(a|aa)+", "([a-z]+)+", "(a)\\1", "(?=a)", "a**", "a{1,10000}", "a+?", "[a[b]]", "a*a*a*a*b", "^$"]) {
+        for (const bad of [
+            "^(a+)+$",
+            "(a|aa)+",
+            "([a-z]+)+",
+            "(a)\\1",
+            "(?=a)",
+            "a**",
+            "a{1,10000}",
+            "a+?",
+            "[a[b]]",
+            "a*a*a*a*b",
+            "a{0,255}a{0,255}a{0,255}b",
+            "a+a+a+b",
+            "\\w+\\w+\\w+b",
+            "a*a*a*b",
+            "[a-z]+[a-z]+[a-z]+b",
+            ".*.*.*b",
+            "^a*a*a*b$",
+            "^a+a+b$",
+            "agent",
+            "^$",
+        ]) {
             const d = makeDriver();
             const r = await d.open({ ...ALICE, refuseUsers: { localpartPattern: bad } });
             failed(r, "invalid-argument");
