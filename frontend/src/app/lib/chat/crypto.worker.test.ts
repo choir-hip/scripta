@@ -27,6 +27,12 @@ vi.mock("@/vendor/chat-crypto/js/wasm/index.js", () => ({
         this.options = options;
     }),
 }));
+vi.mock("./session/deviceSecret", () => ({
+    withDeviceSecret: vi.fn((port: unknown, deps: unknown) => {
+        calls.push("withDeviceSecret");
+        return { secreted: port, deps };
+    }),
+}));
 vi.mock("@/vendor/chat-crypto/js/worker-protocol/index.js", () => ({
     serveCryptoPort: vi.fn((endpoint: unknown, makePort: (transport: unknown) => unknown) => {
         calls.push("serveCryptoPort");
@@ -62,10 +68,12 @@ describe("crypto.worker", () => {
         const binding = await import("@/vendor/chat-crypto/binding/index");
         const { WasmCrypto } = await import("@/vendor/chat-crypto/js/wasm/index.js");
         const transport = { send: vi.fn() };
-        // What is served is the driver wrapped in the store's locks, never the bare driver.
-        const wrapped = served[0].makePort(transport) as { locked: { options: unknown } };
-        expect(calls.at(-1)).toBe("withStoreLocks");
-        const port = wrapped.locked;
+        // What is served is the driver wrapped in the device secret, inside the store's locks, never the bare driver.
+        const wrapped = served[0].makePort(transport) as { locked: { secreted: { options: unknown }; deps: { indexedDB: unknown; getRandomValues: (b: Uint8Array) => Uint8Array } } };
+        expect(calls.slice(-2)).toEqual(["withDeviceSecret", "withStoreLocks"]);
+        expect(wrapped.locked.deps.indexedDB).toBe(self.indexedDB);
+        expect(wrapped.locked.deps.getRandomValues(new Uint8Array(4))).toHaveLength(4);
+        const port = wrapped.locked.secreted;
         expect(port).toBeInstanceOf(WasmCrypto);
         expect(WasmCrypto).toHaveBeenCalledTimes(1);
         expect(port.options).toEqual({ binding, transport });

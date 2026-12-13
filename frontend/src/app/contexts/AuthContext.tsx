@@ -17,7 +17,13 @@ import {
     updateAuthPassword,
     type AuthUser,
 } from "@/app/lib/authApi";
-import { AUTH_SESSION_INVALIDATED_EVENT } from "@/app/lib/authEvents";
+import {
+    AUTH_SESSION_INVALIDATED_EVENT,
+    AUTH_SYNC_CHANNEL,
+    AUTH_SYNC_STORAGE_KEY,
+    type AuthSignOutCause,
+    type AuthSyncMessage,
+} from "@/app/lib/authEvents";
 import { setReportingUser } from "@/app/lib/errorReporting";
 import { resetDictationVocabulary } from "@/app/lib/voice/dictationVocabulary";
 
@@ -36,16 +42,9 @@ interface AuthContextType {
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
-const AUTH_SYNC_CHANNEL = "mike-auth-state";
-const AUTH_SYNC_STORAGE_KEY = "mike-auth-state-change";
 const SESSION_ERROR_MESSAGE =
     "We could not check your session. Please try again.";
 const EXPIRED_SESSION_MESSAGE = "Your session expired. Please log in again.";
-
-type AuthSyncMessage = {
-    state: "signed-in" | "signed-out";
-    nonce: string;
-};
 
 export function AuthProvider({ children }: { children: ReactNode }) {
     const [user, setUser] = useState<User | null>(null);
@@ -55,9 +54,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const sessionRequestRef = useRef<Promise<User | null> | null>(null);
 
     const broadcastAuthState = useCallback(
-        (state: AuthSyncMessage["state"]) => {
+        (state: AuthSyncMessage["state"], cause?: AuthSignOutCause) => {
             const message: AuthSyncMessage = {
                 state,
+                ...(cause ? { cause } : {}),
                 nonce:
                     typeof crypto.randomUUID === "function"
                         ? crypto.randomUUID()
@@ -152,7 +152,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             setUser(null);
             setAuthError(EXPIRED_SESSION_MESSAGE);
             setAuthLoading(false);
-            broadcastAuthState("signed-out");
+            broadcastAuthState("signed-out", "expired");
         };
         const onVisibilityChange = () => {
             if (document.visibilityState !== "visible") return;
@@ -203,7 +203,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         try {
             const nextUser = await fetchAndApplySession();
             setAuthLoading(false);
-            broadcastAuthState(nextUser ? "signed-in" : "signed-out");
+            if (nextUser) broadcastAuthState("signed-in");
+            else broadcastAuthState("signed-out", "expired");
             return nextUser;
         } catch (error) {
             setAuthError(SESSION_ERROR_MESSAGE);
@@ -217,7 +218,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             await logout("local");
             setUser(null);
             setAuthError(null);
-            broadcastAuthState("signed-out");
+            broadcastAuthState("signed-out", "user");
         } catch (error) {
             setAuthError("Unable to sign out. Please try again.");
             throw error;

@@ -772,9 +772,9 @@ describe("the browser crypto release (rule 4)", () => {
         expect(lockWrapperProblems(protocol, real)).toEqual([]);
         // The cases below start from the entry as it was before the wrapper: an unwrapped serve.
         const REAL_IMPORT = 'import { serveCryptoPort, withStoreLocks } from "@/vendor/chat-crypto/js/worker-protocol/index.js";';
-        const REAL_SERVE = "serveCryptoPort(self, (transport) => withStoreLocks(new WasmCrypto({ binding, transport })));";
+        const REAL_SERVE = /serveCryptoPort\(self,\s*\(transport\)\s*=>\s*withStoreLocks\([\s\S]*?\)\s*,?\s*\);/;
         expect(real).toContain(REAL_IMPORT);
-        expect(real).toContain(REAL_SERVE);
+        expect(real).toMatch(REAL_SERVE);
         const worker = real
             .replace(REAL_IMPORT, 'import { serveCryptoPort } from "@/vendor/chat-crypto/js/worker-protocol/index.js";')
             .replace(REAL_SERVE, "serveCryptoPort(self, (transport) => new WasmCrypto({ binding, transport }));");
