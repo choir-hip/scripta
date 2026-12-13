@@ -39,7 +39,13 @@ describe("first run on a device", () => {
         expect(h.events.indexOf("matrix:start:new")).toBeLessThan(h.events.indexOf("lock:open"));
         const call = h.openCalls[0];
         // Bound to the account and the device; the page gives no passphrase (the worker makes the secret), and never opens decrypt-only.
-        expect(call.params).toEqual({ userId: A, deviceId: "DEV1", storeName: chatStoreName(A, "DEV1"), passphrase: null });
+        expect(call.params).toEqual({
+            userId: A,
+            deviceId: "DEV1",
+            storeName: chatStoreName(A, "DEV1"),
+            passphrase: null,
+            refuseUsers: { localpartPattern: "^a[a-z2-7]{20}$" },
+        });
         expect(call.takeOver).toBeUndefined();
         expect(h.owned[0].port.bootstrapCrossSigning).toHaveBeenCalledTimes(1);
         expect(h.clients[0].start).toHaveBeenCalledTimes(1);

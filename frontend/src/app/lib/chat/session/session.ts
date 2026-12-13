@@ -18,6 +18,7 @@
 
 import type { CrossSigningState, HandOverRequest, OwnedStore, OwnershipEnd } from "@/vendor/chat-crypto/js/index.js";
 import type { ChatClient } from "../client";
+import { AGENT_LOCALPART_RE } from "../eventKinds";
 import type { CryptoTransport } from "../matrix/cryptoTransportTypes";
 import type { ChatEvent, SessionSignal } from "../model";
 import { chatStoreName, type DeviceRecord } from "./deviceRecord";
@@ -393,7 +394,14 @@ export class ChatSession {
         const d = this.#d;
         const result = await d.ownership.openOwned({
             // The page opens with a null passphrase: the worker makes, reads and deletes the device secret (deviceSecret.ts).
-            params: { userId: rig.record.userId, deviceId: rig.record.deviceId, storeName: rig.storeName, passphrase: null },
+            // Layer 2 agent key-isolation (S6 C.4): refuse agent-namespace recipients at the crypto port as well as in the client filter.
+            params: {
+                userId: rig.record.userId,
+                deviceId: rig.record.deviceId,
+                storeName: rig.storeName,
+                passphrase: null,
+                refuseUsers: { localpartPattern: AGENT_LOCALPART_RE.source },
+            },
             newClient: (guard) => d.makeCryptoClient(guard(d.transportFor(rig.session))),
             handOver: (request) => this.#decide(rig, request),
             ...(takeOver ? { takeOver: TAKE_OVER } : {}),
