@@ -29,8 +29,8 @@
         "sha256": "edc8dd631420cad85cac14359901d3a400110ff341b6c967e52be2097307717b"
       },
       "packages/chat-crypto": {
-        "files": 22,
-        "sha256": "c8af51686fd88393a938705fdcbcce9da0712c59aba40b93197ef635b33cf0b4"
+        "files": 24,
+        "sha256": "a4f962fe78c2bfd66e6d58681d4f0ae7be91caf40cdc1dc1016222a679f9d1cb"
       },
       "LICENSE": {
         "files": 1,
@@ -168,12 +168,20 @@
       "size": 6343
     },
     "js/index.d.ts": {
-      "sha256": "e60b6b10fe5b71cc8362a9d655c503bd7a974ea5bcc97f4cb25eeb61ade744b8",
-      "size": 1173
+      "sha256": "4c1b7fa1c6e11d26b8132c50e22b9881d9c5edcbb41c85315e5ccb5f557e4e09",
+      "size": 1940
     },
     "js/index.js": {
-      "sha256": "f610d0acbd3638df500267419c47527ecbb3979e45435466ec60995e049ec844",
-      "size": 806
+      "sha256": "ec6c1df7f12e66b752b7135008c80be8b5f74d6999c5f839afa3fd928d8066e6",
+      "size": 1097
+    },
+    "js/ownership.d.ts": {
+      "sha256": "194ea726291db109a65f76bd536f05c95ef77fb3c9c4f7f016e970dabab19690",
+      "size": 20463
+    },
+    "js/ownership.js": {
+      "sha256": "974bc41c5db023a74e7f6f7c43bc3d1a79e77a69d3287e157423219da385c776",
+      "size": 45779
     },
     "js/port.d.ts": {
       "sha256": "53dd78b0dc6a1281081a57f80995d3b683f36417e9d4a86d966a2950847b159e",
@@ -248,12 +256,20 @@
       "size": 2323
     },
     "js/worker-protocol/index.d.ts": {
-      "sha256": "07f18d5023f0b11c3e394c38d9ac1edc1d8dbd634f1a72c03d24f72e072794fe",
-      "size": 9461
+      "sha256": "5d8bfd5176f87b13e89fcea61a80d16d067ed62ec9925a832e21e04176d3112f",
+      "size": 9877
     },
     "js/worker-protocol/index.js": {
-      "sha256": "5dc18a77a230a797df443a77e53b57fa29149aa46a36fdb975d2fa9bbfa83aee",
-      "size": 20922
+      "sha256": "3eaf84ffb7945128cdfe666876c5098a55100e40ad6a54a1cf102890321c75bb",
+      "size": 22493
+    },
+    "js/worker-protocol/store-locks.d.ts": {
+      "sha256": "d5e9fac8c4c92d5abf147ea3faab31138aa8bc97727f64105d74f30ef9a7264f",
+      "size": 3280
+    },
+    "js/worker-protocol/store-locks.js": {
+      "sha256": "c260cf17f2ff36d5733b0878dbea17d6da0df9d842ad7f3f60e169f9527cc18a",
+      "size": 11410
     }
   }
 }

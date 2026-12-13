@@ -8,9 +8,16 @@ export class ManualClock {
     private next = 0;
     private readonly timers = new Map<number, { at: number; fn: () => void }>();
 
-    setTimeout = (fn: () => void, ms: number): unknown => {
+    setTimeout = (fn: () => void, requested: number): unknown => {
         const id = this.next++;
+        // A browser takes the delay as a signed 32-bit integer (WebIDL `long`): 2^31 ms or more wraps, and a negative delay is 0.
+        const ms = Math.max(0, requested | 0);
         this.timers.set(id, { at: this.now + ms, fn });
+        // A timer of 0 ms fires on the next turn, as a browser's does: no `advance` needed.
+        if (!(ms > 0))
+            setImmediate(() => {
+                if (this.timers.delete(id)) fn();
+            });
         return id;
     };
 

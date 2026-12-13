@@ -42,7 +42,16 @@
 // `CryptoWorkerClient.recreate()` after `module-stopped` with
 // `restartRealm: true` terminates the worker, starts a new one and opens
 // the same store with the parameters of the last successful `open`.
+//
+// In a browser worker (a `WorkerGlobalScope`), a stored store is served only
+// through `withStoreLocks` (README, "The owner lock"): `open` of a store with
+// a `storeName`, and `destroy` of one, answer `store-unavailable` unless the
+// served port came from it, or the host opts out by name
+// (`storesWithoutLocks: true`: tests, and hosts where one realm owns the
+// store). A memory store (no `storeName`) has nothing to share and is served
+// either way.
 import { err, PORT_METHODS } from "../port.js";
+import { hasStoreLocks } from "./store-locks.js";
 export const PROTOCOL_VERSION = 6;
 const realClock = {
     setTimeout: (fn, ms) => setTimeout(fn, ms),
@@ -61,6 +70,22 @@ function tryPost(endpoint, message) {
     catch {
         return false;
     }
+}
+const NO_STORE_LOCKS = {
+    code: "store-unavailable",
+    message: "this worker serves a stored store only through withStoreLocks (or with storesWithoutLocks: true where nothing else can open it)",
+};
+/** A browser worker's realm (dedicated, shared or service). */
+function inBrowserWorker() {
+    return typeof globalThis.WorkerGlobalScope !== "undefined";
+}
+/** A call that opens or deletes a stored store (one with a name). */
+function touchesStoredStore(method, args) {
+    if (method === "open") {
+        const name = isObject(args[0]) ? args[0].storeName : undefined;
+        return typeof name === "string" && name !== "";
+    }
+    return method === "destroy" && typeof args[0] === "string" && args[0] !== "";
 }
 /**
  * Serves a port on an endpoint. `makePort` receives the transport that
@@ -95,6 +120,7 @@ export function serveCryptoPort(endpoint, makePort, options = {}) {
         },
     };
     const port = makePort(transport);
+    const needsLocks = options.storesWithoutLocks !== true && inBrowserWorker() && !hasStoreLocks(port);
     const reply = (id, result) => {
         if (post({ v: PROTOCOL_VERSION, t: "result", id, result }))
             return;
@@ -129,6 +155,10 @@ export function serveCryptoPort(endpoint, makePort, options = {}) {
             return;
         }
         const method = m.method;
+        if (needsLocks && touchesStoredStore(method, m.args)) {
+            reply(id, err(NO_STORE_LOCKS));
+            return;
+        }
         const fn = port[method];
         Promise.resolve()
             .then(() => fn.apply(port, m.args))
@@ -480,3 +510,4 @@ export function isResult(x) {
         return "value" in x && x.value !== undefined;
     return x.ok === false && isObject(x.error) && isString(x.error.code) && isString(x.error.message);
 }
+export { withStoreLocks, storeWriterLockName, storeAliveLockName } from "./store-locks.js";

@@ -33,6 +33,10 @@ vi.mock("@/vendor/chat-crypto/js/worker-protocol/index.js", () => ({
         served.push({ endpoint, makePort });
         return { close: () => {} };
     }),
+    withStoreLocks: vi.fn((port: unknown) => {
+        calls.push("withStoreLocks");
+        return { locked: port };
+    }),
 }));
 
 describe("crypto.worker", () => {
@@ -42,7 +46,7 @@ describe("crypto.worker", () => {
         vi.resetModules();
     });
 
-    it("forbids test doubles first, loads the binding from its own URL, then serves WasmCrypto on the worker's scope", async () => {
+    it("forbids test doubles first, loads the binding from its own URL, then serves WasmCrypto, wrapped in the store locks, on the worker's scope", async () => {
         const loading = import("./crypto.worker");
         await vi.waitFor(() => expect(calls).toContain("initAsync(0)"));
         // Nothing listens until the module is loaded.
@@ -58,7 +62,11 @@ describe("crypto.worker", () => {
         const binding = await import("@/vendor/chat-crypto/binding/index");
         const { WasmCrypto } = await import("@/vendor/chat-crypto/js/wasm/index.js");
         const transport = { send: vi.fn() };
-        const port = served[0].makePort(transport) as { options: unknown };
+        // What is served is the driver wrapped in the store's locks, never the bare driver.
+        const wrapped = served[0].makePort(transport) as { locked: { options: unknown } };
+        expect(calls.at(-1)).toBe("withStoreLocks");
+        const port = wrapped.locked;
+        expect(port).toBeInstanceOf(WasmCrypto);
         expect(WasmCrypto).toHaveBeenCalledTimes(1);
         expect(port.options).toEqual({ binding, transport });
         expect((port.options as { binding: unknown }).binding).toBe(binding);

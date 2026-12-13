@@ -2,7 +2,8 @@
 // binding and the shared homeserver on 127.0.0.1, starts Chrome with a
 // fresh profile, loads page.html (Alice and Bob, each a CryptoWorkerClient
 // over a dedicated worker running WasmCrypto on IndexedDB with a
-// passphrase), reloads it, and checks what each load reports. Driven over
+// passphrase), reloads it, and checks what each load reports; then the
+// owner lock across several tabs of one origin (tabs-runner.mjs). Driven over
 // the DevTools protocol with Node's own WebSocket: no dependencies. The
 // Chrome launch and DevTools client follow the binding's own browser test
 // (packages/matrix-crypto/wasm-binding/tests/browser.mjs).
@@ -24,6 +25,8 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { Homeserver } from "../../../matrix-crypto/test-support/homeserver.mjs";
+import { ownerLockTest } from "./tabs-runner.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const MEASURE = process.argv.includes("--measure");
@@ -58,12 +61,70 @@ function findChrome() {
 
 const TYPES = { ".html": "text/html", ".mjs": "text/javascript", ".js": "text/javascript", ".wasm": "application/wasm", ".json": "application/json" };
 
-/** /binding/* the built binding, /dist/* the built package, /chrome/* this directory, /test-support/* the shared homeserver; nothing else. */
+/**
+ * The owner-lock test's homeserver: one for every tab (tabs.mjs), here.
+ * POST /hs/answer answers a request; /hs/sync-input gives a device's next
+ * sync (the same one again until /hs/sync-done says it succeeded, as a
+ * server delivers a sync again from the same position). /hs/observe keeps
+ * what a worker reports by synchronous XHR, /hs/observed gives it back.
+ */
+function tabsHomeserver() {
+    const hs = new Homeserver();
+    const tokens = {};
+    const pending = {};
+    /** What workers reported by synchronous XHR (worker.mjs, from their loss on). */
+    const observed = [];
+    return (path, q) => {
+        if (path === "observe") {
+            observed.push(q);
+            return null;
+        }
+        if (path === "observed") return observed.filter((x) => x.label === q.label);
+        const key = `${q.user}|${q.device}`;
+        if (path === "answer") return hs.answer(q.kind, q.user, q.device, q.body, q.eventType);
+        if (path === "sync-done") {
+            tokens[key] = (tokens[key] ?? 0) + 1;
+            delete pending[key];
+            return null;
+        }
+        if (path === "sync-input") {
+            const n = tokens[key] ?? 0;
+            pending[key] ??= {
+                since: n === 0 ? null : `s${n}`,
+                nextBatch: `s${n + 1}`,
+                toDevice: hs.takeInbox(q.user, q.device),
+                deviceLists: { changed: hs.changedSince(q.user, q.device), left: [] },
+                oneTimeKeyCounts: hs.counts(q.user, q.device),
+                unusedFallbackKeyTypes: hs.unusedFallbacks(q.user, q.device),
+            };
+            // Low counts make the machine upload keys: a sync with a request in it.
+            if (!q.lowCounts) return pending[key];
+            return { ...pending[key], oneTimeKeyCounts: Object.fromEntries(Object.keys({ signed_curve25519: 0, ...pending[key].oneTimeKeyCounts }).map((k) => [k, 0])) };
+        }
+        throw new Error(`no such homeserver call: ${path}`);
+    };
+}
+
+/** /binding/* the built binding, /dist/* the built package, /chrome/* this directory, /test-support/* the shared homeserver, /hs/* the tabs' homeserver; nothing else. */
 function serve() {
     if (!existsSync(join(dist, "worker-protocol", "index.js"))) throw new Error("build the package first (npm run build)");
     const roots = { binding: pkg, dist, chrome: here, "test-support": fileURLToPath(new URL("../../../matrix-crypto/test-support/", import.meta.url)) };
+    const tabsHs = tabsHomeserver();
     const server = createServer((req, res) => {
         const [, root, ...rest] = new URL(req.url, "http://x").pathname.split("/");
+        if (root === "hs" && req.method === "POST") {
+            let body = "";
+            req.on("data", (d) => (body += d));
+            req.on("end", () => {
+                try {
+                    const answer = tabsHs(rest.join("/"), JSON.parse(body));
+                    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(answer ?? null));
+                } catch (e) {
+                    res.writeHead(500).end(String(e?.stack ?? e));
+                }
+            });
+            return;
+        }
         const base = roots[root];
         const file = base && resolve(base, ...rest);
         if (!file || !file.startsWith(resolve(base) + sep) || !existsSync(file)) {
@@ -246,10 +307,15 @@ async function main() {
         const t0 = Date.now();
         report(await load(() => page("Page.navigate", { url: `${origin}/chrome/${MEASURE ? "measure" : "page"}.html${QUIET ? "?quiet" : ""}` })));
         if (!failed && !MEASURE) report(await load(() => page("Page.reload", { ignoreCache: true })));
+        if (!failed && !MEASURE) {
+            const r = await ownerLockTest({ cdp, origin });
+            if (r.error) pageLog = r.log;
+            report(r);
+        }
         cdp.close();
         if (failed) process.exitCode = 1;
         else if (!MEASURE) {
-            console.log(`✓ the port in headless Chrome: workers on IndexedDB, a reload, a trap and a new worker (${checks} checks, ${((Date.now() - t0) / 1000).toFixed(1)} s)`);
+            console.log(`✓ the port in headless Chrome: workers on IndexedDB, a reload, a trap and a new worker, the owner lock across tabs (${checks} checks, ${((Date.now() - t0) / 1000).toFixed(1)} s)`);
         }
     } finally {
         clearTimeout(timer);

@@ -23,11 +23,17 @@
 import * as binding from "@/vendor/chat-crypto/binding/index";
 import { forbidTestDoubles } from "@/vendor/chat-crypto/js/index.js";
 import { WasmCrypto } from "@/vendor/chat-crypto/js/wasm/index.js";
-import { serveCryptoPort } from "@/vendor/chat-crypto/js/worker-protocol/index.js";
+import { serveCryptoPort, withStoreLocks } from "@/vendor/chat-crypto/js/worker-protocol/index.js";
 
 // First, in this realm: no test double may be constructed here.
 forbidTestDoubles();
 // Then the module, before the worker says "ready", so no call meets an
 // unloaded binding.
 await binding.initAsync();
-serveCryptoPort(self, (transport) => new WasmCrypto({ binding, transport }));
+// The port is wrapped in the store's locks: this worker holds a stored
+// store's writer lock for as long as it has the store open, so two tabs'
+// workers never write one store, and the release refuses to serve a stored
+// store from a worker any other way (packages/chat-crypto/README.md, the
+// ownership sections). The device secret's wrapper goes inside this one when
+// the session lifecycle is built.
+serveCryptoPort(self, (transport) => withStoreLocks(new WasmCrypto({ binding, transport })));
