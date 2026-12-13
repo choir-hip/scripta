@@ -28,12 +28,15 @@
 // release-manifest.mjs check` (CI's chat-crypto-release.yml, job `stale`),
 // which needs the package sources the image does not have.
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const MANIFEST = "release-manifest.json";
 const FORMAT = 2;
+/** Far above the real manifest (about 10 KB, 48 files); a manifest past these is refused unread. */
+export const MAX_MANIFEST_BYTES = 1 << 20;
+export const MAX_FILES = 2000;
 
 /** The release's files the web app serves as notices, and the names they are served under. */
 export const NOTICES = {
@@ -44,6 +47,8 @@ export const NOTICES = {
 
 const frontend = join(dirname(fileURLToPath(import.meta.url)), "..");
 export const DEFAULTS = {
+    /** The targets must lie inside this folder, reached through no symbolic link below it. */
+    root: frontend,
     release: join(frontend, "..", "packages", "chat-crypto", "release"),
     vendor: join(frontend, "src", "vendor", "chat-crypto"),
     notices: join(frontend, "public", "licences", "chat-crypto"),
@@ -54,6 +59,47 @@ const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 function inside(dir, path) {
     const rel = relative(dir, path);
     return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+/**
+ * The keys that appear more than once in one object of a JSON text, as
+ * "<object path> › <key>". JSON.parse keeps the last of them silently, so a
+ * manifest could list a file twice and be checked against one entry.
+ */
+export function duplicateKeys(text) {
+    const found = [];
+    const stack = []; // { keys: Set | null (an array), key: last key, path }
+    let i = 0;
+    const readString = () => {
+        const start = i;
+        i++; // opening quote
+        while (i < text.length && text[i] !== '"') i += text[i] === "\\" ? 2 : 1;
+        i++; // closing quote
+        return JSON.parse(text.slice(start, i));
+    };
+    while (i < text.length) {
+        const c = text[i];
+        if (c === "{" || c === "[") {
+            const top = stack[stack.length - 1];
+            const path = !top ? "" : top.keys ? (top.path ? `${top.path} › ${top.key}` : top.key) : `${top.path}[]`;
+            stack.push({ keys: c === "{" ? new Set() : null, key: null, path });
+            i++;
+        } else if (c === "}" || c === "]") {
+            stack.pop();
+            i++;
+        } else if (c === '"') {
+            const value = readString();
+            const top = stack[stack.length - 1];
+            let j = i;
+            while (/\s/.test(text[j] ?? "")) j++;
+            if (top?.keys && text[j] === ":") {
+                if (top.keys.has(value)) found.push(`${top.path || "(top)"} › ${value}`);
+                top.keys.add(value);
+                top.key = value;
+            }
+        } else i++;
+    }
+    return found;
 }
 
 /** Why a manifest path is not a plain relative path inside the folder, or null. */
@@ -103,6 +149,8 @@ export function checkRelease(release) {
     if (!lstatSync(release).isDirectory()) return { problems: [`not a folder: ${release}`] };
     if (!existsSync(manifestPath)) return { problems: [`missing: ${MANIFEST}`] };
     if (lstatSync(manifestPath).isSymbolicLink()) return { problems: [`a symbolic link: ${MANIFEST}`] };
+    if (!lstatSync(manifestPath).isFile()) return { problems: [`not a regular file: ${MANIFEST}`] };
+    if (lstatSync(manifestPath).size > MAX_MANIFEST_BYTES) return { problems: [`${MANIFEST} is larger than ${MAX_MANIFEST_BYTES} bytes`] };
     const manifestBytes = readFileSync(manifestPath);
     let manifest;
     try {
@@ -110,11 +158,21 @@ export function checkRelease(release) {
     } catch {
         return { problems: [`${MANIFEST} is not JSON`] };
     }
+    const duplicates = duplicateKeys(manifestBytes.toString("utf8"));
+    if (duplicates.length) return { problems: duplicates.map((d) => `a key twice in ${MANIFEST}: ${d}`) };
     if (manifest?.format !== FORMAT) return { problems: [`${MANIFEST} has format ${manifest?.format}, this script reads ${FORMAT}`] };
     if (manifest.build?.clean !== true) problems.push(`${MANIFEST} does not record a clean build (build.clean is not true)`);
     const listed = manifest.files;
     if (!listed || typeof listed !== "object" || Array.isArray(listed) || Object.keys(listed).length === 0)
         return { problems: [...problems, `${MANIFEST} lists no files`] };
+    if (Object.keys(listed).length > MAX_FILES) return { problems: [...problems, `${MANIFEST} lists more than ${MAX_FILES} files`] };
+    // Two names for one file on a case-insensitive or normalising file system (macOS's).
+    const folded = new Map();
+    for (const path of Object.keys(listed)) {
+        const key = path.normalize("NFC").toLowerCase();
+        if (folded.has(key)) problems.push(`a file listed twice (differing only in case or Unicode form): ${folded.get(key)} and ${path}`);
+        else folded.set(key, path);
+    }
 
     const bytes = new Map();
     for (const [path, want] of Object.entries(listed)) {
@@ -123,7 +181,7 @@ export function checkRelease(release) {
             problems.push(`not a path inside the release (${bad}): ${JSON.stringify(path)}`);
             continue;
         }
-        if (path === "js/testing" || path.startsWith("js/testing/")) {
+        if (/^js\/testing(\/|$)/i.test(path.normalize("NFC"))) {
             problems.push(`a test double in the release: ${path}`);
             continue;
         }
@@ -179,13 +237,46 @@ function holdsExactly(dir, want) {
     return true;
 }
 
-function writeAll(dir, files) {
+/**
+ * Refuses a target outside `root`, or one reached through a symbolic link
+ * at or below `root` (the folder itself, or any folder on the way to it):
+ * a link there would send the copy somewhere else. Paths above `root` may be
+ * links (macOS's /var and /tmp are). Containment is checked on real paths.
+ */
+function targetProblem(root, target) {
+    const rel = relative(resolve(root), resolve(target));
+    if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return `a target must be inside ${root}: ${target}`;
+    let cur = resolve(root);
+    for (const segment of rel.split(sep)) {
+        cur = join(cur, segment);
+        let stat;
+        try {
+            stat = lstatSync(cur);
+        } catch {
+            break; // not made yet: nothing below it exists either
+        }
+        if (stat.isSymbolicLink()) return `a symbolic link on the way to the target: ${cur}`;
+        if (!stat.isDirectory()) return `not a folder on the way to the target: ${cur}`;
+    }
+    return null;
+}
+
+function writeAll(root, dir, files) {
+    const problem = targetProblem(root, dir);
+    if (problem) throw new Error(problem);
     rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dir, { recursive: true });
+    // Defence in depth, not reachable in a test without a race: targetProblem()
+    // above already refused a link on the way, so these two real-path checks
+    // fail only if a link appears between that check and the writes.
+    const realDir = realpathSync(dir);
+    if (!inside(realpathSync(root), realDir)) throw new Error(`the target resolves outside ${root}: ${dir}`);
     for (const [path, data] of files) {
         const abs = join(dir, ...path.split("/"));
         if (!inside(dir, abs)) throw new Error(`refusing to write outside ${dir}: ${path}`);
         mkdirSync(dirname(abs), { recursive: true });
-        writeFileSync(abs, data);
+        if (!inside(realDir, join(realpathSync(dirname(abs)), "x"))) throw new Error(`refusing to write outside ${dir}: ${path}`);
+        writeFileSync(abs, data, { flag: "wx" });
     }
 }
 
@@ -193,10 +284,22 @@ function writeAll(dir, files) {
  * Checks the release and copies it. Returns { ok, problems, copied }: with
  * problems, both targets have been removed and nothing was written.
  */
-export function copyChatCrypto({ release = DEFAULTS.release, vendor = DEFAULTS.vendor, notices = DEFAULTS.notices } = {}) {
+export function copyChatCrypto({ release = DEFAULTS.release, vendor = DEFAULTS.vendor, notices = DEFAULTS.notices, root = DEFAULTS.root } = {}) {
+    const real = (p) => {
+        // The real path of p's deepest existing ancestor, with the rest appended.
+        const rest = [];
+        let cur = resolve(p);
+        while (!existsSync(cur)) {
+            rest.unshift(basename(cur));
+            cur = dirname(cur);
+        }
+        return join(realpathSync(cur), ...rest);
+    };
     for (const target of [vendor, notices]) {
-        if (resolve(target) === sep || inside(resolve(target), resolve(release)) || inside(resolve(release), resolve(target)) || resolve(target) === resolve(release))
-            throw new Error(`a target must be apart from the release: ${target}`);
+        const problem = targetProblem(root, target);
+        if (problem) throw new Error(problem);
+        const [t, r] = [real(target), real(release)];
+        if (t === r || inside(t, r) || inside(r, t)) throw new Error(`a target must be apart from the release: ${target}`);
     }
     const checked = checkRelease(release);
     if (checked.problems.length) {
@@ -209,11 +312,11 @@ export function copyChatCrypto({ release = DEFAULTS.release, vendor = DEFAULTS.v
     const noticeFiles = new Map(Object.entries(NOTICES).map(([from, to]) => [to, checked.bytes.get(from)]));
     let copied = false;
     if (!holdsExactly(vendor, vendorFiles)) {
-        writeAll(vendor, vendorFiles);
+        writeAll(root, vendor, vendorFiles);
         copied = true;
     }
     if (!holdsExactly(notices, noticeFiles)) {
-        writeAll(notices, noticeFiles);
+        writeAll(root, notices, noticeFiles);
         copied = true;
     }
     return { ok: true, problems: [], copied, files: checked.bytes.size };

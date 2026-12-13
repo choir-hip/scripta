@@ -27,10 +27,19 @@ permissions:
 jobs:
   deploy:
     name: Deploy to staging
+    # A CI run deploys only when it succeeded, ran on this repository's own
+    # main (not a fork's branch that happens to be called main), and was a
+    # push or a manual dispatch of CI on main: a pull request whose head
+    # branch is named main runs CI with head_branch "main" too, and its green
+    # run says nothing about main's tip. scripts/ci/deploy-condition.test.mjs
+    # pins this expression.
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.head_branch == 'main')
+       github.event.workflow_run.head_branch == 'main' &&
+       (github.event.workflow_run.event == 'push' ||
+        github.event.workflow_run.event == 'workflow_dispatch') &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment:
