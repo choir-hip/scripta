@@ -270,6 +270,21 @@ export interface PrekeyHealthReport {
 
 export type PrekeyProblem = "needs-retirement" | "upload-stuck" | "rotation-held-back" | "upkeep-error";
 
+export interface DeviceInfo {
+    readonly userId: string;
+    readonly deviceId: string;
+    readonly displayName: string | null;
+    readonly signedByOwner: boolean;
+    readonly verified: boolean;
+    readonly blacklisted: boolean;
+    readonly isThisDevice: boolean;
+}
+
+export interface AcknowledgeOutcome {
+    readonly action: "pinned" | "withdrawn" | "nothing";
+    readonly syncWithinMs: number;
+}
+
 export type CryptoEvent =
     | { readonly type: "verification"; readonly state: VerificationState }
     | { readonly type: "identity-changed"; readonly userId: string; readonly state: IdentityState }
@@ -299,3 +314,44 @@ export interface ChatCryptoPort {
 
 /** The method names in `ChatCryptoPort`. */
 export const CHAT_PORT_METHODS = ["receiveSync", "setRoomEncryption", "prepareRoom", "encryptRoomEvent", "decryptRoomEvent", "takeEvents"] as const;
+
+/**
+ * The methods of `CryptoPort` the trust, verification, and identity UI calls (C6):
+ * exactly `Pick<CryptoPort, …>` of the package's port.
+ */
+export interface TrustCryptoPort {
+    userDevices(userId: string): Promise<Result<readonly DeviceInfo[]>>;
+    identityState(userId: string): Promise<Result<IdentityState>>;
+    acknowledgeIdentityChange(userId: string): Promise<Result<AcknowledgeOutcome>>;
+    withdrawVerification(userId: string): Promise<Result<null>>;
+    crossSigningStatus(): Promise<Result<CrossSigningState>>;
+    startVerification(userId: string, deviceId: string | null): Promise<Result<VerificationState>>;
+    acceptVerification(flowId: string): Promise<Result<VerificationState>>;
+    startSas(flowId: string): Promise<Result<VerificationState>>;
+    acceptSas(flowId: string): Promise<Result<VerificationState>>;
+    confirmSas(flowId: string): Promise<Result<VerificationState>>;
+    rejectSas(flowId: string): Promise<Result<VerificationState>>;
+    cancelVerification(flowId: string): Promise<Result<VerificationState>>;
+    verification(flowId: string): Promise<Result<VerificationState>>;
+    verifications(): Promise<Result<readonly VerificationState[]>>;
+    prekeyHealth(): Promise<Result<PrekeyHealthReport>>;
+}
+
+/** The method names in `TrustCryptoPort`. */
+export const TRUST_PORT_METHODS = [
+    "userDevices",
+    "identityState",
+    "acknowledgeIdentityChange",
+    "withdrawVerification",
+    "crossSigningStatus",
+    "startVerification",
+    "acceptVerification",
+    "startSas",
+    "acceptSas",
+    "confirmSas",
+    "rejectSas",
+    "cancelVerification",
+    "verification",
+    "verifications",
+    "prekeyHealth",
+] as const;

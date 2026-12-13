@@ -135,6 +135,9 @@ export type ChatSessionGateState =
           readonly reason: GateLockReason;
           readonly onRetry?: () => void;
           readonly onStartVerification?: () => void;
+          readonly onAcceptIncomingVerification?: () => void;
+          readonly onOpenVerification?: () => void;
+          readonly verificationWaiting?: boolean;
           readonly onShowDevices?: () => void;
           readonly onClearOtherStore?: () => void;
       }

@@ -6,7 +6,12 @@
 import { describe, expect, it } from "vitest";
 import type * as Upstream from "../../../../../packages/chat-crypto/src/port";
 import { PORT_METHODS } from "../../../../../packages/chat-crypto/src/port";
-import { CHAT_PORT_METHODS, type ChatCryptoPort } from "./cryptoPortTypes";
+import {
+    CHAT_PORT_METHODS,
+    TRUST_PORT_METHODS,
+    type ChatCryptoPort,
+    type TrustCryptoPort,
+} from "./cryptoPortTypes";
 import type * as Local from "./cryptoPortTypes";
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
@@ -15,6 +20,17 @@ type Expect<T extends true> = T;
 export type Checks = [
     Expect<Equal<ChatCryptoPort, Pick<Upstream.CryptoPort, (typeof CHAT_PORT_METHODS)[number]>>>,
     Expect<Equal<keyof ChatCryptoPort, (typeof CHAT_PORT_METHODS)[number]>>,
+    Expect<Equal<TrustCryptoPort, Pick<Upstream.CryptoPort, (typeof TRUST_PORT_METHODS)[number]>>>,
+    Expect<Equal<keyof TrustCryptoPort, (typeof TRUST_PORT_METHODS)[number]>>,
+    Expect<Equal<Local.DeviceInfo, Upstream.DeviceInfo>>,
+    Expect<Equal<Local.AcknowledgeOutcome, Upstream.AcknowledgeOutcome>>,
+    Expect<Equal<Local.IdentityState, Upstream.IdentityState>>,
+    Expect<Equal<Local.CrossSigningState, Upstream.CrossSigningState>>,
+    Expect<Equal<Local.VerificationPhase, Upstream.VerificationPhase>>,
+    Expect<Equal<Local.VerificationEmoji, Upstream.VerificationEmoji>>,
+    Expect<Equal<Local.VerificationState, Upstream.VerificationState>>,
+    Expect<Equal<Local.PrekeyHealthReport, Upstream.PrekeyHealthReport>>,
+    Expect<Equal<Local.PrekeyProblem, Upstream.PrekeyProblem>>,
     Expect<Equal<Local.Result<number>, Upstream.Result<number>>>,
     Expect<Equal<Local.CryptoError, Upstream.CryptoError>>,
     Expect<Equal<Local.CryptoErrorCode, Upstream.CryptoErrorCode>>,
@@ -39,5 +55,6 @@ export type Checks = [
 describe("the crypto port's types", () => {
     it("names only methods the port has", () => {
         for (const m of CHAT_PORT_METHODS) expect(PORT_METHODS).toContain(m);
+        for (const m of TRUST_PORT_METHODS) expect(PORT_METHODS).toContain(m);
     });
 });

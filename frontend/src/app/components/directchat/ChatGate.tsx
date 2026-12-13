@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import {
     AlertTriangle,
     Lock,
@@ -11,6 +12,7 @@ import { FullScreenLoader } from "@/app/components/shared/FullScreenLoader";
 import { GlassCardUI } from "@/shared/ui/GlassCardUI";
 import { PillButtonUI } from "@/shared/ui/PillButtonUI";
 import { TextButtonUI } from "@/shared/ui/TextButtonUI";
+import { textButtonUIClassName } from "@/shared/ui/TextButtonUI.styles";
 import { ChatShell } from "./ChatShell";
 import { gateErrorCopy, lockScreenCopy } from "./messages";
 import type { ChatSessionGateState } from "./types";
@@ -133,6 +135,9 @@ export function ChatGate({
 
         case "locked": {
             const copy = lockScreenCopy(gate.reason);
+            const isApprovalLock =
+                gate.reason === "verify-this-device" ||
+                gate.reason === "no-other-device";
             return (
                 <GateCard
                     icon={<Lock className="h-5 w-5" />}
@@ -151,14 +156,35 @@ export function ChatGate({
                                         : "Try again"}
                                 </PillButtonUI>
                             )}
-                            {gate.onStartVerification && (
+                            {gate.onAcceptIncomingVerification && (
                                 <PillButtonUI
                                     tone="black"
                                     size="sm"
-                                    onClick={gate.onStartVerification}
+                                    onClick={gate.onAcceptIncomingVerification}
                                 >
-                                    Verify this browser
+                                    Accept incoming verification
                                 </PillButtonUI>
+                            )}
+                            {gate.onOpenVerification ? (
+                                <PillButtonUI
+                                    tone="black"
+                                    size="sm"
+                                    onClick={gate.onOpenVerification}
+                                >
+                                    Compare verification emoji
+                                </PillButtonUI>
+                            ) : (
+                                gate.onStartVerification && (
+                                    <PillButtonUI
+                                        tone="black"
+                                        size="sm"
+                                        onClick={gate.onStartVerification}
+                                    >
+                                        {gate.verificationWaiting
+                                            ? "Restart verification"
+                                            : "Verify this browser"}
+                                    </PillButtonUI>
+                                )
                             )}
                             {gate.onClearOtherStore && (
                                 <PillButtonUI
@@ -177,6 +203,17 @@ export function ChatGate({
                                     Show my devices
                                 </TextButtonUI>
                             )}
+                            {isApprovalLock && (
+                                <Link
+                                    href="/contact"
+                                    className={textButtonUIClassName({
+                                        size: "sm",
+                                        className: "underline underline-offset-2",
+                                    })}
+                                >
+                                    Contact your administrator
+                                </Link>
+                            )}
                         </>
                     }
                     footer={
@@ -184,7 +221,9 @@ export function ChatGate({
                             <span>
                                 {gate.reason === "no-other-device"
                                     ? "Contact your administrator if you need a new account."
-                                    : "Your browser keeps keys locally on this device only."}
+                                    : gate.reason === "verify-this-device"
+                                      ? "If you no longer have another approved device, your chat and past messages can't be recovered on this account."
+                                      : "Your browser keeps keys locally on this device only."}
                             </span>
                             <a
                                 href="/licences/chat-crypto/THIRD-PARTY-NOTICES.txt"

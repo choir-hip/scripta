@@ -18,6 +18,7 @@ interface StatusBannersProps {
     onDismissNewDeviceNotice?: () => void;
     onAcknowledgeContentLoss?: () => void;
     identityChangedUsers?: readonly string[];
+    identityChangedVerifiedUsers?: readonly string[];
     onAcceptIdentityChange?: (userIds: readonly string[]) => void;
     onShowIdentityDetails?: (userIds: readonly string[]) => void;
 }
@@ -28,9 +29,13 @@ export function StatusBanners({
     onDismissNewDeviceNotice,
     onAcknowledgeContentLoss,
     identityChangedUsers = [],
+    identityChangedVerifiedUsers = [],
     onAcceptIdentityChange,
     onShowIdentityDetails,
 }: StatusBannersProps) {
+    const hasVerifiedIdentityChange = identityChangedUsers.some((user) =>
+        identityChangedVerifiedUsers.includes(user),
+    );
     const showRetrying =
         status.phase === "backing-off" &&
         !status.cannotReach &&
@@ -233,7 +238,9 @@ export function StatusBanners({
                                     onAcceptIdentityChange(identityChangedUsers)
                                 }
                             >
-                                Accept
+                                {hasVerifiedIdentityChange
+                                    ? "Accept and verify again"
+                                    : "Accept"}
                             </TextButtonUI>
                         )}
                     </div>
