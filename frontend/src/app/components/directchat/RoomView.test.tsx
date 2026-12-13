@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { TimelineEntry } from "@/app/lib/chat/model";
@@ -287,5 +287,242 @@ describe("RoomView agent presence, hide-agents, identity notice, and system line
         );
 
         expect(screen.getByText("Alice added an agent")).toBeInTheDocument();
+    });
+
+    it("hides agent-refused, agent-prose-refused, and agent-content entries while keeping human claims-agent visible and omitting 'No messages yet' (Blocking #4 & Nit #3)", async () => {
+        const user = userEvent.setup();
+        const agentState = deriveRoomAgentState(
+            { [ALICE]: [AGENT_ID] },
+            { [AGENT_ID]: { owner: ALICE, runtime: "private-agent" } },
+            { [ALICE]: { m: "join", n: "Alice" } },
+        );
+
+        const entries: TimelineEntry[] = [
+            makeEmbedEntry("ev-embed-only"),
+            {
+                key: "ev-agent-artifact",
+                eventId: "$art1",
+                txnId: null,
+                sender: AGENT_ID,
+                ts: 1_700_000_001_000,
+                state: {
+                    s: "decrypted",
+                    content: { kind: "agent-content", type: "x.artifact.document" },
+                    senderKind: "agent",
+                    trust: "unverified",
+                    shield: { color: "red", code: "unverified", message: null },
+                    caution: null,
+                },
+            },
+            {
+                key: "ev-agent-prose",
+                eventId: "$prose1",
+                txnId: null,
+                sender: AGENT_ID,
+                ts: 1_700_000_002_000,
+                state: {
+                    s: "decrypted",
+                    content: { kind: "text", body: "ignored" },
+                    senderKind: "agent",
+                    trust: "unverified",
+                    shield: { color: "red", code: "unverified", message: null },
+                    caution: null,
+                },
+            },
+            {
+                key: "ev-agent-refused",
+                eventId: "$ref1",
+                txnId: null,
+                sender: AGENT_ID,
+                ts: 1_700_000_003_000,
+                state: {
+                    s: "decrypted",
+                    content: { kind: "agent-refused", reason: "own-origin-url" },
+                    senderKind: "agent",
+                    trust: "unverified",
+                    shield: { color: "red", code: "unverified", message: null },
+                    caution: null,
+                },
+            },
+            {
+                key: "ev-human-claims-agent",
+                eventId: "$claims1",
+                txnId: null,
+                sender: BOB,
+                ts: 1_700_000_004_000,
+                state: {
+                    s: "decrypted",
+                    content: { kind: "agent-refused", reason: "claims-agent" },
+                    senderKind: "human",
+                    trust: "unverified",
+                    shield: { color: "red", code: "unverified", message: null },
+                    caution: null,
+                },
+            },
+        ];
+
+        const { rerender } = render(
+            <RoomView
+                room={makeRoom({
+                    roomId: ROOM,
+                    name: "Working Group",
+                    directWith: null,
+                    agents: agentState,
+                })}
+                ownUserId={ALICE}
+                members={[
+                    { userId: ALICE, membership: "join", displayName: "Alice", powerLevel: 100 },
+                    { userId: BOB, membership: "join", displayName: "Bob", powerLevel: 0 },
+                ]}
+                timeline={{ roomId: ROOM, entries, hasOlder: false }}
+                status={DEFAULT_SYNC_STATUS}
+                draft=""
+                onDraftChange={vi.fn()}
+                onSend={vi.fn(() => ({ ok: true as const, key: "k1" }))}
+                onRetrySend={vi.fn()}
+                onDiscardSend={vi.fn()}
+                onLoadOlder={vi.fn(async () => ({ ok: true }))}
+                onAcknowledgeContentLoss={vi.fn()}
+            />,
+        );
+
+        await user.click(screen.getByRole("button", { name: "Members" }));
+        await user.click(screen.getByRole("checkbox", { name: "Hide agents" }));
+
+        expect(screen.queryByText("Quarterly Brief")).toBeNull();
+        expect(screen.queryByText("Document artifact")).toBeNull();
+        expect(
+            screen.queryByText(
+                "Agent chat messages are refused: agents may only share structured artifacts.",
+            ),
+        ).toBeNull();
+        expect(
+            screen.queryByText(
+                "An agent sent a link to this app, which isn't allowed here.",
+            ),
+        ).toBeNull();
+        // Human claims-agent refusal stays visible
+        expect(
+            screen.getByText("An agent sent something this app doesn't show."),
+        ).toBeInTheDocument();
+
+        // When a room only has agent entries and hideAgents is true -> NO "No messages yet" below hidden notice
+        rerender(
+            <RoomView
+                room={makeRoom({
+                    roomId: ROOM,
+                    name: "Working Group",
+                    directWith: null,
+                    agents: agentState,
+                })}
+                ownUserId={ALICE}
+                members={[
+                    { userId: ALICE, membership: "join", displayName: "Alice", powerLevel: 100 },
+                ]}
+                timeline={{
+                    roomId: ROOM,
+                    entries: entries.slice(0, 4),
+                    hasOlder: false,
+                }}
+                status={DEFAULT_SYNC_STATUS}
+                draft=""
+                onDraftChange={vi.fn()}
+                onSend={vi.fn(() => ({ ok: true as const, key: "k1" }))}
+                onRetrySend={vi.fn()}
+                onDiscardSend={vi.fn()}
+                onLoadOlder={vi.fn(async () => ({ ok: true }))}
+                onAcknowledgeContentLoss={vi.fn()}
+                hideAgents={true}
+            />,
+        );
+        expect(
+            screen.getByText(/Agent artifacts hidden in this room/),
+        ).toBeInTheDocument();
+        expect(screen.queryByText("No messages yet")).toBeNull();
+    });
+
+    it("guards handleAcceptAgentIdentity against room switch and unmount (Blocking #5)", async () => {
+        const user = userEvent.setup();
+        const ROOM_A = "!roomA:home.example";
+        const ROOM_B = "!roomB:home.example";
+
+        let rejectRoomA!: (err: Error) => void;
+        const onAccept = vi.fn().mockImplementationOnce(
+            () =>
+                new Promise((_res, rej) => {
+                    rejectRoomA = rej;
+                }),
+        );
+
+        const makeProps = (roomId: string, name: string) => {
+            const agentState = deriveRoomAgentState(
+                { [ALICE]: [AGENT_ID] },
+                { [AGENT_ID]: { owner: ALICE, runtime: "private-agent" } },
+                { [ALICE]: { m: "join", n: "Alice" } },
+            );
+            return {
+                room: makeRoom({ roomId, name, directWith: null, agents: agentState }),
+                ownUserId: ALICE,
+                members: [
+                    { userId: ALICE, membership: "join" as const, displayName: "Alice", powerLevel: 100 },
+                ],
+                timeline: { roomId, entries: [], hasOlder: false },
+                status: DEFAULT_SYNC_STATUS,
+                draft: "",
+                onDraftChange: vi.fn(),
+                onSend: vi.fn(() => ({ ok: true as const, key: "k1" })),
+                onRetrySend: vi.fn(),
+                onDiscardSend: vi.fn(),
+                onLoadOlder: vi.fn(async () => ({ ok: true })),
+                onAcknowledgeContentLoss: vi.fn(),
+                memberIdentity: { [AGENT_ID]: "changed" as const },
+                onAcceptAgentIdentityChange: onAccept,
+            };
+        };
+
+        const { rerender, unmount } = render(<RoomView {...makeProps(ROOM_A, "Room A")} />);
+
+        await user.click(
+            screen.getByRole("button", { name: "Accept new agent identity" }),
+        );
+        await waitFor(() => expect(rejectRoomA).toBeDefined());
+        expect(
+            screen.getByRole("button", { name: "Accept new agent identity" }),
+        ).toBeDisabled();
+
+        // Switch to Room B while Room A's accept is still pending
+        rerender(<RoomView {...makeProps(ROOM_B, "Room B")} />);
+        expect(
+            screen.getByRole("button", { name: "Accept new agent identity" }),
+        ).toBeEnabled();
+
+        // Reject Room A's stale promise -> Room B must NOT show Room A's error
+        await act(async () => {
+            rejectRoomA(new Error("stale room A failure"));
+            await Promise.resolve();
+        });
+        expect(
+            screen.queryByText(
+                "Could not accept this agent's identity. Please try again.",
+            ),
+        ).toBeNull();
+        expect(
+            screen.getByRole("button", { name: "Accept new agent identity" }),
+        ).toBeEnabled();
+
+        // Test unmount guard with pending accept
+        let resolveRoomB!: (v: { ok: false; message: string }) => void;
+        onAccept.mockImplementationOnce(
+            () => new Promise((r) => (resolveRoomB = r)),
+        );
+        await user.click(
+            screen.getByRole("button", { name: "Accept new agent identity" }),
+        );
+        await waitFor(() => expect(resolveRoomB).toBeDefined());
+        unmount();
+        await act(async () => {
+            resolveRoomB({ ok: false, message: "unmounted error" });
+            await Promise.resolve();
+        });
     });
 });

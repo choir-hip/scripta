@@ -1,11 +1,11 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { buildAgentRoomSummary } from "@/app/lib/chat/agentActions";
 import { deriveRoomAgentState } from "@/app/lib/chat/roomState";
-import type { AgentThreadGrant } from "@/app/lib/mikeApi";
+import { MikeApiError, type AgentThreadGrant } from "@/app/lib/mikeApi";
 import type { ChatAgentActions } from "../types";
 import { AgentsSection } from "./AgentsSection";
 
@@ -291,5 +291,177 @@ describe("AgentsSection (S6 F3)", () => {
             expect(src).not.toMatch(/\b(Scripta|Mike|Choir)\b/);
             expect(src).not.toMatch(/verify.*agent|agent.*verify/i);
         }
+    });
+
+    it("surfaces listGrants failure in ConfirmPopup without calling removeOwnAgent and prefers matching ownPrincipal.principalId (Blocking #2)", async () => {
+        const user = userEvent.setup();
+        const listGrants = vi
+            .fn()
+            .mockRejectedValueOnce(
+                new MikeApiError({
+                    status: 401,
+                    code: null,
+                    message: "RAW_SECRET_TOKEN_ERROR",
+                }),
+            )
+            .mockResolvedValueOnce([
+                makeGrant({ id: "grant-other", principal_id: "p-other", state: "active" }),
+                makeGrant({ id: "grant-own", principal_id: "p-own", state: "pending" }),
+            ]);
+        const removeOwnAgent = vi.fn(async () => ({
+            ok: true as const,
+            grant: makeGrant({ id: "grant-own", state: "revoked" }),
+            agents: [],
+        }));
+
+        const agentState = deriveRoomAgentState(
+            { [ALICE]: [OWN_AGENT] },
+            { [OWN_AGENT]: { owner: ALICE, runtime: "private-agent" } },
+            { [ALICE]: { m: "join", n: "Alice" } },
+        );
+        const summary = buildAgentRoomSummary(
+            { roomId: ROOM, agents: agentState },
+            ALICE,
+            { [ALICE]: "Alice" },
+        );
+
+        render(
+            <AgentsSection
+                roomId={ROOM}
+                defaultRoomLabel="Working Group"
+                isDirect={false}
+                summary={summary}
+                hideAgents={false}
+                onToggleHideAgents={vi.fn()}
+                agentActions={{
+                    ownPrincipal: { principalId: "p-own", agentUserId: OWN_AGENT },
+                    listGrants,
+                    removeOwnAgent,
+                }}
+            />,
+        );
+
+        await user.click(screen.getByRole("button", { name: "Remove" }));
+        await user.click(screen.getAllByRole("button", { name: "Remove" }).at(-1)!);
+
+        const alert = await screen.findByRole("alert");
+        expect(alert).toHaveTextContent("Sign in again to manage agents.");
+        expect(alert).not.toHaveTextContent("RAW_SECRET_TOKEN_ERROR");
+        expect(removeOwnAgent).not.toHaveBeenCalled();
+
+        // Retry succeeds and prefers the grant matching ownPrincipal.principalId
+        await user.click(screen.getAllByRole("button", { name: "Remove" }).at(-1)!);
+        await waitFor(() =>
+            expect(removeOwnAgent).toHaveBeenCalledWith({
+                roomId: ROOM,
+                agentUserId: OWN_AGENT,
+                grantId: "grant-own",
+                existingAgents: [OWN_AGENT],
+                isDirect: false,
+            }),
+        );
+    });
+
+    it("resets addSubmitting/removing on room switch and ignores stale in-flight settlements across room switches (Blocking #2 & #3)", async () => {
+        const user = userEvent.setup();
+        const ROOM_A = "!roomA:home.example";
+        const ROOM_B = "!roomB:home.example";
+
+        let resolveAddA!: (v: { ok: false; code: "failed"; message: string }) => void;
+        const addOwnAgent = vi
+            .fn<NonNullable<ChatAgentActions["addOwnAgent"]>>()
+            .mockImplementationOnce(
+                () => new Promise((r) => (resolveAddA = r)),
+            )
+            .mockResolvedValueOnce({
+                ok: true,
+                grant: makeGrant({ room_id: ROOM_B }),
+                agents: [OWN_AGENT],
+            });
+
+        let resolveListGrantsA!: (v: AgentThreadGrant[]) => void;
+        const listGrants = vi
+            .fn()
+            .mockImplementationOnce(
+                () => new Promise<AgentThreadGrant[]>((r) => (resolveListGrantsA = r)),
+            )
+            .mockResolvedValue([]);
+        const removeOwnAgent = vi.fn(async () => ({
+            ok: true as const,
+            grant: null,
+            agents: [],
+        }));
+
+        const makeProps = (roomId: string, label: string, withOwnAgent: boolean) => {
+            const agentState = withOwnAgent
+                ? deriveRoomAgentState(
+                      { [ALICE]: [OWN_AGENT] },
+                      { [OWN_AGENT]: { owner: ALICE, runtime: "private-agent" } },
+                      { [ALICE]: { m: "join", n: "Alice" } },
+                  )
+                : deriveRoomAgentState({}, {}, {});
+            const summary = buildAgentRoomSummary(
+                { roomId, agents: agentState },
+                ALICE,
+                { [ALICE]: "Alice" },
+            );
+            return {
+                roomId,
+                defaultRoomLabel: label,
+                isDirect: false,
+                summary,
+                hideAgents: false,
+                onToggleHideAgents: vi.fn(),
+                agentActions: {
+                    ownPrincipal: { principalId: "p1", agentUserId: OWN_AGENT },
+                    listGrants,
+                    addOwnAgent,
+                    removeOwnAgent,
+                },
+            };
+        };
+
+        const { rerender } = render(<AgentsSection {...makeProps(ROOM_A, "Room A", false)} />);
+
+        // 1) Start addOwnAgent in Room A, switch to Room B, then back to Room A -> addSubmitting must NOT be stuck
+        await user.click(screen.getByRole("button", { name: "Add my agent" }));
+        await user.click(screen.getByRole("button", { name: "Add agent" }));
+        expect(screen.getByRole("button", { name: "Adding…" })).toBeDisabled();
+
+        rerender(<AgentsSection {...makeProps(ROOM_B, "Room B", false)} />);
+        expect(screen.queryByRole("dialog")).toBeNull();
+
+        await user.click(screen.getByRole("button", { name: "Add my agent" }));
+        expect(screen.getByRole("button", { name: "Add agent" })).toBeEnabled();
+
+        // Settle Room A's stale add promise while in Room B -> Room B modal stays clean & enabled
+        await act(async () => {
+            resolveAddA({ ok: false, code: "failed", message: "Stale Room A error" });
+            await Promise.resolve();
+        });
+        expect(screen.queryByRole("alert")).toBeNull();
+        expect(screen.getByRole("button", { name: "Add agent" })).toBeEnabled();
+        await user.click(screen.getByRole("button", { name: "Cancel" }));
+
+        // 2) Start remove in Room A (pending listGrants), switch to Room B, settle Room A's listGrants -> must NOT call removeOwnAgent
+        rerender(<AgentsSection {...makeProps(ROOM_A, "Room A", true)} />);
+        await user.click(screen.getByRole("button", { name: "Remove" }));
+        await user.click(screen.getAllByRole("button", { name: "Remove" }).at(-1)!);
+        await waitFor(() => expect(resolveListGrantsA).toBeDefined());
+
+        rerender(<AgentsSection {...makeProps(ROOM_B, "Room B", true)} />);
+        await act(async () => {
+            resolveListGrantsA([makeGrant({ room_id: ROOM_A })]);
+            await Promise.resolve();
+        });
+        expect(removeOwnAgent).not.toHaveBeenCalled();
+
+        // Switch back to Room A -> Remove works normally (removing wasn't stuck)
+        rerender(<AgentsSection {...makeProps(ROOM_A, "Room A", true)} />);
+        await user.click(screen.getByRole("button", { name: "Remove" }));
+        const confirmBtn = screen.getAllByRole("button", { name: "Remove" }).at(-1)!;
+        expect(confirmBtn).toBeEnabled();
+        await user.click(confirmBtn);
+        await waitFor(() => expect(removeOwnAgent).toHaveBeenCalledTimes(1));
     });
 });

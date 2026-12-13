@@ -112,23 +112,30 @@ function dayKey(ts: number | null): string | null {
     return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
 }
 
-function isHiddenAgentEmbed(
+function isHiddenAgentEntry(
     entry: TimelineEntry,
     resolveArtifactEmbed?: ArtifactEmbedResolver,
 ): boolean {
     if (entry.state.s !== "decrypted") return false;
-    if (entry.state.content.kind === "embed") return true;
-    if (entry.state.content.kind === "agent-content") {
-        return (
-            resolveDecryptedRender(
-                entry,
-                entry.state.content,
-                entry.state.senderKind,
-                resolveArtifactEmbed,
-            ).kind === "agent-artifact"
-        );
+    const rendered = resolveDecryptedRender(
+        entry,
+        entry.state.content,
+        entry.state.senderKind,
+        resolveArtifactEmbed,
+    );
+    switch (rendered.kind) {
+        case "embed":
+        case "agent-artifact":
+        case "agent-prose-refused":
+            return true;
+        case "agent-refused":
+            return (
+                entry.state.senderKind === "agent" &&
+                rendered.reason !== "claims-agent"
+            );
+        default:
+            return false;
     }
-    return false;
 }
 
 function failedIdentityUsers(entries: readonly TimelineEntry[]): string[] {
@@ -196,6 +203,9 @@ export function RoomView({
     );
     const scrollRef = useRef<HTMLDivElement | null>(null);
     const nearBottomRef = useRef(true);
+    const mountedRef = useRef(true);
+    const roomIdRef = useRef(room.roomId);
+    const acceptAgentOpRef = useRef(0);
     const prevRoomIdRef = useRef(room.roomId);
     const prevAgentsByRoomRef = useRef<Record<string, RoomAgentState>>({});
     const showScrollBottom = scrollBottomRoomId === room.roomId;
@@ -225,7 +235,7 @@ export function RoomView({
             hideAgents
                 ? entries.filter(
                       (entry) =>
-                          !isHiddenAgentEmbed(entry, resolveArtifactEmbed),
+                          !isHiddenAgentEntry(entry, resolveArtifactEmbed),
                   )
                 : entries,
         [entries, hideAgents, resolveArtifactEmbed],
@@ -284,6 +294,16 @@ export function RoomView({
     }, [room.roomId, room.agents, memberNames]);
 
     useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+        };
+    }, []);
+
+    useEffect(() => {
+        roomIdRef.current = room.roomId;
+        acceptAgentOpRef.current += 1;
+        setAcceptingAgentId(null);
         setAgentIdentityError(null);
     }, [room.roomId]);
 
@@ -318,10 +338,19 @@ export function RoomView({
 
     function handleAcceptAgentIdentity(agentUserId: string) {
         if (!onAcceptAgentIdentityChange || acceptingAgentId !== null) return;
+        const targetRoomId = room.roomId;
+        const op = ++acceptAgentOpRef.current;
         setAcceptingAgentId(agentUserId);
         setAgentIdentityError(null);
         void Promise.resolve(onAcceptAgentIdentityChange(agentUserId))
             .then((res) => {
+                if (
+                    !mountedRef.current ||
+                    roomIdRef.current !== targetRoomId ||
+                    acceptAgentOpRef.current !== op
+                ) {
+                    return;
+                }
                 if (
                     res &&
                     typeof res === "object" &&
@@ -334,12 +363,25 @@ export function RoomView({
                 }
             })
             .catch(() => {
+                if (
+                    !mountedRef.current ||
+                    roomIdRef.current !== targetRoomId ||
+                    acceptAgentOpRef.current !== op
+                ) {
+                    return;
+                }
                 setAgentIdentityError(
                     "Could not accept this agent's identity. Please try again.",
                 );
             })
             .finally(() => {
-                setAcceptingAgentId(null);
+                if (
+                    mountedRef.current &&
+                    roomIdRef.current === targetRoomId &&
+                    acceptAgentOpRef.current === op
+                ) {
+                    setAcceptingAgentId(null);
+                }
             });
     }
 
@@ -613,7 +655,7 @@ export function RoomView({
                                 </div>
                             )}
 
-                            {visibleEntries.length === 0 &&
+                            {entries.length === 0 &&
                             visibleAgentNotices.length === 0 ? (
                                 <div className="py-10">
                                     <EmptyState
@@ -624,7 +666,8 @@ export function RoomView({
                                         description="Send an encrypted message to start the conversation."
                                     />
                                 </div>
-                            ) : (
+                            ) : visibleEntries.length === 0 &&
+                              visibleAgentNotices.length === 0 ? null : (
                                 <>
                                     {visibleEntries.map((entry, index) => {
                                         const currentDay = dayKey(entry.ts);

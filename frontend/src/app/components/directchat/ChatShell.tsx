@@ -8,6 +8,7 @@ import type {
     SyncStatus,
     TimelineView,
 } from "@/app/lib/chat/model";
+import type { AgentThreadGrant } from "@/app/lib/mikeApi";
 import { EmptyState } from "@/app/components/ui/empty-state";
 import { LIQUID_GLASS_FLOAT_CLASS } from "@/app/components/ui/liquid-surface";
 import { GlassIconButtonUI } from "@/shared/ui/GlassIconButtonUI";
@@ -599,6 +600,45 @@ export function ChatShell({
                     onClose={() => setGrantsModalOpen(false)}
                     listGrants={agentActions.listGrants}
                     revokeGrant={agentActions.revokeGrant}
+                    onRevoked={(grant: AgentThreadGrant) => {
+                        if (!agentActions.removeOwnAgent) return;
+                        const room = client.room(grant.room_id);
+                        if (!room || room.membership !== "join") return;
+                        const ownGranted = Object.hasOwn(
+                            room.agents.grants,
+                            ownUserId,
+                        )
+                            ? room.agents.grants[ownUserId]
+                            : [];
+                        if (ownGranted.length === 0) return;
+
+                        let targetAgentUserId: string | null = null;
+                        if (agentActions.ownPrincipal) {
+                            if (
+                                agentActions.ownPrincipal.principalId ===
+                                    grant.principal_id &&
+                                ownGranted.includes(
+                                    agentActions.ownPrincipal.agentUserId,
+                                )
+                            ) {
+                                targetAgentUserId =
+                                    agentActions.ownPrincipal.agentUserId;
+                            }
+                        } else if (ownGranted.length === 1) {
+                            targetAgentUserId = ownGranted[0];
+                        }
+                        if (!targetAgentUserId) return;
+
+                        void Promise.resolve(
+                            agentActions.removeOwnAgent({
+                                roomId: room.roomId,
+                                agentUserId: targetAgentUserId,
+                                grantId: null,
+                                existingAgents: ownGranted,
+                                isDirect: room.directWith !== null,
+                            }),
+                        ).catch(() => undefined);
+                    }}
                 />
             )}
         </div>

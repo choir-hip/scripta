@@ -79,6 +79,8 @@ export interface AddOwnAgentDeps {
         grantId: string,
         signal?: AbortSignal,
     ) => Promise<AgentThreadGrant>;
+    readonly setAgentGrant?: typeof api.setAgentGrant;
+    readonly invite?: typeof api.invite;
     readonly signal?: AbortSignal;
 }
 
@@ -96,6 +98,7 @@ export interface RemoveOwnAgentDeps {
         grantId: string,
         signal?: AbortSignal,
     ) => Promise<AgentThreadGrant>;
+    readonly setAgentGrant?: typeof api.setAgentGrant;
     readonly signal?: AbortSignal;
 }
 
@@ -195,7 +198,7 @@ export function formatThreadAddress(
     viaServer?: string | null,
 ): string | null {
     const trimmed = roomId.trim();
-    if (!isRoomId(trimmed)) return null;
+    if (!isRoomId(trimmed) || /[?#/]/.test(trimmed)) return null;
     const base = `matrix:roomid/${trimmed.slice(1)}`;
     if (typeof viaServer === "string") {
         const server = viaServer.trim();
@@ -377,6 +380,8 @@ export async function addOwnAgentToRoom(
     const revokeGrant =
         deps?.revokeGrant ??
         (deps?.createGrant ? undefined : revokeAgentThreadGrant);
+    const setAgentGrant = deps?.setAgentGrant ?? api.setAgentGrant;
+    const invite = deps?.invite ?? api.invite;
 
     let createdGrant: AgentThreadGrant;
     try {
@@ -397,14 +402,14 @@ export async function addOwnAgentToRoom(
         return mapBackendGrantError(error);
     }
 
-    const stateResult = await api.setAgentGrant(
+    const stateResult = await setAgentGrant(
         args.session,
         { roomId, agents: mergedAgents },
         { signal: deps?.signal },
     );
     if (!stateResult.ok) {
         if (revokeGrant) {
-            await revokeGrant(createdGrant.id, deps?.signal).catch(() => undefined);
+            await revokeGrant(createdGrant.id).catch(() => undefined);
         }
         return mapAgentMatrixFailure(stateResult, {
             action: "grant-state",
@@ -412,23 +417,20 @@ export async function addOwnAgentToRoom(
         });
     }
 
-    const inviteResult = await api.invite(
+    const inviteResult = await invite(
         args.session,
         { roomId, userId: agentUserId },
         { signal: deps?.signal },
     );
     if (!inviteResult.ok) {
         if (!alreadyGranted) {
-            await api
-                .setAgentGrant(
-                    args.session,
-                    { roomId, agents: previousAgents },
-                    { signal: deps?.signal },
-                )
-                .catch(() => undefined);
+            await setAgentGrant(args.session, {
+                roomId,
+                agents: previousAgents,
+            }).catch(() => undefined);
         }
         if (revokeGrant) {
-            await revokeGrant(createdGrant.id, deps?.signal).catch(() => undefined);
+            await revokeGrant(createdGrant.id).catch(() => undefined);
         }
         return mapAgentMatrixFailure(inviteResult, {
             action: "invite",
@@ -477,7 +479,8 @@ export async function removeOwnAgentFromRoom(
     const remainingAgents = uniqueValidUserIds(args.existingAgents).filter(
         (id) => id !== agentUserId,
     );
-    const stateResult = await api.setAgentGrant(
+    const setAgentGrant = deps?.setAgentGrant ?? api.setAgentGrant;
+    const stateResult = await setAgentGrant(
         args.session,
         { roomId, agents: remainingAgents },
         { signal: deps?.signal },

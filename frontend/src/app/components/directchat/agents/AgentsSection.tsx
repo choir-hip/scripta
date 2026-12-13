@@ -7,10 +7,12 @@ import { Modal } from "@/app/components/modals/Modal";
 import { ConfirmPopup } from "@/app/components/popups/ConfirmPopup";
 import { TABLE_CHECKBOX_CLASS } from "@/app/components/shared/TablePrimitive";
 import { FieldLabel, FormTextInput } from "@/app/components/ui/form-field";
-import type {
-    AgentMemberSummary,
-    AgentRoomSummary,
+import {
+    mapBackendGrantError,
+    type AgentMemberSummary,
+    type AgentRoomSummary,
 } from "@/app/lib/chat/agentActions";
+import type { AgentThreadGrant } from "@/app/lib/mikeApi";
 import { userFacingApiError } from "@/app/lib/userFacingError";
 import { cn } from "@/app/lib/utils";
 import { PillButtonUI } from "@/shared/ui/PillButtonUI";
@@ -78,6 +80,8 @@ export function AgentsSection({
 
     const mountedRef = useRef(true);
     const roomIdRef = useRef(roomId);
+    const addOpRef = useRef(0);
+    const removeOpRef = useRef(0);
     const copyTimerRef = useRef<number | null>(null);
 
     useEffect(() => {
@@ -92,8 +96,12 @@ export function AgentsSection({
 
     useEffect(() => {
         roomIdRef.current = roomId;
+        addOpRef.current += 1;
+        removeOpRef.current += 1;
         setAddOpen(false);
+        setAddSubmitting(false);
         setPendingRemove(null);
+        setRemoving(false);
         setAddError(null);
         setRemoveError(null);
     }, [roomId]);
@@ -165,6 +173,7 @@ export function AgentsSection({
             setAddError("Select at least one artifact type.");
             return;
         }
+        const op = ++addOpRef.current;
         setAddSubmitting(true);
         setAddError(null);
         try {
@@ -176,7 +185,13 @@ export function AgentsSection({
                 existingAgents: summary.ownGrantedAgents,
                 isDirect,
             });
-            if (!mountedRef.current || roomIdRef.current !== roomId) return;
+            if (
+                !mountedRef.current ||
+                roomIdRef.current !== roomId ||
+                addOpRef.current !== op
+            ) {
+                return;
+            }
             if (!res.ok) {
                 setAddError(res.message);
                 return;
@@ -184,7 +199,13 @@ export function AgentsSection({
             setAddOpen(false);
             onAgentUpdated?.();
         } catch (err: unknown) {
-            if (!mountedRef.current || roomIdRef.current !== roomId) return;
+            if (
+                !mountedRef.current ||
+                roomIdRef.current !== roomId ||
+                addOpRef.current !== op
+            ) {
+                return;
+            }
             setAddError(
                 userFacingApiError(
                     err,
@@ -192,7 +213,11 @@ export function AgentsSection({
                 ),
             );
         } finally {
-            if (mountedRef.current && roomIdRef.current === roomId) {
+            if (
+                mountedRef.current &&
+                roomIdRef.current === roomId &&
+                addOpRef.current === op
+            ) {
                 setAddSubmitting(false);
             }
         }
@@ -201,20 +226,44 @@ export function AgentsSection({
     async function handleConfirmRemove() {
         if (!pendingRemove || !agentActions?.removeOwnAgent || removing) return;
         const target = pendingRemove;
+        const op = ++removeOpRef.current;
         setRemoving(true);
         setRemoveError(null);
         try {
             let grantId: string | null = null;
             if (agentActions.listGrants) {
+                let grants: AgentThreadGrant[];
                 try {
-                    const grants = await agentActions.listGrants({ roomId });
-                    const live = grants.find(
-                        (g) => g.room_id === roomId && g.state !== "revoked",
-                    );
-                    grantId = live?.id ?? null;
-                } catch {
-                    grantId = null;
+                    grants = await agentActions.listGrants({ roomId });
+                } catch (err: unknown) {
+                    if (
+                        !mountedRef.current ||
+                        roomIdRef.current !== roomId ||
+                        removeOpRef.current !== op
+                    ) {
+                        return;
+                    }
+                    setRemoveError(mapBackendGrantError(err).message);
+                    return;
                 }
+                if (
+                    !mountedRef.current ||
+                    roomIdRef.current !== roomId ||
+                    removeOpRef.current !== op
+                ) {
+                    return;
+                }
+                const candidates = grants.filter(
+                    (g) => g.room_id === roomId && g.state !== "revoked",
+                );
+                const ownPrincipalId = agentActions.ownPrincipal?.principalId;
+                const live =
+                    (ownPrincipalId
+                        ? candidates.find(
+                              (g) => g.principal_id === ownPrincipalId,
+                          )
+                        : undefined) ?? candidates[0];
+                grantId = live?.id ?? null;
             }
             const res = await agentActions.removeOwnAgent({
                 roomId,
@@ -223,7 +272,13 @@ export function AgentsSection({
                 existingAgents: summary.ownGrantedAgents,
                 isDirect,
             });
-            if (!mountedRef.current || roomIdRef.current !== roomId) return;
+            if (
+                !mountedRef.current ||
+                roomIdRef.current !== roomId ||
+                removeOpRef.current !== op
+            ) {
+                return;
+            }
             if (!res.ok) {
                 setRemoveError(res.message);
                 return;
@@ -231,7 +286,13 @@ export function AgentsSection({
             setPendingRemove(null);
             onAgentUpdated?.();
         } catch (err: unknown) {
-            if (!mountedRef.current || roomIdRef.current !== roomId) return;
+            if (
+                !mountedRef.current ||
+                roomIdRef.current !== roomId ||
+                removeOpRef.current !== op
+            ) {
+                return;
+            }
             setRemoveError(
                 userFacingApiError(
                     err,
@@ -239,7 +300,11 @@ export function AgentsSection({
                 ),
             );
         } finally {
-            if (mountedRef.current && roomIdRef.current === roomId) {
+            if (
+                mountedRef.current &&
+                roomIdRef.current === roomId &&
+                removeOpRef.current === op
+            ) {
                 setRemoving(false);
             }
         }

@@ -104,6 +104,9 @@ describe("formatThreadAddress (§B.1)", () => {
             "matrix:roomid/abc123:home.example",
         );
         expect(formatThreadAddress("not-a-room")).toBeNull();
+        expect(formatThreadAddress("!abc123:home.example?via=evil")).toBeNull();
+        expect(formatThreadAddress("!abc123:home.example#frag")).toBeNull();
+        expect(formatThreadAddress("!abc123/sub:home.example")).toBeNull();
     });
 });
 
@@ -352,7 +355,7 @@ describe("addOwnAgentToRoom (§C.6 order)", () => {
             code: "forbidden",
             message: "Only room moderators and admins can add an agent here.",
         });
-        expect(revokeGrant).toHaveBeenCalledWith(grant.id, undefined);
+        expect(revokeGrant).toHaveBeenCalledWith(grant.id);
 
         // Step 2 failure in 1:1 room (pre-P1 §J #9 note) without revokeGrant injected
         vi.spyOn(api, "setAgentGrant").mockResolvedValueOnce(
@@ -398,13 +401,11 @@ describe("addOwnAgentToRoom (§C.6 order)", () => {
             { createGrant: async () => grant, revokeGrant: revokeGrant2 },
         );
         expect(resInviteFail).toMatchObject({ ok: false, code: "not-found" });
-        expect(setGrantSpy).toHaveBeenNthCalledWith(
-            2,
-            session,
-            { roomId: ROOM, agents: [AGENT_2] },
-            { signal: undefined },
-        );
-        expect(revokeGrant2).toHaveBeenCalledTimes(1);
+        expect(setGrantSpy).toHaveBeenNthCalledWith(2, session, {
+            roomId: ROOM,
+            agents: [AGENT_2],
+        });
+        expect(revokeGrant2).toHaveBeenCalledWith(grant.id);
 
         // Step 3 failure when agent was already in existingAgents -> skips state rollback
         const setGrantSpyAlready = vi.spyOn(api, "setAgentGrant");
@@ -500,6 +501,82 @@ describe("addOwnAgentToRoom (§C.6 order)", () => {
         vi.unstubAllGlobals();
         vi.restoreAllMocks();
     });
+
+    it("does not pass caller abort signal into rollback revokeGrant or rollback setAgentGrant (Nit #1)", async () => {
+        const { session } = await setupSession();
+        const grant = makeGrant();
+
+        // 1) Step 2 aborted -> rollback revokeGrant runs without caller signal
+        const ac1 = new AbortController();
+        const revokeStep2 = vi.fn(async (_id: string, signal?: AbortSignal) => {
+            expect(signal).toBeUndefined();
+            return grant;
+        });
+        const setGrantStep2 = vi.fn(async () => {
+            ac1.abort();
+            return failure("aborted", false);
+        });
+        const resStep2 = await addOwnAgentToRoom(
+            {
+                session,
+                roomId: ROOM,
+                principalId: PRINCIPAL_ID,
+                agentUserId: AGENT_1,
+                label: "Room",
+            },
+            {
+                createGrant: async () => grant,
+                revokeGrant: revokeStep2,
+                setAgentGrant: setGrantStep2,
+                signal: ac1.signal,
+            },
+        );
+        expect(resStep2).toMatchObject({ ok: false, code: "network" });
+        expect(revokeStep2).toHaveBeenCalledTimes(1);
+        expect(revokeStep2).toHaveBeenCalledWith(grant.id);
+
+        // 2) Step 3 aborted -> rollback setAgentGrant & revokeGrant both run without caller signal
+        const ac2 = new AbortController();
+        const revokeStep3 = vi.fn(async (_id: string, signal?: AbortSignal) => {
+            expect(signal).toBeUndefined();
+            return grant;
+        });
+        const setGrantStep3 = vi
+            .fn()
+            .mockResolvedValueOnce({ ok: true, value: { eventId: "$ok" } })
+            .mockImplementationOnce(async (_s, _a, opts?: { signal?: AbortSignal }) => {
+                expect(opts?.signal).toBeUndefined();
+                return { ok: true, value: { eventId: "$rb" } };
+            });
+        const inviteStep3 = vi.fn(async () => {
+            ac2.abort();
+            return failure("aborted", false);
+        });
+        const resStep3 = await addOwnAgentToRoom(
+            {
+                session,
+                roomId: ROOM,
+                principalId: PRINCIPAL_ID,
+                agentUserId: AGENT_1,
+                label: "Room",
+                existingAgents: [AGENT_2],
+            },
+            {
+                createGrant: async () => grant,
+                revokeGrant: revokeStep3,
+                setAgentGrant: setGrantStep3,
+                invite: inviteStep3,
+                signal: ac2.signal,
+            },
+        );
+        expect(resStep3).toMatchObject({ ok: false, code: "network" });
+        expect(setGrantStep3).toHaveBeenNthCalledWith(2, session, {
+            roomId: ROOM,
+            agents: [AGENT_2],
+        });
+        expect(revokeStep3).toHaveBeenCalledTimes(1);
+        expect(revokeStep3).toHaveBeenCalledWith(grant.id);
+    });
 });
 
 describe("removeOwnAgentFromRoom", () => {
@@ -546,13 +623,20 @@ describe("removeOwnAgentFromRoom", () => {
         });
         expect(resDefaultRevoke).toEqual({ ok: true, grant: revoked, agents: [] });
 
-        // Without grantId (only Matrix state cleanup), preserving other agent
-        const resNoGrant = await removeOwnAgentFromRoom({
-            session,
-            roomId: ROOM,
-            agentUserId: AGENT_1,
-            existingAgents: [AGENT_1, AGENT_2],
-        });
+        const resNoGrant = await removeOwnAgentFromRoom(
+            {
+                session,
+                roomId: ROOM,
+                agentUserId: AGENT_1,
+                existingAgents: [AGENT_1, AGENT_2],
+            },
+            {
+                setAgentGrant: async (_s, args) => {
+                    expect(args.agents).toEqual([AGENT_2]);
+                    return { ok: true, value: { eventId: "$del2" } };
+                },
+            },
+        );
         expect(resNoGrant).toEqual({ ok: true, grant: null, agents: [AGENT_2] });
 
         vi.restoreAllMocks();
