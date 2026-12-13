@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 import { checkHomeserverBase, type HomeserverBase } from "./baseUrl";
-import { ENDPOINTS, endpointUrl, type Endpoint, type EndpointName } from "./endpoints";
+import { ENDPOINTS, endpointUrl, snapshotEndpoint, type Endpoint, type EndpointName } from "./endpoints";
 
 const base = checkHomeserverBase("https://hs.example/m") as HomeserverBase;
 
@@ -29,6 +29,7 @@ const EXAMPLES: { readonly [N in EndpointName]: Extract<Endpoint, { name: N }> }
     messages: { name: "messages", roomId: "!r:hs.example", query: { dir: "b" } },
     members: { name: "members", roomId: "!r:hs.example", query: {} },
     "room-encryption-state": { name: "room-encryption-state", roomId: "!r:hs.example" },
+    "agent-grant-state": { name: "agent-grant-state", roomId: "!r:hs.example", stateKey: "@a:hs.example" },
     "read-markers": { name: "read-markers", roomId: "!r:hs.example" },
     "direct-rooms": { name: "direct-rooms", userId: "@a:hs.example" },
     profile: { name: "profile", userId: "@a:hs.example" },
@@ -59,6 +60,7 @@ const ALLOWED = [
     "GET /m/_matrix/client/v3/rooms/!r%3Ahs.example/messages?dir=b",
     "GET /m/_matrix/client/v3/rooms/!r%3Ahs.example/members",
     "GET /m/_matrix/client/v3/rooms/!r%3Ahs.example/state/m.room.encryption",
+    "PUT /m/_matrix/client/v3/rooms/!r%3Ahs.example/state/x.agent.grant/%40a%3Ahs.example",
     "POST /m/_matrix/client/v3/rooms/!r%3Ahs.example/read_markers",
     "PUT /m/_matrix/client/v3/user/%40a%3Ahs.example/account_data/m.direct",
     "GET /m/_matrix/client/v3/profile/%40a%3Ahs.example",
@@ -81,6 +83,7 @@ const FORBIDDEN = [
     /preview_url/,
     /\/receipt\//,
     /account_data\/(?!m\.direct$)/,
+    /\/state\/(?!m\.room\.encryption$|x\.agent\.grant\/%40[^/]+$)/,
     /\/_synapse\//,
     /\/admin/,
 ];
@@ -113,6 +116,35 @@ describe("the endpoint allowlist", () => {
         // @ts-expect-error -- a plaintext room event cannot be named
         const plaintext: Endpoint = { name: "room-send", roomId: "!r:hs.example", eventType: "m.room.message", txnId: "t" };
         expect(() => endpointUrl(base, plaintext)).toThrow(TypeError);
+    });
+
+    it("pins agent-grant-state to x.agent.grant and strips extra fields", () => {
+        const smuggled = { name: "agent-grant-state", roomId: "!r:hs.example", stateKey: "@a:hs.example", eventType: "m.room.power_levels" } as unknown as Endpoint;
+        expect(new URL(endpointUrl(base, smuggled)).pathname).toBe("/m/_matrix/client/v3/rooms/!r%3Ahs.example/state/x.agent.grant/%40a%3Ahs.example");
+        expect(snapshotEndpoint(smuggled)).toEqual({ name: "agent-grant-state", roomId: "!r:hs.example", stateKey: "@a:hs.example" });
+    });
+
+    it("percent-encodes agent-grant-state roomId and stateKey so neither traverses segments", () => {
+        const url = new URL(endpointUrl(base, { name: "agent-grant-state", roomId: "!r/../state/m.room.power_levels:hs", stateKey: "@a/../b?c#d:hs" }));
+        expect(url.pathname).toBe("/m/_matrix/client/v3/rooms/!r%2F..%2Fstate%2Fm.room.power_levels%3Ahs/state/x.agent.grant/%40a%2F..%2Fb%3Fc%23d%3Ahs");
+        expect(url.search).toBe("");
+        expect(url.hash).toBe("");
+    });
+
+    it.each(["", ".", "..", "alice", "@alice", "!r:hs.example", "$ev:hs.example", "@a:bad host", "@a:hs.example/../other", "@a:hs.example?x=1", "@a:hs.example#frag"])(
+        "refuses invalid or non-user-ID agent-grant-state key %j",
+        (stateKey) => {
+            expect(() => endpointUrl(base, { name: "agent-grant-state", roomId: "!r:hs.example", stateKey })).toThrow(TypeError);
+        },
+    );
+
+    it("enforces matching senderUserId when provided for agent-grant-state", () => {
+        const endpoint: Endpoint = { name: "agent-grant-state", roomId: "!r:hs.example", stateKey: "@a:hs.example" };
+        expect(new URL(endpointUrl(base, endpoint, "@a:hs.example")).pathname).toBe(
+            "/m/_matrix/client/v3/rooms/!r%3Ahs.example/state/x.agent.grant/%40a%3Ahs.example",
+        );
+        expect(() => endpointUrl(base, endpoint, "@bob:hs.example")).toThrow(TypeError);
+        expect(() => endpointUrl(base, endpoint, "")).toThrow(TypeError);
     });
 
     it("encodes query values so a token cannot add or change a parameter", () => {

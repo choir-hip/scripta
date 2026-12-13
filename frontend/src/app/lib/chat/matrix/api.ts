@@ -20,6 +20,7 @@ const MAX_FILTER = 16_384;
 const MAX_INVITES = 100;
 const MAX_DIRECT_USERS = 1_000;
 const MAX_DIRECT_ROOMS = 100;
+export const MAX_AGENT_GRANT_AGENTS = 8;
 
 const badResponse = (answer: Answer): Failure => failure("bad-response", false, { status: answer.status });
 
@@ -186,6 +187,23 @@ export function createRoom(session: MatrixSession, args: CreateRoomArgs, options
             state("m.room.guest_access", { guest_access: "forbidden" }),
             state("m.room.join_rules", { join_rule: "invite" }),
         ],
+        // Matrix merges power_level_content_override at the top level: providing
+        // `events` replaces the preset's stock events map, so keep all 8 stock
+        // entries alongside the two agent state types (S6 §B.4).
+        power_level_content_override: {
+            events: {
+                "m.room.name": 50,
+                "m.room.power_levels": 100,
+                "m.room.history_visibility": 100,
+                "m.room.canonical_alias": 50,
+                "m.room.avatar": 50,
+                "m.room.tombstone": 100,
+                "m.room.server_acl": 100,
+                "m.room.encryption": 100,
+                "x.agent.grant": a.kind === "direct" ? 0 : 50,
+                "x.agent.principal": 0,
+            },
+        },
     };
     if (a.kind === "group" && a.name !== null) {
         if (!isDisplayText(a.name, MAX_ID)) return Promise.resolve(invalid("name"));
@@ -367,6 +385,42 @@ export function roomEncryption(
         if (isCount(ms, Number.MAX_SAFE_INTEGER)) out.rotation_period_ms = ms;
         if (isCount(msgs, Number.MAX_SAFE_INTEGER)) out.rotation_period_msgs = msgs;
         return out;
+    });
+}
+
+export interface SetAgentGrantArgs {
+    readonly roomId: string;
+    readonly agents: readonly string[];
+}
+
+/**
+ * `PUT /v3/rooms/{roomId}/state/x.agent.grant/{own id}`: writes the
+ * signed-in owner's agent grant state event (S6 B.4). Pinned to
+ * `x.agent.grant` and the session's own user id as state key.
+ */
+export function setAgentGrant(
+    session: MatrixSession,
+    args: SetAgentGrantArgs,
+    options?: CallOptions,
+): Promise<Result<{ eventId: string }>> {
+    const a = plain(args);
+    if (a === null) return Promise.resolve(invalid("args"));
+    if (!isRoomId(a.roomId)) return Promise.resolve(invalid("roomId"));
+    let agents: unknown[];
+    try {
+        if (!Array.isArray(a.agents) || a.agents.length > MAX_AGENT_GRANT_AGENTS) return Promise.resolve(invalid("agents"));
+        agents = [...a.agents];
+    } catch {
+        return Promise.resolve(invalid("agents"));
+    }
+    if (agents.length > MAX_AGENT_GRANT_AGENTS || !agents.every(isUserId) || new Set(agents).size !== agents.length) {
+        return Promise.resolve(invalid("agents"));
+    }
+    const user = ownUser(session);
+    if (typeof user !== "string") return Promise.resolve(user);
+    return call(session, { name: "agent-grant-state", roomId: a.roomId, stateKey: user }, { v: 1, agents }, options, (json) => {
+        const eventId = own(json, "event_id");
+        return isEventId(eventId) ? { eventId } : null;
     });
 }
 

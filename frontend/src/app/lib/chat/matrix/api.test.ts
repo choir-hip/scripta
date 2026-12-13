@@ -237,17 +237,75 @@ describe("rooms", () => {
         expect(last()).toMatchObject({
             method: "POST",
             path: `${C}/v3/createRoom`,
-            body: { preset: "private_chat", visibility: "private", is_direct: true, invite: [BOB], initial_state: STATE },
+        });
+        expect(last().body).toEqual({
+            preset: "private_chat",
+            visibility: "private",
+            is_direct: true,
+            invite: [BOB],
+            initial_state: STATE,
+            power_level_content_override: {
+                events: {
+                    "m.room.name": 50,
+                    "m.room.power_levels": 100,
+                    "m.room.history_visibility": 100,
+                    "m.room.canonical_alias": 50,
+                    "m.room.avatar": 50,
+                    "m.room.tombstone": 100,
+                    "m.room.server_acl": 100,
+                    "m.room.encryption": 100,
+                    "x.agent.grant": 0,
+                    "x.agent.principal": 0,
+                },
+            },
         });
         expect(last().body).not.toHaveProperty("name");
     });
 
-    it("creates a named group", async () => {
+    it("creates a named group with moderator power level for x.agent.grant", async () => {
         const { session, last } = await setup(["POST", `${C}/v3/createRoom`, () => ({ json: { room_id: ROOM } })]);
         expect((await api.createRoom(session, { kind: "group", invite: [BOB, "@carol:other.example"], name: "Plans", algorithm: ALG })).ok).toBe(true);
-        expect(last().body).toMatchObject({ is_direct: false, invite: [BOB, "@carol:other.example"], name: "Plans" });
+        expect(last().body).toEqual({
+            preset: "private_chat",
+            visibility: "private",
+            is_direct: false,
+            invite: [BOB, "@carol:other.example"],
+            name: "Plans",
+            initial_state: STATE,
+            power_level_content_override: {
+                events: {
+                    "m.room.name": 50,
+                    "m.room.power_levels": 100,
+                    "m.room.history_visibility": 100,
+                    "m.room.canonical_alias": 50,
+                    "m.room.avatar": 50,
+                    "m.room.tombstone": 100,
+                    "m.room.server_acl": 100,
+                    "m.room.encryption": 100,
+                    "x.agent.grant": 50,
+                    "x.agent.principal": 0,
+                },
+            },
+        });
         expect((await api.createRoom(session, { kind: "group", invite: [], name: null, algorithm: ALG })).ok).toBe(true);
         expect(last().body).not.toHaveProperty("name");
+        expect(last().body).toMatchObject({
+            is_direct: false,
+            power_level_content_override: {
+                events: {
+                    "m.room.name": 50,
+                    "m.room.power_levels": 100,
+                    "m.room.history_visibility": 100,
+                    "m.room.canonical_alias": 50,
+                    "m.room.avatar": 50,
+                    "m.room.tombstone": 100,
+                    "m.room.server_acl": 100,
+                    "m.room.encryption": 100,
+                    "x.agent.grant": 50,
+                    "x.agent.principal": 0,
+                },
+            },
+        });
     });
 
     it.each([
@@ -447,6 +505,85 @@ describe("rooms", () => {
         expect(await api.roomEncryption(session, { roomId: ROOM })).toMatchObject({ code: "not-found" });
         expect(await api.roomEncryption(session, { roomId: "x" })).toMatchObject({ argument: "roomId" });
     });
+
+    it("writes x.agent.grant only under the session's own user id, up to 8 agents", async () => {
+        const path = `${C}/v3/rooms/${ROOM_PATH}/state/x.agent.grant/${encodeURIComponent(USER)}`;
+        const agent1 = "@a00000000000000000001:hs.example";
+        const agent2 = "@a00000000000000000002:hs.example";
+        const { session, hs, last } = await setup(["PUT", path, () => ({ json: { event_id: "$grant1" } })]);
+
+        expect(await api.setAgentGrant(session, { roomId: ROOM, agents: [agent1, agent2] })).toEqual({ ok: true, value: { eventId: "$grant1" } });
+        expect(last()).toMatchObject({ method: "PUT", path, body: { v: 1, agents: [agent1, agent2] } });
+
+        const eight = Array.from({ length: api.MAX_AGENT_GRANT_AGENTS }, (_, i) => `@a0000000000000000000${i}:hs.example`);
+        expect((await api.setAgentGrant(session, { roomId: ROOM, agents: eight })).ok).toBe(true);
+        expect(last().body).toEqual({ v: 1, agents: eight });
+
+        expect((await api.setAgentGrant(session, { roomId: ROOM, agents: [] })).ok).toBe(true);
+        expect(last().body).toEqual({ v: 1, agents: [] });
+
+        hs.once("PUT", path, () => ({ json: { event_id: "bad" } }));
+        expect(await api.setAgentGrant(session, { roomId: ROOM, agents: [agent1] })).toMatchObject({ code: "bad-response" });
+
+        hs.once("PUT", path, () => ({ json: {} }));
+        expect(await api.setAgentGrant(session, { roomId: ROOM, agents: [agent1] })).toMatchObject({ code: "bad-response" });
+
+        const ac = new AbortController();
+        ac.abort();
+        expect(await api.setAgentGrant(session, { roomId: ROOM, agents: [agent1] }, { signal: ac.signal })).toMatchObject({ code: "aborted" });
+
+        hs.once("PUT", path, () => ({ status: 403, json: { errcode: "M_FORBIDDEN" } }));
+        expect(await api.setAgentGrant(session, { roomId: ROOM, agents: [agent1] })).toMatchObject({ code: "forbidden" });
+    });
+
+    it("setAgentGrant refuses bad rooms, invalid/duplicate/>8 agents, unsigned sessions, and never completes interactive auth", async () => {
+        const path = `${C}/v3/rooms/${ROOM_PATH}/state/x.agent.grant/${encodeURIComponent(USER)}`;
+        const { session, hs } = await setup();
+        const before = hs.seen.length;
+        const nine = Array.from({ length: 9 }, (_, i) => `@a0000000000000000000${i}:hs.example`);
+
+        expect(await api.setAgentGrant(session, { roomId: "#alias:hs.example", agents: [] })).toMatchObject({ code: "invalid-argument", argument: "roomId" });
+        expect(await api.setAgentGrant(session, { roomId: ROOM, agents: "not-array" as never })).toMatchObject({ code: "invalid-argument", argument: "agents" });
+        expect(await api.setAgentGrant(session, { roomId: ROOM, agents: nine })).toMatchObject({ code: "invalid-argument", argument: "agents" });
+        expect(await api.setAgentGrant(session, { roomId: ROOM, agents: ["@a1:hs.example", "@a1:hs.example"] })).toMatchObject({
+            code: "invalid-argument",
+            argument: "agents",
+        });
+        expect(await api.setAgentGrant(session, { roomId: ROOM, agents: ["agent"] })).toMatchObject({ code: "invalid-argument", argument: "agents" });
+        expect(await api.setAgentGrant(session, { roomId: ROOM, agents: ["@agent"] })).toMatchObject({ code: "invalid-argument", argument: "agents" });
+        expect(await api.setAgentGrant(session, { roomId: ROOM, agents: ["!room:hs.example"] })).toMatchObject({ code: "invalid-argument", argument: "agents" });
+        expect(await api.setAgentGrant(session, { roomId: ROOM, agents: ["@a:hs.example/../x"] })).toMatchObject({ code: "invalid-argument", argument: "agents" });
+        const throwingAgents = new Proxy(["@a1:hs.example"], {
+            get(target, key, receiver) {
+                if (key === "0") throw new Error("boom");
+                return Reflect.get(target, key, receiver);
+            },
+        });
+        expect(await api.setAgentGrant(session, { roomId: ROOM, agents: throwingAgents })).toMatchObject({ code: "invalid-argument", argument: "agents" });
+        const lyingLength = new Proxy(["@a1:hs.example"], {
+            get(target, key, receiver) {
+                if (key === Symbol.iterator) {
+                    return function* () {
+                        for (let i = 0; i < 9; i++) yield `@a${i}:hs.example`;
+                    };
+                }
+                return Reflect.get(target, key, receiver);
+            },
+        });
+        expect(await api.setAgentGrant(session, { roomId: ROOM, agents: lyingLength })).toMatchObject({ code: "invalid-argument", argument: "agents" });
+        expect(hs.seen).toHaveLength(before);
+
+        expect(await api.setAgentGrant(notSignedIn(), { roomId: ROOM, agents: [] })).toMatchObject({ code: "not-signed-in" });
+
+        hs.once("PUT", path, () => ({ status: 401, json: { flows: [{ stages: ["m.login.password"] }], session: "s1" } }));
+        expect(await api.setAgentGrant(session, { roomId: ROOM, agents: [] })).toMatchObject({
+            ok: false,
+            code: "interactive-auth-required",
+            retryable: false,
+            status: 401,
+        });
+        expect(hs.to(path)).toHaveLength(1);
+    });
 });
 
 describe("read state and account data", () => {
@@ -587,6 +724,20 @@ describe("arguments are read once (a getter that changes between reads changes n
         expect(reads).toBe(1);
     });
 
+    it("setAgentGrant: agents array is read once", async () => {
+        const { session, hs } = await setup(["PUT", `${C}/v3/rooms/${ROOM_PATH}/state/x.agent.grant/${encodeURIComponent(USER)}`, () => ({ json: { event_id: "$e" } })]);
+        let reads = 0;
+        const agents = new Proxy(["@a1:hs.example"], {
+            get(target, key, receiver) {
+                if (key === "0") reads += 1;
+                return key === "0" && reads > 1 ? "not a user" : Reflect.get(target, key, receiver);
+            },
+        });
+        expect((await api.setAgentGrant(session, { roomId: ROOM, agents })).ok).toBe(true);
+        expect(JSON.parse(hs.seen.at(-1)!.body!)).toEqual({ v: 1, agents: ["@a1:hs.example"] });
+        expect(reads).toBe(1);
+    });
+
     it.each([
         ["sync", (s: MatrixSession, a: never) => api.sync(s, a)],
         ["createRoom", (s: MatrixSession, a: never) => api.createRoom(s, a)],
@@ -598,6 +749,7 @@ describe("arguments are read once (a getter that changes between reads changes n
         ["messages", (s: MatrixSession, a: never) => api.messages(s, a)],
         ["members", (s: MatrixSession, a: never) => api.members(s, a)],
         ["roomEncryption", (s: MatrixSession, a: never) => api.roomEncryption(s, a)],
+        ["setAgentGrant", (s: MatrixSession, a: never) => api.setAgentGrant(s, a)],
         ["setReadMarkers", (s: MatrixSession, a: never) => api.setReadMarkers(s, a)],
         ["profile", (s: MatrixSession, a: never) => api.profile(s, a)],
     ])("%s with arguments that cannot be read: invalid-argument, nothing sent", async (_, fn) => {
