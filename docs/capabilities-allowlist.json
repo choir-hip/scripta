@@ -21,6 +21,10 @@
   },
   {
     "key": "module:agent-threads",
-    "reason": "Internal x.artifact.embed schema validator (S6 V1); has no HTTP surface or user-facing capability until the grant and delivery endpoints land."
+    "reason": "S6 addressable-thread embed validator and grant management; off by default behind CHAT_AGENTS_ENABLED and MATRIX_IDENTITY_ENABLED until the full S6 feature ships and is documented."
+  },
+  {
+    "key": "route:/agent-threads",
+    "reason": "S6 grant management HTTP surface; returns 404 unless CHAT_AGENTS_ENABLED and MATRIX_IDENTITY_ENABLED are both on, so there is no shipped user-facing capability yet."
   }
 ]
