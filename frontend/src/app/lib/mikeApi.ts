@@ -68,6 +68,9 @@ import type {
     ComputerDevice,
     CreatedComputerDevice,
     MatrixAccountResponse,
+    MatrixDevice,
+    MatrixDevicesRemovedResponse,
+    MatrixDevicesResponse,
     MatrixSessionResponse,
     MessageOrigin,
 } from "@mike/contracts";
@@ -603,6 +606,46 @@ export async function createMatrixSession(
         method: "POST",
         signal,
     });
+}
+
+/**
+ * The caller's own chat devices on the homeserver (GET /matrix/devices).
+ */
+export async function listMatrixDevices(
+    signal?: AbortSignal,
+): Promise<MatrixDevice[]> {
+    const { devices } = await apiRequest<MatrixDevicesResponse>(
+        "/matrix/devices",
+        { signal },
+    );
+    return devices;
+}
+
+/**
+ * Removes one of the caller's own chat devices (DELETE /matrix/devices/:id,
+ * 204). Needs a sign-in in the last five minutes (`403
+ * recent_sign_in_required`) and no credential change in the last day (`403
+ * recent_credential_change`); a device that is not the caller's answers `404
+ * chat_device_not_found`. The chat's own sign-out never needs this (it signs
+ * its device out with its own token); this is for a device left behind.
+ */
+export async function removeMatrixDevice(deviceId: string): Promise<void> {
+    return apiRequest<void>(
+        `/matrix/devices/${encodeURIComponent(deviceId)}`,
+        { method: "DELETE" },
+    );
+}
+
+/**
+ * Removes every chat device of the caller's account ("sign out of chat
+ * everywhere", POST /matrix/devices/remove-all). Needs a fresh sign-in and
+ * no recent credential change, like removing one device.
+ */
+export async function removeAllMatrixDevices(): Promise<MatrixDevicesRemovedResponse> {
+    return apiRequest<MatrixDevicesRemovedResponse>(
+        "/matrix/devices/remove-all",
+        { method: "POST" },
+    );
 }
 
 export async function deleteAccount(): Promise<void> {

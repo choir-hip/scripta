@@ -448,6 +448,27 @@ but importing it fails the frontend typecheck (TS5097: the package uses
 - Pass `crypto-events` and `to-device` on to verification and identity
   handling.
 
+## The session (`session/`, C3)
+
+`frontend/src/app/lib/chat/session/` and `frontend/src/app/hooks/useChatSession.ts` implement the C3 session lifecycle over `ChatClient`, `MatrixSession`, and `packages/chat-crypto`:
+
+- **Per-device secret inside the crypto worker (`deviceSecret.ts`, `crypto.worker.ts`)**: `crypto.worker.ts` wraps `WasmCrypto` with `withDeviceSecret(...)` inside `withStoreLocks(...)`. On first open (no existing store databases), it generates 32 random bytes (base64url) inside the worker and persists them in `<storeName>::device-secret` via IndexedDB (`idbTransact.ts`). It never sends the secret to the server, never exposes it to the page, and never creates a second secret for an existing store (missing secret on an existing store fails with `wrong-passphrase`). `crypto.worker.ts` calls `forbidTestDoubles()` and serves only lock-wrapped ports.
+- **Name-free store & other-account guard (`deviceRecord.ts`, `session.ts`)**: Store names are name-free and bound to Matrix identity (`chatStoreName(userId, deviceId)` = `chat:<encoded user id>:<encoded device id>`). The app user record tracks ownership; a store belonging to another signed-in app user is never opened (`other-account` state, offering `removeOtherAccountData()`).
+- **Single-tab owner lock (`browserDeps.ts`, `session.ts`)**: Uses the release's `openOwned` / `ownershipSupport` Web Lock. Lacking required browser features enters `unsupported`; lock contention enters `elsewhere` (`useHere()` triggers hand-over); losing or handing over the lock immediately stops syncing and transport.
+- **First-run & cross-signing bootstrap (`session.ts`)**: Checks `GET /matrix/account` (`enabled: false` -> `chat-off`) -> `POST /matrix/session` -> Matrix JWT login (`org.matrix.login.jwt`, `refresh_token: true`) -> crypto `open` -> `crossSigningStatus()`:
+  - `needs-bootstrap` (`heldIdentity` is `"none"` or `"unaccepted"`): runs automatic `bootstrapCrossSigning()`.
+  - `verify-this-device`: `locked` (`reason: "approve-this-browser"`). No identity reset is ever offered or wired (`POST /matrix/identity-reset` is unused).
+  - `waiting-for-secrets`: `locked` (`reason: "finishing-setup"`) while keeping sync running.
+  - `ready`: `ready` (with a plain first-unlock no-history notice in `notices.ts`).
+- **Sign-out vs app session expiry (`authEvents.ts`, `authSignals.ts`, `AuthContext.tsx`, `session.ts`)**:
+  - Explicit sign-out (local or via cross-tab auth broadcast): calls Matrix `/logout`, destroys the local crypto store and device secret, and clears client state—still destroying locally even if `/logout` fails.
+  - App session expiry (or `setAppUser(null)` without sign-out): stops syncing and enters `expired` without destroying local crypto or client stores, resuming when the same user signs back in.
+- **Store error handling (`session.ts`, Design §C.5)**:
+  - `wrong-passphrase`: never destroys the store; logs and enters retryable `failed`.
+  - `store-incomplete` / `store-deleted`: closes/destroys local leftovers and signs in as a new device with a plain notice.
+  - `store-unavailable`: attempts `recreate()` / `reopenStore()` without deleting; after 3 failures enters retryable `failed`.
+- **Leftover device cleanup (`leftovers.ts`, `mikeApi.ts`)**: Retries pending stale device removals via `DELETE /matrix/devices/:id` and surfaces `403 recent_sign_in_required` cleanly via `cleanup` (`needs-fresh-sign-in`, `waiting-cooling-off`, `retry-later`) without blocking chat use.
+
 ## What C4 (UI) must do
 
 - Render from `rooms()`, `timeline(id)` and `status()`, re-reading them on

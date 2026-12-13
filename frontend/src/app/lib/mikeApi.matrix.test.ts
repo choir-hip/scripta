@@ -1,5 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { createMatrixSession, getMatrixAccount, MikeApiError } from "./mikeApi";
+import {
+    createMatrixSession,
+    getMatrixAccount,
+    listMatrixDevices,
+    MikeApiError,
+    removeAllMatrixDevices,
+    removeMatrixDevice,
+} from "./mikeApi";
 
 const fetchMock = vi.fn();
 const json = (body: unknown, status = 200) =>
@@ -46,8 +53,43 @@ describe("chat bridge API", () => {
         expect(calls()[0].url).toMatch(/\/api\/matrix\/session$/);
     });
 
-    it("surfaces the bridge's refusals as API errors", async () => {
+    it("lists the caller's chat devices with GET /matrix/devices", async () => {
+        const devices = [{ device_id: "DEV1", display_name: "Web browser", last_seen_at: "2026-12-13T00:00:00Z" }];
+        fetchMock.mockResolvedValueOnce(json({ devices }));
+        const controller = new AbortController();
+        await expect(listMatrixDevices(controller.signal)).resolves.toEqual(devices);
+        expect(calls()[0]).toMatchObject({ method: "GET", signal: controller.signal });
+        expect(calls()[0].url).toMatch(/\/api\/matrix\/devices$/);
+    });
+
+    it("removes a single device with DELETE /matrix/devices/:id and URL-encodes the id", async () => {
+        fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+        await expect(removeMatrixDevice("dev/1")).resolves.toBeUndefined();
+        expect(calls()[0]).toMatchObject({ method: "DELETE" });
+        expect(calls()[0].url).toMatch(/\/api\/matrix\/devices\/dev%2F1$/);
+    });
+
+    it("removes all chat devices with POST /matrix/devices/remove-all", async () => {
+        fetchMock.mockResolvedValueOnce(json({ removed: 3 }));
+        await expect(removeAllMatrixDevices()).resolves.toEqual({ removed: 3 });
+        expect(calls()[0]).toMatchObject({ method: "POST", body: undefined });
+        expect(calls()[0].url).toMatch(/\/api\/matrix\/devices\/remove-all$/);
+    });
+
+    it("surfaces the bridge's refusals (including 403 recent_sign_in_required) as MikeApiError", async () => {
         fetchMock.mockResolvedValueOnce(json({ detail: "off", code: "matrix_identity_disabled" }, 404));
         await expect(createMatrixSession()).rejects.toBeInstanceOf(MikeApiError);
+
+        fetchMock.mockResolvedValueOnce(json({ detail: "Sign in again to continue.", code: "recent_sign_in_required" }, 403));
+        await expect(removeMatrixDevice("DEV1")).rejects.toMatchObject({
+            status: 403,
+            code: "recent_sign_in_required",
+        });
+
+        fetchMock.mockResolvedValueOnce(json({ detail: "Not found", code: "chat_device_not_found" }, 404));
+        await expect(removeMatrixDevice("DEV1")).rejects.toMatchObject({
+            status: 404,
+            code: "chat_device_not_found",
+        });
     });
 });

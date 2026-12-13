@@ -24,6 +24,7 @@ import * as binding from "@/vendor/chat-crypto/binding/index";
 import { forbidTestDoubles } from "@/vendor/chat-crypto/js/index.js";
 import { WasmCrypto } from "@/vendor/chat-crypto/js/wasm/index.js";
 import { serveCryptoPort, withStoreLocks } from "@/vendor/chat-crypto/js/worker-protocol/index.js";
+import { withDeviceSecret } from "./session/deviceSecret";
 
 // First, in this realm: no test double may be constructed here.
 forbidTestDoubles();
@@ -34,6 +35,14 @@ await binding.initAsync();
 // store's writer lock for as long as it has the store open, so two tabs'
 // workers never write one store, and the release refuses to serve a stored
 // store from a worker any other way (packages/chat-crypto/README.md, the
-// ownership sections). The device secret's wrapper goes inside this one when
-// the session lifecycle is built.
-serveCryptoPort(self, (transport) => withStoreLocks(new WasmCrypto({ binding, transport })));
+// ownership sections). The device secret's wrapper goes inside that one
+// (session/deviceSecret.ts): the page opens with a null passphrase, and the
+// secret is made, read and deleted here, under the locks, never by the page.
+serveCryptoPort(self, (transport) =>
+    withStoreLocks(
+        withDeviceSecret(new WasmCrypto({ binding, transport }), {
+            indexedDB: self.indexedDB,
+            getRandomValues: (bytes) => crypto.getRandomValues(bytes),
+        }),
+    ),
+);

@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthProvider, useAuth } from "./AuthContext";
-import { AUTH_SESSION_INVALIDATED_EVENT } from "@/app/lib/authEvents";
+import { AUTH_SESSION_INVALIDATED_EVENT, AUTH_SYNC_STORAGE_KEY } from "@/app/lib/authEvents";
 
 const {
     getAuthSession,
@@ -183,5 +183,50 @@ describe("AuthProvider", () => {
         await waitFor(() =>
             expect(screen.getByTestId("user")).toHaveTextContent("signed-out"),
         );
+    });
+
+    it("says why it broadcasts a sign-out: the person signed out, or the session expired", async () => {
+        const sent = () => JSON.parse(window.localStorage.getItem(AUTH_SYNC_STORAGE_KEY) ?? "null");
+        getAuthSession.mockResolvedValue(user);
+        logout.mockResolvedValue(undefined);
+        render(
+            <AuthProvider>
+                <Consumer />
+            </AuthProvider>,
+        );
+        await screen.findByText(user.email);
+
+        fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+        await waitFor(() => expect(sent()).toMatchObject({ state: "signed-out", cause: "user" }));
+
+        window.localStorage.clear();
+        fireEvent(window, new Event(AUTH_SESSION_INVALIDATED_EVENT));
+        expect(sent()).toMatchObject({ state: "signed-out", cause: "expired" });
+    });
+
+    it("broadcasts a lost session found by a session check as an expiry, and a signed-in session without a cause", async () => {
+        const sent = () => JSON.parse(window.localStorage.getItem(AUTH_SYNC_STORAGE_KEY) ?? "null");
+        getAuthSession.mockResolvedValueOnce(user).mockResolvedValue(null);
+        function Capture() {
+            const { refreshSession } = useAuth();
+            return (
+                <button type="button" onClick={() => void refreshSession()}>
+                    refresh
+                </button>
+            );
+        }
+        render(
+            <AuthProvider>
+                <Capture />
+            </AuthProvider>,
+        );
+        await waitFor(() => expect(getAuthSession).toHaveBeenCalled());
+        fireEvent.click(screen.getByRole("button", { name: "refresh" }));
+        await waitFor(() => expect(sent()).toMatchObject({ state: "signed-out", cause: "expired" }));
+
+        getAuthSession.mockResolvedValue(user);
+        fireEvent.click(screen.getByRole("button", { name: "refresh" }));
+        await waitFor(() => expect(sent().state).toBe("signed-in"));
+        expect(sent()).not.toHaveProperty("cause");
     });
 });
