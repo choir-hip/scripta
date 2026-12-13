@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -119,11 +119,15 @@ describe("NewChatModal", () => {
             screen.getByRole("button", { name: "Show more colleagues" }),
         );
         expect(await screen.findByText("Dan")).toBeInTheDocument();
-        expect(resolveContacts).toHaveBeenNthCalledWith(2, {
-            org_id: "org-1",
-            cursor: "cursor-1",
-            limit: 50,
-        });
+        expect(resolveContacts).toHaveBeenNthCalledWith(
+            2,
+            {
+                org_id: "org-1",
+                cursor: "cursor-1",
+                limit: 50,
+            },
+            expect.any(AbortSignal),
+        );
 
         // Switch organisation (one organisation at a time)
         await user.click(screen.getByRole("button", { name: "Organisation" }));
@@ -255,5 +259,185 @@ describe("NewChatModal", () => {
                 name: `Remove ${LONG_FEDERATED_ID}`,
             }),
         ).toBeInTheDocument();
+    });
+
+    it("aborts and ignores stale handleLoadMore responses when switching organisations", async () => {
+        const user = userEvent.setup();
+        let resolveOrgAMore!: (value: {
+            contacts: Array<{ display_name: string; user_id: string }>;
+            next_cursor: string | null;
+        }) => void;
+        let orgAMoreSignal: AbortSignal | undefined;
+
+        const resolveContacts = vi
+            .fn()
+            .mockResolvedValueOnce({
+                contacts: [
+                    { display_name: "Alice OrgA", user_id: "@palicea:home.example" },
+                ],
+                next_cursor: "cursor-org-a",
+            })
+            .mockImplementationOnce((_req, signal) => {
+                orgAMoreSignal = signal;
+                return new Promise((resolve) => {
+                    resolveOrgAMore = resolve;
+                });
+            })
+            .mockResolvedValueOnce({
+                contacts: [
+                    { display_name: "Erin OrgB", user_id: "@perinb:home.example" },
+                ],
+                next_cursor: "cursor-org-b",
+            });
+
+        render(
+            <NewChatModal
+                {...makeProps({
+                    listOrganizations: vi.fn().mockResolvedValue([ORG_1, ORG_2]),
+                    resolveContacts,
+                })}
+            />,
+        );
+
+        expect(await screen.findByText("Alice OrgA")).toBeInTheDocument();
+
+        // Click "Show more colleagues" in Org A
+        await user.click(
+            screen.getByRole("button", { name: "Show more colleagues" }),
+        );
+        expect(orgAMoreSignal).toBeInstanceOf(AbortSignal);
+        expect(orgAMoreSignal?.aborted).toBe(false);
+
+        // Switch to Org B before Org A's page resolves
+        await user.click(screen.getByRole("button", { name: "Organisation" }));
+        await user.click(screen.getByText("Partner Counsel"));
+        expect(orgAMoreSignal?.aborted).toBe(true);
+
+        expect(await screen.findByText("Erin OrgB")).toBeInTheDocument();
+        expect(
+            screen.getByRole("button", { name: "Show more colleagues" }),
+        ).toBeEnabled();
+
+        // Now resolve Org A's stale page
+        await act(async () => {
+            resolveOrgAMore({
+                contacts: [
+                    {
+                        display_name: "Stale OrgA Person",
+                        user_id: "@pstale:home.example",
+                    },
+                ],
+                next_cursor: null,
+            });
+        });
+
+        expect(screen.queryByText("Stale OrgA Person")).toBeNull();
+        expect(screen.getByText("Erin OrgB")).toBeInTheDocument();
+        // Org B's next_cursor must remain intact
+        expect(
+            screen.getByRole("button", { name: "Show more colleagues" }),
+        ).toBeInTheDocument();
+    });
+
+    it("excludes ownUserId from colleagues, sets aria-busy, handles unexpected rejections safely, and ignores late callbacks after close or mode switch", async () => {
+        const user = userEvent.setup();
+        let resolveCreate!: (value: {
+            ok: true;
+            roomId: string;
+            directUpdated: boolean;
+        }) => void;
+        let resolveLookup!: (value: {
+            ok: true;
+            userId: string;
+            displayName: string;
+        }) => void;
+
+        const createDirectRoom = vi
+            .fn()
+            .mockRejectedValueOnce(new Error("raw internal backend failure"))
+            .mockImplementationOnce(
+                () =>
+                    new Promise((resolve) => {
+                        resolveCreate = resolve;
+                    }),
+            );
+        const lookupProfile = vi
+            .fn()
+            .mockRejectedValueOnce(new Error("raw lookup stack"))
+            .mockImplementationOnce(
+                () =>
+                    new Promise((resolve) => {
+                        resolveLookup = resolve;
+                    }),
+            );
+
+        const props = makeProps({
+            ownUserId: "@alice:home.example",
+            createDirectRoom,
+            lookupProfile,
+            resolveContacts: vi.fn().mockResolvedValue({
+                contacts: [
+                    { display_name: "Alice Self", user_id: "@alice:home.example" },
+                    { display_name: "Bob Associate", user_id: "@pbob123:home.example" },
+                ],
+                next_cursor: null,
+            }),
+        });
+
+        const { rerender } = render(<NewChatModal {...props} />);
+
+        // Own user ID is excluded from colleague picker
+        expect(await screen.findByText("Bob Associate")).toBeInTheDocument();
+        expect(screen.queryByText("Alice Self")).toBeNull();
+
+        // Rejected lookup shows redacted error without leaking raw message
+        const addressInput = screen.getByPlaceholderText("@name:their-server");
+        await user.type(addressInput, "@carol:other.example");
+        await user.click(screen.getByRole("button", { name: "Look up" }));
+        const lookupAlert = await screen.findByRole("alert");
+        expect(lookupAlert).toHaveTextContent(
+            "Could not look up that address. Please try again.",
+        );
+        expect(lookupAlert.textContent).not.toContain("raw lookup stack");
+
+        // Switching mode while lookup is in flight ignores stale lookup resolution
+        await user.click(screen.getByRole("button", { name: "Look up" }));
+        await user.click(screen.getByRole("button", { name: "Group room" }));
+        await act(async () => {
+            resolveLookup({
+                ok: true,
+                userId: "@carol:other.example",
+                displayName: "Carol Stale",
+            });
+        });
+        expect(screen.queryByText("Carol Stale")).toBeNull();
+
+        // Rejected submit shows redacted error without leaking raw message
+        await user.click(screen.getByRole("button", { name: "Direct message" }));
+        await user.click(
+            screen.getByRole("button", { name: /Bob Associate/i }),
+        );
+        await user.click(screen.getByRole("button", { name: "Start chat" }));
+        const submitAlert = await screen.findByRole("alert");
+        expect(submitAlert).toHaveTextContent(
+            "Something went wrong. Please try again.",
+        );
+        expect(submitAlert.textContent).not.toContain("raw internal backend failure");
+
+        // Submitting sets aria-busy; closing externally suppresses late onCreated/onClose
+        await user.click(screen.getByRole("button", { name: "Start chat" }));
+        const busyButton = screen.getByRole("button", { name: "Starting…" });
+        expect(busyButton).toHaveAttribute("aria-busy", "true");
+
+        rerender(<NewChatModal {...props} open={false} />);
+        await act(async () => {
+            resolveCreate({
+                ok: true,
+                roomId: "!late:home.example",
+                directUpdated: true,
+            });
+        });
+        expect(props.onCreated).not.toHaveBeenCalled();
+        expect(props.onClose).not.toHaveBeenCalled();
     });
 });

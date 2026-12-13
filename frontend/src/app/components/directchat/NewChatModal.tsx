@@ -1,6 +1,6 @@
 "use client";
 
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Loader2, MessageSquare, Users, X } from "lucide-react";
 import { Modal } from "@/app/components/modals/Modal";
 import { ModalSegmentedToggle } from "@/app/components/modals/ModalSegmentedToggle";
@@ -12,6 +12,7 @@ import {
     type ProfileLookupResult,
 } from "@/app/lib/chat/roomActions";
 import { MAX_ID } from "@/app/lib/chat/matrix/validate";
+import { userFacingApiError } from "@/app/lib/userFacingError";
 import { cn } from "@/app/lib/utils";
 import { GlassIconButtonUI } from "@/shared/ui/GlassIconButtonUI";
 import type {
@@ -70,6 +71,20 @@ function NewChatModalContent({
     );
     const [submitting, setSubmitting] = useState(false);
     const [submitError, setSubmitError] = useState<string | null>(null);
+    const openRef = useRef(open);
+    const mountedRef = useRef(true);
+    const submittingRef = useRef(false);
+
+    useEffect(() => {
+        openRef.current = open;
+    }, [open]);
+
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+        };
+    }, []);
 
     function handleModeChange(next: ChatMode) {
         setMode(next);
@@ -112,7 +127,10 @@ function NewChatModalContent({
     }
 
     async function handleSubmit() {
-        if (submitting || selectedPeople.length === 0) return;
+        if (submittingRef.current || submitting || selectedPeople.length === 0) {
+            return;
+        }
+        submittingRef.current = true;
         setSubmitting(true);
         setSubmitError(null);
         try {
@@ -126,14 +144,26 @@ function NewChatModalContent({
                                   ? groupName.trim()
                                   : null,
                       });
+            if (!mountedRef.current || !openRef.current) return;
             if (!result.ok) {
                 setSubmitError(result.message);
                 return;
             }
             onCreated(result.roomId);
             onClose();
+        } catch (err: unknown) {
+            if (!mountedRef.current || !openRef.current) return;
+            setSubmitError(
+                userFacingApiError(
+                    err,
+                    "Something went wrong. Please try again.",
+                ),
+            );
         } finally {
-            setSubmitting(false);
+            submittingRef.current = false;
+            if (mountedRef.current && openRef.current) {
+                setSubmitting(false);
+            }
         }
     }
 
@@ -167,6 +197,7 @@ function NewChatModalContent({
                     />
                 ) : undefined,
                 disabled: selectedPeople.length === 0 || submitting,
+                "aria-busy": submitting || undefined,
                 onClick: () => void handleSubmit(),
             }}
         >
@@ -267,6 +298,7 @@ function NewChatModalContent({
                     onTogglePerson={handleTogglePerson}
                     onLookupSelect={handleLookupSelect}
                     lookupProfile={lookupProfile}
+                    lookupContextKey={mode}
                     listOrganizations={listOrganizations}
                     resolveContacts={resolveContacts}
                     disabled={submitting}
@@ -275,7 +307,7 @@ function NewChatModalContent({
                 {submitError && (
                     <p
                         role="alert"
-                        className="rounded-xl bg-red-50/70 px-3 py-2 text-xs text-red-700 [overflow-wrap:anywhere]"
+                        className="rounded-xl bg-red-50 px-3 py-2 text-xs text-red-700 [overflow-wrap:anywhere]"
                     >
                         {submitError}
                     </p>

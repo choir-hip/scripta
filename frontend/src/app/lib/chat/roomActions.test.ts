@@ -795,6 +795,10 @@ describe("createRoomActions stateful adapter", () => {
             ok: false,
             code: "invalid-input",
         });
+        expect(await actions.acceptInvite("bad-room")).toMatchObject({
+            ok: false,
+            code: "invalid-input",
+        });
 
         // 5. Group create, invite, decline, leave, and unknown-invite fallback
         hs.once("POST", `${C}/v3/createRoom`, () => ({
@@ -844,5 +848,211 @@ describe("createRoomActions stateful adapter", () => {
             roomId: ROOM,
             forgot: false,
         });
+    });
+
+    it("serializes concurrent DM acceptInvite m.direct writes so neither clobbers the other", async () => {
+        const { hs, session } = await setup();
+        const syncedDirect: Record<string, string[]> = {
+            [LOCAL_BOB]: ["!old:hs.example"],
+        };
+        const invites = new Map<string, RoomSummary>([
+            [
+                "!inv1:hs.example",
+                summary({
+                    roomId: "!inv1:hs.example",
+                    membership: "invite",
+                    invite: {
+                        inviter: "@erin:other.example",
+                        inviterDisplayName: "Erin",
+                        isDirect: true,
+                    },
+                }),
+            ],
+            [
+                "!inv2:hs.example",
+                summary({
+                    roomId: "!inv2:hs.example",
+                    membership: "invite",
+                    invite: {
+                        inviter: "@frank:other.example",
+                        inviterDisplayName: "Frank",
+                        isDirect: true,
+                    },
+                }),
+            ],
+        ]);
+        const client: RoomActionsClient = {
+            rooms: () => [...invites.values()],
+            room: (id) => invites.get(id) ?? null,
+            directRooms: () => ({ ...syncedDirect }),
+        };
+        const actions = createRoomActions({ session, client });
+
+        let resolveFirstPut!: () => void;
+        const firstPutGate = new Promise<void>((resolve) => {
+            resolveFirstPut = resolve;
+        });
+        let firstPutStarted!: () => void;
+        const firstPutStartedPromise = new Promise<void>((resolve) => {
+            firstPutStarted = resolve;
+        });
+
+        hs.once("POST", `${C}/v3/join/${encodeURIComponent("!inv1:hs.example")}`, () => ({
+            json: { room_id: "!inv1:hs.example" },
+        }));
+        hs.once("POST", `${C}/v3/join/${encodeURIComponent("!inv2:hs.example")}`, () => ({
+            json: { room_id: "!inv2:hs.example" },
+        }));
+        hs.once(
+            "PUT",
+            `${C}/v3/user/${encodeURIComponent(OWN_USER)}/account_data/m.direct`,
+            async () => {
+                firstPutStarted();
+                await firstPutGate;
+                return { json: {} };
+            },
+        );
+        hs.once(
+            "PUT",
+            `${C}/v3/user/${encodeURIComponent(OWN_USER)}/account_data/m.direct`,
+            () => ({ json: {} }),
+        );
+
+        const p1 = actions.acceptInvite("!inv1:hs.example");
+        const p2 = actions.acceptInvite("!inv2:hs.example");
+
+        await firstPutStartedPromise;
+        // Second m.direct PUT must NOT have fired while first is still in flight
+        const directPutsBefore = hs.seen.filter((r) =>
+            r.path.includes("/account_data/m.direct"),
+        );
+        expect(directPutsBefore).toHaveLength(1);
+
+        resolveFirstPut();
+        const [r1, r2] = await Promise.all([p1, p2]);
+        expect(r1).toEqual({
+            ok: true,
+            roomId: "!inv1:hs.example",
+            directUpdated: true,
+        });
+        expect(r2).toEqual({
+            ok: true,
+            roomId: "!inv2:hs.example",
+            directUpdated: true,
+        });
+
+        const directPuts = hs.seen.filter((r) =>
+            r.path.includes("/account_data/m.direct"),
+        );
+        expect(directPuts).toHaveLength(2);
+        const finalBody = JSON.parse(directPuts[1]!.body!);
+        expect(finalBody).toEqual({
+            [LOCAL_BOB]: ["!old:hs.example"],
+            "@erin:other.example": ["!inv1:hs.example"],
+            "@frank:other.example": ["!inv2:hs.example"],
+        });
+    });
+
+    it("preserves /sync m.direct updates arriving while createRoom or join is in flight and survives failed writes", async () => {
+        const { hs, session } = await setup();
+        const syncedDirect: Record<string, string[]> = {
+            [LOCAL_BOB]: ["!old:hs.example"],
+        };
+        let throwDirectOnce = false;
+        const client: RoomActionsClient = {
+            rooms: () => [],
+            room: (id) =>
+                id === "!inv3:hs.example"
+                    ? summary({
+                          roomId: "!inv3:hs.example",
+                          membership: "invite",
+                          invite: {
+                              inviter: "@grace:other.example",
+                              inviterDisplayName: "Grace",
+                              isDirect: true,
+                          },
+                      })
+                    : null,
+            directRooms: () => {
+                if (throwDirectOnce) {
+                    throwDirectOnce = false;
+                    throw new Error("transient client read error");
+                }
+                return { ...syncedDirect };
+            },
+        };
+        const actions = createRoomActions({ session, client });
+
+        // Simulate /sync updating m.direct while createRoom is in flight
+        hs.once("POST", `${C}/v3/createRoom`, () => {
+            syncedDirect["@syncpeer:other.example"] = ["!synced:other.example"];
+            return { json: { room_id: ROOM } };
+        });
+        hs.once(
+            "PUT",
+            `${C}/v3/user/${encodeURIComponent(OWN_USER)}/account_data/m.direct`,
+            () => ({ json: {} }),
+        );
+
+        const dmRes = await actions.createDirectRoom(REMOTE_CAROL);
+        expect(dmRes).toEqual({ ok: true, roomId: ROOM, directUpdated: true });
+        const afterCreateBody = JSON.parse(hs.seen.at(-1)!.body!);
+        expect(afterCreateBody).toEqual({
+            [LOCAL_BOB]: ["!old:hs.example"],
+            "@syncpeer:other.example": ["!synced:other.example"],
+            [REMOTE_CAROL]: [ROOM],
+        });
+
+        // Failed setDirectRooms (500) returns directUpdated: false and does not stall queue
+        hs.once(
+            "POST",
+            `${C}/v3/join/${encodeURIComponent("!inv3:hs.example")}`,
+            () => {
+                syncedDirect["@later:other.example"] = ["!later:other.example"];
+                return { json: { room_id: "!inv3:hs.example" } };
+            },
+        );
+        hs.once(
+            "PUT",
+            `${C}/v3/user/${encodeURIComponent(OWN_USER)}/account_data/m.direct`,
+            () => ({ status: 500, json: { error: "db error" } }),
+        );
+        const failedPutRes = await actions.acceptInvite("!inv3:hs.example");
+        expect(failedPutRes).toEqual({
+            ok: true,
+            roomId: "!inv3:hs.example",
+            directUpdated: false,
+        });
+
+        // Unexpected throw inside queued direct write returns directUpdated: false and queue stays healthy
+        throwDirectOnce = true;
+        hs.once("POST", `${C}/v3/createRoom`, () => ({
+            json: { room_id: "!r-throw:hs.example" },
+        }));
+        const thrownRes = await actions.createDirectRoom(LOCAL_BOB);
+        expect(thrownRes).toEqual({
+            ok: true,
+            roomId: "!r-throw:hs.example",
+            directUpdated: false,
+        });
+
+        // Subsequent queued write still succeeds and retains synced updates
+        hs.once("POST", `${C}/v3/createRoom`, () => ({
+            json: { room_id: ROOM_2 },
+        }));
+        hs.once(
+            "PUT",
+            `${C}/v3/user/${encodeURIComponent(OWN_USER)}/account_data/m.direct`,
+            () => ({ json: {} }),
+        );
+        const nextRes = await actions.createDirectRoom(REMOTE_CAROL);
+        expect(nextRes).toEqual({
+            ok: true,
+            roomId: ROOM_2,
+            directUpdated: true,
+        });
+        const finalBody = JSON.parse(hs.seen.at(-1)!.body!);
+        expect(finalBody["@later:other.example"]).toEqual(["!later:other.example"]);
+        expect(finalBody[REMOTE_CAROL]).toEqual([ROOM, ROOM_2]);
     });
 });

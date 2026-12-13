@@ -40,6 +40,7 @@ interface PeoplePickerSectionProps {
     onTogglePerson: (person: SelectedChatPerson) => void;
     onLookupSelect: (person: SelectedChatPerson) => void;
     lookupProfile: (userId: string) => Promise<ProfileLookupResult>;
+    lookupContextKey?: string;
     listOrganizations?: () => Promise<readonly ChatOrganization[]>;
     resolveContacts?: (
         request: MatrixContactsResolveRequest,
@@ -57,6 +58,7 @@ export function PeoplePickerSection({
     onTogglePerson,
     onLookupSelect,
     lookupProfile,
+    lookupContextKey,
     listOrganizations,
     resolveContacts,
     excludedUserIds,
@@ -94,9 +96,42 @@ export function PeoplePickerSection({
     const [lookingUp, setLookingUp] = useState(false);
     const [exactIdError, setExactIdError] = useState<string | null>(null);
 
+    const mountedRef = useRef(true);
+    const contactsEpochRef = useRef(0);
+    const loadMoreAbortRef = useRef<AbortController | null>(null);
+    const lookupEpochRef = useRef(0);
+    const prevLookupContextKeyRef = useRef(lookupContextKey);
+
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+            contactsEpochRef.current += 1;
+            lookupEpochRef.current += 1;
+            loadMoreAbortRef.current?.abort();
+            loadMoreAbortRef.current = null;
+        };
+    }, []);
+
+    useEffect(() => {
+        if (prevLookupContextKeyRef.current === lookupContextKey) return;
+        prevLookupContextKeyRef.current = lookupContextKey;
+        lookupEpochRef.current += 1;
+        setLookingUp(false);
+        setExactIdError(null);
+    }, [lookupContextKey]);
+
     const selectedIds = useMemo(
         () => new Set(selectedPeople.map((p) => p.user_id)),
         [selectedPeople],
+    );
+
+    const visibleContacts = useMemo(
+        () =>
+            ownUserId
+                ? contacts.filter((c) => c.user_id !== ownUserId)
+                : contacts,
+        [contacts, ownUserId],
     );
 
     useEffect(() => {
@@ -182,8 +217,16 @@ export function PeoplePickerSection({
         };
     }, [selectedOrgId, query, contactsAttempt]);
 
+    function abortInFlightLoadMore() {
+        contactsEpochRef.current += 1;
+        loadMoreAbortRef.current?.abort();
+        loadMoreAbortRef.current = null;
+        setLoadingMore(false);
+    }
+
     function handleOrgChange(orgId: string) {
         if (orgId === selectedOrgId) return;
+        abortInFlightLoadMore();
         setSelectedOrgId(orgId);
         setContacts([]);
         setNextCursor(null);
@@ -192,6 +235,7 @@ export function PeoplePickerSection({
     }
 
     function handleQueryChange(next: string) {
+        abortInFlightLoadMore();
         setQuery(next);
         if (selectedOrgId) {
             setContactsError(null);
@@ -206,6 +250,7 @@ export function PeoplePickerSection({
     }
 
     function handleRetryContacts() {
+        abortInFlightLoadMore();
         setContactsError(null);
         setContactsLoading(true);
         setContactsAttempt((n) => n + 1);
@@ -213,15 +258,29 @@ export function PeoplePickerSection({
 
     async function handleLoadMore() {
         if (!selectedOrgId || !nextCursor || loadingMore) return;
+        loadMoreAbortRef.current?.abort();
+        const controller = new AbortController();
+        loadMoreAbortRef.current = controller;
+        const epoch = contactsEpochRef.current;
         setLoadingMore(true);
         const trimmed = query.trim();
         try {
-            const res = await fetchContacts({
-                org_id: selectedOrgId,
-                ...(trimmed ? { query: trimmed } : {}),
-                cursor: nextCursor,
-                limit: CONTACTS_PAGE_LIMIT,
-            });
+            const res = await fetchContacts(
+                {
+                    org_id: selectedOrgId,
+                    ...(trimmed ? { query: trimmed } : {}),
+                    cursor: nextCursor,
+                    limit: CONTACTS_PAGE_LIMIT,
+                },
+                controller.signal,
+            );
+            if (
+                !mountedRef.current ||
+                controller.signal.aborted ||
+                contactsEpochRef.current !== epoch
+            ) {
+                return;
+            }
             setContacts((prev) => {
                 const seen = new Set(prev.map((c) => c.user_id));
                 const added = res.contacts.filter((c) => !seen.has(c.user_id));
@@ -230,6 +289,13 @@ export function PeoplePickerSection({
             setNextCursor(res.next_cursor);
             setContactsError(null);
         } catch (err: unknown) {
+            if (
+                !mountedRef.current ||
+                controller.signal.aborted ||
+                contactsEpochRef.current !== epoch
+            ) {
+                return;
+            }
             setContactsError(
                 userFacingApiError(
                     err,
@@ -237,7 +303,16 @@ export function PeoplePickerSection({
                 ),
             );
         } finally {
-            setLoadingMore(false);
+            if (loadMoreAbortRef.current === controller) {
+                loadMoreAbortRef.current = null;
+            }
+            if (
+                mountedRef.current &&
+                !controller.signal.aborted &&
+                contactsEpochRef.current === epoch
+            ) {
+                setLoadingMore(false);
+            }
         }
     }
 
@@ -258,10 +333,14 @@ export function PeoplePickerSection({
             setExactIdError("That person is already in this room.");
             return;
         }
+        const epoch = lookupEpochRef.current;
         setExactIdError(null);
         setLookingUp(true);
         try {
             const res = await lookupProfile(trimmed);
+            if (!mountedRef.current || lookupEpochRef.current !== epoch) {
+                return;
+            }
             if (!res.ok) {
                 setExactIdError(res.message);
                 return;
@@ -272,8 +351,20 @@ export function PeoplePickerSection({
             });
             setExactId("");
             setExactIdError(null);
+        } catch (err: unknown) {
+            if (!mountedRef.current || lookupEpochRef.current !== epoch) {
+                return;
+            }
+            setExactIdError(
+                userFacingApiError(
+                    err,
+                    "Could not look up that address. Please try again.",
+                ),
+            );
         } finally {
-            setLookingUp(false);
+            if (mountedRef.current && lookupEpochRef.current === epoch) {
+                setLookingUp(false);
+            }
         }
     }
 
@@ -317,7 +408,7 @@ export function PeoplePickerSection({
                 ) : orgsError ? (
                     <div
                         role="alert"
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-red-50/70 px-3 py-2 text-xs text-red-700"
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-red-50 px-3 py-2 text-xs text-red-700"
                     >
                         <span className="min-w-0 [overflow-wrap:anywhere]">
                             {orgsError}
@@ -403,7 +494,7 @@ export function PeoplePickerSection({
                         ) : contactsError ? (
                             <div
                                 role="alert"
-                                className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-red-50/70 px-3 py-2 text-xs text-red-700"
+                                className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-red-50 px-3 py-2 text-xs text-red-700"
                             >
                                 <span className="min-w-0 [overflow-wrap:anywhere]">
                                     {contactsError}
@@ -416,7 +507,7 @@ export function PeoplePickerSection({
                                     Try again
                                 </TextButtonUI>
                             </div>
-                        ) : contacts.length === 0 ? (
+                        ) : visibleContacts.length === 0 ? (
                             <div className="py-4">
                                 <EmptyState
                                     icon={<Users className="text-gray-400" />}
@@ -435,7 +526,7 @@ export function PeoplePickerSection({
                         ) : (
                             <div className="space-y-1">
                                 <ul className="max-h-48 space-y-1 overflow-y-auto pr-0.5">
-                                    {contacts.map((contact) => {
+                                    {visibleContacts.map((contact) => {
                                         const isSelected = selectedIds.has(
                                             contact.user_id,
                                         );

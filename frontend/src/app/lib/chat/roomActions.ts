@@ -279,6 +279,56 @@ export async function lookupUserProfile(
     return { ok: true, userId, displayName: r.value.displayName };
 }
 
+async function createDirectRoomRequest(
+    session: MatrixSession,
+    args: {
+        readonly userId: string;
+        readonly algorithm?: string;
+    },
+    options?: api.CallOptions,
+): Promise<{ readonly ok: true; readonly roomId: string } | RoomActionFailure> {
+    if (!isUserId(args.userId)) {
+        return actionFailure(
+            "invalid-input",
+            "Enter a full chat address, like @name:their-server.",
+        );
+    }
+    if (session.userId !== null && args.userId === session.userId) {
+        return actionFailure(
+            "invalid-input",
+            "Enter someone else's chat address to start a direct message.",
+        );
+    }
+    const created = await api.createRoom(
+        session,
+        {
+            kind: "direct",
+            invite: args.userId,
+            algorithm: args.algorithm ?? HYBRID_ROOM_ALGORITHM,
+        },
+        options,
+    );
+    if (!created.ok) {
+        return mapRoomActionFailure(created, {
+            action: "create-room",
+            federated: isFederatedId(session.userId, args.userId),
+        });
+    }
+    return { ok: true, roomId: created.value.roomId };
+}
+
+async function writeDirectRoomUpdate(
+    session: MatrixSession,
+    existingDirect: Readonly<Record<string, readonly string[]>>,
+    userId: string,
+    roomId: string,
+    options?: api.CallOptions,
+): Promise<boolean> {
+    const merged = mergeDirectRooms(existingDirect, userId, roomId);
+    const direct = await api.setDirectRooms(session, merged, options);
+    return direct.ok;
+}
+
 export async function createDirectMessage(
     session: MatrixSession,
     args: {
@@ -289,43 +339,23 @@ export async function createDirectMessage(
     options?: api.CallOptions,
 ): Promise<CreateRoomResult> {
     const userId = args.userId.trim();
-    if (!isUserId(userId)) {
-        return actionFailure(
-            "invalid-input",
-            "Enter a full chat address, like @name:their-server.",
-        );
-    }
-    if (session.userId !== null && userId === session.userId) {
-        return actionFailure(
-            "invalid-input",
-            "Enter someone else's chat address to start a direct message.",
-        );
-    }
-    const created = await api.createRoom(
+    const created = await createDirectRoomRequest(
         session,
-        {
-            kind: "direct",
-            invite: userId,
-            algorithm: args.algorithm ?? HYBRID_ROOM_ALGORITHM,
-        },
+        { userId, algorithm: args.algorithm },
         options,
     );
-    if (!created.ok) {
-        return mapRoomActionFailure(created, {
-            action: "create-room",
-            federated: isFederatedId(session.userId, userId),
-        });
-    }
-    const merged = mergeDirectRooms(
+    if (!created.ok) return created;
+    const directUpdated = await writeDirectRoomUpdate(
+        session,
         args.existingDirect,
         userId,
-        created.value.roomId,
+        created.roomId,
+        options,
     );
-    const direct = await api.setDirectRooms(session, merged, options);
     return {
         ok: true,
-        roomId: created.value.roomId,
-        directUpdated: direct.ok,
+        roomId: created.roomId,
+        directUpdated,
     };
 }
 
@@ -413,16 +443,14 @@ export async function inviteToRoom(
     return { ok: true, roomId };
 }
 
-export async function acceptRoomInvite(
+async function joinRoomInviteRequest(
     session: MatrixSession,
     args: {
         readonly roomId: string;
-        readonly isDirect: boolean;
         readonly inviterUserId: string | null;
-        readonly existingDirect: Readonly<Record<string, readonly string[]>>;
     },
     options?: api.CallOptions,
-): Promise<AcceptInviteResult> {
+): Promise<{ readonly ok: true; readonly roomId: string } | RoomActionFailure> {
     const roomId = args.roomId.trim();
     if (!isRoomId(roomId)) {
         return actionFailure("invalid-input", "This invite is no longer available.");
@@ -435,21 +463,36 @@ export async function acceptRoomInvite(
                 isFederatedId(session.userId, args.inviterUserId));
         return mapRoomActionFailure(joined, { action: "join", federated });
     }
+    return { ok: true, roomId: joined.value.roomId };
+}
+
+export async function acceptRoomInvite(
+    session: MatrixSession,
+    args: {
+        readonly roomId: string;
+        readonly isDirect: boolean;
+        readonly inviterUserId: string | null;
+        readonly existingDirect: Readonly<Record<string, readonly string[]>>;
+    },
+    options?: api.CallOptions,
+): Promise<AcceptInviteResult> {
+    const joined = await joinRoomInviteRequest(session, args, options);
+    if (!joined.ok) return joined;
     let directUpdated = false;
     if (
         args.isDirect &&
         args.inviterUserId !== null &&
         isUserId(args.inviterUserId)
     ) {
-        const merged = mergeDirectRooms(
+        directUpdated = await writeDirectRoomUpdate(
+            session,
             args.existingDirect,
             args.inviterUserId,
-            joined.value.roomId,
+            joined.roomId,
+            options,
         );
-        const direct = await api.setDirectRooms(session, merged, options);
-        directUpdated = direct.ok;
     }
-    return { ok: true, roomId: joined.value.roomId, directUpdated };
+    return { ok: true, roomId: joined.roomId, directUpdated };
 }
 
 export async function declineRoomInvite(
@@ -501,6 +544,7 @@ export function createRoomActions(deps: {
     readonly algorithm?: string;
 }): RoomActions {
     const pendingDirect = new Map<string, Set<string>>();
+    let directWriteQueue: Promise<void> = Promise.resolve();
 
     function currentDirectMap(): Record<string, string[]> {
         const base = directRoomsFromClient(deps.client);
@@ -527,24 +571,50 @@ export function createRoomActions(deps: {
         set.add(roomId);
     }
 
+    function enqueueDirectWrite(
+        userId: string,
+        roomId: string,
+        options?: api.CallOptions,
+    ): Promise<boolean> {
+        const run = directWriteQueue.then(async () => {
+            try {
+                const updated = await writeDirectRoomUpdate(
+                    deps.session,
+                    currentDirectMap(),
+                    userId,
+                    roomId,
+                    options,
+                );
+                if (updated) {
+                    recordPendingDirect(userId, roomId);
+                }
+                return updated;
+            } catch {
+                return false;
+            }
+        });
+        directWriteQueue = run.then(() => undefined);
+        return run;
+    }
+
     return {
         lookupProfile(userId, options) {
             return lookupUserProfile(deps.session, userId, options);
         },
         async createDirectRoom(userId, options) {
-            const result = await createDirectMessage(
+            const trimmedUserId = userId.trim();
+            const created = await createDirectRoomRequest(
                 deps.session,
-                {
-                    userId,
-                    existingDirect: currentDirectMap(),
-                    algorithm: deps.algorithm,
-                },
+                { userId: trimmedUserId, algorithm: deps.algorithm },
                 options,
             );
-            if (result.ok && result.directUpdated) {
-                recordPendingDirect(userId.trim(), result.roomId);
-            }
-            return result;
+            if (!created.ok) return created;
+            const directUpdated = await enqueueDirectWrite(
+                trimmedUserId,
+                created.roomId,
+                options,
+            );
+            return { ok: true, roomId: created.roomId, directUpdated };
         },
         createGroupRoom(args, options) {
             return createGroupRoom(
@@ -560,20 +630,21 @@ export function createRoomActions(deps: {
             const summary = deps.client.room(roomId);
             const isDirect = summary?.invite?.isDirect ?? false;
             const inviterUserId = summary?.invite?.inviter ?? null;
-            const result = await acceptRoomInvite(
+            const joined = await joinRoomInviteRequest(
                 deps.session,
-                {
-                    roomId,
-                    isDirect,
-                    inviterUserId,
-                    existingDirect: currentDirectMap(),
-                },
+                { roomId, inviterUserId },
                 options,
             );
-            if (result.ok && result.directUpdated && inviterUserId) {
-                recordPendingDirect(inviterUserId, result.roomId);
-            }
-            return result;
+            if (!joined.ok) return joined;
+            const directUpdated =
+                isDirect && inviterUserId !== null && isUserId(inviterUserId)
+                    ? await enqueueDirectWrite(
+                          inviterUserId,
+                          joined.roomId,
+                          options,
+                      )
+                    : false;
+            return { ok: true, roomId: joined.roomId, directUpdated };
         },
         declineInvite(roomId, options) {
             return declineRoomInvite(deps.session, roomId, options);

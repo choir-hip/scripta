@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Loader2, X } from "lucide-react";
 import { Modal } from "@/app/components/modals/Modal";
 import { LIQUID_GLASS_FLAT_CLASS } from "@/app/components/ui/liquid-surface";
@@ -8,6 +8,7 @@ import type {
     ProfileLookupResult,
     RoomActionResult,
 } from "@/app/lib/chat/roomActions";
+import { userFacingApiError } from "@/app/lib/userFacingError";
 import { cn } from "@/app/lib/utils";
 import { GlassIconButtonUI } from "@/shared/ui/GlassIconButtonUI";
 import type {
@@ -61,6 +62,20 @@ function InviteMemberModalContent({
     const [selected, setSelected] = useState<SelectedChatPerson | null>(null);
     const [submitting, setSubmitting] = useState(false);
     const [submitError, setSubmitError] = useState<string | null>(null);
+    const openRef = useRef(open);
+    const mountedRef = useRef(true);
+    const submittingRef = useRef(false);
+
+    useEffect(() => {
+        openRef.current = open;
+    }, [open]);
+
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+        };
+    }, []);
 
     const excludedSet = useMemo(
         () => new Set(existingMemberIds),
@@ -84,19 +99,32 @@ function InviteMemberModalContent({
     }
 
     async function handleSubmit() {
-        if (!selected || submitting) return;
+        if (!selected || submittingRef.current || submitting) return;
+        submittingRef.current = true;
         setSubmitting(true);
         setSubmitError(null);
         try {
             const res = await inviteMember(roomId, selected.user_id);
+            if (!mountedRef.current || !openRef.current) return;
             if (!res.ok) {
                 setSubmitError(res.message);
                 return;
             }
             onInvited?.(selected.user_id);
             onClose();
+        } catch (err: unknown) {
+            if (!mountedRef.current || !openRef.current) return;
+            setSubmitError(
+                userFacingApiError(
+                    err,
+                    "Something went wrong. Please try again.",
+                ),
+            );
         } finally {
-            setSubmitting(false);
+            submittingRef.current = false;
+            if (mountedRef.current && openRef.current) {
+                setSubmitting(false);
+            }
         }
     }
 
@@ -122,6 +150,7 @@ function InviteMemberModalContent({
                     />
                 ) : undefined,
                 disabled: !selected || submitting,
+                "aria-busy": submitting || undefined,
                 onClick: () => void handleSubmit(),
             }}
         >
@@ -177,7 +206,7 @@ function InviteMemberModalContent({
                 {submitError && (
                     <p
                         role="alert"
-                        className="rounded-xl bg-red-50/70 px-3 py-2 text-xs text-red-700 [overflow-wrap:anywhere]"
+                        className="rounded-xl bg-red-50 px-3 py-2 text-xs text-red-700 [overflow-wrap:anywhere]"
                     >
                         {submitError}
                     </p>

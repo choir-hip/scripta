@@ -434,4 +434,287 @@ describe("ChatShell", () => {
         );
         expect(onSelectRoomRoute).toHaveBeenCalledWith("!newdm:home.example");
     });
+
+    it("renders consent-only InviteCard (never RoomView or room name) on direct route entry to an invited room", async () => {
+        const client = new FakeChatWorkspaceClient();
+        client.setRooms([
+            makeRoom({
+                roomId: "!invite-direct:other.example",
+                membership: "invite",
+                name: "Secret Invited Room Name",
+                topic: "Secret Invited Topic",
+                directWith: null,
+                invite: {
+                    inviter: "@counsel:other.example",
+                    inviterDisplayName: "External Counsel",
+                    isDirect: true,
+                },
+            }),
+        ]);
+        client.setTimeline("!invite-direct:other.example", []);
+
+        const acceptInvite = vi.fn().mockResolvedValue({
+            ok: true as const,
+            roomId: "!invite-direct:other.example",
+            directUpdated: true,
+        });
+        const declineInvite = vi.fn().mockResolvedValue({
+            ok: true as const,
+            roomId: "!invite-direct:other.example",
+            forgot: true,
+        });
+
+        const roomActions: ChatRoomActions = {
+            lookupProfile: vi.fn(),
+            createDirectRoom: vi.fn(),
+            createGroupRoom: vi.fn(),
+            inviteMember: vi.fn(),
+            acceptInvite,
+            declineInvite,
+            leaveRoom: vi.fn(),
+        };
+
+        const { rerender } = render(
+            <ChatShell
+                session={{
+                    status: "ready",
+                    ownUserId: "@alice:home.example",
+                    client,
+                    roomActions,
+                }}
+                initialRoomId="!invite-direct:other.example"
+            />,
+        );
+
+        // RoomView must NOT mount and room name/topic must NOT leak before acceptance
+        expect(screen.queryByRole("textbox", { name: "Message" })).toBeNull();
+        expect(screen.queryByRole("button", { name: "Room options" })).toBeNull();
+        expect(screen.queryByRole("button", { name: "Members" })).toBeNull();
+        expect(screen.queryByText("Secret Invited Room Name")).toBeNull();
+        expect(screen.queryByText("Secret Invited Topic")).toBeNull();
+
+        // Invite consent card IS shown in the main pane (alongside sidebar card)
+        expect(
+            screen.getAllByText("Direct message invite").length,
+        ).toBeGreaterThanOrEqual(2);
+        expect(
+            screen.getAllByText("External Counsel").length,
+        ).toBeGreaterThanOrEqual(2);
+        expect(
+            screen.getAllByText("@counsel:other.example").length,
+        ).toBeGreaterThanOrEqual(2);
+        expect(
+            screen.getAllByText("Server: other.example").length,
+        ).toBeGreaterThanOrEqual(2);
+
+        // Left / non-joined / missing room ID falls back to empty selection state
+        rerender(
+            <ChatShell
+                session={{
+                    status: "ready",
+                    ownUserId: "@alice:home.example",
+                    client,
+                    roomActions,
+                }}
+                initialRoomId="!missing:home.example"
+            />,
+        );
+        expect(screen.queryByRole("textbox", { name: "Message" })).toBeNull();
+        expect(screen.getByText("Select a conversation")).toBeInTheDocument();
+
+        // Left room must NOT render RoomView or leak room name
+        act(() => {
+            client.setRooms([
+                makeRoom({
+                    roomId: "!left:home.example",
+                    membership: "leave",
+                    name: "Left Room Should Not Open",
+                }),
+                ...client.rooms(),
+            ]);
+        });
+        rerender(
+            <ChatShell
+                session={{
+                    status: "ready",
+                    ownUserId: "@alice:home.example",
+                    client,
+                    roomActions,
+                }}
+                initialRoomId="!left:home.example"
+            />,
+        );
+        expect(screen.queryByText("Left Room Should Not Open")).toBeNull();
+        expect(screen.getByText("Select a conversation")).toBeInTheDocument();
+    });
+
+    it("prevents synchronous double-invocation of invite actions before React re-renders", async () => {
+        const client = new FakeChatWorkspaceClient();
+        client.setRooms([
+            makeRoom({
+                roomId: "!inv:other.example",
+                membership: "invite",
+                invite: {
+                    inviter: "@counsel:other.example",
+                    inviterDisplayName: "Counsel",
+                    isDirect: true,
+                },
+            }),
+        ]);
+
+        let resolveAccept!: (value: {
+            ok: true;
+            roomId: string;
+            directUpdated: boolean;
+        }) => void;
+        const acceptInvite = vi.fn(
+            () =>
+                new Promise<{
+                    ok: true;
+                    roomId: string;
+                    directUpdated: boolean;
+                }>((resolve) => {
+                    resolveAccept = resolve;
+                }),
+        );
+        const roomActions: ChatRoomActions = {
+            lookupProfile: vi.fn(),
+            createDirectRoom: vi.fn(),
+            createGroupRoom: vi.fn(),
+            inviteMember: vi.fn(),
+            acceptInvite,
+            declineInvite: vi.fn(),
+            leaveRoom: vi.fn(),
+        };
+
+        render(
+            <ChatShell
+                session={{
+                    status: "ready",
+                    ownUserId: "@alice:home.example",
+                    client,
+                    roomActions,
+                }}
+                initialRoomId="!inv:other.example"
+            />,
+        );
+
+        // Two rapid clicks across the rendered Accept buttons before React commits busy state
+        const acceptButtons = screen.getAllByRole("button", { name: "Accept" });
+        await act(async () => {
+            acceptButtons[0]!.click();
+            acceptButtons[1]!.click();
+        });
+        expect(acceptInvite).toHaveBeenCalledTimes(1);
+
+        await act(async () => {
+            resolveAccept({
+                ok: true,
+                roomId: "!inv:other.example",
+                directUpdated: true,
+            });
+        });
+    });
+
+    it("preserves newly selected room if switched while leaveRoom is in flight, and clears left room draft", async () => {
+        const user = userEvent.setup();
+        const client = new FakeChatWorkspaceClient();
+        client.setRooms([
+            makeRoom({
+                roomId: "!r1:home.example",
+                name: "Room One",
+                directWith: null,
+            }),
+            makeRoom({
+                roomId: "!r2:home.example",
+                name: "Room Two",
+                directWith: null,
+            }),
+        ]);
+        client.setTimeline("!r1:home.example", []);
+        client.setTimeline("!r2:home.example", []);
+
+        let resolveLeave!: (value: {
+            ok: true;
+            roomId: string;
+            forgot: boolean;
+        }) => void;
+        const leaveRoom = vi.fn(
+            () =>
+                new Promise<{
+                    ok: true;
+                    roomId: string;
+                    forgot: boolean;
+                }>((resolve) => {
+                    resolveLeave = resolve;
+                }),
+        );
+        const onSelectRoomRoute = vi.fn();
+        const roomActions: ChatRoomActions = {
+            lookupProfile: vi.fn(),
+            createDirectRoom: vi.fn(),
+            createGroupRoom: vi.fn(),
+            inviteMember: vi.fn(),
+            acceptInvite: vi.fn(),
+            declineInvite: vi.fn(),
+            leaveRoom,
+        };
+
+        render(
+            <ChatShell
+                session={{
+                    status: "ready",
+                    ownUserId: "@alice:home.example",
+                    client,
+                    roomActions,
+                }}
+                initialRoomId="!r1:home.example"
+                onSelectRoomRoute={onSelectRoomRoute}
+            />,
+        );
+
+        // Type draft in Room One so beforeunload becomes active
+        await user.type(
+            screen.getByRole("textbox", { name: "Message" }),
+            "Unsent draft in room one",
+        );
+        const beforeLeaveEvent = new Event("beforeunload", { cancelable: true });
+        window.dispatchEvent(beforeLeaveEvent);
+        expect(beforeLeaveEvent.defaultPrevented).toBe(true);
+
+        // Initiate leave on Room One
+        await user.click(screen.getByRole("button", { name: "Room options" }));
+        await user.click(await screen.findByText("Leave room"));
+        await user.click(
+            screen.getAllByRole("button", { name: "Leave room" }).at(-1)!,
+        );
+        expect(leaveRoom).toHaveBeenCalledWith("!r1:home.example");
+
+        // Switch to Room Two before leaveRoom resolves
+        await user.click(screen.getByRole("button", { name: /Room Two/i }));
+        expect(onSelectRoomRoute).toHaveBeenCalledWith("!r2:home.example");
+        expect(
+            screen.getByRole("heading", { name: "Room Two" }),
+        ).toBeInTheDocument();
+
+        // Resolve leaveRoom for Room One
+        await act(async () => {
+            resolveLeave({
+                ok: true,
+                roomId: "!r1:home.example",
+                forgot: false,
+            });
+        });
+
+        // Room Two MUST remain selected and route must NOT be cleared to null
+        expect(onSelectRoomRoute).not.toHaveBeenCalledWith(null);
+        expect(
+            screen.getByRole("heading", { name: "Room Two" }),
+        ).toBeInTheDocument();
+
+        // Left room's draft MUST be deleted so beforeunload is no longer active
+        const afterLeaveEvent = new Event("beforeunload", { cancelable: true });
+        window.dispatchEvent(afterLeaveEvent);
+        expect(afterLeaveEvent.defaultPrevented).toBe(false);
+    });
 });
