@@ -81,8 +81,13 @@ export interface Tuning {
      * sync applying a leave or a join meanwhile): at most this many
      * `prepareRoom` calls (a ciphertext discarded after encrypting counts
      * through the share that follows), and at most this many member-list
-     * requests. Past either, the message fails with `recipients-changing`
-     * (retryable), never stored or sent for a stale list.
+     * requests. The budget is per `#sendOne` call: it starts again with a
+     * retry after a retryable failure and with `retrySend`. Past either, the
+     * message fails with `recipients-changing` (retryable); a ciphertext made
+     * for a list already known to be stale is not stored or sent. (On a server
+     * that refuses `at` on `/members`, a list is trusted only when no sync was
+     * applied while it was out, and a sync from ANY room counts: an active
+     * account can reach `recipients-changing` with nobody joining or leaving.)
      */
     readonly recipientRounds: number;
 }
@@ -267,6 +272,9 @@ export class ChatClient {
     #starting = false;
     /** Syncs in a row that made no progress (the same position back). */
     #idle = 0;
+    /** The last one-time key counts and unused fallback key types the server reported (serialised), null until seen this run. */
+    #keyCounts: string | null = null;
+    #fallbackTypes: string | null = null;
     /** Rooms and invites the server named that are not kept (at the bounds), since the last initial sync. */
     readonly #notShown = { rooms: new Set<string>(), invites: new Set<string>() };
     /**
@@ -393,6 +401,8 @@ export class ChatClient {
         this.#shrunk = false;
         this.#held = null;
         this.#idle = 0;
+        this.#keyCounts = null;
+        this.#fallbackTypes = null;
         this.#membersAt = true;
         this.#recipientCache.clear();
         this.#notShown.rooms.clear();
@@ -548,16 +558,24 @@ export class ChatClient {
         const fedEncryption = await this.#feedEncryption(gen, reduced);
         if (fedEncryption === "stop") return "stop";
 
-        // Nothing in it: no room, direct, key, to-device or device-list change (the token may still be new).
+        // Nothing in it (the token may still be new). Decided from what the server SENT as well as from what
+        // the port handed back: the driver keeps much to-device traffic to itself (forwarded room keys,
+        // withheld notices, key requests, secrets, verification, held or undecryptable messages), and a
+        // sync carrying only that is not idle. So a to-device event in the answer is progress whatever the
+        // port made of it, and so is a change in the one-time or fallback key counts (Synapse repeats them
+        // on every answer: their mere presence is not progress, only a different value).
+        const keysChanged = this.#noteKeyCounts(input);
         const empty =
             since !== null &&
             reduced.changed.size === 0 &&
             reduced.removed.size === 0 &&
             !reduced.directChanged &&
+            input.toDevice.length === 0 &&
             out.toDevice.length === 0 &&
             out.roomKeys.length === 0 &&
             input.deviceLists.changed.length === 0 &&
-            input.deviceLists.left.length === 0;
+            input.deviceLists.left.length === 0 &&
+            !keysChanged;
 
         // 3. The position and the room data in one transaction; skipped for an empty answer at the same position (nothing to write).
         const meta: Meta = { ...this.#meta, since: out.nextBatch, direct: [...reduced.direct] };
@@ -606,7 +624,8 @@ export class ChatClient {
         if (gen !== this.#gen) return "stop";
         for (const roomId of this.#queues.keys()) this.#pump(roomId, gen);
 
-        // 7. A sync that made no progress (answered early with nothing in it, whatever its token): never ask again at once.
+        // 7. A sync that made no progress (answered early with nothing in it, whatever its token, and no to-device event
+        //    sent): never ask again at once.
         if (empty && quick) {
             this.#idle += 1;
             const ms = Math.min(this.#t.pollTimeoutMs, this.#t.idleMinMs * 2 ** Math.min(this.#idle - 1, 20));
@@ -617,6 +636,27 @@ export class ChatClient {
             this.#idle = 0;
         }
         return "continue";
+    }
+
+    /**
+     * Records the key counts this answer carried and says whether either one
+     * differs from the last answer that carried it. The first sight of a count
+     * (a new run) is a baseline, not a change; an answer without the field
+     * changes nothing.
+     */
+    #noteKeyCounts(input: SyncInput): boolean {
+        let changed = false;
+        if (input.oneTimeKeyCounts !== null) {
+            const now = JSON.stringify(Object.entries(input.oneTimeKeyCounts).sort(([a], [b]) => (a < b ? -1 : 1)));
+            changed = this.#keyCounts !== null && this.#keyCounts !== now;
+            this.#keyCounts = now;
+        }
+        if (input.unusedFallbackKeyTypes !== null) {
+            const now = JSON.stringify([...input.unusedFallbackKeyTypes].sort());
+            changed = (this.#fallbackTypes !== null && this.#fallbackTypes !== now) || changed;
+            this.#fallbackTypes = now;
+        }
+        return changed;
     }
 
     /** The members of every encrypted room this client knows: their keys are queried again after a start over (transport README). */
@@ -1147,7 +1187,7 @@ export class ChatClient {
         return { ok: true, key: m.key };
     }
 
-    /** Retries a failed message (the same transaction id, and the same ciphertext once it had one). */
+    /** Retries a failed message (the same transaction id, and the same ciphertext unless the room's members changed while its text is in memory). */
     retrySend(roomId: string, key: string): boolean {
         const m = this.#queues.get(roomId)?.find((x) => x.key === key);
         if (m === undefined || m.state.s !== "failed") return false;
@@ -1313,7 +1353,11 @@ export class ChatClient {
         }
         this.#setSendState(m, { s: "pending", phase: "encrypting", text: m.text });
         let members: string[] | null = null;
-        for (;;) {
+        // Each turn settles or spends a counted round (a fetch or a share); the bound only keeps a member-list answer
+        // that settled nothing from spinning the loop (a microtask loop no test timeout can interrupt).
+        for (let turn = 0; ; turn += 1) {
+            /* v8 ignore next -- structural bound: unreachable while the counted rounds hold */
+            if (turn > 4 * (this.#t.recipientRounds + 2)) return this.#unsettled(m);
             const cached = this.#recipientCache.get(m.roomId);
             if (cached === undefined) {
                 const listed = await this.#roomMembers(m.roomId, gen, rounds);
@@ -1352,40 +1396,72 @@ export class ChatClient {
         return true;
     }
 
-    /** One step for the head of a queue. Returns whether the pump goes on. */
+    /**
+     * One step for the head of a queue. Returns whether the pump goes on.
+     *
+     * While the plaintext is in memory (`m.recipients` is known), the
+     * recipients the ciphertext was made for are checked against the members
+     * as they are now before EVERY attempt to send it: the first, an in-run
+     * retry after a transport failure, a `retrySend` hours later, and once
+     * more after `putOutbox` resolved. A changed list discards the ciphertext
+     * (and its outbox record) and the message is encrypted again, under the
+     * SAME transaction id, after the share dropped the leaver and rotated
+     * the key. Matrix de-duplicates a PUT by transaction id per device: if an
+     * earlier attempt already reached the server, the server answers with
+     * that original event (that leak happened and cannot be undone);
+     * otherwise the new ciphertext is stored. No duplicate either way.
+     * A message restored from the outbox has only ciphertext (`recipients`
+     * is null): it is sent as stored.
+     */
     async #sendOne(m: Outgoing, gen: number): Promise<boolean> {
         const rounds: Rounds = { shares: 0, fetches: 0 };
         let content: JsonObject;
-        for (;;) {
+        // Each turn either settles, or spends a counted round (a share or a fetch); this bound only makes sure a
+        // member-list answer that did not settle anything can never spin the loop without an await that yields.
+        for (let turn = 0; ; turn += 1) {
+            /* v8 ignore next -- structural bound: unreachable while the counted rounds hold */
+            if (turn > 4 * (this.#t.recipientRounds + 2)) return this.#unsettled(m);
             if (m.content === null) {
                 const made = await this.#encrypt(m, gen, rounds);
                 if (made !== "ok") return made;
             }
             content = m.content as JsonObject;
-            if (m.stored) break;
-            // Before the store write, the recipients the ciphertext was made for against the members
-            // as they are now (a leave may have been applied while `encryptRoomEvent` was out), with no
-            // await between this check and the decision to store it.
-            if (this.#rooms.has(m.roomId)) {
-                const cached = this.#recipientCache.get(m.roomId);
-                if (cached === undefined) {
-                    // The list was dropped (a gap, or a new run): fetched again, then checked again.
-                    const listed = await this.#roomMembers(m.roomId, gen, rounds);
-                    if (listed === "stop") return false;
-                    // Gone meanwhile: discarded below on the next turn, then room-gone.
-                    if (listed === "gone") continue;
-                    if (listed === "unsettled") return this.#unsettled(m);
-                    if (!listed.ok) return this.#sendFailed(m, listed.failure, gen);
-                    continue;
+            // The recipients the ciphertext was made for against the members as they are now, with no await
+            // between this check and the decision to store or send it.
+            let current = true;
+            if (m.recipients !== null) {
+                if (this.#rooms.has(m.roomId)) {
+                    const cached = this.#recipientCache.get(m.roomId);
+                    if (cached === undefined) {
+                        // The list was dropped (a gap, or a new run): fetched again, then checked again.
+                        const listed = await this.#roomMembers(m.roomId, gen, rounds);
+                        if (listed === "stop") return false;
+                        // Gone meanwhile: discarded below on the next turn, then room-gone.
+                        if (listed === "gone") continue;
+                        if (listed === "unsettled") return this.#unsettled(m);
+                        if (!listed.ok) return this.#sendFailed(m, listed.failure, gen);
+                        continue;
+                    }
+                    current = sameMembers([...this.#filterRecipients(m.roomId, recipients(cached))], m.recipients);
+                } else {
+                    current = false;
                 }
-                if (sameMembers([...this.#filterRecipients(m.roomId, recipients(cached))], m.recipients as string[])) break;
             }
-            // Changed, or the room is gone: this ciphertext is never stored or sent. Made again (the next share rotates the key), or failed (room-gone).
-            this.#log({ event: "ciphertext-discarded", code: null, count: null });
-            m.content = null;
-            m.recipients = null;
-        }
-        if (!m.stored) {
+            if (!current) {
+                // Changed, or the room is gone: this ciphertext is never stored or sent. Made again (the next share rotates the key), or failed (room-gone).
+                this.#log({ event: "ciphertext-discarded", code: null, count: null });
+                m.content = null;
+                m.recipients = null;
+                if (m.stored) {
+                    // Its outbox record is the stale ciphertext: removed (the same txn id gets the new one), so a reload never sends it.
+                    m.stored = false;
+                    this.#updateUnsent();
+                    await this.#store.deleteOutbox(m.txnId);
+                    if (gen !== this.#gen) return false;
+                }
+                continue;
+            }
+            if (m.stored) break;
             // Before the request: a reload after it resends the same ciphertext under the same id.
             const kept = await this.#store.putOutbox({ txnId: m.txnId, roomId: m.roomId, seq: m.seq, content });
             if (gen !== this.#gen) return false;
@@ -1400,6 +1476,7 @@ export class ChatClient {
             }
             m.stored = true;
             this.#updateUnsent();
+            // A leave may have been applied while the write was out: checked again before the request.
         }
         this.#setSendState(m, { s: "pending", phase: "sending", text: m.text });
         const sent = await api.sendEncrypted(this.#session, { roomId: m.roomId, txnId: m.txnId, content }, { signal: this.#abort.signal });

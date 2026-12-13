@@ -67,10 +67,22 @@ client.acknowledgeContentLoss()
 8. A sync that made no progress waits before the next request: `idleMinMs`
    (1 s), doubling while it repeats, capped at `pollTimeoutMs`. An answer
    with something in it, or a poll the server held, resets it. "No
-   progress" means both: nothing in the answer (no room, `m.direct`,
-   to-device, room-key or device-list change), and an answer back in less
+   progress" means both: nothing in the answer, and an answer back in less
    than half the long-poll timeout (`NO_PROGRESS_FRACTION`, measured on the
-   injected clock). The token does not matter: a server that answers at
+   injected clock). "Nothing in the answer" is decided from what the server
+   SENT as well as from what the port handed back, because the driver keeps
+   much to-device traffic to itself (forwarded room keys, withheld notices,
+   key requests, secrets, verification messages, held or undecryptable
+   messages, room keys from a new contact held until their device keys
+   arrive). It is empty only when ALL of these hold: no room changed or
+   went, `m.direct` is unchanged, the answer carried no to-device event
+   (whatever the port did with it), the port handed back no to-device event
+   and no room key, no device-list change or departure, and the one-time
+   key counts and unused fallback key types did not change. Synapse repeats
+   the two key fields on every answer, so their mere presence is not
+   progress; only a different value from the last answer that carried them
+   is (the first one in a run is a baseline; an answer without the field
+   changes nothing). The token does not matter: a server that answers at
    once with nothing in it and a new `next_batch` each time waits like one
    that repeats its `since`. An idle poll that ran its timeout (Synapse
    answers it with the same `next_batch`) is normal, and the next request
@@ -286,36 +298,68 @@ is never encrypted under the old settings.
    `prepareRoom` again with the new list (the port rotates the room key
    whenever a recipient is dropped). After `recipientRounds` (3) changes in
    a row the message fails with `recipients-changing` (retryable), never
-   encrypted for a stale list. A member who has left by the time the list
-   is checked never gets the key; one who joined does.
+   encrypted for a list already known to be stale. A member who has left by
+   the time the list is checked never gets the key; one who joined does.
 6. `encryptRoomEvent` for exactly the list just checked, with
    `{ msgtype: "m.text", body, "m.mentions": {} }`. An `@` stays plain
    text; there is no mention API. The ciphertext is kept, with the list it
    was made for, even if a stop lands while the call is out (it is the only
    copy of that index's ciphertext).
-7. Check the list a last time, with no await between this check and the
-   decision to store: the port shares the room key again inside
-   `encryptRoomEvent`, with the list fixed when it was called, so a leave
-   applied while it was out would otherwise be stored and sent. If the list
-   changed, or the room is gone, the ciphertext is discarded, never stored
-   or sent, and the message goes round again from step 4 (the share drops
-   the leaver and rotates the key; it counts against `recipientRounds`). If
-   the list was dropped meanwhile (a gap, or a new run), it is fetched again
-   first. A ciphertext kept across a stop is checked the same way after the
-   restart; unchanged, it is stored and sent without encrypting again.
+7. Check the list before the ciphertext is stored, with no await between
+   this check and the decision to store: the port shares the room key again
+   inside `encryptRoomEvent`, with the list fixed when it was called, so a
+   leave applied while it was out would otherwise be stored and sent. If
+   the list changed, or the room is gone, the ciphertext is discarded and
+   never stored or sent, and the message goes round again from step 4 (the
+   share drops the leaver and rotates the key; it counts against
+   `recipientRounds`). If the list was dropped meanwhile (a gap, or a new
+   run), it is fetched again first. A ciphertext kept across a stop is
+   checked the same way after the restart; unchanged, it is stored and sent
+   without encrypting again.
 8. `putOutbox`: the ciphertext and the transaction id. A message encrypted
    but not stored yet (the store was closed, or full) is stored before it
-   is sent, without encrypting again (after the check in step 7).
-
-   What no client can do: a leave the client has not applied when the
-   ciphertext is stored (still on its way in the next sync) is not known; a
-   message stored before it is encrypted for that member, as the stream the
-   client has seen says, and is sent as stored. The next message after the
-   leave is applied rotates the key.
+   is sent, without encrypting again (after the check in step 7). The
+   check of step 7 runs again once `putOutbox` has resolved, with no await
+   between it and the request.
 9. `sendEncrypted`.
 
-The transaction id is made once per message, with `newTxnId`. Every retry
-and every reload sends the same id and the same ciphertext bytes.
+   **The check is repeated before every attempt while the plaintext is in
+   memory** (the message was typed in this run, so the client knows the list
+   its ciphertext was made for): the first attempt, an in-run retry after a
+   transport failure, a `retrySend` hours later, and the one after
+   `putOutbox`. If the members are no longer that list, the stored
+   ciphertext is discarded, its outbox record is deleted (so a reload never
+   sends it either), and the message is encrypted again for the new list
+   under the SAME transaction id, after a share that drops the leaver and
+   rotates the key. Matrix de-duplicates a `PUT` by transaction id per
+   device: if an earlier attempt already reached the server, the server
+   answers with that original event (that leak had already happened and
+   cannot be undone); otherwise the new ciphertext is stored. The message
+   appears once either way. The budget of rounds (`recipientRounds`) is per
+   `#sendOne` call: it starts again with an in-run retry and with
+   `retrySend`. On a server that refuses `at` on `/members`, a list is
+   trusted only when no sync was applied while it was out, and a sync from
+   ANY room counts, so an active account can reach `recipients-changing`
+   with nobody joining or leaving.
+
+   What no client can do, and what therefore remains:
+   - a leave the client has not applied when the ciphertext is stored or
+     sent (still on its way in the next sync) is not known; the message is
+     encrypted for that member, as the stream the client has seen says;
+   - a key already shared at encrypt time stays shared: a later rotation
+     protects later messages, not that one;
+   - an attempt whose `PUT` reached the server (the answer was lost, or the
+     request was still in flight when the leave was applied) has been
+     delivered to that list, and a re-encrypt under the same transaction id
+     does not replace it (the server returns the original event);
+   - after a reload only ciphertext survives (the text is never kept): an
+     outbox entry restored from the store is sent as stored, to the list it
+     was made for, even if a leave is applied first. See "Owner decisions".
+
+The transaction id is made once per message, with `newTxnId`. Every reload
+sends the same id and the same ciphertext bytes; an in-run retry or
+`retrySend` sends the same id, and the same ciphertext bytes unless the
+room's members changed while the plaintext is in memory.
 
 Matching the server's copy back to the queued message:
 
@@ -438,10 +482,16 @@ a request body, any store write as it was made, the store's final
 contents, or a log line. Each harness allows at most 1,000 requests and
 20,000 rounds of waiting; past the request limit every request hangs until
 aborted, so a loop that spins on requests fails the test by name at once.
-`through()` is `until()` that also moves the fake clock past each
-no-progress wait the client logs, for tests about something else that push
-instant empty answers; the tests of the wait itself use `until()` and
-`idle()` and move the clock by hand.
+`until()` moves no clock: a wait the client makes fails the test (nothing
+left to run). `through(condition, what, waits)` is for the tests whose
+instant empty answers make the client wait while the wait is not the topic:
+the test states each wait it expects, in ms, and the harness moves the
+clock to one millisecond short of it (no request may go out), then past
+it; any other wait, a missing one, or an extra one fails. The expected
+wait is never computed from the client's formula, so a wrong wait cannot
+pass silently. Each part of "no progress" has its own test using `until()`
+only, written to fail when that part is removed (`client.rules.test.ts`,
+"what counts as progress").
 
 `FakeCrypto` from `packages/chat-crypto/src/testing` does run under Vitest,
 but importing it fails the frontend typecheck (TS5097: the package uses
@@ -542,13 +592,17 @@ but importing it fails the frontend typecheck (TS5097: the package uses
 - **Keeping unsent text sealed at rest.** Still open; until decided, unsent
   text lives in memory only (see "Plaintext").
 - **A stored message and a leave applied after a restart (a trade-off to
-  accept or change).** An outbox entry stored before a stop and sent after
-  a restart whose first sync applies a leave is sent as stored: the member
-  who left can read that one message. Re-encrypting it for the new list
-  would mean keeping its plaintext, which the outbox deliberately does not.
-  The alternative, if the owner prefers it: drop such an entry and fail
-  the message (its text is already gone, so the person would have to type
-  it again).
+  accept or change).** While a message's text is in memory, its ciphertext
+  is checked again before every send and replaced when the members changed
+  (see "The send path"). After a reload only ciphertext survives: an outbox
+  entry stored before a stop and sent after a restart whose first sync
+  applies a leave is sent as stored, and the member who left can read that
+  one message. Re-encrypting it for the new list would mean keeping its
+  plaintext, which the outbox deliberately does not. The alternative, if the
+  owner prefers it: drop such an entry and fail the message (its text is
+  already gone, so the person would have to type it again). What stays
+  unavoidable even with the text in memory: a key already shared at encrypt
+  time, and a `PUT` that reached the server before the leave was applied.
 
 ## Ambiguities and the choices made
 

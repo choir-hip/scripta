@@ -428,7 +428,7 @@ describe("the outbox", () => {
         const port = h.port;
         const encrypts = port.callsOf("encryptRoomEvent").length;
         const h2 = await harness({ store, port });
-        await started(h2, syncBody("s2", {}));
+        await started(h2, syncBody("s2", {}), [1000]);
         await h2.until(() => own(h2)[0]?.s === "sent", "resent");
         expect(own(h2)[0]).toEqual(sentState(null));
         expect(sends(h2)[0].path).toBe(first.path);
@@ -470,7 +470,7 @@ describe("the outbox", () => {
         h2.hs.once("GET", `${roomPath(ROOM)}/members`, () => new Promise(() => undefined));
         // The restored message is queued; hold its first send so the echo lands first.
         h2.sends.push(() => new Promise(() => undefined));
-        await started(h2, syncBody("s2", {}));
+        await started(h2, syncBody("s2", {}), [1000]);
         await h2.until(() => sends(h2).length === 1, "resending");
         h2.syncs.push(syncBody("s3", { join: { [ROOM]: joined({ timeline: [encrypted(h2.port, { sender: USER, txnId, body: "x" })] }) } }));
         await h2.until(() => own(h2).length === 0 && store.outbox.size === 0, "echoed");
