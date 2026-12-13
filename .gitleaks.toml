@@ -246,6 +246,10 @@ regexes = [
 description = "chat-crypto probe fixture: the base64 of the words \"not a key\", used as a junk sender_key in a hostile to-device event (packages/chat-crypto/test/probes.test.ts)"
 regexes = ['''^bm90IGEga2V5$''']
 
+[[allowlists]]
+description = "S6 A0 empirical probe report: ephemeral in-memory Ed25519 public cross-signing masterKey emitted during the local homeserver.mjs probe run (docs/reports/mission-21-s6-a0-probe-2026-12-13.md)"
+regexes = ['''^EzfKthgkCOwuSfHp/7NQQrjLQ3dnuDOUQLKVibPSMPg$''']
+
 # Scoped to one default rule (generic-api-key) and AND-ed with a path: a
 # global [[allowlists]] entry with `paths` makes gitleaks 8.30.1 skip the
 # whole folder unread even with condition = "AND" (verified; see the note at
