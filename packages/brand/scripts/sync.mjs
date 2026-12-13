@@ -25,16 +25,22 @@ try {
     console.error(error.message);
     process.exit(2);
 }
-const { changed, errors, prose } = result;
+const { changed, errors, prose, permissionPrompts } = result;
 for (const error of errors) console.error(`✗ ${error}`);
 if (check) {
     for (const file of changed) console.error(`✗ ${file} is out of date with packages/brand/brand.json`);
     for (const { rel, count } of prose) console.error(`✗ ${rel} names a former name ${count} time(s) in prose`);
-    if (changed.length || errors.length || prose.length) {
-        console.error("Run `npm run brand:sync` and commit the result (docs/renaming.md).");
+    for (const hit of permissionPrompts) console.error(`✗ ${hit}`);
+    if (changed.length || errors.length || prose.length || permissionPrompts.length) {
+        if (changed.length || errors.length || prose.length) {
+            console.error("Run `npm run brand:sync` and commit the result (docs/renaming.md).");
+        }
+        if (permissionPrompts.length) {
+            console.error("Reword native permission prompts without any product name (docs/renaming.md).");
+        }
         process.exit(1);
     }
-    console.log(`✓ brand: ${SURFACES.length} generated surfaces match packages/brand/brand.json; no former name in prose`);
+    console.log(`✓ brand: ${SURFACES.length} generated surfaces match packages/brand/brand.json; no former name in prose; no product name in permission prompts`);
 } else {
     for (const file of changed) console.log(`wrote ${file}`);
     for (const { rel, count } of prose) console.log(`rewrote ${rel} (${count} former-name mention${count === 1 ? "" : "s"})`);

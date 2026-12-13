@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
 import { guardedNames, loadBrand } from "../brand.mjs";
+import { permissionPromptHits } from "../permissions.mjs";
 import { planProse } from "../prose.mjs";
 import { protocolHits } from "../rename.mjs";
 import { SURFACES } from "../surfaces.mjs";
@@ -47,4 +48,8 @@ test("the protocol code names no product, current or former (class F)", () => {
 
 test("allow-listed prose carries no former name (npm run brand:check)", () => {
     assert.deepEqual(planProse(ROOT, brand.formerNames, brand.name).map(({ rel }) => rel), []);
+});
+
+test("native permission prompts carry no product name, current or former (npm run brand:check)", () => {
+    assert.deepEqual(permissionPromptHits(ROOT, brand), []);
 });

@@ -29,10 +29,9 @@ page does; the page content does not depend on the answer.
 The sign-up page's "Terms of Use" and "Privacy Policy" links point at
 `/terms` and `/privacy`.
 
-The existing `/support` route is unchanged: it is a signed-in feedback form
-(it sends a signed-out visitor away), and it posts to `/api/support`, which
-no backend route answers today. `/contact` is the public support URL for the
-stores.
+The `/support` route redirects to `/contact` for both signed-in and signed-out
+visitors (the dead `/api/support` feedback form was removed). `/contact` is the
+public support URL for the stores.
 
 ## Settings
 

@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { loadBrand } from "./brand.mjs";
+import { permissionPromptHits } from "./permissions.mjs";
 import { planProse } from "./prose.mjs";
 import { SURFACES, SurfaceError } from "./surfaces.mjs";
 
@@ -52,5 +53,6 @@ export function syncBrand(root, { check = false, brand = loadBrand(path.join(roo
     const surfaces = syncSurfaces(root, { check, brand });
     const prose = planProse(root, brand.formerNames, brand.name);
     if (!check) for (const { rel, after } of prose) writeFileSync(path.join(root, rel), after);
-    return { ...surfaces, prose: prose.map(({ rel, count }) => ({ rel, count })) };
+    const permissionPrompts = check ? permissionPromptHits(root, brand) : [];
+    return { ...surfaces, prose: prose.map(({ rel, count }) => ({ rel, count })), permissionPrompts };
 }

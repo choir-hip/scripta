@@ -39,7 +39,9 @@ How the surfaces get the name:
   (`frontend/src/app/lib/brand.ts` via `next.config.ts`), the Word add-in's
   code (`@brand`), the API (`backend/src/lib/brand.ts`), the phone app's
   configure scripts (`mobile/scripts/configure-ios.mjs`,
-  `configure-android.mjs`: display name, permission prompts, URL scheme).
+  `configure-android.mjs`: display name, URL scheme; iOS `NS*UsageDescription`
+  permission prompts in `ios-project.mjs` `infoPlistBrand` stay free of any
+  product name because iOS shows the app name in the dialog).
 - **Generated** by `npm run brand:sync` (`packages/brand/surfaces.mjs`; each
   surface owns named spans, found by shape, not by the old name):
   `desktop/package.json` and both `electron-builder*.json` (productName,
@@ -192,7 +194,7 @@ some casing. Every group falls into one class.
 
 | Item | Where | Status |
 | --- | --- | --- |
-| iPhone app name (CFBundleDisplayName), permission prompts, URL scheme | `mobile/scripts/configure-ios.mjs` + `ios-project.mjs` `infoPlistBrand` | Reads `brand.json` |
+| iPhone app name (CFBundleDisplayName), URL scheme; permission prompts (`NS*UsageDescription`) | `mobile/scripts/configure-ios.mjs` + `ios-project.mjs` `infoPlistBrand` | Name and URL scheme read `brand.json`; permission prompts are name-free (guarded by `brand:check` / `brand:test`) |
 | Android URL scheme | `configure-android.mjs` | Reads `brand.json` |
 | Capacitor `appName` | `mobile/capacitor.config.ts` | Generated |
 | Offline page | `mobile/www/*.html` | Title generated; heading reworded without the name |
