@@ -1,12 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+    createAgentThreadGrant,
     createMatrixSession,
     getMatrixAccount,
+    INTERNAL_ERROR_MESSAGE,
+    listAgentThreadGrants,
     listMatrixDevices,
     MikeApiError,
     removeAllMatrixDevices,
     removeMatrixDevice,
     resolveMatrixContacts,
+    revokeAgentThreadGrant,
+    type AgentThreadGrant,
 } from "./mikeApi";
 
 const fetchMock = vi.fn();
@@ -114,5 +119,129 @@ describe("chat bridge API", () => {
             signal: controller.signal,
         });
         expect(calls()[0].url).toMatch(/\/api\/matrix\/contacts\/resolve$/);
+    });
+});
+
+describe("agent-threads grants API", () => {
+    const sampleGrant: AgentThreadGrant = {
+        id: "11111111-1111-4111-8111-111111111111",
+        principal_id: "22222222-2222-4222-8222-222222222222",
+        owner_user_id: "33333333-3333-4333-8333-333333333333",
+        room_id: "!room1:home.example",
+        label: "Team room",
+        kinds: ["document", "external"],
+        max_per_hour: 10,
+        max_per_day: 40,
+        standing: false,
+        expires_at: "2027-03-13T00:00:00.000Z",
+        state: "pending",
+        revoke_reason: null,
+        created_at: "2026-12-13T00:00:00.000Z",
+        activated_at: null,
+        revoked_at: null,
+    };
+
+    it("lists agent thread grants with optional roomId, includeRevoked, and signal", async () => {
+        fetchMock.mockResolvedValueOnce(json({ grants: [sampleGrant] }));
+        await expect(listAgentThreadGrants()).resolves.toEqual([sampleGrant]);
+        expect(calls()[0].url).toMatch(/\/api\/agent-threads\/grants$/);
+        expect(calls()[0].method).toBe("GET");
+
+        const controller = new AbortController();
+        fetchMock.mockResolvedValueOnce(json({ grants: [] }));
+        await expect(
+            listAgentThreadGrants(
+                { roomId: "!room1:home.example", includeRevoked: true },
+                controller.signal,
+            ),
+        ).resolves.toEqual([]);
+        expect(calls()[1].signal).toBe(controller.signal);
+        expect(calls()[1].url).toMatch(
+            /\/api\/agent-threads\/grants\?roomId=%21room1%3Ahome\.example&includeRevoked=true$/,
+        );
+    });
+
+    it("creates a pending agent thread grant via POST /agent-threads/grants", async () => {
+        const controller = new AbortController();
+        fetchMock.mockResolvedValueOnce(json({ grant: sampleGrant }, 201));
+        const request = {
+            principalId: sampleGrant.principal_id,
+            roomId: sampleGrant.room_id,
+            label: "Team room",
+            kinds: ["document", "external"] as const,
+            standing: false,
+        };
+        await expect(
+            createAgentThreadGrant(request, controller.signal),
+        ).resolves.toEqual(sampleGrant);
+        expect(calls()[0]).toMatchObject({
+            method: "POST",
+            body: JSON.stringify(request),
+            signal: controller.signal,
+        });
+        expect(calls()[0].url).toMatch(/\/api\/agent-threads\/grants$/);
+    });
+
+    it("revokes an agent thread grant with URL-encoded id via DELETE", async () => {
+        const revoked: AgentThreadGrant = {
+            ...sampleGrant,
+            state: "revoked",
+            revoke_reason: "owner",
+            revoked_at: "2026-12-13T01:00:00.000Z",
+        };
+        const controller = new AbortController();
+        fetchMock.mockResolvedValueOnce(json({ grant: revoked }));
+        await expect(
+            revokeAgentThreadGrant("grant/1", controller.signal),
+        ).resolves.toEqual(revoked);
+        expect(calls()[0]).toMatchObject({
+            method: "DELETE",
+            signal: controller.signal,
+        });
+        expect(calls()[0].url).toMatch(/\/api\/agent-threads\/grants\/grant%2F1$/);
+    });
+
+    it("surfaces 4xx grant refusals as MikeApiError and redacts 5xx server errors", async () => {
+        fetchMock.mockResolvedValueOnce(
+            json(
+                {
+                    detail: "You must be a joined member of this room to add an agent.",
+                    code: "room_membership_required",
+                },
+                403,
+            ),
+        );
+        await expect(
+            createAgentThreadGrant({
+                principalId: sampleGrant.principal_id,
+                roomId: sampleGrant.room_id,
+                label: "Team room",
+            }),
+        ).rejects.toMatchObject({
+            status: 403,
+            code: "room_membership_required",
+        });
+
+        fetchMock.mockResolvedValueOnce(
+            json(
+                {
+                    detail: "INTERNAL_SECRET_POSTGRES_LEAK",
+                    code: "internal_error",
+                },
+                500,
+            ),
+        );
+        let caught: unknown;
+        try {
+            await listAgentThreadGrants();
+        } catch (err) {
+            caught = err;
+        }
+        expect(caught).toBeInstanceOf(MikeApiError);
+        expect((caught as MikeApiError).status).toBe(500);
+        expect((caught as MikeApiError).message).toBe(INTERNAL_ERROR_MESSAGE);
+        expect((caught as MikeApiError).message).not.toContain(
+            "INTERNAL_SECRET_POSTGRES_LEAK",
+        );
     });
 });

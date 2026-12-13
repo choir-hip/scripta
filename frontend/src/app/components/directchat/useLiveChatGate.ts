@@ -6,7 +6,16 @@ import type {
     IdentityState,
     VerificationState,
 } from "@/app/lib/chat/cryptoPortTypes";
-import { devices as fetchMatrixDevices } from "@/app/lib/chat/matrix/api";
+import {
+    addOwnAgentToRoom,
+    removeOwnAgentFromRoom,
+} from "@/app/lib/chat/agentActions";
+import { isAgentUser } from "@/app/lib/chat/eventKinds";
+import {
+    devices as fetchMatrixDevices,
+    invite as inviteMatrixUser,
+    setAgentGrant as setMatrixAgentGrant,
+} from "@/app/lib/chat/matrix/api";
 import { failure } from "@/app/lib/chat/matrix/result";
 import type { MatrixSession } from "@/app/lib/chat/matrix/session";
 import type { ChatEvent } from "@/app/lib/chat/model";
@@ -23,20 +32,26 @@ import {
     type VerificationView,
 } from "@/app/lib/chat/trustActions";
 import {
+    createAgentThreadGrant,
+    listAgentThreadGrants,
     listMatrixDevices,
     listOrgs,
+    MikeApiError,
     removeAllMatrixDevices,
     removeMatrixDevice,
     resolveMatrixContacts,
+    revokeAgentThreadGrant,
 } from "@/app/lib/mikeApi";
 import type { DevicesModalProps } from "./DevicesModal";
 import type { IdentityChangeModalItem } from "./IdentityChangeModal";
 import type {
+    ChatAgentActions,
     ChatRoomActions,
     ChatSessionGateState,
     ChatWorkspaceClient,
     GateErrorCode,
     MemberIdentityStatus,
+    OwnAgentPrincipal,
 } from "./types";
 
 export interface UseLiveChatGateOptions {
@@ -45,6 +60,7 @@ export interface UseLiveChatGateOptions {
     readonly createSession: () => ChatSession;
     readonly onNavigateLogin: () => void;
     readonly onChatOff?: () => void;
+    readonly ownPrincipal?: OwnAgentPrincipal | null;
 }
 
 export interface LiveChatGateResult {
@@ -158,6 +174,26 @@ const EMPTY_IDENTITY_STATE: ScopedIdentityState = {
     acceptingUserId: null,
 };
 
+interface ScopedAgentAvailabilityState {
+    readonly scope: string | null;
+    readonly client: ChatWorkspaceClient | null;
+    readonly status: "unknown" | "available" | "unavailable";
+}
+
+const EMPTY_AGENT_AVAILABILITY_STATE: ScopedAgentAvailabilityState = {
+    scope: null,
+    client: null,
+    status: "unknown",
+};
+
+function isAgentThreadsUnavailableError(err: unknown): boolean {
+    return (
+        err instanceof MikeApiError &&
+        err.status === 404 &&
+        (err.code === "agent_threads_unavailable" || err.code === null)
+    );
+}
+
 function unsupportedReason(missing: readonly MissingFeature[]): string {
     if (missing.includes("web-locks")) {
         return "This browser does not support Web Locks (for example, some private browsing modes or older browsers).";
@@ -254,6 +290,7 @@ export function useLiveChatGate({
     createSession,
     onNavigateLogin,
     onChatOff,
+    ownPrincipal = null,
 }: UseLiveChatGateOptions): LiveChatGateResult {
     const { snapshot, actions, session } = useChatSession({
         enabled,
@@ -286,6 +323,8 @@ export function useLiveChatGate({
     const [rawIdentity, setRawIdentity] = useState<ScopedIdentityState>(
         EMPTY_IDENTITY_STATE,
     );
+    const [rawAgentAvailability, setRawAgentAvailability] =
+        useState<ScopedAgentAvailabilityState>(EMPTY_AGENT_AVAILABILITY_STATE);
     const [helpModalScope, setHelpModalScope] = useState<{
         readonly scope: string;
         readonly client: ChatWorkspaceClient | null;
@@ -309,6 +348,12 @@ export function useLiveChatGate({
         rawIdentity.client === activeClient
             ? rawIdentity
             : EMPTY_IDENTITY_STATE;
+    const agentAvailability =
+        sessionScope !== null &&
+        rawAgentAvailability.scope === sessionScope &&
+        rawAgentAvailability.client === activeClient
+            ? rawAgentAvailability.status
+            : "unknown";
     const helpModalOpen =
         sessionScope !== null &&
         helpModalScope !== null &&
@@ -371,6 +416,7 @@ export function useLiveChatGate({
         [sessionScope, activeClient],
     );
 
+    const mountedRef = useRef(true);
     const sessionGenRef = useRef(0);
     const prevSessionKeyRef = useRef({
         inSession,
@@ -389,6 +435,13 @@ export function useLiveChatGate({
     const devicesEpochRef = useRef(0);
     const identityModalEpochRef = useRef(0);
     const acknowledgingUsersRef = useRef<Set<string>>(new Set());
+
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+        };
+    }, []);
 
     useEffect(() => {
         phaseRef.current = phase;
@@ -426,6 +479,7 @@ export function useLiveChatGate({
         setRawVerification(EMPTY_VERIFICATION_STATE);
         setRawDevices(EMPTY_DEVICES_STATE);
         setRawIdentity(EMPTY_IDENTITY_STATE);
+        setRawAgentAvailability(EMPTY_AGENT_AVAILABILITY_STATE);
         setHelpModalScope(null);
 
         verificationViewRef.current = IDLE_VERIFICATION_VIEW;
@@ -476,6 +530,332 @@ export function useLiveChatGate({
             resolveContacts: (req, signal) => resolveMatrixContacts(req, signal),
         };
     }, [snapshot.state, session]);
+
+    useEffect(() => {
+        if (
+            phase !== "ready" ||
+            !sessionScope ||
+            !activeClient ||
+            agentAvailability !== "unknown"
+        ) {
+            return;
+        }
+        const gen = sessionGenRef.current;
+        if (sessionGen !== gen) return;
+        let cancelled = false;
+        const controller = new AbortController();
+        void (async () => {
+            try {
+                await listAgentThreadGrants(undefined, controller.signal);
+                if (
+                    cancelled ||
+                    controller.signal.aborted ||
+                    !mountedRef.current ||
+                    sessionGenRef.current !== gen
+                ) {
+                    return;
+                }
+                setRawAgentAvailability({
+                    scope: sessionScope,
+                    client: activeClient,
+                    status: "available",
+                });
+            } catch (err: unknown) {
+                if (
+                    cancelled ||
+                    controller.signal.aborted ||
+                    !mountedRef.current ||
+                    sessionGenRef.current !== gen
+                ) {
+                    return;
+                }
+                setRawAgentAvailability({
+                    scope: sessionScope,
+                    client: activeClient,
+                    status: isAgentThreadsUnavailableError(err)
+                        ? "unavailable"
+                        : "available",
+                });
+            }
+        })();
+        return () => {
+            cancelled = true;
+            controller.abort();
+        };
+    }, [phase, sessionScope, activeClient, agentAvailability, sessionGen]);
+
+    const markAgentThreadsUnavailable = useCallback(
+        (gen: number, scope: string, client: ChatWorkspaceClient | null) => {
+            if (!mountedRef.current || sessionGenRef.current !== gen) return;
+            setRawAgentAvailability((prev) =>
+                prev.scope === scope && prev.client === client
+                    ? { ...prev, status: "unavailable" }
+                    : { scope, client, status: "unavailable" },
+            );
+        },
+        [],
+    );
+
+    const agentActions = useMemo<ChatAgentActions | undefined>(() => {
+        if (
+            snapshot.state.phase !== "ready" ||
+            !session ||
+            !sessionScope ||
+            agentAvailability !== "available"
+        ) {
+            return undefined;
+        }
+        const ms = session.matrixSession();
+        if (!ms) return undefined;
+        const gen = sessionGenRef.current;
+        if (sessionGen !== gen) return undefined;
+        const scope = sessionScope;
+        const client = snapshot.state.client;
+
+        const isCurrentSession = () =>
+            mountedRef.current &&
+            sessionGenRef.current === gen &&
+            session.matrixSession() === ms &&
+            ms.userId !== null;
+
+        const sessionEndedApiError = () =>
+            new MikeApiError({
+                status: 401,
+                code: null,
+                message: "Sign in again to manage agents.",
+            });
+
+        const resolvedPrincipal = ownPrincipal ?? null;
+
+        return {
+            ownPrincipal: resolvedPrincipal,
+            listGrants: async (params, signal) => {
+                if (!isCurrentSession()) {
+                    throw sessionEndedApiError();
+                }
+                try {
+                    const grants = await listAgentThreadGrants(params, signal);
+                    if (!isCurrentSession()) {
+                        throw sessionEndedApiError();
+                    }
+                    return grants;
+                } catch (err: unknown) {
+                    if (
+                        mountedRef.current &&
+                        sessionGenRef.current === gen &&
+                        isAgentThreadsUnavailableError(err)
+                    ) {
+                        markAgentThreadsUnavailable(gen, scope, client);
+                    }
+                    throw err;
+                }
+            },
+            revokeGrant: async (grantId, signal) => {
+                if (!isCurrentSession()) {
+                    throw sessionEndedApiError();
+                }
+                try {
+                    const grant = await revokeAgentThreadGrant(grantId, signal);
+                    if (!isCurrentSession()) {
+                        throw sessionEndedApiError();
+                    }
+                    return grant;
+                } catch (err: unknown) {
+                    if (
+                        mountedRef.current &&
+                        sessionGenRef.current === gen &&
+                        isAgentThreadsUnavailableError(err)
+                    ) {
+                        markAgentThreadsUnavailable(gen, scope, client);
+                    }
+                    throw err;
+                }
+            },
+            addOwnAgent: async (args, signal) => {
+                if (!isCurrentSession()) {
+                    return {
+                        ok: false,
+                        code: "session-ended",
+                        message:
+                            "Your chat session is not active. Sign in again to continue.",
+                    };
+                }
+                if (!resolvedPrincipal) {
+                    return {
+                        ok: false,
+                        code: "invalid-input",
+                        message: "Your agent is not available right now.",
+                    };
+                }
+                const res = await addOwnAgentToRoom(
+                    {
+                        session: ms as MatrixSession,
+                        roomId: args.roomId,
+                        principalId: resolvedPrincipal.principalId,
+                        agentUserId: resolvedPrincipal.agentUserId,
+                        label: args.label,
+                        kinds: args.kinds,
+                        standing: args.standing,
+                        existingAgents: args.existingAgents,
+                        isDirect: args.isDirect,
+                    },
+                    {
+                        createGrant: async (req, reqSignal) => {
+                            if (!isCurrentSession()) {
+                                throw sessionEndedApiError();
+                            }
+                            try {
+                                const created = await createAgentThreadGrant(
+                                    req,
+                                    reqSignal,
+                                );
+                                if (!isCurrentSession()) {
+                                    void revokeAgentThreadGrant(
+                                        created.id,
+                                    ).catch(() => undefined);
+                                    throw sessionEndedApiError();
+                                }
+                                return created;
+                            } catch (err: unknown) {
+                                if (
+                                    mountedRef.current &&
+                                    sessionGenRef.current === gen &&
+                                    isAgentThreadsUnavailableError(err)
+                                ) {
+                                    markAgentThreadsUnavailable(
+                                        gen,
+                                        scope,
+                                        client,
+                                    );
+                                }
+                                throw err;
+                            }
+                        },
+                        revokeGrant: async (grantId, reqSignal) => {
+                            if (!isCurrentSession()) {
+                                throw sessionEndedApiError();
+                            }
+                            return revokeAgentThreadGrant(grantId, reqSignal);
+                        },
+                        setAgentGrant: (sessionArg, stateArgs, opts) => {
+                            if (!isCurrentSession()) {
+                                return Promise.resolve(
+                                    failure("not-signed-in", false),
+                                );
+                            }
+                            return setMatrixAgentGrant(
+                                sessionArg,
+                                stateArgs,
+                                opts,
+                            );
+                        },
+                        invite: (sessionArg, inviteArgs, opts) => {
+                            if (!isCurrentSession()) {
+                                return Promise.resolve(
+                                    failure("not-signed-in", false),
+                                );
+                            }
+                            return inviteMatrixUser(
+                                sessionArg,
+                                inviteArgs,
+                                opts,
+                            );
+                        },
+                        signal,
+                    },
+                );
+                if (!isCurrentSession()) {
+                    return {
+                        ok: false,
+                        code: "session-ended",
+                        message:
+                            "Your chat session is not active. Sign in again to continue.",
+                    };
+                }
+                return res;
+            },
+            removeOwnAgent: async (args, signal) => {
+                if (!isCurrentSession()) {
+                    return {
+                        ok: false,
+                        code: "session-ended",
+                        message:
+                            "Your chat session is not active. Sign in again to continue.",
+                    };
+                }
+                const res = await removeOwnAgentFromRoom(
+                    {
+                        session: ms as MatrixSession,
+                        roomId: args.roomId,
+                        agentUserId: args.agentUserId,
+                        grantId: args.grantId,
+                        existingAgents: args.existingAgents,
+                        isDirect: args.isDirect,
+                    },
+                    {
+                        revokeGrant: async (grantId, reqSignal) => {
+                            if (!isCurrentSession()) {
+                                throw sessionEndedApiError();
+                            }
+                            try {
+                                const revoked = await revokeAgentThreadGrant(
+                                    grantId,
+                                    reqSignal,
+                                );
+                                if (!isCurrentSession()) {
+                                    throw sessionEndedApiError();
+                                }
+                                return revoked;
+                            } catch (err: unknown) {
+                                if (
+                                    mountedRef.current &&
+                                    sessionGenRef.current === gen &&
+                                    isAgentThreadsUnavailableError(err)
+                                ) {
+                                    markAgentThreadsUnavailable(
+                                        gen,
+                                        scope,
+                                        client,
+                                    );
+                                }
+                                throw err;
+                            }
+                        },
+                        setAgentGrant: (sessionArg, stateArgs, opts) => {
+                            if (!isCurrentSession()) {
+                                return Promise.resolve(
+                                    failure("not-signed-in", false),
+                                );
+                            }
+                            return setMatrixAgentGrant(
+                                sessionArg,
+                                stateArgs,
+                                opts,
+                            );
+                        },
+                        signal,
+                    },
+                );
+                if (!isCurrentSession()) {
+                    return {
+                        ok: false,
+                        code: "session-ended",
+                        message:
+                            "Your chat session is not active. Sign in again to continue.",
+                    };
+                }
+                return res;
+            },
+        };
+    }, [
+        snapshot.state,
+        session,
+        sessionScope,
+        agentAvailability,
+        sessionGen,
+        ownPrincipal,
+        markAgentThreadsUnavailable,
+    ]);
 
     const lookupMemberDisplayName = useCallback(
         (userId: string | null): string | null => {
@@ -638,6 +1018,15 @@ export function useLiveChatGate({
                     ) {
                         inFlightIdentityUsers.add(member.userId);
                         missing.add(member.userId);
+                    }
+                }
+                for (const agentId of room.agents.knownAgents) {
+                    if (
+                        !fetchedIdentityUsersRef.current.has(agentId) &&
+                        !inFlightIdentityUsers.has(agentId)
+                    ) {
+                        inFlightIdentityUsers.add(agentId);
+                        missing.add(agentId);
                     }
                 }
             }
@@ -906,6 +1295,7 @@ export function useLiveChatGate({
         memberIdentity,
         identityChangedUsers,
         identityChangedVerifiedUsers,
+        agentIdentityChangedUsers,
     } = useMemo(() => {
         void identityRoomsVersion;
         const memberMap: Record<string, MemberIdentityStatus> = {};
@@ -914,21 +1304,32 @@ export function useLiveChatGate({
         }
 
         const changedByRoom: Record<string, string[]> = {};
+        const agentChangedByRoom: Record<string, string[]> = {};
         const verifiedChangedSet = new Set<string>();
         if (activeClient) {
             for (const room of activeClient.rooms()) {
                 if (room.membership !== "join") continue;
                 const changed = new Set<string>();
+                const agentChanged = new Set<string>();
                 for (const member of activeClient.members(room.roomId)) {
                     if (member.membership !== "join" || member.userId === ownUserId) {
                         continue;
                     }
                     const st = identityMap[member.userId];
                     if (st?.kind === "changed") {
-                        changed.add(member.userId);
-                        if (st.was === "verified") {
-                            verifiedChangedSet.add(member.userId);
+                        if (isAgentUser(member.userId, room.agents)) {
+                            agentChanged.add(member.userId);
+                        } else {
+                            changed.add(member.userId);
+                            if (st.was === "verified") {
+                                verifiedChangedSet.add(member.userId);
+                            }
                         }
+                    }
+                }
+                for (const agentId of room.agents.knownAgents) {
+                    if (identityMap[agentId]?.kind === "changed") {
+                        agentChanged.add(agentId);
                     }
                 }
                 const timeline = activeClient.timeline(room.roomId);
@@ -938,6 +1339,10 @@ export function useLiveChatGate({
                         entry.state.failure.code === "identity-needs-acknowledgement"
                     ) {
                         for (const uid of entry.state.failure.users) {
+                            if (isAgentUser(uid, room.agents)) {
+                                agentChanged.add(uid);
+                                continue;
+                            }
                             changed.add(uid);
                             const st = identityMap[uid];
                             if (st?.kind === "changed" && st.was === "verified") {
@@ -949,6 +1354,9 @@ export function useLiveChatGate({
                 if (changed.size > 0) {
                     changedByRoom[room.roomId] = [...changed];
                 }
+                if (agentChanged.size > 0) {
+                    agentChangedByRoom[room.roomId] = [...agentChanged];
+                }
             }
         }
 
@@ -956,6 +1364,7 @@ export function useLiveChatGate({
             memberIdentity: memberMap,
             identityChangedUsers: changedByRoom,
             identityChangedVerifiedUsers: [...verifiedChangedSet],
+            agentIdentityChangedUsers: agentChangedByRoom,
         };
     }, [activeClient, identityMap, identityRoomsVersion, ownUserId]);
 
@@ -1244,6 +1653,30 @@ export function useLiveChatGate({
         ],
     );
 
+    const acknowledgeAgentIdentityUser = useCallback(
+        async (_roomId: string, agentUserId: string) => {
+            if (!trustActions || acknowledgingUsersRef.current.has(agentUserId)) {
+                return { ok: true as const };
+            }
+            const gen = sessionGenRef.current;
+            acknowledgingUsersRef.current.add(agentUserId);
+            try {
+                const res = await trustActions.acknowledgeIdentityChange(agentUserId);
+                if (sessionGenRef.current !== gen) return { ok: true as const };
+                if (!res.ok) {
+                    return { ok: false as const, message: res.message };
+                }
+                await refreshUserIdentity(agentUserId);
+                return { ok: true as const };
+            } finally {
+                if (sessionGenRef.current === gen) {
+                    acknowledgingUsersRef.current.delete(agentUserId);
+                }
+            }
+        },
+        [trustActions, refreshUserIdentity],
+    );
+
     const gate: ChatSessionGateState = useMemo(() => {
         const s = snapshot.state;
         switch (s.phase) {
@@ -1394,17 +1827,23 @@ export function useLiveChatGate({
                     identityChangedUsers,
                     identityChangedVerifiedUsers,
                     memberIdentity,
+                    agentIdentityChangedUsers,
+                    onAcceptAgentIdentityChange: (roomId, agentUserId) =>
+                        acknowledgeAgentIdentityUser(roomId, agentUserId),
                     onAcceptIdentityChange: (roomId, users) =>
                         void openIdentityChangeModal(roomId, users),
                     onShowIdentityDetails: (roomId, users) =>
                         void openIdentityChangeModal(roomId, users),
-                    onVerifyMember: (userId) =>
+                    onVerifyMember: (userId) => {
+                        if (isAgentUser(userId)) return;
                         void startVerificationFlow(
                             userId,
                             null,
                             lookupMemberDisplayName(userId),
-                        ),
+                        );
+                    },
                     roomActions,
+                    agentActions,
                     onShowDevices: openDevicesModal,
                     onShowHelp: sessionScope
                         ? () =>
@@ -1435,9 +1874,12 @@ export function useLiveChatGate({
         identityChangedUsers,
         identityChangedVerifiedUsers,
         memberIdentity,
+        agentIdentityChangedUsers,
+        acknowledgeAgentIdentityUser,
         openIdentityChangeModal,
         lookupMemberDisplayName,
         roomActions,
+        agentActions,
         activeClient,
     ]);
 

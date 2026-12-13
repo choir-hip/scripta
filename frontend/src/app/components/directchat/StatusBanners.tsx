@@ -11,6 +11,10 @@ import {
 import type { SyncStatus } from "@/app/lib/chat/model";
 import { TextButtonUI } from "@/shared/ui/TextButtonUI";
 import { LIQUID_GLASS_FLAT_CLASS } from "@/app/components/ui/liquid-surface";
+import {
+    AgentIdentityChangeBanner,
+    type AgentIdentityChangedItem,
+} from "./agents/AgentIdentityChangeBanner";
 
 interface StatusBannersProps {
     status: SyncStatus;
@@ -21,6 +25,10 @@ interface StatusBannersProps {
     identityChangedVerifiedUsers?: readonly string[];
     onAcceptIdentityChange?: (userIds: readonly string[]) => void;
     onShowIdentityDetails?: (userIds: readonly string[]) => void;
+    agentIdentityChanged?: readonly AgentIdentityChangedItem[];
+    acceptingAgentIdentityId?: string | null;
+    agentIdentityError?: string | null;
+    onAcceptAgentIdentityChange?: (agentUserId: string) => void;
 }
 
 export function StatusBanners({
@@ -32,6 +40,10 @@ export function StatusBanners({
     identityChangedVerifiedUsers = [],
     onAcceptIdentityChange,
     onShowIdentityDetails,
+    agentIdentityChanged = [],
+    acceptingAgentIdentityId = null,
+    agentIdentityError = null,
+    onAcceptAgentIdentityChange,
 }: StatusBannersProps) {
     const hasVerifiedIdentityChange = identityChangedUsers.some((user) =>
         identityChangedVerifiedUsers.includes(user),
@@ -59,7 +71,8 @@ export function StatusBanners({
         status.verificationMayNeedRestart ||
         showFatalStopped ||
         newDeviceNotice ||
-        identityChangedUsers.length > 0;
+        identityChangedUsers.length > 0 ||
+        agentIdentityChanged.length > 0;
 
     if (!hasAny) return null;
 
@@ -246,6 +259,13 @@ export function StatusBanners({
                     </div>
                 </div>
             )}
+
+            <AgentIdentityChangeBanner
+                agents={agentIdentityChanged}
+                acceptingAgentId={acceptingAgentIdentityId}
+                error={agentIdentityError}
+                onAcceptAgentIdentityChange={onAcceptAgentIdentityChange}
+            />
         </div>
     );
 }

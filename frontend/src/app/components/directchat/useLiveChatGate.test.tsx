@@ -6,16 +6,25 @@ import type {
     TrustCryptoPort,
     VerificationState,
 } from "@/app/lib/chat/cryptoPortTypes";
-import { devices as fetchMatrixDevices } from "@/app/lib/chat/matrix/api";
+import {
+    devices as fetchMatrixDevices,
+    invite as inviteMatrixUser,
+    setAgentGrant as setMatrixAgentGrant,
+} from "@/app/lib/chat/matrix/api";
 import { ok as matrixOk } from "@/app/lib/chat/matrix/result";
 import type { ChatSession } from "@/app/lib/chat/session/session";
 import type { ChatSessionSnapshot } from "@/app/lib/chat/session/types";
 import {
+    createAgentThreadGrant,
+    listAgentThreadGrants,
     listMatrixDevices,
     listOrgs,
+    MikeApiError,
     removeAllMatrixDevices,
     removeMatrixDevice,
     resolveMatrixContacts,
+    revokeAgentThreadGrant,
+    type AgentThreadGrant,
 } from "@/app/lib/mikeApi";
 import { Modal } from "@/app/components/modals/Modal";
 import { ChatGate } from "./ChatGate";
@@ -23,7 +32,9 @@ import { ChatHelpNotice } from "./ChatHelpNotice";
 import { DevicesModal } from "./DevicesModal";
 import { IdentityChangeModal } from "./IdentityChangeModal";
 import { VerificationModal } from "./VerificationModal";
+import { deriveRoomAgentState } from "@/app/lib/chat/roomState";
 import { FakeChatWorkspaceClient, makeRoom } from "./__tests__/fakeChatClient";
+import type { ChatReadySession, OwnAgentPrincipal } from "./types";
 import { useLiveChatGate } from "./useLiveChatGate";
 
 vi.mock("@/app/lib/chat/matrix/api", async (importOriginal) => {
@@ -31,6 +42,8 @@ vi.mock("@/app/lib/chat/matrix/api", async (importOriginal) => {
     return {
         ...actual,
         devices: vi.fn(),
+        invite: vi.fn(),
+        setAgentGrant: vi.fn(),
     };
 });
 
@@ -43,6 +56,9 @@ vi.mock("@/app/lib/mikeApi", async (importOriginal) => {
         removeAllMatrixDevices: vi.fn(),
         listOrgs: vi.fn(),
         resolveMatrixContacts: vi.fn(),
+        listAgentThreadGrants: vi.fn(),
+        createAgentThreadGrant: vi.fn(),
+        revokeAgentThreadGrant: vi.fn(),
     };
 });
 
@@ -171,11 +187,15 @@ function LiveHarness({
     onNavigateLogin = vi.fn(),
     onChatOff = vi.fn(),
     initialRoomId = null,
+    ownPrincipal = null,
+    onReadyGate,
 }: {
     session: ChatSession;
     onNavigateLogin?: () => void;
     onChatOff?: () => void;
     initialRoomId?: string | null;
+    ownPrincipal?: OwnAgentPrincipal | null;
+    onReadyGate?: (gate: ChatReadySession) => void;
 }) {
     const live = useLiveChatGate({
         enabled: true,
@@ -183,7 +203,11 @@ function LiveHarness({
         createSession: () => session,
         onNavigateLogin,
         onChatOff,
+        ownPrincipal,
     });
+    if (live.gate.status === "ready" && onReadyGate) {
+        onReadyGate(live.gate);
+    }
 
     return (
         <>
@@ -226,6 +250,11 @@ describe("useLiveChatGate", () => {
             contacts: [],
             next_cursor: null,
         });
+        vi.mocked(listAgentThreadGrants).mockResolvedValue([]);
+        vi.mocked(setMatrixAgentGrant).mockResolvedValue(
+            matrixOk({ eventId: "$agent-grant-1" }),
+        );
+        vi.mocked(inviteMatrixUser).mockResolvedValue(matrixOk(null));
     });
 
     it("maps all session lifecycle gate phases cleanly (loading, unsupported, elsewhere, other-account, expired, ended, failed, signed-out, chat-off)", async () => {
@@ -1084,5 +1113,371 @@ describe("useLiveChatGate", () => {
             resolveRetry();
             await Promise.resolve();
         });
+    });
+
+    it("routes agent identity changes separately without blocking human sends and acknowledges only on explicit click", async () => {
+        const user = userEvent.setup();
+        const agentId = "@aaaaaaaaaaaaaaaaaaaa2:home.example";
+        const port = createMockCryptoPort();
+        port.identityState.mockImplementation(async (uid) =>
+            ok(
+                uid === agentId
+                    ? {
+                          kind: "changed" as const,
+                          userId: agentId,
+                          masterKey: "NEWKEY",
+                          previousMasterKey: "OLDKEY",
+                          was: "pinned" as const,
+                      }
+                    : { kind: "verified" as const, userId: uid, masterKey: "KEY" },
+            ),
+        );
+
+        const client = new FakeChatWorkspaceClient();
+        client.setRooms([
+            makeRoom({
+                roomId: "!group:home.example",
+                name: "Working Group",
+                directWith: null,
+                agents: deriveRoomAgentState(
+                    { "@alice:home.example": [agentId] },
+                    { [agentId]: { owner: "@alice:home.example", runtime: "private-agent" } },
+                    { "@alice:home.example": { m: "join", n: "Alice" } },
+                ),
+            }),
+        ]);
+        client.setMembers("!group:home.example", [
+            { userId: "@alice:home.example", membership: "join", displayName: "Alice", powerLevel: 100 },
+            { userId: agentId, membership: "join", displayName: "Agent", powerLevel: 0 },
+        ]);
+
+        const session = createFakeChatSession(port);
+        render(<LiveHarness session={session} initialRoomId="!group:home.example" />);
+
+        act(() => {
+            session.emit({
+                state: { phase: "ready", client: client as never, newDevice: false },
+                notice: null,
+                cleanup: "none",
+            });
+        });
+
+        expect(
+            await screen.findByText(
+                "An agent's identity changed. Its artifacts won't appear until you accept the new identity.",
+            ),
+        ).toBeInTheDocument();
+        expect(screen.getByRole("textbox", { name: "Message" })).toBeEnabled();
+        expect(screen.queryByText(/Messages in this room are paused/)).toBeNull();
+        expect(port.acknowledgeIdentityChange).not.toHaveBeenCalled();
+
+        await user.click(
+            screen.getByRole("button", { name: "Accept new agent identity" }),
+        );
+        await waitFor(() =>
+            expect(port.acknowledgeIdentityChange).toHaveBeenCalledWith(agentId),
+        );
+    });
+
+    it("wires live agentActions when agents are enabled (with ownPrincipal: null for grants/remove, and addOwnAgent when principal present)", async () => {
+        const user = userEvent.setup();
+        const port = createMockCryptoPort();
+        const agentId = "@aaaaaaaaaaaaaaaaaaaa2:home.example";
+        const roomId = "!group:home.example";
+
+        const activeGrant: AgentThreadGrant = {
+            id: "grant-live-1",
+            principal_id: "principal-1",
+            owner_user_id: "user-1",
+            room_id: roomId,
+            label: "Quarterly Working Group Grant",
+            kinds: ["document", "external"],
+            max_per_hour: 10,
+            max_per_day: 40,
+            standing: false,
+            expires_at: "2027-03-13T00:00:00.000Z",
+            state: "active",
+            revoke_reason: null,
+            created_at: "2026-12-13T00:00:00.000Z",
+            activated_at: "2026-12-13T00:01:00.000Z",
+            revoked_at: null,
+        };
+        const revokedGrant: AgentThreadGrant = {
+            ...activeGrant,
+            state: "revoked",
+            revoke_reason: "owner",
+            revoked_at: "2026-12-13T01:00:00.000Z",
+        };
+        vi.mocked(listAgentThreadGrants).mockResolvedValue([activeGrant]);
+        vi.mocked(revokeAgentThreadGrant).mockResolvedValue(revokedGrant);
+        vi.mocked(createAgentThreadGrant).mockResolvedValue({
+            ...activeGrant,
+            id: "grant-live-2",
+            state: "pending",
+        });
+
+        const client = new FakeChatWorkspaceClient();
+        client.setRooms([
+            makeRoom({
+                roomId,
+                name: "Working Group",
+                directWith: null,
+                agents: deriveRoomAgentState(
+                    { "@alice:home.example": [agentId] },
+                    { [agentId]: { owner: "@alice:home.example", runtime: "private-agent" } },
+                    { "@alice:home.example": { m: "join", n: "Alice" } },
+                ),
+            }),
+        ]);
+        client.setMembers(roomId, [
+            { userId: "@alice:home.example", membership: "join", displayName: "Alice", powerLevel: 100 },
+        ]);
+        client.setTimeline(roomId, []);
+
+        const session = createFakeChatSession(port);
+        render(<LiveHarness session={session} initialRoomId={roomId} />);
+
+        act(() => {
+            session.emit({
+                state: { phase: "ready", client: client as never, newDevice: false },
+                notice: null,
+                cleanup: "none",
+            });
+        });
+
+        // Probe completes -> Agent grants menu item appears in Chat options
+        await user.click(screen.getByRole("button", { name: "Chat options" }));
+        await user.click(await screen.findByText("Agent grants"));
+        expect(
+            await screen.findByText("Quarterly Working Group Grant"),
+        ).toBeInTheDocument();
+
+        // Revoking from AgentGrantsModal calls revokeAgentThreadGrant AND cleans up x.agent.grant
+        await user.click(screen.getByRole("button", { name: "Revoke" }));
+        await user.click(screen.getAllByRole("button", { name: "Revoke" }).at(-1)!);
+        await waitFor(() =>
+            expect(revokeAgentThreadGrant).toHaveBeenCalledWith("grant-live-1", undefined),
+        );
+        await waitFor(() =>
+            expect(setMatrixAgentGrant).toHaveBeenCalledWith(
+                expect.anything(),
+                { roomId, agents: [] },
+                { signal: undefined },
+            ),
+        );
+        await user.click(screen.getAllByRole("button", { name: "Close" }).at(-1)!);
+
+        // With ownPrincipal: null, Add my agent stays disabled with clear copy, while Remove works live
+        await user.click(screen.getByRole("button", { name: "Members" }));
+        expect(screen.getByText("No agent is set up on this account yet.")).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Add my agent" })).toBeDisabled();
+
+        vi.mocked(revokeAgentThreadGrant).mockClear();
+        vi.mocked(setMatrixAgentGrant).mockClear();
+        await user.click(screen.getByRole("button", { name: "Remove" }));
+        await user.click(screen.getAllByRole("button", { name: "Remove" }).at(-1)!);
+        await waitFor(() =>
+            expect(revokeAgentThreadGrant).toHaveBeenCalledWith("grant-live-1", undefined),
+        );
+        await waitFor(() =>
+            expect(setMatrixAgentGrant).toHaveBeenCalledWith(
+                expect.anything(),
+                { roomId, agents: [] },
+                { signal: undefined },
+            ),
+        );
+
+        // When ownPrincipal is supplied, addOwnAgent wires createAgentThreadGrant -> setAgentGrant -> invite
+        const session2 = createFakeChatSession(port);
+        const gateRef: { current: ChatReadySession | null } = { current: null };
+        render(
+            <LiveHarness
+                session={session2}
+                initialRoomId={roomId}
+                ownPrincipal={{ principalId: "principal-1", agentUserId: agentId }}
+                onReadyGate={(g) => {
+                    gateRef.current = g;
+                }}
+            />,
+        );
+        act(() => {
+            session2.emit({
+                state: { phase: "ready", client: client as never, newDevice: false },
+                notice: null,
+                cleanup: "none",
+            });
+        });
+        await waitFor(() => expect(gateRef.current?.agentActions).toBeDefined());
+        const addRes = await gateRef.current!.agentActions!.addOwnAgent!({
+            roomId,
+            label: "Quarterly Working Group Grant",
+            kinds: ["document"],
+            standing: false,
+            existingAgents: [],
+            isDirect: false,
+        });
+        expect(addRes.ok).toBe(true);
+        expect(createAgentThreadGrant).toHaveBeenCalled();
+        expect(inviteMatrixUser).toHaveBeenCalledWith(
+            expect.anything(),
+            { roomId, userId: agentId },
+            { signal: undefined },
+        );
+    });
+
+    it("hides agent grants UI cleanly without error banners when server returns 404 agent_threads_unavailable", async () => {
+        const user = userEvent.setup();
+        const port = createMockCryptoPort();
+        vi.mocked(listAgentThreadGrants).mockRejectedValue(
+            new MikeApiError({
+                status: 404,
+                code: "agent_threads_unavailable",
+                message: "Agent threads are not available on this server.",
+            }),
+        );
+
+        const client = new FakeChatWorkspaceClient();
+        const roomId = "!group:home.example";
+        client.setRooms([makeRoom({ roomId, name: "Working Group", directWith: null })]);
+        client.setMembers(roomId, [
+            { userId: "@alice:home.example", membership: "join", displayName: "Alice", powerLevel: 100 },
+        ]);
+        client.setTimeline(roomId, []);
+
+        const gateRef: { current: ChatReadySession | null } = { current: null };
+        const session = createFakeChatSession(port);
+        render(
+            <LiveHarness
+                session={session}
+                initialRoomId={roomId}
+                onReadyGate={(g) => {
+                    gateRef.current = g;
+                }}
+            />,
+        );
+
+        act(() => {
+            session.emit({
+                state: { phase: "ready", client: client as never, newDevice: false },
+                notice: null,
+                cleanup: "none",
+            });
+        });
+
+        await waitFor(() => expect(listAgentThreadGrants).toHaveBeenCalledTimes(1));
+        expect(gateRef.current).not.toBeNull();
+        expect(gateRef.current?.agentActions).toBeUndefined();
+
+        // Normal /chat usage works without error alerts and Agent grants menu is hidden
+        expect(screen.queryByRole("alert")).toBeNull();
+        expect(screen.getByRole("textbox", { name: "Message" })).toBeEnabled();
+        await user.click(screen.getByRole("button", { name: "Chat options" }));
+        expect(await screen.findByText("Devices")).toBeInTheDocument();
+        expect(screen.queryByText("Agent grants")).toBeNull();
+    });
+
+    it("guards async agentActions callbacks with sessionGenRef so stale sessions cannot mutate state or call Matrix", async () => {
+        const port = createMockCryptoPort();
+        const agentId = "@aaaaaaaaaaaaaaaaaaaa2:home.example";
+        const roomId = "!group:home.example";
+        const client1 = new FakeChatWorkspaceClient();
+        const client2 = new FakeChatWorkspaceClient();
+        client1.setRooms([makeRoom({ roomId, name: "R1", directWith: null })]);
+        client2.setRooms([makeRoom({ roomId, name: "R2", directWith: null })]);
+
+        const gateRef: { current: ChatReadySession | null } = { current: null };
+        const session = createFakeChatSession(port);
+        render(
+            <LiveHarness
+                session={session}
+                ownPrincipal={{ principalId: "principal-1", agentUserId: agentId }}
+                onReadyGate={(g) => {
+                    gateRef.current = g;
+                }}
+            />,
+        );
+
+        act(() => {
+            session.emit({
+                state: { phase: "ready", client: client1 as never, newDevice: false },
+                notice: null,
+                cleanup: "none",
+            });
+        });
+
+        await waitFor(() => expect(gateRef.current?.agentActions).toBeDefined());
+        const staleActions = gateRef.current!.agentActions!;
+
+        // 1) In-flight createAgentThreadGrant settles AFTER session switches -> must NOT call setAgentGrant or invite
+        let resolveCreate!: (g: AgentThreadGrant) => void;
+        vi.mocked(createAgentThreadGrant).mockImplementationOnce(
+            () => new Promise((r) => (resolveCreate = r)),
+        );
+        vi.mocked(revokeAgentThreadGrant).mockResolvedValue({} as AgentThreadGrant);
+
+        const inFlightAdd = staleActions.addOwnAgent!({
+            roomId,
+            label: "R1",
+            kinds: ["document"],
+            standing: false,
+            existingAgents: [],
+            isDirect: false,
+        });
+        await waitFor(() => expect(resolveCreate).toBeDefined());
+
+        // Switch to a new session/client
+        act(() => {
+            session.emit({
+                state: { phase: "expired", notice: "session-expired" },
+                notice: null,
+                cleanup: "none",
+            });
+        });
+        await act(async () => {
+            session.emit({
+                state: { phase: "ready", client: client2 as never, newDevice: false },
+                notice: null,
+                cleanup: "none",
+            });
+            await Promise.resolve();
+        });
+
+        let addOutcome!: Awaited<typeof inFlightAdd>;
+        await act(async () => {
+            resolveCreate({
+                id: "stale-grant-1",
+                principal_id: "principal-1",
+                owner_user_id: "user-1",
+                room_id: roomId,
+                label: "R1",
+                kinds: ["document"],
+                max_per_hour: 10,
+                max_per_day: 40,
+                standing: false,
+                expires_at: "2027-03-13T00:00:00.000Z",
+                state: "pending",
+                revoke_reason: null,
+                created_at: "2026-12-13T00:00:00.000Z",
+                activated_at: null,
+                revoked_at: null,
+            });
+            addOutcome = await inFlightAdd;
+        });
+        expect(addOutcome).toMatchObject({ ok: false, code: "session-ended" });
+        expect(setMatrixAgentGrant).not.toHaveBeenCalled();
+        expect(inviteMatrixUser).not.toHaveBeenCalled();
+
+        // 2) Calling stale callbacks directly after session switch does not hit backend or Matrix
+        vi.mocked(listAgentThreadGrants).mockClear();
+        vi.mocked(revokeAgentThreadGrant).mockClear();
+        await expect(staleActions.listGrants()).rejects.toThrow();
+        await expect(staleActions.revokeGrant!("g-old")).rejects.toThrow();
+        expect(await staleActions.removeOwnAgent!({ roomId, agentUserId: agentId })).toMatchObject({
+            ok: false,
+            code: "session-ended",
+        });
+        expect(listAgentThreadGrants).not.toHaveBeenCalled();
+        expect(revokeAgentThreadGrant).not.toHaveBeenCalled();
+        expect(setMatrixAgentGrant).not.toHaveBeenCalled();
     });
 });

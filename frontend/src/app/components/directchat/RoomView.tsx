@@ -5,6 +5,7 @@ import {
     AlertTriangle,
     ArrowDown,
     ArrowLeft,
+    Bot,
     CheckCircle2,
     Lock,
     MessageSquare,
@@ -13,9 +14,16 @@ import {
     UserPlus,
     Users,
 } from "lucide-react";
+import {
+    buildAgentRoomSummary,
+    buildAgentSystemNotices,
+    type AgentSystemNotice,
+} from "@/app/lib/chat/agentActions";
+import { isAgentUser } from "@/app/lib/chat/eventKinds";
 import type { RoomActionResult } from "@/app/lib/chat/roomActions";
 import type {
     MemberState,
+    RoomAgentState,
     RoomSummary,
     SyncStatus,
     TimelineEntry,
@@ -41,6 +49,9 @@ import { TextButtonUI } from "@/shared/ui/TextButtonUI";
 import { SkeletonLine } from "@/app/components/shared/TablePrimitive";
 import { ConfirmPopup } from "@/app/components/popups/ConfirmPopup";
 import { cn } from "@/app/lib/utils";
+import { AgentsSection } from "./agents/AgentsSection";
+import type { AgentIdentityChangedItem } from "./agents/AgentIdentityChangeBanner";
+import { resolveDecryptedRender } from "./eventKindRegistry";
 import { MessageComposer } from "./MessageComposer";
 import { MessageItem } from "./MessageItem";
 import { StatusBanners } from "./StatusBanners";
@@ -50,7 +61,11 @@ import {
     roomDisplayTitle,
     roomOtherMemberName,
 } from "./messages";
-import type { ArtifactEmbedResolver, MemberIdentityStatus } from "./types";
+import type {
+    ArtifactEmbedResolver,
+    ChatAgentActions,
+    MemberIdentityStatus,
+} from "./types";
 
 interface RoomViewProps {
     room: RoomSummary;
@@ -80,6 +95,13 @@ interface RoomViewProps {
     onLeaveRoom?: (
         roomId: string,
     ) => void | Promise<RoomActionResult | void>;
+    agentIdentityChangedUsers?: readonly string[];
+    onAcceptAgentIdentityChange?: (
+        agentUserId: string,
+    ) => void | Promise<unknown>;
+    agentActions?: ChatAgentActions;
+    hideAgents?: boolean;
+    onToggleHideAgents?: (hide: boolean) => void;
     resolveArtifactEmbed?: ArtifactEmbedResolver;
     timelineLoading?: boolean;
 }
@@ -88,6 +110,32 @@ function dayKey(ts: number | null): string | null {
     if (ts === null || !Number.isFinite(ts)) return null;
     const d = new Date(ts);
     return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+}
+
+function isHiddenAgentEntry(
+    entry: TimelineEntry,
+    resolveArtifactEmbed?: ArtifactEmbedResolver,
+): boolean {
+    if (entry.state.s !== "decrypted") return false;
+    const rendered = resolveDecryptedRender(
+        entry,
+        entry.state.content,
+        entry.state.senderKind,
+        resolveArtifactEmbed,
+    );
+    switch (rendered.kind) {
+        case "embed":
+        case "agent-artifact":
+        case "agent-prose-refused":
+            return true;
+        case "agent-refused":
+            return (
+                entry.state.senderKind === "agent" &&
+                rendered.reason !== "claims-agent"
+            );
+        default:
+            return false;
+    }
 }
 
 function failedIdentityUsers(entries: readonly TimelineEntry[]): string[] {
@@ -127,6 +175,11 @@ export function RoomView({
     onVerifyMember,
     onInviteMember,
     onLeaveRoom,
+    agentIdentityChangedUsers = [],
+    onAcceptAgentIdentityChange,
+    agentActions,
+    hideAgents: hideAgentsProp,
+    onToggleHideAgents,
     resolveArtifactEmbed,
     timelineLoading = false,
 }: RoomViewProps) {
@@ -135,28 +188,202 @@ export function RoomView({
     const [leaveConfirmOpen, setLeaveConfirmOpen] = useState(false);
     const [leaving, setLeaving] = useState(false);
     const [leaveError, setLeaveError] = useState<string | null>(null);
+    const [localHideAgents, setLocalHideAgents] = useState<
+        Readonly<Record<string, boolean>>
+    >({});
+    const [acceptingAgentId, setAcceptingAgentId] = useState<string | null>(null);
+    const [agentIdentityError, setAgentIdentityError] = useState<string | null>(
+        null,
+    );
+    const [agentNoticesByRoom, setAgentNoticesByRoom] = useState<
+        Readonly<Record<string, readonly AgentSystemNotice[]>>
+    >({});
     const [scrollBottomRoomId, setScrollBottomRoomId] = useState<string | null>(
         null,
     );
     const scrollRef = useRef<HTMLDivElement | null>(null);
     const nearBottomRef = useRef(true);
+    const mountedRef = useRef(true);
+    const roomIdRef = useRef(room.roomId);
+    const acceptAgentOpRef = useRef(0);
     const prevRoomIdRef = useRef(room.roomId);
+    const prevAgentsByRoomRef = useRef<Record<string, RoomAgentState>>({});
     const showScrollBottom = scrollBottomRoomId === room.roomId;
 
     const isDirect = room.directWith !== null;
     const otherDisplayName = roomOtherMemberName(room, members);
     const title = roomDisplayTitle(room);
-    const memberCount = room.joinedCount ?? members.length;
+    const humanMembers = useMemo(
+        () => members.filter((m) => !isAgentUser(m.userId, room.agents)),
+        [members, room.agents],
+    );
+    const memberNames = useMemo(() => {
+        const map: Record<string, string | null> = {};
+        for (const m of members) map[m.userId] = m.displayName;
+        return map;
+    }, [members]);
+    const agentSummary = useMemo(
+        () => buildAgentRoomSummary(room, ownUserId, memberNames, memberIdentity),
+        [room, ownUserId, memberNames, memberIdentity],
+    );
+    const hideAgents =
+        hideAgentsProp ?? Boolean(localHideAgents[room.roomId]);
+    const memberCount = room.joinedCount ?? humanMembers.length;
     const entries = useMemo(() => timeline?.entries ?? [], [timeline]);
+    const visibleEntries = useMemo(
+        () =>
+            hideAgents
+                ? entries.filter(
+                      (entry) =>
+                          !isHiddenAgentEntry(entry, resolveArtifactEmbed),
+                  )
+                : entries,
+        [entries, hideAgents, resolveArtifactEmbed],
+    );
 
     const mergedIdentityChanged = useMemo(() => {
-        const set = new Set(identityChangedUsers);
-        for (const u of failedIdentityUsers(entries)) set.add(u);
+        const set = new Set<string>();
+        for (const u of identityChangedUsers) {
+            if (!isAgentUser(u, room.agents)) set.add(u);
+        }
+        for (const u of failedIdentityUsers(entries)) {
+            if (!isAgentUser(u, room.agents)) set.add(u);
+        }
         return [...set];
-    }, [identityChangedUsers, entries]);
+    }, [identityChangedUsers, entries, room.agents]);
+
+    const mergedAgentIdentityChanged = useMemo(() => {
+        const byId = new Map<string, AgentIdentityChangedItem>();
+        for (const agent of agentSummary.identityChangedAgents) {
+            byId.set(agent.agentUserId, {
+                agentUserId: agent.agentUserId,
+                ownerLabel: agent.ownerLabel,
+            });
+        }
+        for (const uid of agentIdentityChangedUsers) {
+            if (!byId.has(uid)) {
+                byId.set(uid, {
+                    agentUserId: uid,
+                    ownerLabel: "An agent (owner not confirmed)",
+                });
+            }
+        }
+        return [...byId.values()];
+    }, [agentSummary.identityChangedAgents, agentIdentityChangedUsers]);
 
     const encryptionMessage = encryptionStateMessage(room.encryption);
     const isEncrypted = room.encryption.status === "hybrid";
+
+    useEffect(() => {
+        const prev = prevAgentsByRoomRef.current[room.roomId];
+        prevAgentsByRoomRef.current[room.roomId] = room.agents;
+        if (!prev) return;
+        const addedNotices = buildAgentSystemNotices(
+            prev,
+            room.agents,
+            memberNames,
+        );
+        if (addedNotices.length === 0) return;
+        setAgentNoticesByRoom((current) => {
+            const existing = current[room.roomId] ?? [];
+            return {
+                ...current,
+                [room.roomId]: [...existing, ...addedNotices],
+            };
+        });
+    }, [room.roomId, room.agents, memberNames]);
+
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+        };
+    }, []);
+
+    useEffect(() => {
+        roomIdRef.current = room.roomId;
+        acceptAgentOpRef.current += 1;
+        setAcceptingAgentId(null);
+        setAgentIdentityError(null);
+    }, [room.roomId]);
+
+    const visibleAgentNotices = useMemo(() => {
+        const list = agentNoticesByRoom[room.roomId] ?? [];
+        if (list.length === 0) return list;
+        return list.filter(
+            (notice) =>
+                !entries.some(
+                    (entry) =>
+                        entry.state.s === "member" &&
+                        entry.state.userId === notice.agentUserId &&
+                        ((notice.kind === "added" &&
+                            entry.state.membership === "join") ||
+                            (notice.kind === "removed" &&
+                                (entry.state.membership === "leave" ||
+                                    entry.state.membership === "ban"))),
+                ),
+        );
+    }, [agentNoticesByRoom, room.roomId, entries]);
+
+    function handleToggleHideAgents(nextHide: boolean) {
+        if (onToggleHideAgents) {
+            onToggleHideAgents(nextHide);
+            return;
+        }
+        setLocalHideAgents((prev) => ({
+            ...prev,
+            [room.roomId]: nextHide,
+        }));
+    }
+
+    function handleAcceptAgentIdentity(agentUserId: string) {
+        if (!onAcceptAgentIdentityChange || acceptingAgentId !== null) return;
+        const targetRoomId = room.roomId;
+        const op = ++acceptAgentOpRef.current;
+        setAcceptingAgentId(agentUserId);
+        setAgentIdentityError(null);
+        void Promise.resolve(onAcceptAgentIdentityChange(agentUserId))
+            .then((res) => {
+                if (
+                    !mountedRef.current ||
+                    roomIdRef.current !== targetRoomId ||
+                    acceptAgentOpRef.current !== op
+                ) {
+                    return;
+                }
+                if (
+                    res &&
+                    typeof res === "object" &&
+                    "ok" in res &&
+                    res.ok === false &&
+                    "message" in res &&
+                    typeof res.message === "string"
+                ) {
+                    setAgentIdentityError(res.message);
+                }
+            })
+            .catch(() => {
+                if (
+                    !mountedRef.current ||
+                    roomIdRef.current !== targetRoomId ||
+                    acceptAgentOpRef.current !== op
+                ) {
+                    return;
+                }
+                setAgentIdentityError(
+                    "Could not accept this agent's identity. Please try again.",
+                );
+            })
+            .finally(() => {
+                if (
+                    mountedRef.current &&
+                    roomIdRef.current === targetRoomId &&
+                    acceptAgentOpRef.current === op
+                ) {
+                    setAcceptingAgentId(null);
+                }
+            });
+    }
 
     useEffect(() => {
         const el = scrollRef.current;
@@ -344,6 +571,14 @@ export function RoomView({
                         ? (users) => onShowIdentityDetails(users)
                         : undefined
                 }
+                agentIdentityChanged={mergedAgentIdentityChanged}
+                acceptingAgentIdentityId={acceptingAgentId}
+                agentIdentityError={agentIdentityError}
+                onAcceptAgentIdentityChange={
+                    onAcceptAgentIdentityChange
+                        ? handleAcceptAgentIdentity
+                        : undefined
+                }
             />
 
             <div className="relative flex min-h-0 flex-1">
@@ -401,7 +636,27 @@ export function RoomView({
                                 </p>
                             )}
 
-                            {entries.length === 0 ? (
+                            {hideAgents && (
+                                <div
+                                    role="status"
+                                    className="flex flex-wrap items-center gap-1.5 rounded-xl bg-gray-100/70 px-3 py-1.5 text-xs text-gray-600"
+                                >
+                                    <span>
+                                        Agent artifacts hidden in this room —
+                                    </span>
+                                    <TextButtonUI
+                                        size="xs"
+                                        onClick={() =>
+                                            handleToggleHideAgents(false)
+                                        }
+                                    >
+                                        Show
+                                    </TextButtonUI>
+                                </div>
+                            )}
+
+                            {entries.length === 0 &&
+                            visibleAgentNotices.length === 0 ? (
                                 <div className="py-10">
                                     <EmptyState
                                         icon={
@@ -411,51 +666,72 @@ export function RoomView({
                                         description="Send an encrypted message to start the conversation."
                                     />
                                 </div>
-                            ) : (
-                                entries.map((entry, index) => {
-                                    const currentDay = dayKey(entry.ts);
-                                    const prevDay =
-                                        index > 0
-                                            ? dayKey(entries[index - 1].ts)
-                                            : null;
-                                    const showSeparator =
-                                        currentDay !== null &&
-                                        currentDay !== prevDay &&
-                                        entry.ts !== null;
+                            ) : visibleEntries.length === 0 &&
+                              visibleAgentNotices.length === 0 ? null : (
+                                <>
+                                    {visibleEntries.map((entry, index) => {
+                                        const currentDay = dayKey(entry.ts);
+                                        const prevDay =
+                                            index > 0
+                                                ? dayKey(
+                                                      visibleEntries[index - 1]
+                                                          .ts,
+                                                  )
+                                                : null;
+                                        const showSeparator =
+                                            currentDay !== null &&
+                                            currentDay !== prevDay &&
+                                            entry.ts !== null;
 
-                                    return (
+                                        return (
+                                            <div
+                                                key={entry.key}
+                                                className="flex flex-col gap-3"
+                                            >
+                                                {showSeparator &&
+                                                    entry.ts !== null && (
+                                                        <div className="my-1 flex items-center gap-3 text-[11px] text-gray-500">
+                                                            <span className="h-px flex-1 bg-gray-200/80" />
+                                                            <span>
+                                                                {formatDaySeparator(
+                                                                    entry.ts,
+                                                                )}
+                                                            </span>
+                                                            <span className="h-px flex-1 bg-gray-200/80" />
+                                                        </div>
+                                                    )}
+                                                <MessageItem
+                                                    entry={entry}
+                                                    ownUserId={ownUserId}
+                                                    members={members}
+                                                    roomAgents={room.agents}
+                                                    resolveArtifactEmbed={
+                                                        resolveArtifactEmbed
+                                                    }
+                                                    onRetrySend={onRetrySend}
+                                                    onDiscardSend={onDiscardSend}
+                                                    onReviewIdentityChange={
+                                                        onShowIdentityDetails
+                                                    }
+                                                />
+                                            </div>
+                                        );
+                                    })}
+                                    {visibleAgentNotices.map((notice, idx) => (
                                         <div
-                                            key={entry.key}
-                                            className="flex flex-col gap-3"
+                                            key={`${notice.key}:${idx}`}
+                                            className="flex items-start gap-2 rounded-xl px-3 py-2 text-xs text-gray-500"
                                         >
-                                            {showSeparator &&
-                                                entry.ts !== null && (
-                                                    <div className="my-1 flex items-center gap-3 text-[11px] text-gray-500">
-                                                        <span className="h-px flex-1 bg-gray-200/80" />
-                                                        <span>
-                                                            {formatDaySeparator(
-                                                                entry.ts,
-                                                            )}
-                                                        </span>
-                                                        <span className="h-px flex-1 bg-gray-200/80" />
-                                                    </div>
-                                                )}
-                                            <MessageItem
-                                                entry={entry}
-                                                ownUserId={ownUserId}
-                                                members={members}
-                                                resolveArtifactEmbed={
-                                                    resolveArtifactEmbed
-                                                }
-                                                onRetrySend={onRetrySend}
-                                                onDiscardSend={onDiscardSend}
-                                                onReviewIdentityChange={
-                                                    onShowIdentityDetails
-                                                }
+                                            <Bot
+                                                aria-hidden="true"
+                                                className="mt-0.5 h-3.5 w-3.5 shrink-0"
                                             />
+                                            <span className="min-w-0 [overflow-wrap:anywhere]">
+                                                {notice.text}
+                                            </span>
                                         </div>
-                                    );
-                                })
+                                    ))}
+                                </>
                             )}
                         </div>
                     )}
@@ -491,7 +767,7 @@ export function RoomView({
                     >
                         <div className="mb-2 flex items-center justify-between gap-2">
                             <h3 className="text-xs font-semibold text-gray-500">
-                                Members ({members.length})
+                                Members ({humanMembers.length})
                             </h3>
                             {!isDirect && onInviteMember && (
                                 <TextButtonUI
@@ -507,7 +783,7 @@ export function RoomView({
                             )}
                         </div>
                         <ul className="space-y-2">
-                            {members.map((member) => {
+                            {humanMembers.map((member) => {
                                 const identity =
                                     memberIdentity[member.userId] ??
                                     "unverified";
@@ -582,6 +858,26 @@ export function RoomView({
                                 );
                             })}
                         </ul>
+
+                        <AgentsSection
+                            roomId={room.roomId}
+                            defaultRoomLabel={
+                                isDirect
+                                    ? otherDisplayName || "Direct message"
+                                    : title
+                            }
+                            isDirect={isDirect}
+                            summary={agentSummary}
+                            hideAgents={hideAgents}
+                            onToggleHideAgents={handleToggleHideAgents}
+                            agentActions={agentActions}
+                            acceptingAgentIdentityId={acceptingAgentId}
+                            onAcceptAgentIdentityChange={
+                                onAcceptAgentIdentityChange
+                                    ? handleAcceptAgentIdentity
+                                    : undefined
+                            }
+                        />
                     </aside>
                 )}
             </div>

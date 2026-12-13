@@ -2,6 +2,8 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { FEDERATION_UNREACHABLE_MESSAGE } from "@/app/lib/chat/roomActions";
+import { deriveRoomAgentState } from "@/app/lib/chat/roomState";
+import type { AgentThreadGrant } from "@/app/lib/mikeApi";
 import { ChatShell } from "./ChatShell";
 import { FakeChatWorkspaceClient, makeRoom } from "./__tests__/fakeChatClient";
 import type { ChatRoomActions } from "./types";
@@ -773,5 +775,204 @@ describe("ChatShell", () => {
         await user.click(screen.getByRole("button", { name: "Chat options" }));
         await user.click(await screen.findByText("Browser storage & licences"));
         expect(onShowHelp).toHaveBeenCalledTimes(1);
+    });
+
+    it("wires Agent grants menu and per-room Hide agents preference when agentActions is supplied", async () => {
+        const user = userEvent.setup();
+        const client = new FakeChatWorkspaceClient();
+        const agentId = "@a0123456789abcdefghij:home.example";
+
+        client.setRooms([
+            makeRoom({
+                roomId: "!r1:home.example",
+                name: "Room One",
+                directWith: null,
+            }),
+            makeRoom({
+                roomId: "!r2:home.example",
+                name: "Room Two",
+                directWith: null,
+            }),
+        ]);
+        const embedEntry = (key: string, title: string) => ({
+            key,
+            eventId: `$${key}`,
+            txnId: null,
+            sender: agentId,
+            ts: 1_700_000_000_000,
+            state: {
+                s: "decrypted" as const,
+                content: {
+                    kind: "embed" as const,
+                    embed: {
+                        v: 1 as const,
+                        kind: "external" as const,
+                        url: "https://example.com/doc",
+                        title,
+                        mime_type: null,
+                        version: { n: null, living: false },
+                        access: null,
+                        size_bytes: null,
+                        agent_attribution: {
+                            principal: agentId,
+                            on_behalf_of: "@alice:home.example",
+                            runtime: "private-agent" as const,
+                        },
+                    },
+                    ownerConfirmed: true,
+                },
+                senderKind: "agent" as const,
+                trust: "unverified" as const,
+                shield: { color: "red" as const, code: "unverified" as const, message: null },
+                caution: null,
+            },
+        });
+        client.setTimeline("!r1:home.example", [embedEntry("e1", "Room One Artifact")]);
+        client.setTimeline("!r2:home.example", [embedEntry("e2", "Room Two Artifact")]);
+
+        const listGrants = vi.fn(async () => []);
+
+        render(
+            <ChatShell
+                session={{
+                    status: "ready",
+                    ownUserId: "@alice:home.example",
+                    client,
+                    agentActions: {
+                        ownPrincipal: {
+                            principalId: "p1",
+                            agentUserId: agentId,
+                        },
+                        listGrants,
+                        addOwnAgent: vi.fn(),
+                        removeOwnAgent: vi.fn(),
+                        revokeGrant: vi.fn(),
+                    },
+                }}
+                initialRoomId="!r1:home.example"
+            />,
+        );
+
+        // Hide agents in Room One
+        expect(screen.getByText("Room One Artifact")).toBeInTheDocument();
+        await user.click(screen.getByRole("button", { name: "Members" }));
+        await user.click(screen.getByRole("checkbox", { name: "Hide agents" }));
+        expect(screen.queryByText("Room One Artifact")).toBeNull();
+
+        // Switch to Room Two -> Room Two artifacts stay visible
+        await user.click(screen.getByRole("button", { name: /Room Two/i }));
+        expect(screen.getByText("Room Two Artifact")).toBeInTheDocument();
+
+        // Switch back to Room One -> Room One remains hidden
+        await user.click(screen.getByRole("button", { name: /Room One/i }));
+        expect(screen.queryByText("Room One Artifact")).toBeNull();
+
+        // Open Agent grants from Chat options menu
+        await user.click(screen.getByRole("button", { name: "Chat options" }));
+        await user.click(await screen.findByText("Agent grants"));
+        expect(await screen.findByText("No agent grants")).toBeInTheDocument();
+        expect(listGrants).toHaveBeenCalledTimes(1);
+    });
+
+    it("syncs x.agent.grant best-effort when revoking a grant from AgentGrantsModal for a known owned room (Nit #4)", async () => {
+        const user = userEvent.setup();
+        const client = new FakeChatWorkspaceClient();
+        const ownUser = "@alice:home.example";
+        const agentId = "@a0123456789abcdefghij:home.example";
+        const knownRoomId = "!r1:home.example";
+        const unknownRoomId = "!unknown:home.example";
+
+        client.setRooms([
+            makeRoom({
+                roomId: knownRoomId,
+                name: "Room One",
+                directWith: null,
+                agents: deriveRoomAgentState(
+                    { [ownUser]: [agentId] },
+                    { [agentId]: { owner: ownUser, runtime: "private-agent" } },
+                    { [ownUser]: { m: "join", n: "Alice" } },
+                ),
+            }),
+        ]);
+        client.setTimeline(knownRoomId, []);
+
+        const makeGrant = (id: string, roomId: string, label: string): AgentThreadGrant => ({
+            id,
+            principal_id: "p1",
+            owner_user_id: "owner-1",
+            room_id: roomId,
+            label,
+            kinds: ["document"],
+            max_per_hour: 10,
+            max_per_day: 40,
+            standing: false,
+            expires_at: "2027-03-13T00:00:00.000Z",
+            state: "active",
+            revoke_reason: null,
+            created_at: "2026-12-13T00:00:00.000Z",
+            activated_at: "2026-12-13T00:01:00.000Z",
+            revoked_at: null,
+        });
+
+        const grantKnown = makeGrant("g-known", knownRoomId, "Room One Grant");
+        const grantUnknown = makeGrant("g-unknown", unknownRoomId, "Unknown Room Grant");
+
+        const listGrants = vi.fn(async () => [grantKnown, grantUnknown]);
+        const revokeGrant = vi.fn(async (id: string) => ({
+            ...(id === "g-known" ? grantKnown : grantUnknown),
+            state: "revoked" as const,
+            revoke_reason: "owner" as const,
+            revoked_at: "2026-12-13T01:00:00.000Z",
+        }));
+        const removeOwnAgent = vi.fn(async () => {
+            throw new Error("best effort failure should not break modal");
+        });
+
+        render(
+            <ChatShell
+                session={{
+                    status: "ready",
+                    ownUserId: ownUser,
+                    client,
+                    agentActions: {
+                        ownPrincipal: {
+                            principalId: "p1",
+                            agentUserId: agentId,
+                        },
+                        listGrants,
+                        revokeGrant,
+                        removeOwnAgent,
+                    },
+                }}
+                initialRoomId={knownRoomId}
+            />,
+        );
+
+        await user.click(screen.getByRole("button", { name: "Chat options" }));
+        await user.click(await screen.findByText("Agent grants"));
+        expect(await screen.findByText("Room One Grant")).toBeInTheDocument();
+        expect(screen.getByText("Unknown Room Grant")).toBeInTheDocument();
+
+        // 1) Revoke grant for unknown room -> does NOT call removeOwnAgent
+        const revokeBtns = screen.getAllByRole("button", { name: "Revoke" });
+        await user.click(revokeBtns[1]!);
+        await user.click(screen.getAllByRole("button", { name: "Revoke" }).at(-1)!);
+        await waitFor(() => expect(revokeGrant).toHaveBeenCalledWith("g-unknown"));
+        expect(removeOwnAgent).not.toHaveBeenCalled();
+
+        // 2) Revoke grant for known room -> calls removeOwnAgent best-effort with grantId: null
+        await user.click(screen.getByRole("button", { name: "Revoke" }));
+        await user.click(screen.getAllByRole("button", { name: "Revoke" }).at(-1)!);
+        await waitFor(() =>
+            expect(removeOwnAgent).toHaveBeenCalledWith({
+                roomId: knownRoomId,
+                agentUserId: agentId,
+                grantId: null,
+                existingAgents: [agentId],
+                isDirect: false,
+            }),
+        );
+        // Best-effort rejection did not surface any alert inside AgentGrantsModal
+        expect(screen.queryByRole("alert")).toBeNull();
     });
 });
