@@ -56,6 +56,12 @@ What this gate cannot stop, and only people can:
   it red.
 - A manual `workflow_dispatch` of `deploy-staging.yml` deploys `main`'s tip
   without waiting for `CI`, so without this check or any other.
+- A `workflow_run` trigger runs `deploy-staging.yml` as it is on `main`, not
+  as it was in the run that triggered it. Its condition test
+  (`scripts/ci/deploy-condition.test.mjs`) is therefore a tripwire, not a
+  lock: a push that widens the condition, adds a job or changes the trigger
+  turns its own `CI` red, but the widened file is already on `main` and
+  applies to the next `CI` completion.
 
 A partial defence, for the owner to decide (not added): a CODEOWNERS entry
 naming the owner for `.github/` and `scripts/ci/`, with the ruleset's
@@ -76,14 +82,18 @@ so a removed capability cannot keep its page alive.
 `head_branch` `main`, and deploys only a run that succeeded, was a `push`
 or a `workflow_dispatch` of `CI`, and ran on this repository
 (`head_repository` is this repository). A pull request whose head branch
-is named `main` (from this repository, or a fork's `main`) also runs `CI`
-with `head_branch` `main`; before 2026-12-12 its green run deployed
-`main`'s tip even while `main`'s own run was red. A dispatch of `CI` is
+is named `main` also runs `CI` with `head_branch` `main`. From this
+repository, its green run deployed `main`'s tip even while `main`'s own
+run was red, before 2026-12-12; the event clause now refuses it. From a
+fork's `main`, the run's `head_sha` is the fork's commit, which the staging
+host refuses unless it is on this repository's `main`; the repository
+clause now refuses that run before it reaches the host. A dispatch of `CI` is
 kept because `CI` has been dispatched by hand on `main` (twice, in
 October 2026) to re-test and deploy it; a dispatch on another branch has
 another `head_branch` and does not deploy.
 `scripts/ci/deploy-condition.test.mjs` pins the condition clause by clause
-and as a whole. Such a deploy shows as `skipped`.
+and as a whole, the job list (the one `deploy` job) and the trigger (`CI`
+completing on `main`, or a manual dispatch). Such a deploy shows as `skipped`.
 
 ## What does not gate the deploy
 

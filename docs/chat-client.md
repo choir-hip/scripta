@@ -171,8 +171,9 @@ threads.
   (`"@/vendor/chat-" + "crypto/…"`) hides from that text check, and
   Turbopack still bundles it, so any `import()`, `require()` or
   `new URL(x, import.meta.url)` in production code under `src/` must name
-  its module with one string literal, and `require` may be used only by
-  calling it directly (Turbopack also bundled `const r = require; r("…")`
+  its module with one string literal, `import x = require()`,
+  `module.require` and `createRequire` are refused by name, and `require`
+  may be used only by calling it directly (Turbopack also bundled `const r = require; r("…")`
   and `(require)("…")` in a probe build). Two call sites that load a
   run-time URL on purpose are allowed, each as one `import()` with its
   exact argument and a `turbopackIgnore: true` comment
@@ -190,8 +191,14 @@ threads.
   in any import statement counts, each is followed by symbol, and
   `serveCryptoPort` may not be used any other way. The protocol may be
   reached only by a static named import of its own file: a namespace,
-  default or dynamic import of it, or of a release module that re-exports
-  it, and a named import of either export from such a module, fail. Each rule has a
+  default or dynamic import of it fails, as does any value import (named,
+  default, namespace, dynamic or for its effects) from another release
+  module that loads it, through any chain of imports or re-exports, under
+  any name (only types may come from such a module). The worker entry
+  exports nothing and uses no `import x = require()`. A release module
+  that loads by a computed name, or names a relative path with no file,
+  counts as loading the protocol. At all times, the worker entry may not
+  name `eval` or the `Function` constructor. Each rule has a
   sample in the test that must fail, and does.
 - **At run time**, the smoke script records that `/login` requests no worker,
   crypto or `.wasm` file.
