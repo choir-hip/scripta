@@ -227,7 +227,138 @@ export function originTs(value: unknown): number | null {
 
 export interface CheckedRefuseUsers {
     readonly localpartPattern: RegExp | null;
+    readonly localpartPatternSource: string | null;
     readonly userIds: readonly string[];
+}
+
+const SAFE_CLASS_SHORTHANDS = new Set(["d", "D", "w", "W", "s", "S"]);
+const MAX_VARIABLE_QUANTIFIERS = 3;
+
+function assertSafeEscape(pattern: string, index: number, argument: string): void {
+    if (index >= pattern.length) {
+        throw new InvalidArgument(argument, "ends with an incomplete escape");
+    }
+    const esc = pattern[index];
+    if (esc >= "0" && esc <= "9") {
+        throw new InvalidArgument(argument, "backreferences and numeric escapes are not allowed");
+    }
+    if ((esc >= "a" && esc <= "z") || (esc >= "A" && esc <= "Z")) {
+        if (!SAFE_CLASS_SHORTHANDS.has(esc)) {
+            throw new InvalidArgument(argument, `unsupported escape \\${esc}`);
+        }
+        return;
+    }
+    const code = esc.charCodeAt(0);
+    if (code < 0x20 || code > 0x7e) {
+        throw new InvalidArgument(argument, "must escape only ASCII printable characters or shorthand classes");
+    }
+}
+
+/**
+ * Validates that `pattern` belongs to a flat linear-time subset of regular
+ * expressions: optional leading `^`, optional trailing `$`, and a non-empty
+ * sequence of single-character atoms (literals, safe escapes, non-nested
+ * `[...]` classes) each with at most one bounded quantifier and no groups,
+ * alternations, lookarounds, or backreferences.
+ */
+function compileLinearLocalpartPattern(pattern: string, argument: string): RegExp {
+    if (CONTROL.test(pattern)) {
+        throw new InvalidArgument(argument, "must not contain control characters");
+    }
+    const len = pattern.length;
+    let i = 0;
+    if (pattern[i] === "^") i += 1;
+    let atoms = 0;
+    let variableQuantifiers = 0;
+    while (i < len) {
+        const ch = pattern[i];
+        if (ch === "$") {
+            if (i === len - 1) {
+                i += 1;
+                break;
+            }
+            throw new InvalidArgument(argument, "anchor $ is only allowed at the end");
+        }
+        if (ch === "(" || ch === ")" || ch === "|" || ch === "^" || ch === "?" || ch === "*" || ch === "+" || ch === "{" || ch === "}" || ch === "]") {
+            throw new InvalidArgument(argument, `disallowed regex syntax near '${ch}'`);
+        }
+        if (ch === "\\") {
+            assertSafeEscape(pattern, i + 1, argument);
+            i += 2;
+        } else if (ch === "[") {
+            i += 1;
+            if (i < len && pattern[i] === "^") i += 1;
+            let classItems = 0;
+            let closed = false;
+            while (i < len) {
+                const inner = pattern[i];
+                if (inner === "]") {
+                    if (classItems === 0) {
+                        throw new InvalidArgument(argument, "character class must not be empty");
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                if (inner === "[") {
+                    throw new InvalidArgument(argument, "nested character classes are not allowed");
+                }
+                if (inner === "\\") {
+                    assertSafeEscape(pattern, i + 1, argument);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                classItems += 1;
+            }
+            if (!closed) {
+                throw new InvalidArgument(argument, "unterminated character class");
+            }
+        } else {
+            i += 1;
+        }
+        atoms += 1;
+        if (i < len) {
+            const q = pattern[i];
+            if (q === "?" || q === "*" || q === "+") {
+                variableQuantifiers += 1;
+                i += 1;
+            } else if (q === "{") {
+                const match = /^\{([0-9]{1,3})(,([0-9]{1,3})?)?\}/.exec(pattern.slice(i));
+                if (!match) {
+                    throw new InvalidArgument(argument, "invalid or oversized quantifier");
+                }
+                const min = Number(match[1]);
+                if (min > MAX_ID) {
+                    throw new InvalidArgument(argument, `quantifier bound exceeds ${MAX_ID}`);
+                }
+                if (match[3] !== undefined) {
+                    const max = Number(match[3]);
+                    if (max < min || max > MAX_ID) {
+                        throw new InvalidArgument(argument, `quantifier bounds must satisfy 0 <= min <= max <= ${MAX_ID}`);
+                    }
+                    if (max !== min) variableQuantifiers += 1;
+                } else if (match[2] !== undefined) {
+                    variableQuantifiers += 1;
+                }
+                i += match[0].length;
+            }
+            if (i < len && (pattern[i] === "?" || pattern[i] === "*" || pattern[i] === "+" || pattern[i] === "{")) {
+                throw new InvalidArgument(argument, "nested or consecutive quantifiers are not allowed");
+            }
+        }
+        if (variableQuantifiers > MAX_VARIABLE_QUANTIFIERS) {
+            throw new InvalidArgument(argument, `at most ${MAX_VARIABLE_QUANTIFIERS} variable-length quantifiers are allowed`);
+        }
+    }
+    if (atoms === 0) {
+        throw new InvalidArgument(argument, "must match at least one character");
+    }
+    try {
+        return new RegExp(pattern);
+    } catch {
+        throw new InvalidArgument(argument, "must be a valid regular expression");
+    }
 }
 
 /** Validates serializable recipient refusal rules (localpart regex pattern and/or explicit user ids). */
@@ -235,14 +366,12 @@ export function refuseUsersConfig(value: unknown, argument = "refuseUsers"): Che
     if (value === undefined || value === null) return null;
     if (!isPlainObject(value)) throw new InvalidArgument(argument, "must be an object");
     let localpartPattern: RegExp | null = null;
+    let localpartPatternSource: string | null = null;
     if (value.localpartPattern !== undefined && value.localpartPattern !== null) {
         const pattern = text(value.localpartPattern, `${argument}.localpartPattern`, MAX_ID);
-        try {
-            localpartPattern = new RegExp(pattern);
-        } catch {
-            throw new InvalidArgument(`${argument}.localpartPattern`, "must be a valid regular expression");
-        }
+        localpartPattern = compileLinearLocalpartPattern(pattern, `${argument}.localpartPattern`);
+        localpartPatternSource = pattern;
     }
     const userIds = value.userIds === undefined || value.userIds === null ? [] : users(value.userIds, `${argument}.userIds`);
-    return { localpartPattern, userIds };
+    return { localpartPattern, localpartPatternSource, userIds };
 }

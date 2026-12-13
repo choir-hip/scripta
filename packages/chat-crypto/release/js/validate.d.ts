@@ -56,6 +56,7 @@ export declare function openMode(value: unknown): "full" | "decrypt-only";
 export declare function originTs(value: unknown): number | null;
 export interface CheckedRefuseUsers {
     readonly localpartPattern: RegExp | null;
+    readonly localpartPatternSource: string | null;
     readonly userIds: readonly string[];
 }
 /** Validates serializable recipient refusal rules (localpart regex pattern and/or explicit user ids). */

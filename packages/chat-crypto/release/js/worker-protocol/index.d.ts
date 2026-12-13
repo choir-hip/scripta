@@ -106,6 +106,12 @@ export declare class CryptoWorkerClient implements CryptoPort {
     private nextId;
     private lastOpen;
     private lastRefusedUsers;
+    private refusedEpoch;
+    private refuseTurn;
+    private recreateCount;
+    private recreateIdle;
+    private resolveRecreateIdle;
+    private recoveryGate;
     /** Set when this side decided the crypto side is gone (a timeout); cleared by `recreate()`. */
     private stopped;
     /** The version a crypto side announced, when it is not ours. */
@@ -123,6 +129,7 @@ export declare class CryptoWorkerClient implements CryptoPort {
     /** No transport request outstanding: every call's clock starts again, in full. */
     private armTimers;
     private call;
+    private sendTyped;
     private send;
     private markStopped;
     /** A new crypto side in place of a stopped one (nothing opened). */

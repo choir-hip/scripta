@@ -813,7 +813,7 @@ export class CryptoDriver implements CryptoPort {
                 ...(refuseConfig
                     ? {
                           refuseUsers: {
-                              localpartPattern: refuseConfig.localpartPattern ? refuseConfig.localpartPattern.source : null,
+                              localpartPattern: refuseConfig.localpartPatternSource,
                               userIds: refuseConfig.userIds,
                           },
                       }

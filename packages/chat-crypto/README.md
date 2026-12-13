@@ -434,8 +434,9 @@ the port it serves came from `withStoreLocks`. The named opt-out,
 `serveCryptoPort(self, makePort, { storesWithoutLocks: true })`, is for
 tests and for hosts where nothing else can open the store. Memory stores
 (`storeName: null`) are exempt: nothing else can see them. Outside a
-browser worker (Node, a native bridge) nothing is required. No wire type
-or error code changed, so `PROTOCOL_VERSION` stays 6. The Chrome suite's
+browser worker (Node, a native bridge) nothing is required. Adding
+`withStoreLocks` changed no wire type or error code, so `PROTOCOL_VERSION`
+stayed at 6 at the time (subsequent additions bumped it to 7, below). The Chrome suite's
 own workers (`test/chrome/worker.mjs`) open stored stores in real workers,
 and some run two workers on one store to test the driver alone, so they
 needed the opt-out (the owner-lock tabs use the wrapper).

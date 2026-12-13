@@ -3895,6 +3895,113 @@ rule(
     },
 );
 
+describe("refuseUsers validation, fail-closed predicate, and setRefusedUsers isolation", () => {
+    test("rejects pathological or non-linear localpartPattern values with invalid-argument and enforces safe flat patterns", async () => {
+        const makeDriver = () =>
+            real({
+                core: async () => new ScriptedCore(),
+                transport: { send: async () => ({ ok: true, body: "{}" }) },
+                storage: memoryStorageFactory(),
+                recreateAfterStop: true,
+            });
+        for (const bad of ["^(a+)+$", "(a|aa)+", "([a-z]+)+", "(a)\\1", "(?=a)", "a**", "a{1,10000}", "a+?", "[a[b]]", "a*a*a*a*b", "^$"]) {
+            const d = makeDriver();
+            const r = await d.open({ ...ALICE, refuseUsers: { localpartPattern: bad } });
+            failed(r, "invalid-argument");
+        }
+
+        const p1 = await setup(real, { params: { ...ALICE, refuseUsers: { localpartPattern: "^a[a-z2-7]{20}$" } } });
+        await hybridRoom(p1);
+        failed(await p1.d.prepareRoom(ROOM, ["@alice:test", "@a22222222222222222222:test"]), "recipient-refused");
+        must(await p1.d.prepareRoom(ROOM, ["@alice:test", "@bob:test"]));
+        must(await p1.d.close());
+
+        const p2 = await setup(real, { params: { ...ALICE, refuseUsers: { localpartPattern: "^bot_[0-9]+$" } } });
+        await hybridRoom(p2);
+        failed(await p2.d.prepareRoom(ROOM, ["@alice:test", "@bot_42:test"]), "recipient-refused");
+        must(await p2.d.prepareRoom(ROOM, ["@alice:test", "@bot_alpha:test"]));
+        must(await p2.d.close());
+
+        // A 255-char pattern containing '/' preserves its original text across recreate() instead of escaping to >255 chars via RegExp.source.
+        const maxSlashPattern = `^a[${"/".repeat(250)}]$`;
+        assert.equal(maxSlashPattern.length, 255);
+        const p3 = await setup(real, { params: { ...ALICE, refuseUsers: { localpartPattern: maxSlashPattern } } });
+        await hybridRoom(p3);
+        must(await p3.d.recreate());
+        failed(await p3.d.prepareRoom(ROOM, ["@alice:test", "@a/:test"]), "recipient-refused");
+        must(await p3.d.close());
+    });
+
+    test("throwing DriverOptions.refuseUsers predicate fails closed without calling transport or leaking user ids", async () => {
+        const sent: OutgoingRequest[] = [];
+        const core = new ScriptedCore();
+        const SECRET_USER = "@sensitive_target:test";
+        const d = real({
+            core: async () => core,
+            transport: {
+                send: async (r) => {
+                    sent.push(r);
+                    return { ok: true, body: "{}" };
+                },
+            },
+            storage: memoryStorageFactory(),
+            recreateAfterStop: true,
+            refuseUsers: (u) => {
+                throw new Error(`refusal lookup failed for ${u}`);
+            },
+        });
+        must(await d.open(ALICE));
+        await hybridRoom({ d, core, sent, respond: () => ({ ok: true, body: "{}" }), storage: memoryStorageFactory() });
+        const sentBefore = sent.length;
+        const logBefore = core.log.length;
+
+        const prep = await d.prepareRoom(ROOM, ["@alice:test", SECRET_USER]);
+        assert.equal(prep.ok, false);
+        if (!prep.ok) {
+            assert.equal(prep.error.code, "internal");
+            assert.ok(!prep.error.message.includes(SECRET_USER), "error message must not leak user ids");
+            assert.ok(!prep.error.message.includes("@alice:test"), "error message must not leak user ids");
+        }
+        const enc = await d.encryptRoomEvent(encryptInput(["@alice:test", SECRET_USER]));
+        assert.equal(enc.ok, false);
+        if (!enc.ok) {
+            assert.equal(enc.error.code, "internal");
+            assert.ok(!enc.error.message.includes(SECRET_USER), "error message must not leak user ids");
+        }
+        assert.equal(sent.length, sentBefore);
+        assert.equal(core.log.length, logBefore);
+        must(await d.close());
+    });
+
+    test("setRefusedUsers([]) does not clear DriverOptions.refuseUsers or OpenParams.refuseUsers", async () => {
+        const OPT_USER = "@opt_blocked:test";
+        const OPEN_USER = "@open_blocked:test";
+        const BOT_USER = "@bot_99:test";
+        const DYN_USER = "@dyn_blocked:test";
+        const core = new ScriptedCore();
+        const d = real({
+            core: async () => core,
+            transport: { send: async () => ({ ok: true, body: "{}" }) },
+            storage: memoryStorageFactory(),
+            recreateAfterStop: true,
+            refuseUsers: (u) => u === OPT_USER,
+        });
+        must(await d.open({ ...ALICE, refuseUsers: { localpartPattern: "^bot_[0-9]+$", userIds: [OPEN_USER] } }));
+        await hybridRoom({ d, core, sent: [], respond: () => ({ ok: true, body: "{}" }), storage: memoryStorageFactory() });
+
+        must(await d.setRefusedUsers([DYN_USER]));
+        failed(await d.prepareRoom(ROOM, ["@alice:test", DYN_USER]), "recipient-refused");
+
+        // Clearing dynamic refused users leaves DriverOptions.refuseUsers and OpenParams.refuseUsers intact.
+        must(await d.setRefusedUsers([]));
+        must(await d.prepareRoom(ROOM, ["@alice:test", DYN_USER]));
+        failed(await d.prepareRoom(ROOM, ["@alice:test", OPT_USER]), "recipient-refused");
+        failed(await d.prepareRoom(ROOM, ["@alice:test", OPEN_USER]), "recipient-refused");
+        failed(await d.prepareRoom(ROOM, ["@alice:test", BOT_USER]), "recipient-refused");
+        must(await d.close());
+    });
+});
+
 describe("discardRoomKey()", () => {
     test("validates roomId, requires open and writable mode, and serializes in the room queue", async () => {
         const closed = real({ core: async () => new ScriptedCore(), transport: { send: async () => ({ ok: true, body: "{}" }) }, storage: memoryStorageFactory(), recreateAfterStop: true });

@@ -30,7 +30,7 @@
       },
       "packages/chat-crypto": {
         "files": 24,
-        "sha256": "eb0d2175239baae8061774ebb7034d99eb8e91e57b8e8857379dae43ad73bfc7"
+        "sha256": "64c5979a99266e971fa686ede65683f8b84a7ad1fe5a550d7ab1a34ecce0778e"
       },
       "LICENSE": {
         "files": 1,
@@ -148,8 +148,8 @@
       "size": 34971
     },
     "js/driver.js": {
-      "sha256": "0fbd9033c2b183233988fa1d8d61fb4d6965214b9acc8c8a584593440937d72a",
-      "size": 127489
+      "sha256": "e4bfa89b6b6b0449e4be290a0520f7a4ead4d0d093aedb45fd3c4288392e6375",
+      "size": 127449
     },
     "js/guard.d.ts": {
       "sha256": "40ffebbe2f121cc591070892c6bef80b5c6b63231d7c22af57f0d531f65752d5",
@@ -224,12 +224,12 @@
       "size": 272
     },
     "js/validate.d.ts": {
-      "sha256": "938111b47da9fabc47335d938de5c29d2bd85a2100f0d3931c5500de2a97748d",
-      "size": 3884
+      "sha256": "b06d2ffbc5461594b5bd5ae08022200ea7ccafe4b275c50b29add55489020703",
+      "size": 3936
     },
     "js/validate.js": {
-      "sha256": "a350ff393e2e4dec81a13b164a57edbd70f39e522a9303cbc3dbded1913e9f7c",
-      "size": 11461
+      "sha256": "6d4cb005e3b5f0e6cd807a2335c8c66f5e35c0f0da002e1cea6ba9de35abc378",
+      "size": 16777
     },
     "js/wasm/binding.d.ts": {
       "sha256": "75374b4696d33e62b0871a520db86cab5e9ebadfe406039d3e8fd510dadbd925",
@@ -256,12 +256,12 @@
       "size": 2369
     },
     "js/worker-protocol/index.d.ts": {
-      "sha256": "7f7125518926dd136b04bdbb3e80a22d0c434384f2f266a109477c9cf0d932c7",
-      "size": 10074
+      "sha256": "b001acdcc8bb206496d678350151029682597819fff62a607284c16398f95848",
+      "size": 10259
     },
     "js/worker-protocol/index.js": {
-      "sha256": "bb4ee164c3511020943d081d1c0c9e4d34693426c9de4d1f4ed96e21fdab888b",
-      "size": 24224
+      "sha256": "a66697ea9010a5155928d773c44225dc70ce766df480b912d2a2fff7b08a6feb",
+      "size": 26765
     },
     "js/worker-protocol/store-locks.d.ts": {
       "sha256": "d5e9fac8c4c92d5abf147ea3faab31138aa8bc97727f64105d74f30ef9a7264f",
