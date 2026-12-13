@@ -23,6 +23,7 @@ import {
   type DeliverEncryptedEmbedInput,
   type DeliverEncryptedEmbedResult,
 } from "./agentThreads.gateway";
+import { isAgentMatrixUserId } from "./agentThreads.matrixClient";
 import { normalizeOwnOrigin } from "./agentThreads.deliveries";
 import { agentGatewayEnabled } from "./agentThreads.sealedStore";
 import {
@@ -204,37 +205,67 @@ function classifyGatewayFailure(
   }
 }
 
+type PrincipalMatrixResolution =
+  | { readonly ok: true; readonly matrixUserId: string }
+  | { readonly ok: false; readonly kind: "db-error" | "principal-revoked" | "principal-not-found" };
+
 async function resolveExpectedPrincipalMatrixId(
   db: Db,
   principalId: string,
-): Promise<string | undefined> {
+): Promise<PrincipalMatrixResolution> {
+  let principalData: unknown;
+  let principalError: unknown;
   try {
-    const { data: principalData } = await db
+    ({ data: principalData, error: principalError } = await db
       .from(AGENT_PRINCIPALS_TABLE)
-      .select("matrix_account_id")
+      .select("matrix_account_id, state")
       .eq("id", principalId)
-      .maybeSingle();
-    const principal = principalData as Pick<AgentPrincipalRow, "matrix_account_id"> | null;
-    if (!principal?.matrix_account_id) return undefined;
+      .maybeSingle());
+  } catch {
+    return { ok: false, kind: "db-error" };
+  }
+  if (principalError) {
+    return { ok: false, kind: "db-error" };
+  }
+  const principal = principalData as Pick<AgentPrincipalRow, "matrix_account_id" | "state"> | null;
+  if (!principal) {
+    return { ok: false, kind: "principal-not-found" };
+  }
+  if (principal.state !== "active") {
+    return { ok: false, kind: "principal-revoked" };
+  }
+  if (!principal.matrix_account_id) {
+    return { ok: false, kind: "principal-not-found" };
+  }
 
-    const { data: acctData } = await db
+  let acctData: unknown;
+  let acctError: unknown;
+  try {
+    ({ data: acctData, error: acctError } = await db
       .from(MATRIX_ACCOUNTS_TABLE)
       .select("kind, localpart, server_name")
       .eq("id", principal.matrix_account_id)
-      .maybeSingle();
-    const acct = acctData as { kind?: unknown; localpart?: unknown; server_name?: unknown } | null;
-    if (
-      !acct ||
-      acct.kind !== "agent" ||
-      typeof acct.localpart !== "string" ||
-      typeof acct.server_name !== "string"
-    ) {
-      return undefined;
-    }
-    return `@${acct.localpart}:${acct.server_name}`;
+      .maybeSingle());
   } catch {
-    return undefined;
+    return { ok: false, kind: "db-error" };
   }
+  if (acctError) {
+    return { ok: false, kind: "db-error" };
+  }
+  const acct = acctData as { kind?: unknown; localpart?: unknown; server_name?: unknown } | null;
+  if (
+    !acct ||
+    acct.kind !== "agent" ||
+    typeof acct.localpart !== "string" ||
+    typeof acct.server_name !== "string"
+  ) {
+    return { ok: false, kind: "principal-not-found" };
+  }
+  const matrixUserId = `@${acct.localpart}:${acct.server_name}`;
+  if (!isAgentMatrixUserId(matrixUserId)) {
+    return { ok: false, kind: "principal-not-found" };
+  }
+  return { ok: true, matrixUserId };
 }
 
 async function resolveAuditOwnerUserId(
@@ -356,9 +387,21 @@ export async function handleAgentEmbedDelivery(
   }
 
   const ownOrigin = normalizeOwnOrigin(env.FRONTEND_URL);
-  const expectedPrincipal =
-    deps.expectedPrincipal ??
-    (await resolveExpectedPrincipalMatrixId(db, delivery.principal_id));
+  let expectedPrincipal: string;
+  if (deps.expectedPrincipal !== undefined) {
+    expectedPrincipal = deps.expectedPrincipal;
+  } else {
+    const resolved = await resolveExpectedPrincipalMatrixId(db, delivery.principal_id);
+    if (!resolved.ok) {
+      if (resolved.kind === "db-error") {
+        throw new AgentDeliveryRetryableError("db_read_failed");
+      }
+      const refusalCode =
+        resolved.kind === "principal-revoked" ? "principal_revoked" : "principal_not_found";
+      return markDeliveryTerminalFailed(db, delivery, refusalCode, nowIso, auditFn);
+    }
+    expectedPrincipal = resolved.matrixUserId;
+  }
   const validation = validateEmbed(payload.embed, {
     sender: expectedPrincipal,
     ownOrigin,

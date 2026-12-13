@@ -106,6 +106,8 @@ function makeFakeDb(initial: {
   principals?: AgentPrincipalRow[];
   matrixAccounts?: Row[];
   jobs?: DbJob[];
+  selectErrors?: Partial<Record<"agent_principals" | "matrix_accounts", unknown>>;
+  selectThrows?: Partial<Record<"agent_principals" | "matrix_accounts", Error>>;
 }) {
   const tables: Record<string, Row[]> = {
     agent_deliveries: (initial.deliveries ?? [makeDeliveryRow()]).map((d) => ({ ...d })),
@@ -145,7 +147,18 @@ function makeFakeDb(initial: {
         },
       ]
     ).map((p) => ({ ...p })),
-    matrix_accounts: (initial.matrixAccounts ?? []).map((a) => ({ ...a })),
+    matrix_accounts: (
+      initial.matrixAccounts ?? [
+        {
+          id: MATRIX_ACCOUNT_ID,
+          kind: "agent",
+          owner_user_id: OWNER_USER_ID,
+          server_name: "home.test",
+          localpart: "aaaaaaaaaaaaaaaaaaaaa",
+          state: "active",
+        },
+      ]
+    ).map((a) => ({ ...a })),
     db_jobs: (initial.jobs ?? []).map((j) => ({ ...j })),
     audit_events: [],
   };
@@ -209,6 +222,13 @@ function makeFakeDb(initial: {
     }
 
     private async exec() {
+      if (this.op === "select") {
+        const thrown = initial.selectThrows?.[this.table as "agent_principals" | "matrix_accounts"];
+        if (thrown) throw thrown;
+        const err = initial.selectErrors?.[this.table as "agent_principals" | "matrix_accounts"];
+        if (err) return { data: null, error: err };
+      }
+
       const list = (tables[this.table] ??= []);
       const matches = (r: Row) => this.predicates.every((fn) => fn(r));
       let rows: Row[] = [];
@@ -487,6 +507,138 @@ describe("agentThreads.jobs (S6 G2)", () => {
         eventId: "$db-resolved-1",
       });
     }
+  });
+
+  it("fails closed with retryable db_read_failed when principal or matrix_accounts lookup errors or throws", async () => {
+    const cases: Array<Parameters<typeof makeFakeDb>[0]> = [
+      { selectErrors: { agent_principals: { message: "db error" } } },
+      { selectErrors: { matrix_accounts: { message: "db error" } } },
+      { selectThrows: { agent_principals: new Error("connection reset") } },
+      { selectThrows: { matrix_accounts: new Error("connection reset") } },
+    ];
+
+    for (const cfg of cases) {
+      const fake = makeFakeDb(cfg);
+      const deliver = vi.fn();
+      await expect(
+        handleAgentEmbedDelivery(fake.db, makeDbJob(), {
+          env: VALID_ENV,
+          deliver,
+        }),
+      ).rejects.toThrowError(new AgentDeliveryRetryableError("db_read_failed"));
+      expect(deliver).not.toHaveBeenCalled();
+      expect(fake.tables.agent_deliveries[0]!.state).toBe("queued");
+    }
+  });
+
+  it("fails closed with principal_not_found when agent_principals or agent matrix_accounts row is missing or non-agent", async () => {
+    const now = new Date("2026-12-13T12:05:00.000Z");
+    const cases: Array<Parameters<typeof makeFakeDb>[0]> = [
+      { principals: [] },
+      { matrixAccounts: [] },
+      {
+        matrixAccounts: [
+          {
+            id: MATRIX_ACCOUNT_ID,
+            kind: "person",
+            owner_user_id: OWNER_USER_ID,
+            server_name: "home.test",
+            localpart: "ppppppppppppppppppppp",
+            state: "active",
+          },
+        ],
+      },
+      {
+        matrixAccounts: [
+          {
+            id: MATRIX_ACCOUNT_ID,
+            kind: "agent",
+            owner_user_id: OWNER_USER_ID,
+            server_name: "home.test",
+            localpart: "not-a-valid-agent-localpart",
+            state: "active",
+          },
+        ],
+      },
+    ];
+
+    for (const cfg of cases) {
+      const fake = makeFakeDb(cfg);
+      const deliver = vi.fn();
+      const audits: AuditEventInput[] = [];
+      const res = await handleAgentEmbedDelivery(fake.db, makeDbJob(), {
+        env: VALID_ENV,
+        now: () => now,
+        audit: async (e) => {
+          audits.push(e);
+        },
+        deliver,
+      });
+
+      expect(deliver).not.toHaveBeenCalled();
+      expect(res).toEqual({
+        outcome: "failed",
+        deliveryId: DELIVERY_ID,
+        refusalCode: "principal_not_found",
+      });
+      expect(fake.tables.agent_deliveries[0]).toMatchObject({
+        state: "failed",
+        refusal_code: "principal_not_found",
+        completed_at: now.toISOString(),
+      });
+      expect(audits).toHaveLength(1);
+      expect(audits[0]).toMatchObject({
+        action: "agent.delivery.failed",
+        detail: expect.objectContaining({ refusalCode: "principal_not_found" }),
+      });
+    }
+  });
+
+  it("fails closed with principal_revoked when agent_principals row is not active", async () => {
+    const now = new Date("2026-12-13T12:06:00.000Z");
+    const fake = makeFakeDb({
+      principals: [
+        {
+          id: PRINCIPAL_ID,
+          matrix_account_id: MATRIX_ACCOUNT_ID,
+          owner_user_id: OWNER_USER_ID,
+          runtime: "private-agent",
+          device_id: "DEV1",
+          state: "revoked",
+          created_at: "2026-12-13T00:00:00.000Z",
+          revoked_at: "2026-12-13T12:01:00.000Z",
+          revoked_reason: "owner",
+        },
+      ],
+    });
+    const deliver = vi.fn();
+    const audits: AuditEventInput[] = [];
+
+    const res = await handleAgentEmbedDelivery(fake.db, makeDbJob(), {
+      env: VALID_ENV,
+      now: () => now,
+      audit: async (e) => {
+        audits.push(e);
+      },
+      deliver,
+    });
+
+    expect(deliver).not.toHaveBeenCalled();
+    expect(res).toEqual({
+      outcome: "failed",
+      deliveryId: DELIVERY_ID,
+      refusalCode: "principal_revoked",
+    });
+    expect(fake.tables.agent_deliveries[0]).toMatchObject({
+      state: "failed",
+      refusal_code: "principal_revoked",
+      completed_at: now.toISOString(),
+    });
+    expect(audits).toHaveLength(1);
+    expect(audits[0]).toMatchObject({
+      action: "agent.delivery.failed",
+      detail: expect.objectContaining({ refusalCode: "principal_revoked" }),
+    });
   });
 
   it("handles terminal failures without throwing for retry and NEVER auto-acknowledges identity-needs-acknowledgement (O6)", async () => {
