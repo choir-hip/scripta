@@ -15,9 +15,11 @@ import {
     EXPIRY_DAYS,
     MIN_PASSWORD_LENGTH,
     PUBLICATION_COLUMNS,
+    contentTypeForPath,
     hashPassword,
     hashToken,
     newToken,
+    parsePublicationUrl,
     publicationUrl,
     publishingConfig,
     safeInnerPath,
@@ -571,6 +573,112 @@ export async function describeOwnPublication(
     if (!row || row.document_id !== documentId || row.revoked_at) return null;
     const view = toView(row, publishingConfig(env), 0);
     return view.url ? view : null;
+}
+
+export type OwnLivePublicationByUrl = {
+    publicationId: string;
+    title: string;
+    mimeType: string | null;
+    version: { n: number | null; living: boolean };
+    access: "open" | "gated";
+    urlStyle: "subdomain" | "path";
+};
+
+const MAX_VERSION_NUMBER = 0x7fffffff;
+
+function validVersionNumber(raw: unknown): number | null {
+    return typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= MAX_VERSION_NUMBER
+        ? raw
+        : null;
+}
+
+function decodePublicationSubpath(rawPath: string): string | null {
+    let decoded: string;
+    try {
+        decoded = decodeURIComponent(rawPath);
+    } catch {
+        return null;
+    }
+    const segments = decoded.split("/");
+    if (segments.some((segment) => segment === "..")) return null;
+    if (decoded === "__unlock" || decoded === "__grant") return null;
+    return decoded;
+}
+
+/**
+ * Resolve a content-origin publication URL belonging to `params.userId` that
+ * is currently live (not revoked, not expired). Refuses non-content-origin
+ * URLs, malformed URLs, and links owned by any other user without revealing
+ * existence, and never returns or logs the token or token hash.
+ */
+export async function resolveOwnLivePublicationByUrl(
+    db: Db,
+    params: { userId: string; url: string },
+    env: NodeJS.ProcessEnv = process.env,
+    now = Date.now(),
+): Promise<OwnLivePublicationByUrl | null> {
+    if (typeof params.userId !== "string" || !params.userId) return null;
+    const config = publishingConfig(env);
+    if (!config.enabled) return null;
+    const parsed = parsePublicationUrl(config, params.url);
+    if (!parsed) return null;
+    const decodedPath = decodePublicationSubpath(parsed.path);
+    if (decodedPath === null) return null;
+
+    const { data, error } = await db
+        .from("publications")
+        .select(PUBLICATION_COLUMNS)
+        .eq("token_hash", hashToken(parsed.token))
+        .eq("created_by", params.userId)
+        .maybeSingle();
+    if (error || !data) return null;
+    const row = data as PublicationRow;
+    if (row.revoked_at) return null;
+    if (row.expires_at && Date.parse(row.expires_at) <= now) return null;
+
+    const living = row.follow_document === true;
+    let effectiveKind: PublicationKind = row.kind;
+    let versionNumber: number | null = null;
+
+    if (living) {
+        if (row.document_id) {
+            const active = await loadActiveVersion(row.document_id, db, null);
+            if (active) {
+                versionNumber = validVersionNumber(active.version_number);
+                const shape = bundleShape(active);
+                if (shape.ok) effectiveKind = shape.kind;
+            }
+        }
+    } else if (row.version_id) {
+        const { data: ver } = await db
+            .from("document_versions")
+            .select("version_number")
+            .eq("id", row.version_id)
+            .maybeSingle();
+        versionNumber = validVersionNumber((ver as { version_number?: unknown } | null)?.version_number);
+    }
+
+    let mimeType: string | null;
+    if (decodedPath === "" || (effectiveKind === "site" && (decodedPath === "index.html" || decodedPath.endsWith("/")))) {
+        mimeType = effectiveKind === "file" ? "application/pdf" : "text/html";
+    } else {
+        const rawMime = contentTypeForPath(decodedPath).split(";")[0].trim();
+        if (effectiveKind === "file") {
+            mimeType = rawMime === "application/pdf" ? "application/pdf" : null;
+        } else {
+            mimeType = rawMime === "application/octet-stream" ? null : rawMime;
+        }
+    }
+
+    const access: "open" | "gated" = row.audience === "public" && !row.require_sign_in ? "open" : "gated";
+    return {
+        publicationId: row.id,
+        title: row.title,
+        mimeType,
+        version: { n: versionNumber, living },
+        access,
+        urlStyle: parsed.urlStyle,
+    };
 }
 
 /**
