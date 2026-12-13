@@ -42,4 +42,37 @@ describe("StatusBanners", () => {
         );
         expect(onAccept).toHaveBeenLastCalledWith(["@bob:home.example"]);
     });
+
+    it("renders non-blocking agent identity-change banner with explicit user acceptance", async () => {
+        const user = userEvent.setup();
+        const onAcceptAgent = vi.fn();
+
+        render(
+            <StatusBanners
+                status={DEFAULT_SYNC_STATUS}
+                agentIdentityChanged={[
+                    {
+                        agentUserId: "@a0123456789abcdefghij:home.example",
+                        ownerLabel: "Agent of Alice",
+                    },
+                ]}
+                onAcceptAgentIdentityChange={onAcceptAgent}
+            />,
+        );
+
+        expect(
+            screen.getByText(
+                "An agent's identity changed. Its artifacts won't appear until you accept the new identity.",
+            ),
+        ).toBeInTheDocument();
+        expect(screen.getByText("Agent of Alice")).toBeInTheDocument();
+        expect(onAcceptAgent).not.toHaveBeenCalled();
+
+        await user.click(
+            screen.getByRole("button", { name: "Accept new agent identity" }),
+        );
+        expect(onAcceptAgent).toHaveBeenCalledWith(
+            "@a0123456789abcdefghij:home.example",
+        );
+    });
 });

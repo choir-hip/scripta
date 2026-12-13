@@ -6,6 +6,7 @@ import type {
     IdentityState,
     VerificationState,
 } from "@/app/lib/chat/cryptoPortTypes";
+import { isAgentUser } from "@/app/lib/chat/eventKinds";
 import { devices as fetchMatrixDevices } from "@/app/lib/chat/matrix/api";
 import { failure } from "@/app/lib/chat/matrix/result";
 import type { MatrixSession } from "@/app/lib/chat/matrix/session";
@@ -640,6 +641,15 @@ export function useLiveChatGate({
                         missing.add(member.userId);
                     }
                 }
+                for (const agentId of room.agents.knownAgents) {
+                    if (
+                        !fetchedIdentityUsersRef.current.has(agentId) &&
+                        !inFlightIdentityUsers.has(agentId)
+                    ) {
+                        inFlightIdentityUsers.add(agentId);
+                        missing.add(agentId);
+                    }
+                }
             }
             if (missing.size === 0) return;
             void Promise.all(
@@ -906,6 +916,7 @@ export function useLiveChatGate({
         memberIdentity,
         identityChangedUsers,
         identityChangedVerifiedUsers,
+        agentIdentityChangedUsers,
     } = useMemo(() => {
         void identityRoomsVersion;
         const memberMap: Record<string, MemberIdentityStatus> = {};
@@ -914,21 +925,32 @@ export function useLiveChatGate({
         }
 
         const changedByRoom: Record<string, string[]> = {};
+        const agentChangedByRoom: Record<string, string[]> = {};
         const verifiedChangedSet = new Set<string>();
         if (activeClient) {
             for (const room of activeClient.rooms()) {
                 if (room.membership !== "join") continue;
                 const changed = new Set<string>();
+                const agentChanged = new Set<string>();
                 for (const member of activeClient.members(room.roomId)) {
                     if (member.membership !== "join" || member.userId === ownUserId) {
                         continue;
                     }
                     const st = identityMap[member.userId];
                     if (st?.kind === "changed") {
-                        changed.add(member.userId);
-                        if (st.was === "verified") {
-                            verifiedChangedSet.add(member.userId);
+                        if (isAgentUser(member.userId, room.agents)) {
+                            agentChanged.add(member.userId);
+                        } else {
+                            changed.add(member.userId);
+                            if (st.was === "verified") {
+                                verifiedChangedSet.add(member.userId);
+                            }
                         }
+                    }
+                }
+                for (const agentId of room.agents.knownAgents) {
+                    if (identityMap[agentId]?.kind === "changed") {
+                        agentChanged.add(agentId);
                     }
                 }
                 const timeline = activeClient.timeline(room.roomId);
@@ -938,6 +960,10 @@ export function useLiveChatGate({
                         entry.state.failure.code === "identity-needs-acknowledgement"
                     ) {
                         for (const uid of entry.state.failure.users) {
+                            if (isAgentUser(uid, room.agents)) {
+                                agentChanged.add(uid);
+                                continue;
+                            }
                             changed.add(uid);
                             const st = identityMap[uid];
                             if (st?.kind === "changed" && st.was === "verified") {
@@ -949,6 +975,9 @@ export function useLiveChatGate({
                 if (changed.size > 0) {
                     changedByRoom[room.roomId] = [...changed];
                 }
+                if (agentChanged.size > 0) {
+                    agentChangedByRoom[room.roomId] = [...agentChanged];
+                }
             }
         }
 
@@ -956,6 +985,7 @@ export function useLiveChatGate({
             memberIdentity: memberMap,
             identityChangedUsers: changedByRoom,
             identityChangedVerifiedUsers: [...verifiedChangedSet],
+            agentIdentityChangedUsers: agentChangedByRoom,
         };
     }, [activeClient, identityMap, identityRoomsVersion, ownUserId]);
 
@@ -1244,6 +1274,30 @@ export function useLiveChatGate({
         ],
     );
 
+    const acknowledgeAgentIdentityUser = useCallback(
+        async (_roomId: string, agentUserId: string) => {
+            if (!trustActions || acknowledgingUsersRef.current.has(agentUserId)) {
+                return { ok: true as const };
+            }
+            const gen = sessionGenRef.current;
+            acknowledgingUsersRef.current.add(agentUserId);
+            try {
+                const res = await trustActions.acknowledgeIdentityChange(agentUserId);
+                if (sessionGenRef.current !== gen) return { ok: true as const };
+                if (!res.ok) {
+                    return { ok: false as const, message: res.message };
+                }
+                await refreshUserIdentity(agentUserId);
+                return { ok: true as const };
+            } finally {
+                if (sessionGenRef.current === gen) {
+                    acknowledgingUsersRef.current.delete(agentUserId);
+                }
+            }
+        },
+        [trustActions, refreshUserIdentity],
+    );
+
     const gate: ChatSessionGateState = useMemo(() => {
         const s = snapshot.state;
         switch (s.phase) {
@@ -1394,16 +1448,21 @@ export function useLiveChatGate({
                     identityChangedUsers,
                     identityChangedVerifiedUsers,
                     memberIdentity,
+                    agentIdentityChangedUsers,
+                    onAcceptAgentIdentityChange: (roomId, agentUserId) =>
+                        acknowledgeAgentIdentityUser(roomId, agentUserId),
                     onAcceptIdentityChange: (roomId, users) =>
                         void openIdentityChangeModal(roomId, users),
                     onShowIdentityDetails: (roomId, users) =>
                         void openIdentityChangeModal(roomId, users),
-                    onVerifyMember: (userId) =>
+                    onVerifyMember: (userId) => {
+                        if (isAgentUser(userId)) return;
                         void startVerificationFlow(
                             userId,
                             null,
                             lookupMemberDisplayName(userId),
-                        ),
+                        );
+                    },
                     roomActions,
                     onShowDevices: openDevicesModal,
                     onShowHelp: sessionScope
@@ -1435,6 +1494,8 @@ export function useLiveChatGate({
         identityChangedUsers,
         identityChangedVerifiedUsers,
         memberIdentity,
+        agentIdentityChangedUsers,
+        acknowledgeAgentIdentityUser,
         openIdentityChangeModal,
         lookupMemberDisplayName,
         roomActions,

@@ -1,4 +1,12 @@
+import type {
+    AddOwnAgentResult,
+    RemoveOwnAgentResult,
+} from "@/app/lib/chat/agentActions";
 import type { SendRefusal } from "@/app/lib/chat/client";
+import type {
+    AgentThreadGrant,
+    ListAgentThreadGrantsParams,
+} from "@/app/lib/mikeApi";
 import type {
     AcceptInviteResult,
     CreateRoomResult,
@@ -15,6 +23,8 @@ import type {
     TimelineView,
 } from "@/app/lib/chat/model";
 import type {
+    ArtifactEmbedKind,
+    ArtifactEmbedRuntime,
     MatrixContactsResolveRequest,
     MatrixContactsResolveResponse,
 } from "@mike/contracts";
@@ -22,6 +32,45 @@ import type {
 export interface ChatOrganization {
     readonly id: string;
     readonly name: string;
+}
+
+export interface OwnAgentPrincipal {
+    readonly principalId: string;
+    readonly agentUserId: string;
+    readonly runtime?: ArtifactEmbedRuntime;
+}
+
+export interface ChatAgentActions {
+    readonly ownPrincipal?: OwnAgentPrincipal | null;
+    readonly listGrants: (
+        params?: ListAgentThreadGrantsParams,
+        signal?: AbortSignal,
+    ) => Promise<AgentThreadGrant[]>;
+    readonly addOwnAgent?: (
+        args: {
+            readonly roomId: string;
+            readonly label: string;
+            readonly kinds?: readonly ArtifactEmbedKind[];
+            readonly standing?: boolean;
+            readonly existingAgents?: readonly string[];
+            readonly isDirect?: boolean;
+        },
+        signal?: AbortSignal,
+    ) => Promise<AddOwnAgentResult>;
+    readonly removeOwnAgent?: (
+        args: {
+            readonly roomId: string;
+            readonly agentUserId: string;
+            readonly grantId?: string | null;
+            readonly existingAgents?: readonly string[];
+            readonly isDirect?: boolean;
+        },
+        signal?: AbortSignal,
+    ) => Promise<RemoveOwnAgentResult>;
+    readonly revokeGrant?: (
+        grantId: string,
+        signal?: AbortSignal,
+    ) => Promise<AgentThreadGrant>;
 }
 
 export interface ChatRoomActions {
@@ -143,6 +192,14 @@ export interface ChatReadySession {
         userIds: readonly string[],
     ) => void;
     readonly onVerifyMember?: (userId: string) => void;
+    /** Rooms with unaccepted agent identity changes (never pauses human sends). */
+    readonly agentIdentityChangedUsers?: Readonly<Record<string, readonly string[]>>;
+    readonly onAcceptAgentIdentityChange?: (
+        roomId: string,
+        agentUserId: string,
+    ) => void | Promise<unknown>;
+    /** S6 agent presence, thread-address, and grant actions seam. */
+    readonly agentActions?: ChatAgentActions;
     /** C5 room/invite action seams. */
     readonly roomActions?: ChatRoomActions;
     readonly onAcceptInvite?: (

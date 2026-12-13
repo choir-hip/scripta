@@ -1,0 +1,291 @@
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import type { TimelineEntry } from "@/app/lib/chat/model";
+import { deriveRoomAgentState } from "@/app/lib/chat/roomState";
+import { RoomView } from "./RoomView";
+import { DEFAULT_SYNC_STATUS, makeRoom } from "./__tests__/fakeChatClient";
+
+const ALICE = "@p0123456789abcdefghij:home.example";
+const BOB = "@p0123456789abcdefghik:home.example";
+const AGENT_ID = "@aaaaaaaaaaaaaaaaaaaa2:home.example";
+const ROOM = "!room1:home.example";
+
+function makeEmbedEntry(key = "ev-embed"): TimelineEntry {
+    return {
+        key,
+        eventId: `$${key}`,
+        txnId: null,
+        sender: AGENT_ID,
+        ts: 1_700_000_000_000,
+        state: {
+            s: "decrypted",
+            content: {
+                kind: "embed",
+                embed: {
+                    v: 1,
+                    kind: "external",
+                    url: "https://example.com/brief.pdf",
+                    title: "Quarterly Brief",
+                    mime_type: "application/pdf",
+                    version: { n: null, living: false },
+                    access: null,
+                    size_bytes: null,
+                    agent_attribution: {
+                        principal: AGENT_ID,
+                        on_behalf_of: ALICE,
+                        runtime: "private-agent",
+                    },
+                },
+                ownerConfirmed: true,
+            },
+            senderKind: "agent",
+            trust: "unverified",
+            shield: { color: "red", code: "unverified", message: null },
+            caution: null,
+        },
+    };
+}
+
+describe("RoomView agent presence, hide-agents, identity notice, and system lines (S6 F3)", () => {
+    it("separates agents from human Members, never shows agent profile displayName or Verify, and keeps human sending unpaused on agent identity change", async () => {
+        const user = userEvent.setup();
+        const onVerifyMember = vi.fn();
+        const onAcceptAgentIdentityChange = vi.fn(async () => ({ ok: true }));
+
+        const agentState = deriveRoomAgentState(
+            { [ALICE]: [AGENT_ID] },
+            { [AGENT_ID]: { owner: ALICE, runtime: "private-agent" } },
+            {
+                [ALICE]: { m: "join", n: "Alice" },
+                [BOB]: { m: "join", n: "Bob" },
+                [AGENT_ID]: { m: "join", n: "AGENT_PROFILE_NAME_NEVER_SHOWN" },
+            },
+        );
+
+        render(
+            <RoomView
+                room={makeRoom({
+                    roomId: ROOM,
+                    name: "Working Group",
+                    directWith: null,
+                    agents: agentState,
+                })}
+                ownUserId={ALICE}
+                members={[
+                    { userId: ALICE, membership: "join", displayName: "Alice", powerLevel: 100 },
+                    { userId: BOB, membership: "join", displayName: "Bob", powerLevel: 0 },
+                    {
+                        userId: AGENT_ID,
+                        membership: "join",
+                        displayName: "AGENT_PROFILE_NAME_NEVER_SHOWN",
+                        powerLevel: 0,
+                    },
+                ]}
+                timeline={{ roomId: ROOM, entries: [makeEmbedEntry()], hasOlder: false }}
+                status={DEFAULT_SYNC_STATUS}
+                draft=""
+                onDraftChange={vi.fn()}
+                onSend={vi.fn(() => ({ ok: true as const, key: "k1" }))}
+                onRetrySend={vi.fn()}
+                onDiscardSend={vi.fn()}
+                onLoadOlder={vi.fn(async () => ({ ok: true }))}
+                onAcknowledgeContentLoss={vi.fn()}
+                memberIdentity={{
+                    [ALICE]: "verified",
+                    [BOB]: "unverified",
+                    [AGENT_ID]: "changed",
+                }}
+                onVerifyMember={onVerifyMember}
+                onAcceptAgentIdentityChange={onAcceptAgentIdentityChange}
+            />,
+        );
+
+        // Agent identity change banner shows and NEVER auto-acknowledges
+        expect(
+            screen.getByText(
+                "An agent's identity changed. Its artifacts won't appear until you accept the new identity.",
+            ),
+        ).toBeInTheDocument();
+        expect(onAcceptAgentIdentityChange).not.toHaveBeenCalled();
+
+        // Human composer stays enabled (human sends unaffected!)
+        expect(screen.getByRole("textbox", { name: "Message" })).toBeEnabled();
+        expect(
+            screen.queryByText(/Messages in this room are paused/),
+        ).toBeNull();
+
+        // Open Members drawer -> human count is 2, agent is separate, profile name is never shown
+        await user.click(screen.getByRole("button", { name: "Members" }));
+        expect(screen.getByText("Members (2)")).toBeInTheDocument();
+        expect(screen.getByText("Agents (1)")).toBeInTheDocument();
+        expect(screen.queryByText("AGENT_PROFILE_NAME_NEVER_SHOWN")).toBeNull();
+
+        // Verify appears ONLY for Bob (human), never for the agent
+        expect(screen.getAllByRole("button", { name: "Verify" })).toHaveLength(1);
+
+        // Explicit click accepts new agent identity
+        await user.click(
+            screen.getAllByRole("button", { name: "Accept new agent identity" })[0]!,
+        );
+        expect(onAcceptAgentIdentityChange).toHaveBeenCalledWith(AGENT_ID);
+    });
+
+    it("hides agent embed cards when Hide agents is toggled and restores on Show", async () => {
+        const user = userEvent.setup();
+        const agentState = deriveRoomAgentState(
+            { [ALICE]: [AGENT_ID] },
+            { [AGENT_ID]: { owner: ALICE, runtime: "private-agent" } },
+            { [ALICE]: { m: "join", n: "Alice" } },
+        );
+
+        render(
+            <RoomView
+                room={makeRoom({
+                    roomId: ROOM,
+                    name: "Working Group",
+                    directWith: null,
+                    agents: agentState,
+                })}
+                ownUserId={ALICE}
+                members={[
+                    { userId: ALICE, membership: "join", displayName: "Alice", powerLevel: 100 },
+                ]}
+                timeline={{
+                    roomId: ROOM,
+                    entries: [
+                        makeEmbedEntry(),
+                        {
+                            key: "ev-human",
+                            eventId: "$human1",
+                            txnId: null,
+                            sender: ALICE,
+                            ts: 1_700_000_001_000,
+                            state: {
+                                s: "decrypted",
+                                content: { kind: "text", body: "Human message stays visible" },
+                                senderKind: "human",
+                                trust: "verified",
+                                shield: { color: "none", code: null, message: null },
+                                caution: null,
+                            },
+                        },
+                    ],
+                    hasOlder: false,
+                }}
+                status={DEFAULT_SYNC_STATUS}
+                draft=""
+                onDraftChange={vi.fn()}
+                onSend={vi.fn(() => ({ ok: true as const, key: "k1" }))}
+                onRetrySend={vi.fn()}
+                onDiscardSend={vi.fn()}
+                onLoadOlder={vi.fn(async () => ({ ok: true }))}
+                onAcknowledgeContentLoss={vi.fn()}
+            />,
+        );
+
+        expect(screen.getByText("Quarterly Brief")).toBeInTheDocument();
+        expect(screen.getByText("Human message stays visible")).toBeInTheDocument();
+
+        await user.click(screen.getByRole("button", { name: "Members" }));
+        await user.click(screen.getByRole("checkbox", { name: "Hide agents" }));
+
+        expect(screen.queryByText("Quarterly Brief")).toBeNull();
+        expect(screen.getByText("Human message stays visible")).toBeInTheDocument();
+        expect(
+            screen.getByText(/Agent artifacts hidden in this room/),
+        ).toBeInTheDocument();
+
+        await user.click(screen.getByRole("button", { name: "Show" }));
+        expect(screen.getByText("Quarterly Brief")).toBeInTheDocument();
+        expect(
+            screen.queryByText(/Agent artifacts hidden in this room/),
+        ).toBeNull();
+    });
+
+    it("renders quiet system lines for agent add and remove from timeline events and live state transitions", () => {
+        const agentState = deriveRoomAgentState(
+            { [ALICE]: [AGENT_ID] },
+            { [AGENT_ID]: { owner: ALICE, runtime: "private-agent" } },
+            { [ALICE]: { m: "join", n: "Alice" } },
+        );
+        const emptyAgents = deriveRoomAgentState({}, {}, {});
+
+        const { rerender } = render(
+            <RoomView
+                room={makeRoom({
+                    roomId: ROOM,
+                    name: "Working Group",
+                    directWith: null,
+                    agents: emptyAgents,
+                })}
+                ownUserId={ALICE}
+                members={[
+                    { userId: ALICE, membership: "join", displayName: "Alice", powerLevel: 100 },
+                ]}
+                timeline={{
+                    roomId: ROOM,
+                    entries: [
+                        {
+                            key: "m-join",
+                            eventId: "$m1",
+                            txnId: null,
+                            sender: AGENT_ID,
+                            ts: 1_700_000_000_000,
+                            state: { s: "member", userId: AGENT_ID, membership: "join" },
+                        },
+                        {
+                            key: "m-leave",
+                            eventId: "$m2",
+                            txnId: null,
+                            sender: AGENT_ID,
+                            ts: 1_700_000_005_000,
+                            state: { s: "member", userId: AGENT_ID, membership: "leave" },
+                        },
+                    ],
+                    hasOlder: false,
+                }}
+                status={DEFAULT_SYNC_STATUS}
+                draft=""
+                onDraftChange={vi.fn()}
+                onSend={vi.fn(() => ({ ok: true as const, key: "k1" }))}
+                onRetrySend={vi.fn()}
+                onDiscardSend={vi.fn()}
+                onLoadOlder={vi.fn(async () => ({ ok: true }))}
+                onAcknowledgeContentLoss={vi.fn()}
+            />,
+        );
+
+        // Timeline member events for agent never leak raw @a... ID
+        expect(screen.getByText("An agent was added")).toBeInTheDocument();
+        expect(screen.getByText("An agent was removed")).toBeInTheDocument();
+        expect(screen.queryByText(new RegExp(AGENT_ID))).toBeNull();
+
+        // Live room.agents transition in a room without member timeline entries
+        rerender(
+            <RoomView
+                room={makeRoom({
+                    roomId: ROOM,
+                    name: "Working Group",
+                    directWith: null,
+                    agents: agentState,
+                })}
+                ownUserId={ALICE}
+                members={[
+                    { userId: ALICE, membership: "join", displayName: "Alice", powerLevel: 100 },
+                ]}
+                timeline={{ roomId: ROOM, entries: [], hasOlder: false }}
+                status={DEFAULT_SYNC_STATUS}
+                draft=""
+                onDraftChange={vi.fn()}
+                onSend={vi.fn(() => ({ ok: true as const, key: "k1" }))}
+                onRetrySend={vi.fn()}
+                onDiscardSend={vi.fn()}
+                onLoadOlder={vi.fn(async () => ({ ok: true }))}
+                onAcknowledgeContentLoss={vi.fn()}
+            />,
+        );
+
+        expect(screen.getByText("Alice added an agent")).toBeInTheDocument();
+    });
+});

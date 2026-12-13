@@ -774,4 +774,101 @@ describe("ChatShell", () => {
         await user.click(await screen.findByText("Browser storage & licences"));
         expect(onShowHelp).toHaveBeenCalledTimes(1);
     });
+
+    it("wires Agent grants menu and per-room Hide agents preference when agentActions is supplied", async () => {
+        const user = userEvent.setup();
+        const client = new FakeChatWorkspaceClient();
+        const agentId = "@a0123456789abcdefghij:home.example";
+
+        client.setRooms([
+            makeRoom({
+                roomId: "!r1:home.example",
+                name: "Room One",
+                directWith: null,
+            }),
+            makeRoom({
+                roomId: "!r2:home.example",
+                name: "Room Two",
+                directWith: null,
+            }),
+        ]);
+        const embedEntry = (key: string, title: string) => ({
+            key,
+            eventId: `$${key}`,
+            txnId: null,
+            sender: agentId,
+            ts: 1_700_000_000_000,
+            state: {
+                s: "decrypted" as const,
+                content: {
+                    kind: "embed" as const,
+                    embed: {
+                        v: 1 as const,
+                        kind: "external" as const,
+                        url: "https://example.com/doc",
+                        title,
+                        mime_type: null,
+                        version: { n: null, living: false },
+                        access: null,
+                        size_bytes: null,
+                        agent_attribution: {
+                            principal: agentId,
+                            on_behalf_of: "@alice:home.example",
+                            runtime: "private-agent" as const,
+                        },
+                    },
+                    ownerConfirmed: true,
+                },
+                senderKind: "agent" as const,
+                trust: "unverified" as const,
+                shield: { color: "red" as const, code: "unverified" as const, message: null },
+                caution: null,
+            },
+        });
+        client.setTimeline("!r1:home.example", [embedEntry("e1", "Room One Artifact")]);
+        client.setTimeline("!r2:home.example", [embedEntry("e2", "Room Two Artifact")]);
+
+        const listGrants = vi.fn(async () => []);
+
+        render(
+            <ChatShell
+                session={{
+                    status: "ready",
+                    ownUserId: "@alice:home.example",
+                    client,
+                    agentActions: {
+                        ownPrincipal: {
+                            principalId: "p1",
+                            agentUserId: agentId,
+                        },
+                        listGrants,
+                        addOwnAgent: vi.fn(),
+                        removeOwnAgent: vi.fn(),
+                        revokeGrant: vi.fn(),
+                    },
+                }}
+                initialRoomId="!r1:home.example"
+            />,
+        );
+
+        // Hide agents in Room One
+        expect(screen.getByText("Room One Artifact")).toBeInTheDocument();
+        await user.click(screen.getByRole("button", { name: "Members" }));
+        await user.click(screen.getByRole("checkbox", { name: "Hide agents" }));
+        expect(screen.queryByText("Room One Artifact")).toBeNull();
+
+        // Switch to Room Two -> Room Two artifacts stay visible
+        await user.click(screen.getByRole("button", { name: /Room Two/i }));
+        expect(screen.getByText("Room Two Artifact")).toBeInTheDocument();
+
+        // Switch back to Room One -> Room One remains hidden
+        await user.click(screen.getByRole("button", { name: /Room One/i }));
+        expect(screen.queryByText("Room One Artifact")).toBeNull();
+
+        // Open Agent grants from Chat options menu
+        await user.click(screen.getByRole("button", { name: "Chat options" }));
+        await user.click(await screen.findByText("Agent grants"));
+        expect(await screen.findByText("No agent grants")).toBeInTheDocument();
+        expect(listGrants).toHaveBeenCalledTimes(1);
+    });
 });

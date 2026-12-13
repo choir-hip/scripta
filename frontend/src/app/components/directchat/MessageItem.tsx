@@ -17,7 +17,9 @@ import {
     Video,
 } from "lucide-react";
 import type { EmbedOriginConfig } from "@/app/lib/chat/embeds/originPolicy";
-import type { MemberState, TimelineEntry } from "@/app/lib/chat/model";
+import { agentMemberEventMessage } from "@/app/lib/chat/agentActions";
+import { isAgentUser } from "@/app/lib/chat/eventKinds";
+import type { MemberState, RoomAgentState, TimelineEntry } from "@/app/lib/chat/model";
 import { GlassCardUI } from "@/shared/ui/GlassCardUI";
 import { PillButtonUI } from "@/shared/ui/PillButtonUI";
 import { TextButtonUI } from "@/shared/ui/TextButtonUI";
@@ -44,6 +46,7 @@ interface MessageItemProps {
     entry: TimelineEntry;
     ownUserId: string;
     members: readonly MemberState[];
+    roomAgents?: RoomAgentState;
     resolveArtifactEmbed?: ArtifactEmbedResolver;
     embedOriginConfig?: EmbedOriginConfig;
     onRetrySend?: (key: string) => void;
@@ -201,6 +204,7 @@ export function MessageItem({
     entry,
     ownUserId,
     members,
+    roomAgents,
     resolveArtifactEmbed,
     embedOriginConfig,
     onRetrySend,
@@ -583,7 +587,23 @@ export function MessageItem({
                 />
             );
 
-        case "member":
+        case "member": {
+            if (isAgentUser(state.userId, roomAgents)) {
+                const memberNames: Record<string, string | null> = {};
+                for (const m of members) memberNames[m.userId] = m.displayName;
+                return (
+                    <NoticeLine
+                        icon={<Bot aria-hidden="true" className="h-3.5 w-3.5" />}
+                        text={agentMemberEventMessage(
+                            state.userId,
+                            state.membership,
+                            roomAgents,
+                            memberNames,
+                        )}
+                        ts={entry.ts}
+                    />
+                );
+            }
             return (
                 <NoticeLine
                     icon={<Lock aria-hidden="true" className="h-3.5 w-3.5" />}
@@ -591,6 +611,7 @@ export function MessageItem({
                     ts={entry.ts}
                 />
             );
+        }
 
         case "error":
             return (

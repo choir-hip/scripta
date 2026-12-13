@@ -23,6 +23,7 @@ import { ChatHelpNotice } from "./ChatHelpNotice";
 import { DevicesModal } from "./DevicesModal";
 import { IdentityChangeModal } from "./IdentityChangeModal";
 import { VerificationModal } from "./VerificationModal";
+import { deriveRoomAgentState } from "@/app/lib/chat/roomState";
 import { FakeChatWorkspaceClient, makeRoom } from "./__tests__/fakeChatClient";
 import { useLiveChatGate } from "./useLiveChatGate";
 
@@ -1084,5 +1085,69 @@ describe("useLiveChatGate", () => {
             resolveRetry();
             await Promise.resolve();
         });
+    });
+
+    it("routes agent identity changes separately without blocking human sends and acknowledges only on explicit click", async () => {
+        const user = userEvent.setup();
+        const agentId = "@aaaaaaaaaaaaaaaaaaaa2:home.example";
+        const port = createMockCryptoPort();
+        port.identityState.mockImplementation(async (uid) =>
+            ok(
+                uid === agentId
+                    ? {
+                          kind: "changed" as const,
+                          userId: agentId,
+                          masterKey: "NEWKEY",
+                          previousMasterKey: "OLDKEY",
+                          was: "pinned" as const,
+                      }
+                    : { kind: "verified" as const, userId: uid, masterKey: "KEY" },
+            ),
+        );
+
+        const client = new FakeChatWorkspaceClient();
+        client.setRooms([
+            makeRoom({
+                roomId: "!group:home.example",
+                name: "Working Group",
+                directWith: null,
+                agents: deriveRoomAgentState(
+                    { "@alice:home.example": [agentId] },
+                    { [agentId]: { owner: "@alice:home.example", runtime: "private-agent" } },
+                    { "@alice:home.example": { m: "join", n: "Alice" } },
+                ),
+            }),
+        ]);
+        client.setMembers("!group:home.example", [
+            { userId: "@alice:home.example", membership: "join", displayName: "Alice", powerLevel: 100 },
+            { userId: agentId, membership: "join", displayName: "Agent", powerLevel: 0 },
+        ]);
+
+        const session = createFakeChatSession(port);
+        render(<LiveHarness session={session} initialRoomId="!group:home.example" />);
+
+        act(() => {
+            session.emit({
+                state: { phase: "ready", client: client as never, newDevice: false },
+                notice: null,
+                cleanup: "none",
+            });
+        });
+
+        expect(
+            await screen.findByText(
+                "An agent's identity changed. Its artifacts won't appear until you accept the new identity.",
+            ),
+        ).toBeInTheDocument();
+        expect(screen.getByRole("textbox", { name: "Message" })).toBeEnabled();
+        expect(screen.queryByText(/Messages in this room are paused/)).toBeNull();
+        expect(port.acknowledgeIdentityChange).not.toHaveBeenCalled();
+
+        await user.click(
+            screen.getByRole("button", { name: "Accept new agent identity" }),
+        );
+        await waitFor(() =>
+            expect(port.acknowledgeIdentityChange).toHaveBeenCalledWith(agentId),
+        );
     });
 });

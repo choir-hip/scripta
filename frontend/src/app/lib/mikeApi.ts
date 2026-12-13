@@ -65,6 +65,7 @@ import type {
 } from "@/app/components/shared/types";
 import type { VoicePrice } from "@/app/lib/voice/pricing";
 import type {
+    ArtifactEmbedKind,
     ComputerDevice,
     CreatedComputerDevice,
     MatrixAccountResponse,
@@ -674,6 +675,99 @@ export async function resolveMatrixContacts(
             signal,
         },
     );
+}
+
+export type AgentGrantState = "pending" | "active" | "revoked";
+
+export type AgentGrantRevokeReason =
+    | "owner"
+    | "removed"
+    | "owner-left"
+    | "offboarding"
+    | "account-deleted"
+    | "identity-changed"
+    | "expired";
+
+export interface AgentThreadGrant {
+    readonly id: string;
+    readonly principal_id: string;
+    readonly owner_user_id: string;
+    readonly room_id: string;
+    readonly label: string;
+    readonly kinds: readonly ArtifactEmbedKind[];
+    readonly max_per_hour: number;
+    readonly max_per_day: number;
+    readonly standing: boolean;
+    readonly expires_at: string;
+    readonly state: AgentGrantState;
+    readonly revoke_reason: AgentGrantRevokeReason | null;
+    readonly created_at: string;
+    readonly activated_at: string | null;
+    readonly revoked_at: string | null;
+}
+
+export interface ListAgentThreadGrantsParams {
+    readonly roomId?: string;
+    readonly includeRevoked?: boolean;
+}
+
+export interface CreateAgentThreadGrantRequest {
+    readonly principalId: string;
+    readonly roomId: string;
+    readonly label: string;
+    readonly kinds?: readonly ArtifactEmbedKind[];
+    readonly maxPerHour?: number;
+    readonly maxPerDay?: number;
+    readonly standing?: boolean;
+    readonly expiresInDays?: number;
+}
+
+/** Lists the caller's own agent thread grants (`GET /agent-threads/grants`). */
+export async function listAgentThreadGrants(
+    params?: ListAgentThreadGrantsParams,
+    signal?: AbortSignal,
+): Promise<AgentThreadGrant[]> {
+    const query = new URLSearchParams();
+    if (params?.roomId) query.set("roomId", params.roomId);
+    if (params?.includeRevoked) query.set("includeRevoked", "true");
+    const qs = query.toString();
+    const { grants } = await apiRequest<{ grants: AgentThreadGrant[] }>(
+        `/agent-threads/grants${qs ? `?${qs}` : ""}`,
+        { signal },
+    );
+    return grants;
+}
+
+/** Mints a pending write-only agent thread grant (`POST /agent-threads/grants`). */
+export async function createAgentThreadGrant(
+    request: CreateAgentThreadGrantRequest,
+    signal?: AbortSignal,
+): Promise<AgentThreadGrant> {
+    const { grant } = await apiRequest<{ grant: AgentThreadGrant }>(
+        "/agent-threads/grants",
+        {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(request),
+            signal,
+        },
+    );
+    return grant;
+}
+
+/** Revokes one of the caller's own agent thread grants (`DELETE /agent-threads/grants/:grantId`). */
+export async function revokeAgentThreadGrant(
+    grantId: string,
+    signal?: AbortSignal,
+): Promise<AgentThreadGrant> {
+    const { grant } = await apiRequest<{ grant: AgentThreadGrant }>(
+        `/agent-threads/grants/${encodeURIComponent(grantId)}`,
+        {
+            method: "DELETE",
+            signal,
+        },
+    );
+    return grant;
 }
 
 export async function deleteAccount(): Promise<void> {
