@@ -335,15 +335,17 @@ test("permission prompt guard catches current and former product names while ign
         ...FILES,
         "mobile/scripts/ios-project.mjs": `export function infoPlistBrand(brand) {\n  return { usageDescriptions: { NSCameraUsageDescription: \`\${brand.name} uses the camera.\`, NSPhotoLibraryUsageDescription: "Zed opens your photos." } };\n}\n`,
         "mobile/ios/App/App/Info.plist": `<plist><dict>\n<key>NSCameraUsageDescription</key>\n<string>Zed uses the camera.</string>\n</dict></plist>\n`,
+        "mobile/android/app/src/main/res/values/strings.xml": `<resources>\n<string name="app_name">Acme</string>\n<string name="title_activity_main">Acme</string>\n<string name="package_name">com.example.acme</string>\n<string name="custom_url_scheme">com.example.acme</string>\n<string translatable="false" name="camera_rationale">Acme needs camera access.</string>\n</resources>\n`,
         "desktop/electron-builder.json": `${JSON.stringify({ appId: BRAND.desktop.appId, productName: BRAND.name, mac: { extendInfo: { NSMicrophoneUsageDescription: "Acme uses the mic." } } }, null, 2)}\n`,
     });
     trees.push(root);
     syncSurfaces(root);
     const hits = permissionPromptHits(root, BRAND);
-    assert.equal(hits.length, 4);
+    assert.equal(hits.length, 5);
     assert.match(hits[0], /mobile\/scripts\/ios-project\.mjs:NSCameraUsageDescription/);
     assert.match(hits[1], /mobile\/scripts\/ios-project\.mjs:NSPhotoLibraryUsageDescription/);
     assert.match(hits[2], /mobile\/ios\/App\/App\/Info\.plist:NSCameraUsageDescription/);
     assert.match(hits[3], /desktop\/electron-builder\.json:mac\.extendInfo\.NSMicrophoneUsageDescription/);
+    assert.match(hits[4], /mobile\/android\/app\/src\/main\/res\/values\/strings\.xml:camera_rationale/);
     assert.deepEqual(syncBrand(root, { check: true }).permissionPrompts, hits);
 });

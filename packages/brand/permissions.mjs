@@ -38,9 +38,28 @@ function plistUsageEntries(label, plistText) {
     return entries;
 }
 
+const ANDROID_IDENTIFIER_STRINGS = new Set([
+    "app_name",
+    "title_activity_main",
+    "package_name",
+    "custom_url_scheme",
+]);
+
+/** Tracked files under root when it is a git checkout (gitignored generated mobile/ios and mobile/android builds are skipped); null otherwise. */
+function trackedFiles(root) {
+    if (!existsSync(path.join(root, ".git"))) return null;
+    try {
+        return new Set(execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).split("\0").filter(Boolean));
+    } catch {
+        return null;
+    }
+}
+
 function collectPermissionEntries(root, brand) {
     const entries = [];
     const errors = [];
+    const tracked = trackedFiles(root);
+    const shouldCheck = (rel) => tracked === null || tracked.has(rel);
 
     const iosProjectPath = path.join(root, "mobile/scripts/ios-project.mjs");
     if (existsSync(iosProjectPath)) {
@@ -67,7 +86,7 @@ function collectPermissionEntries(root, brand) {
 
     const iosPlistRel = "mobile/ios/App/App/Info.plist";
     const iosPlistPath = path.join(root, iosPlistRel);
-    if (existsSync(iosPlistPath)) {
+    if (shouldCheck(iosPlistRel) && existsSync(iosPlistPath)) {
         entries.push(...plistUsageEntries(iosPlistRel, readFileSync(iosPlistPath, "utf8")));
     }
 
@@ -86,10 +105,10 @@ function collectPermissionEntries(root, brand) {
 
     const androidStringsRel = "mobile/android/app/src/main/res/values/strings.xml";
     const androidStringsPath = path.join(root, androidStringsRel);
-    if (existsSync(androidStringsPath)) {
+    if (shouldCheck(androidStringsRel) && existsSync(androidStringsPath)) {
         const xml = readFileSync(androidStringsPath, "utf8");
-        for (const match of xml.matchAll(/<string\s+name="([^"]+)"[^>]*>([^<]*)<\/string>/g)) {
-            if (match[1] === "app_name" || match[1] === "title_activity_main") continue;
+        for (const match of xml.matchAll(/<string\s+[^>]*\bname="([^"]+)"[^>]*>([^<]*)<\/string>/g)) {
+            if (ANDROID_IDENTIFIER_STRINGS.has(match[1])) continue;
             entries.push([`${androidStringsRel}:${match[1]}`, match[2]]);
         }
     }
