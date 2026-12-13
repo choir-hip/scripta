@@ -120,4 +120,22 @@ describe("useChatSession", () => {
         expect(active.setAppUser).toHaveBeenCalledTimes(2);
         expect(active.stop).toHaveBeenCalledTimes(1);
     });
+
+    it("waits for an active signOut before stopping when unmounted during sign-out", async () => {
+        let resolveSignOut!: () => void;
+        const s = fakeSession({ state: { phase: "signing-out" }, notice: null, cleanup: "none" });
+        (s.signOut as ReturnType<typeof vi.fn>).mockImplementationOnce(
+            () =>
+                new Promise<void>((resolve) => {
+                    resolveSignOut = resolve;
+                }),
+        );
+        const createSession = vi.fn(() => s);
+        const { unmount } = render(<Harness enabled={true} appUserId="u1" createSession={createSession} />);
+        unmount();
+        expect(s.signOut).toHaveBeenCalledTimes(1);
+        expect(s.stop).not.toHaveBeenCalled();
+        resolveSignOut();
+        await waitFor(() => expect(s.stop).toHaveBeenCalledTimes(1));
+    });
 });

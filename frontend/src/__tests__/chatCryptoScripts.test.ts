@@ -415,6 +415,134 @@ describe("check-chat-crypto-unloaded", () => {
         expect(readFileSync(join(next, "cache", "x.js"), "utf8")).toContain("chat-crypto");
     });
 
+    it("allows crypto worker and WASM only in lazy /chat and /chat/[roomId] chunks, and fails on non-chat leaks, eager entry leaks, or test doubles in /chat", () => {
+        mkdirSync(join(next, "static", "media"), { recursive: true });
+        mkdirSync(join(next, "server", "app", "(pages)", "chat", "page"), { recursive: true });
+        mkdirSync(join(next, "server", "app", "(pages)", "chat", "[roomId]", "page"), { recursive: true });
+        mkdirSync(join(next, "server", "app", "login"), { recursive: true });
+        mkdirSync(join(next, "server", "app", "(pages)", "chat-unrelated", "page"), { recursive: true });
+
+        writeFileSync(join(next, "static", "chunks", "root.js"), "console.log('root')");
+        writeFileSync(join(next, "static", "chunks", "login.js"), "console.log('login')");
+        writeFileSync(join(next, "static", "chunks", "chat-entry.js"), "console.log('chat-entry')");
+        writeFileSync(
+            join(next, "static", "chunks", "chat-live.js"),
+            'Symbol.for("chat-crypto.forbid-test-doubles"); new Worker("/_next/static/chunks/worker-boot.js");',
+        );
+        writeFileSync(
+            join(next, "static", "chunks", "worker-boot.js"),
+            'importScripts("/_next/static/chunks/worker-wasm.js"); "/_next/static/media/crypto.worker.123.ts";',
+        );
+        writeFileSync(
+            join(next, "static", "chunks", "worker-wasm.js"),
+            '"/_next/static/media/matrix_sdk_crypto_wasm_bg.123.wasm";',
+        );
+        writeFileSync(join(next, "static", "media", "crypto.worker.123.ts"), "");
+        writeFileSync(join(next, "static", "media", "matrix_sdk_crypto_wasm_bg.123.wasm"), "\0asm");
+
+        writeFileSync(
+            join(next, "build-manifest.json"),
+            JSON.stringify({
+                rootMainFiles: ["static/chunks/root.js"],
+                pagesChunkGroupBootstrapParams: {
+                    "/(pages)/chat/page": { otherChunks: ["static/chunks/root.js", "static/chunks/chat-entry.js"] },
+                    "/(pages)/chat/[roomId]/page": { otherChunks: ["static/chunks/root.js", "static/chunks/chat-entry.js"] },
+                    "/login/page": { otherChunks: ["static/chunks/root.js", "static/chunks/login.js"] },
+                },
+            }),
+        );
+
+        const chatLoadable = JSON.stringify({
+            "1": { id: 1, files: ["static/chunks/chat-live.js"] },
+        });
+        writeFileSync(join(next, "server", "app", "(pages)", "chat", "page", "react-loadable-manifest.json"), chatLoadable);
+        writeFileSync(join(next, "server", "app", "(pages)", "chat", "[roomId]", "page", "react-loadable-manifest.json"), chatLoadable);
+
+        writeFileSync(
+            join(next, "server", "app", "(pages)", "chat", "page_client-reference-manifest.js"),
+            'globalThis.__RSC_MANIFEST["/(pages)/chat/page"] = ' +
+                JSON.stringify({
+                    clientModules: { chatEntry: { chunks: ["/_next/static/chunks/chat-entry.js"] } },
+                    entryJSFiles: { "[project]/src/app/(pages)/chat/page": ["static/chunks/root.js", "static/chunks/chat-entry.js"] },
+                }) +
+                ";",
+        );
+        writeFileSync(
+            join(next, "server", "app", "login", "page_client-reference-manifest.js"),
+            'globalThis.__RSC_MANIFEST["/login/page"] = ' +
+                JSON.stringify({
+                    clientModules: { login: { chunks: ["/_next/static/chunks/login.js"] } },
+                    entryJSFiles: { "[project]/src/app/login/page": ["static/chunks/root.js", "static/chunks/login.js"] },
+                }) +
+                ";",
+        );
+
+        // Clean isolated build passes.
+        expect(findCryptoInBuild(next)).toEqual([]);
+
+        // 1) A non-chat route (like /chat-unrelated) referencing chat-live.js fails.
+        writeFileSync(
+            join(next, "server", "app", "(pages)", "chat-unrelated", "page_client-reference-manifest.js"),
+            'globalThis.__RSC_MANIFEST["/(pages)/chat-unrelated/page"] = ' +
+                JSON.stringify({
+                    clientModules: { other: { chunks: ["/_next/static/chunks/chat-live.js"] } },
+                }) +
+                ";",
+        );
+        expect(findCryptoInBuild(next).length).toBeGreaterThan(0);
+        rmSync(join(next, "server", "app", "(pages)", "chat-unrelated", "page_client-reference-manifest.js"));
+        expect(findCryptoInBuild(next)).toEqual([]);
+
+        // 2) An eager chat entry chunk directly containing crypto markers fails.
+        writeFileSync(join(next, "static", "chunks", "chat-entry.js"), "chat-crypto.forbid-test-doubles");
+        expect(findCryptoInBuild(next)).toEqual([
+            { file: "static/chunks/chat-entry.js", marker: "chat-crypto.forbid-test-doubles" },
+        ]);
+        writeFileSync(join(next, "static", "chunks", "chat-entry.js"), "console.log('chat-entry')");
+
+        // 3) Even inside /chat's lazy chunk, chat_crypto_test_double fails.
+        writeFileSync(
+            join(next, "static", "chunks", "chat-live.js"),
+            'Symbol.for("chat-crypto.forbid-test-doubles"); new Worker("/_next/static/chunks/worker-boot.js"); "chat_crypto_test_double_NOT_ENCRYPTED";',
+        );
+        expect(findCryptoInBuild(next)).toEqual([
+            { file: "static/chunks/chat-live.js", marker: "chat_crypto_test_double" },
+        ]);
+
+        // 4) Nested static chunk/media paths containing `/` are followed through expandReachable.
+        rmSync(join(next, "static", "chunks", "worker-boot.js"));
+        rmSync(join(next, "static", "chunks", "worker-wasm.js"));
+        rmSync(join(next, "static", "media", "crypto.worker.123.ts"));
+        rmSync(join(next, "static", "media", "matrix_sdk_crypto_wasm_bg.123.wasm"));
+        mkdirSync(join(next, "static", "chunks", "nested"), { recursive: true });
+        mkdirSync(join(next, "static", "media", "nested"), { recursive: true });
+        writeFileSync(
+            join(next, "static", "chunks", "chat-live.js"),
+            'Symbol.for("chat-crypto.forbid-test-doubles"); new Worker("/_next/static/chunks/nested/worker-boot.js");',
+        );
+        writeFileSync(
+            join(next, "static", "chunks", "nested", "worker-boot.js"),
+            '"/_next/static/media/nested/crypto.worker.123.ts"; "/_next/static/media/nested/matrix_sdk_crypto_wasm_bg.123.wasm";',
+        );
+        writeFileSync(join(next, "static", "media", "nested", "crypto.worker.123.ts"), "");
+        writeFileSync(join(next, "static", "media", "nested", "matrix_sdk_crypto_wasm_bg.123.wasm"), "\0asm");
+        expect(findCryptoInBuild(next)).toEqual([]);
+
+        // 5) Fails closed when react-loadable-manifest has no lazy /chat seeds (even if clientModules lists the chunk).
+        writeFileSync(join(next, "server", "app", "(pages)", "chat", "page", "react-loadable-manifest.json"), "{}");
+        writeFileSync(join(next, "server", "app", "(pages)", "chat", "[roomId]", "page", "react-loadable-manifest.json"), "{}");
+        writeFileSync(
+            join(next, "server", "app", "(pages)", "chat", "page_client-reference-manifest.js"),
+            'globalThis.__RSC_MANIFEST["/(pages)/chat/page"] = ' +
+                JSON.stringify({
+                    clientModules: { chatLive: { chunks: ["/_next/static/chunks/chat-live.js"] } },
+                    entryJSFiles: { "[project]/src/app/(pages)/chat/page": ["static/chunks/root.js", "static/chunks/chat-entry.js"] },
+                }) +
+                ";",
+        );
+        expect(findCryptoInBuild(next).length).toBeGreaterThan(0);
+    });
+
     it("refuses a folder that is not a build", () => {
         expect(() => findCryptoInBuild(join(tmp, "nothing"))).toThrow(/no build/);
     });

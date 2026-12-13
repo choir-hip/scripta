@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AUTH_SYNC_CHANNEL, AUTH_SYNC_STORAGE_KEY } from "@/app/lib/authEvents";
+import {
+    AUTH_SYNC_CHANNEL,
+    AUTH_SYNC_STORAGE_KEY,
+    AUTH_USER_SIGN_OUT_EVENT,
+} from "@/app/lib/authEvents";
 import { browserAuthSignals, toAuthSignal } from "./authSignals";
 
 describe("toAuthSignal", () => {
@@ -76,5 +80,15 @@ describe("browserAuthSignals", () => {
         window.dispatchEvent(new StorageEvent("storage", { key: AUTH_SYNC_STORAGE_KEY, newValue: JSON.stringify({ state: "signed-out", nonce: "s1", cause: "expired" }) }));
         expect(listener).toHaveBeenCalledWith({ state: "signed-out", cause: "expired" });
         unsub();
+    });
+
+    it("delivers synchronous user sign-out window events before unmount cleanup", () => {
+        const listener = vi.fn();
+        const unsub = browserAuthSignals().subscribe(listener);
+        window.dispatchEvent(new Event(AUTH_USER_SIGN_OUT_EVENT));
+        expect(listener).toHaveBeenCalledWith({ state: "signed-out", cause: "user" });
+        unsub();
+        window.dispatchEvent(new Event(AUTH_USER_SIGN_OUT_EVENT));
+        expect(listener).toHaveBeenCalledTimes(1);
     });
 });

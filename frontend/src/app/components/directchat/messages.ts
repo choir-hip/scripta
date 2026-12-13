@@ -272,6 +272,24 @@ export function gateErrorCopy(code: GateErrorCode): {
                 body: "We couldn't reach your chat account service. Try again shortly.",
                 actionLabel: "Try again",
             };
+        case "device-removed":
+            return {
+                title: "This browser was signed out of chat",
+                body: "This browser was signed out of chat from another device. Past messages on this browser can't be shown again.",
+                actionLabel: "Continue as a new device",
+            };
+        case "account-unavailable":
+            return {
+                title: "Chat account unavailable",
+                body: "Your chat account isn't available. Contact your administrator.",
+                actionLabel: "Try again",
+            };
+        case "sign-out-incomplete":
+            return {
+                title: "Chat sign-out incomplete",
+                body: "Chat data couldn't be removed from this browser. Try signing out again.",
+                actionLabel: "Try again",
+            };
         case "sync-stopped":
         case "unknown":
             return {

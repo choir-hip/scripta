@@ -1,4 +1,5 @@
 export const AUTH_SESSION_INVALIDATED_EVENT = "mike:auth-session-invalidated";
+export const AUTH_USER_SIGN_OUT_EVENT = "mike:auth-user-sign-out";
 
 /** The cross-tab auth broadcast: one channel, and a storage key for browsers whose tabs cannot share a channel. */
 export const AUTH_SYNC_CHANNEL = "mike-auth-state";

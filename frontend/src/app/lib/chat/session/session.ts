@@ -92,6 +92,16 @@ export class ChatSession {
         return this.#rig?.owned?.port ?? null;
     }
 
+    /** The active Matrix session while this tab holds a rig; null otherwise. */
+    matrixSession(): MatrixSessionLike | null {
+        return this.#rig?.session ?? null;
+    }
+
+    /** The active Matrix user and device ids while this tab holds a rig; null otherwise. */
+    identity(): { readonly userId: string; readonly deviceId: string } | null {
+        return this.#rig?.record ?? null;
+    }
+
     #publish(next: Partial<ChatSessionSnapshot>): void {
         this.#snap = { ...this.#snap, ...next };
         for (const l of [...this.#listeners]) l();

@@ -123,7 +123,10 @@ export function ChatGate({
                 <GateCard
                     icon={<Monitor className="h-5 w-5" />}
                     title="Chat is open in another tab"
-                    body="Only one tab can hold your encrypted chat session at a time."
+                    body={
+                        gate.message ??
+                        "Only one tab can hold your encrypted chat session at a time."
+                    }
                     actions={
                         <PillButtonUI
                             tone="black"
@@ -132,6 +135,24 @@ export function ChatGate({
                             onClick={gate.onTakeOver}
                         >
                             Use here
+                        </PillButtonUI>
+                    }
+                />
+            );
+
+        case "signed-out":
+            return (
+                <GateCard
+                    icon={<Lock className="h-5 w-5" />}
+                    title="Signed out of chat"
+                    body="This browser's chat keys and session were removed. Past messages on this browser can't be shown again."
+                    actions={
+                        <PillButtonUI
+                            tone="black"
+                            size="sm"
+                            onClick={gate.onStart}
+                        >
+                            Set up chat on this browser
                         </PillButtonUI>
                     }
                 />
@@ -157,7 +178,9 @@ export function ChatGate({
                                 >
                                     {gate.reason === "bootstrap-failed"
                                         ? "Retry set-up"
-                                        : "Try again"}
+                                        : gate.reason === "session-expired"
+                                          ? "Sign in again"
+                                          : "Try again"}
                                 </PillButtonUI>
                             )}
                             {gate.onAcceptIncomingVerification && (

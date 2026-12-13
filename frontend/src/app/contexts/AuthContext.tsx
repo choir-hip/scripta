@@ -21,6 +21,7 @@ import {
     AUTH_SESSION_INVALIDATED_EVENT,
     AUTH_SYNC_CHANNEL,
     AUTH_SYNC_STORAGE_KEY,
+    AUTH_USER_SIGN_OUT_EVENT,
     type AuthSignOutCause,
     type AuthSyncMessage,
 } from "@/app/lib/authEvents";
@@ -115,6 +116,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
         const applySyncMessage = (message: AuthSyncMessage) => {
             if (message.state === "signed-out") {
+                if (message.cause === "user" && typeof window !== "undefined") {
+                    window.dispatchEvent(new Event(AUTH_USER_SIGN_OUT_EVENT));
+                }
                 setUser(null);
                 setAuthError(null);
                 setAuthLoading(false);
@@ -216,9 +220,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const signOut = useCallback(async () => {
         try {
             await logout("local");
+            if (typeof window !== "undefined") {
+                window.dispatchEvent(new Event(AUTH_USER_SIGN_OUT_EVENT));
+            }
+            broadcastAuthState("signed-out", "user");
             setUser(null);
             setAuthError(null);
-            broadcastAuthState("signed-out", "user");
         } catch (error) {
             setAuthError("Unable to sign out. Please try again.");
             throw error;

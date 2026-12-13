@@ -31,7 +31,7 @@ export interface ChatSessionActions {
  *   broadcast, which the session reads itself (it destroys the chat device).
  * - Leaving the page lets the owner lock go and destroys nothing.
  */
-export function useChatSession(options: { enabled: boolean; appUserId: string | null; createSession: () => ChatSession }): { snapshot: ChatSessionSnapshot; actions: ChatSessionActions } {
+export function useChatSession(options: { enabled: boolean; appUserId: string | null; createSession: () => ChatSession }): { snapshot: ChatSessionSnapshot; actions: ChatSessionActions; session: ChatSession | null } {
     const { enabled, appUserId, createSession } = options;
     const session = useMemo(() => (enabled ? createSession() : null), [enabled, createSession]);
     const snapshot = useSyncExternalStore(session?.subscribe ?? noSubscription, session?.getSnapshot ?? (() => OFF), () => OFF);
@@ -39,7 +39,19 @@ export function useChatSession(options: { enabled: boolean; appUserId: string | 
     useEffect(() => {
         session?.setAppUser(appUserId);
     }, [session, appUserId]);
-    useEffect(() => () => void session?.stop(), [session]);
+    useEffect(() => {
+        if (!session) return;
+        return () => {
+            if (session.getSnapshot().state.phase === "signing-out") {
+                void session
+                    .signOut()
+                    .finally(() => void session.stop())
+                    .catch(() => undefined);
+                return;
+            }
+            void session.stop();
+        };
+    }, [session]);
 
     const useHere = useCallback(() => void session?.useHere(), [session]);
     const retry = useCallback(() => void session?.retry(), [session]);
@@ -47,5 +59,5 @@ export function useChatSession(options: { enabled: boolean; appUserId: string | 
     const signOut = useCallback(() => void session?.signOut(), [session]);
     const removeOtherAccountData = useCallback(() => void session?.removeOtherAccountData(), [session]);
     const actions = useMemo(() => ({ useHere, retry, start, signOut, removeOtherAccountData }), [useHere, retry, start, signOut, removeOtherAccountData]);
-    return { snapshot, actions };
+    return { snapshot, actions, session };
 }

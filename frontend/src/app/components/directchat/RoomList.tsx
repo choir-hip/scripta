@@ -46,6 +46,7 @@ interface RoomListProps {
     inviteBusy?: Readonly<Record<string, "accept" | "decline">>;
     inviteErrors?: Readonly<Record<string, string>>;
     onShowDevices?: () => void;
+    onShowHelp?: () => void;
 }
 
 export function RoomList({
@@ -61,6 +62,7 @@ export function RoomList({
     inviteBusy,
     inviteErrors,
     onShowDevices,
+    onShowHelp,
 }: RoomListProps) {
     const [query, setQuery] = useState("");
     const normalizedQuery = query.trim().toLowerCase();
@@ -127,6 +129,11 @@ export function RoomList({
                             {onShowDevices && (
                                 <LiquidDropdownItem onSelect={onShowDevices}>
                                     Devices
+                                </LiquidDropdownItem>
+                            )}
+                            {onShowHelp && (
+                                <LiquidDropdownItem onSelect={onShowHelp}>
+                                    Browser storage &amp; licences
                                 </LiquidDropdownItem>
                             )}
                             <LiquidDropdownItem asChild>

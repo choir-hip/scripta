@@ -1,10 +1,16 @@
 const AUTH_REDIRECT_PATHS = new Set([
     "/assistant",
+    "/chat",
     "/login",
     "/published",
     "/reset-password",
     "/settings",
 ]);
+
+function isAllowedAuthPath(pathname: string): boolean {
+    if (AUTH_REDIRECT_PATHS.has(pathname)) return true;
+    return /^\/chat\/[^/]+$/.test(pathname);
+}
 
 export function safeAuthNext(
     candidate: string | null | undefined,
@@ -25,7 +31,7 @@ export function safeAuthNext(
     const resolved = new URL(candidate, base);
     if (
         resolved.origin !== base.origin ||
-        !AUTH_REDIRECT_PATHS.has(resolved.pathname)
+        !isAllowedAuthPath(resolved.pathname)
     ) {
         return fallback;
     }

@@ -43,6 +43,11 @@ vi.mock("@/app/contexts/AuthContext", () => ({
     useAuth: () => ({ user: { id: "user-1", email: "alice@example.com" } }),
 }));
 
+vi.mock("@/app/components/directchat/LiveChatGate", () => ({
+    LiveChatGate: ({ initialRoomId, appUserId }: { initialRoomId?: string | null; appUserId: string | null }) => (
+        <div data-testid="live-chat-gate" data-room={initialRoomId ?? ""} data-user={appUserId ?? ""} />
+    ),
+}));
 vi.mock("@/app/lib/mikeApi", async (importOriginal) => {
     const actual = await importOriginal<typeof import("@/app/lib/mikeApi")>();
     return {
@@ -218,6 +223,26 @@ describe("/chat route feature gate (G.0)", () => {
                 "Approve this browser from another device of yours",
             ),
         ).toBeInTheDocument();
+    });
+
+    it("mounts LiveChatGate when both flags are on and no override is provided", async () => {
+        vi.mocked(getMatrixAccount).mockResolvedValue({
+            enabled: true,
+            server_name: "home.example",
+            homeserver_base_url: "https://matrix.home.example",
+            user_id: "@alice:home.example",
+            state: "active",
+        });
+
+        render(
+            <ChatFlagProvider enabled>
+                <ChatRouteEntry initialRoomId="!r1:home.example" />
+            </ChatFlagProvider>,
+        );
+
+        const live = await screen.findByTestId("live-chat-gate");
+        expect(live).toHaveAttribute("data-room", "!r1:home.example");
+        expect(live).toHaveAttribute("data-user", "user-1");
     });
 
     it("never imports crypto.worker or vendored crypto in (pages)/chat or components/directchat", () => {

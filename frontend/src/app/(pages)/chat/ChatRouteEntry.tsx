@@ -1,16 +1,28 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { notFound, useRouter } from "next/navigation";
 import { ChatGate } from "@/app/components/directchat/ChatGate";
 import type { ChatSessionGateState } from "@/app/components/directchat/types";
-import { useStubChatGate } from "@/app/components/directchat/useStubChatGate";
 import { FullScreenLoader } from "@/app/components/shared/FullScreenLoader";
+import { useAuth } from "@/app/contexts/AuthContext";
 import { useChatAvailability } from "@/app/hooks/useChatAvailability";
 import { MikeApiError } from "@/app/lib/mikeApi";
 
+const DynamicLiveChatGate = dynamic(
+    () =>
+        import("@/app/components/directchat/LiveChatGate").then(
+            (m) => m.LiveChatGate,
+        ),
+    {
+        ssr: false,
+        loading: () => <FullScreenLoader />,
+    },
+);
+
 interface ChatRouteEntryProps {
     initialRoomId?: string | null;
-    /** Test/C3 injection seam for the session gate state. */
+    /** Test injection seam for the session gate state. */
     gateOverride?: ChatSessionGateState;
 }
 
@@ -25,8 +37,8 @@ export function ChatRouteEntry({
     gateOverride,
 }: ChatRouteEntryProps) {
     const router = useRouter();
+    const { user } = useAuth();
     const availability = useChatAvailability();
-    const stubGate = useStubChatGate(availability.account);
 
     if (!availability.webEnabled) {
         notFound();
@@ -54,21 +66,33 @@ export function ChatRouteEntry({
         );
     }
 
+    if (!user) {
+        return <FullScreenLoader />;
+    }
+
     if (!availability.bridgeEnabled) {
         notFound();
     }
 
-    const activeGate = gateOverride ?? stubGate;
+    const handleSelectRoomRoute = (roomId: string | null) => {
+        router.push(roomId ? `/chat/${encodeURIComponent(roomId)}` : "/chat");
+    };
+
+    if (gateOverride) {
+        return (
+            <ChatGate
+                gate={gateOverride}
+                initialRoomId={initialRoomId}
+                onSelectRoomRoute={handleSelectRoomRoute}
+            />
+        );
+    }
 
     return (
-        <ChatGate
-            gate={activeGate}
+        <DynamicLiveChatGate
             initialRoomId={initialRoomId}
-            onSelectRoomRoute={(roomId) => {
-                router.push(
-                    roomId ? `/chat/${encodeURIComponent(roomId)}` : "/chat",
-                );
-            }}
+            appUserId={user.id}
+            onSelectRoomRoute={handleSelectRoomRoute}
         />
     );
 }

@@ -71,9 +71,11 @@ interface RoomViewProps {
     newDeviceNotice?: boolean;
     onDismissNewDeviceNotice?: () => void;
     identityChangedUsers?: readonly string[];
+    identityChangedVerifiedUsers?: readonly string[];
     memberIdentity?: Readonly<Record<string, MemberIdentityStatus>>;
     onAcceptIdentityChange?: (userIds: readonly string[]) => void;
     onShowIdentityDetails?: (userIds: readonly string[]) => void;
+    onVerifyMember?: (userId: string) => void;
     onInviteMember?: (roomId: string) => void;
     onLeaveRoom?: (
         roomId: string,
@@ -118,9 +120,11 @@ export function RoomView({
     newDeviceNotice = false,
     onDismissNewDeviceNotice,
     identityChangedUsers = [],
+    identityChangedVerifiedUsers = [],
     memberIdentity = {},
     onAcceptIdentityChange,
     onShowIdentityDetails,
+    onVerifyMember,
     onInviteMember,
     onLeaveRoom,
     resolveArtifactEmbed,
@@ -329,6 +333,7 @@ export function RoomView({
                 onDismissNewDeviceNotice={onDismissNewDeviceNotice}
                 onAcknowledgeContentLoss={onAcknowledgeContentLoss}
                 identityChangedUsers={mergedIdentityChanged}
+                identityChangedVerifiedUsers={identityChangedVerifiedUsers}
                 onAcceptIdentityChange={
                     onAcceptIdentityChange
                         ? (users) => onAcceptIdentityChange(users)
@@ -519,29 +524,60 @@ export function RoomView({
                                         <span className="text-gray-700 [overflow-wrap:anywhere]">
                                             {member.userId}
                                         </span>
-                                        <span className="flex items-center gap-1 text-[11px] text-gray-500">
-                                            {identity === "verified" ? (
-                                                <>
-                                                    <CheckCircle2
-                                                        aria-hidden="true"
-                                                        className="h-3 w-3 shrink-0 text-gray-600"
-                                                    />
-                                                    <span>Verified</span>
-                                                </>
-                                            ) : identity === "changed" ? (
-                                                <>
-                                                    <ShieldAlert
-                                                        aria-hidden="true"
-                                                        className="h-3 w-3 shrink-0 text-red-700"
-                                                    />
-                                                    <span className="text-red-700">
-                                                        Identity changed
-                                                    </span>
-                                                </>
-                                            ) : (
-                                                <span>Not verified</span>
-                                            )}
-                                        </span>
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <span className="flex items-center gap-1 text-[11px] text-gray-500">
+                                                {identity === "verified" ? (
+                                                    <>
+                                                        <CheckCircle2
+                                                            aria-hidden="true"
+                                                            className="h-3 w-3 shrink-0 text-gray-600"
+                                                        />
+                                                        <span>Verified</span>
+                                                    </>
+                                                ) : identity === "changed" ? (
+                                                    <>
+                                                        <ShieldAlert
+                                                            aria-hidden="true"
+                                                            className="h-3 w-3 shrink-0 text-red-700"
+                                                        />
+                                                        <span className="text-red-700">
+                                                            Identity changed
+                                                        </span>
+                                                    </>
+                                                ) : (
+                                                    <span>Not verified</span>
+                                                )}
+                                            </span>
+                                            {member.userId !== ownUserId &&
+                                                member.membership === "join" &&
+                                                (identity === "changed" ? (
+                                                    onShowIdentityDetails && (
+                                                        <TextButtonUI
+                                                            size="xs"
+                                                            onClick={() =>
+                                                                onShowIdentityDetails([
+                                                                    member.userId,
+                                                                ])
+                                                            }
+                                                        >
+                                                            Details
+                                                        </TextButtonUI>
+                                                    )
+                                                ) : identity === "unverified" ? (
+                                                    onVerifyMember && (
+                                                        <TextButtonUI
+                                                            size="xs"
+                                                            onClick={() =>
+                                                                onVerifyMember(
+                                                                    member.userId,
+                                                                )
+                                                            }
+                                                        >
+                                                            Verify
+                                                        </TextButtonUI>
+                                                    )
+                                                ) : null)}
+                                        </div>
                                     </li>
                                 );
                             })}

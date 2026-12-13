@@ -1,8 +1,7 @@
-import { render, renderHook, screen, waitFor } from "@testing-library/react";
+import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { ChatGate } from "./ChatGate";
-import { useStubChatGate } from "./useStubChatGate";
 import { FakeChatWorkspaceClient, makeRoom } from "./__tests__/fakeChatClient";
 import type { GateErrorCode, GateLockReason } from "./types";
 
@@ -170,6 +169,9 @@ describe("ChatGate", () => {
         ["store-deleted", "This browser's chat data was cleared"],
         ["bridge-unavailable", "Chat isn't available right now"],
         ["sync-stopped", "Chat isn't available right now"],
+        ["device-removed", "This browser was signed out of chat"],
+        ["account-unavailable", "Chat account unavailable"],
+        ["sign-out-incomplete", "Chat sign-out incomplete"],
         ["unknown", "Chat isn't available right now"],
     ])("renders error state %s and invokes retry", async (code, expectedTitle) => {
         const user = userEvent.setup();
@@ -230,34 +232,21 @@ describe("ChatGate", () => {
         expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("");
     });
 
-    it("stub gate transitions from loading to unsupported-browser when Web Locks are absent", async () => {
-        const originalLocks = Object.getOwnPropertyDescriptor(navigator, "locks");
-        // Simulate browser without navigator.locks.
-        Object.defineProperty(navigator, "locks", {
-            configurable: true,
-            value: undefined,
-        });
-        // `in navigator` check requires deleting property when configurable.
-        // @ts-expect-error test override
-        delete navigator.locks;
-
-        try {
-            const { result } = renderHook(() =>
-                useStubChatGate({
-                    enabled: true,
-                    server_name: "home.example",
-                    homeserver_base_url: "https://matrix.home.example",
-                    user_id: "@alice:home.example",
-                    state: "active",
-                }),
-            );
-            await waitFor(() =>
-                expect(result.current.status).toBe("unsupported-browser"),
-            );
-        } finally {
-            if (originalLocks) {
-                Object.defineProperty(navigator, "locks", originalLocks);
-            }
-        }
+    it("renders signed-out state and allows restarting chat on this browser", async () => {
+        const user = userEvent.setup();
+        const onStart = vi.fn();
+        render(
+            <ChatGate
+                gate={{
+                    status: "signed-out",
+                    onStart,
+                }}
+            />,
+        );
+        expect(screen.getByText("Signed out of chat")).toBeInTheDocument();
+        await user.click(
+            screen.getByRole("button", { name: "Set up chat on this browser" }),
+        );
+        expect(onStart).toHaveBeenCalledTimes(1);
     });
 });

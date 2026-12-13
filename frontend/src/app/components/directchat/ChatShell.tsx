@@ -81,9 +81,11 @@ export function ChatShell({
         newDeviceNotice,
         onDismissNewDeviceNotice,
         identityChangedUsers,
+        identityChangedVerifiedUsers,
         memberIdentity,
         onAcceptIdentityChange,
         onShowIdentityDetails,
+        onVerifyMember,
         roomActions,
         onAcceptInvite,
         onDeclineInvite,
@@ -91,6 +93,7 @@ export function ChatShell({
         onInviteMember,
         onNewChat,
         onShowDevices,
+        onShowHelp,
         resolveArtifactEmbed,
         roomsLoading = false,
         timelineLoading = false,
@@ -330,6 +333,7 @@ export function ChatShell({
                         inviteBusy={inviteBusy}
                         inviteErrors={inviteErrors}
                         onShowDevices={onShowDevices}
+                        onShowHelp={onShowHelp}
                     />
                 </div>
 
@@ -374,6 +378,9 @@ export function ChatShell({
                             identityChangedUsers={
                                 identityChangedUsers?.[selectedJoinedRoom.roomId]
                             }
+                            identityChangedVerifiedUsers={
+                                identityChangedVerifiedUsers
+                            }
                             memberIdentity={memberIdentity}
                             onAcceptIdentityChange={
                                 onAcceptIdentityChange
@@ -393,6 +400,7 @@ export function ChatShell({
                                           )
                                     : undefined
                             }
+                            onVerifyMember={onVerifyMember}
                             onInviteMember={
                                 canInviteMember
                                     ? handleInviteMemberTrigger
