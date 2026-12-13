@@ -68,6 +68,9 @@ import type {
     ComputerDevice,
     CreatedComputerDevice,
     MatrixAccountResponse,
+    MatrixContact,
+    MatrixContactsResolveRequest,
+    MatrixContactsResolveResponse,
     MatrixDevice,
     MatrixDevicesRemovedResponse,
     MatrixDevicesResponse,
@@ -645,6 +648,31 @@ export async function removeAllMatrixDevices(): Promise<MatrixDevicesRemovedResp
     return apiRequest<MatrixDevicesRemovedResponse>(
         "/matrix/devices/remove-all",
         { method: "POST" },
+    );
+}
+
+export type {
+    MatrixContact,
+    MatrixContactsResolveRequest,
+    MatrixContactsResolveResponse,
+};
+
+/**
+ * Resolve colleagues in one organisation who have an active chat account
+ * (`POST /matrix/contacts/resolve`). Never creates accounts.
+ */
+export async function resolveMatrixContacts(
+    request: MatrixContactsResolveRequest,
+    signal?: AbortSignal,
+): Promise<MatrixContactsResolveResponse> {
+    return apiRequest<MatrixContactsResolveResponse>(
+        "/matrix/contacts/resolve",
+        {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(request),
+            signal,
+        },
     );
 }
 

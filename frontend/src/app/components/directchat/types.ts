@@ -1,5 +1,11 @@
 import type { SendRefusal } from "@/app/lib/chat/client";
 import type {
+    AcceptInviteResult,
+    CreateRoomResult,
+    ProfileLookupResult,
+    RoomActionResult,
+} from "@/app/lib/chat/roomActions";
+import type {
     ChatListener,
     ContentKind,
     MemberState,
@@ -8,6 +14,33 @@ import type {
     TimelineEntry,
     TimelineView,
 } from "@/app/lib/chat/model";
+import type {
+    MatrixContactsResolveRequest,
+    MatrixContactsResolveResponse,
+} from "@mike/contracts";
+
+export interface ChatOrganization {
+    readonly id: string;
+    readonly name: string;
+}
+
+export interface ChatRoomActions {
+    lookupProfile(userId: string): Promise<ProfileLookupResult>;
+    createDirectRoom(userId: string): Promise<CreateRoomResult>;
+    createGroupRoom(args: {
+        readonly inviteUserIds: readonly string[];
+        readonly name: string | null;
+    }): Promise<CreateRoomResult>;
+    inviteMember(roomId: string, userId: string): Promise<RoomActionResult>;
+    acceptInvite(roomId: string): Promise<AcceptInviteResult>;
+    declineInvite(roomId: string): Promise<RoomActionResult>;
+    leaveRoom(roomId: string): Promise<RoomActionResult>;
+    listOrganizations?: () => Promise<readonly ChatOrganization[]>;
+    resolveContacts?: (
+        request: MatrixContactsResolveRequest,
+        signal?: AbortSignal,
+    ) => Promise<MatrixContactsResolveResponse>;
+}
 
 /**
  * Minimal client interface consumed by the C4 UI shell.
@@ -22,6 +55,7 @@ export interface ChatWorkspaceClient {
     status(): SyncStatus;
     subscribe(listener: ChatListener): () => void;
     focusRoom(roomId: string | null): void;
+    directRooms?: () => Record<string, string[]>;
     loadOlder(
         roomId: string,
     ): Promise<
@@ -104,9 +138,17 @@ export interface ChatReadySession {
         userIds: readonly string[],
     ) => void;
     /** C5 room/invite action seams. */
-    readonly onAcceptInvite?: (roomId: string) => void;
-    readonly onDeclineInvite?: (roomId: string) => void;
-    readonly onLeaveRoom?: (roomId: string) => void;
+    readonly roomActions?: ChatRoomActions;
+    readonly onAcceptInvite?: (
+        roomId: string,
+    ) => void | Promise<AcceptInviteResult | RoomActionResult | void>;
+    readonly onDeclineInvite?: (
+        roomId: string,
+    ) => void | Promise<RoomActionResult | void>;
+    readonly onLeaveRoom?: (
+        roomId: string,
+    ) => void | Promise<RoomActionResult | void>;
+    readonly onInviteMember?: (roomId: string) => void;
     readonly onNewChat?: () => void;
     /** C6 device management seam. */
     readonly onShowDevices?: () => void;

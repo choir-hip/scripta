@@ -137,13 +137,51 @@ describe("RoomList", () => {
         const idEl = screen.getByText(inviterId);
         expect(idEl).toHaveClass("[overflow-wrap:anywhere]");
         expect(screen.getByText("Jordan Counsel")).toBeInTheDocument();
+        expect(screen.getByText("Server: federation.example.com")).toBeInTheDocument();
         expect(screen.getByText("Direct message invite")).toBeInTheDocument();
+        expect(screen.queryByRole("img")).toBeNull();
 
         await user.click(screen.getByRole("button", { name: "Accept" }));
         expect(onAccept).toHaveBeenCalledWith("!invite:federation.example.com");
 
         await user.click(screen.getByRole("button", { name: "Decline" }));
         expect(onDecline).toHaveBeenCalledWith("!invite:federation.example.com");
+    });
+
+    it("shows invite busy and error states cleanly without auto-joining", () => {
+        render(
+            <RoomList
+                rooms={[
+                    makeRoom({
+                        roomId: "!invite:federation.example.com",
+                        membership: "invite",
+                        directWith: null,
+                        invite: {
+                            inviter: "@counsel:federation.example.com",
+                            inviterDisplayName: "Jordan Counsel",
+                            isDirect: false,
+                        },
+                    }),
+                ]}
+                membersByRoom={() => []}
+                selectedRoomId={null}
+                status={DEFAULT_SYNC_STATUS}
+                onSelectRoom={vi.fn()}
+                onAcceptInvite={vi.fn()}
+                onDeclineInvite={vi.fn()}
+                inviteBusy={{ "!invite:federation.example.com": "accept" }}
+                inviteErrors={{
+                    "!invite:federation.example.com":
+                        "That person's server can't be reached from here. It may not be connected to this one.",
+                }}
+            />,
+        );
+
+        expect(screen.getByRole("button", { name: "Accept" })).toBeDisabled();
+        expect(screen.getByRole("button", { name: "Decline" })).toBeDisabled();
+        expect(screen.getByRole("alert")).toHaveTextContent(
+            "That person's server can't be reached from here. It may not be connected to this one.",
+        );
     });
 
     it("filters rooms and invites by search query", async () => {

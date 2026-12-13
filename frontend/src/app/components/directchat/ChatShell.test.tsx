@@ -1,8 +1,10 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { FEDERATION_UNREACHABLE_MESSAGE } from "@/app/lib/chat/roomActions";
 import { ChatShell } from "./ChatShell";
 import { FakeChatWorkspaceClient, makeRoom } from "./__tests__/fakeChatClient";
+import type { ChatRoomActions } from "./types";
 
 describe("ChatShell", () => {
     it("warns beforeunload while unsent draft text or unsentAtRisk exists, and stops once clear", async () => {
@@ -226,5 +228,493 @@ describe("ChatShell", () => {
             screen.queryByRole("button", { name: "Scroll to latest messages" }),
         ).toBeNull();
         expect(timelineEl.scrollTop).toBe(1000);
+    });
+
+    it("wires New Chat, invite accept/decline consent, member invite, and leave room via roomActions", async () => {
+        const user = userEvent.setup();
+        const client = new FakeChatWorkspaceClient();
+        client.setRooms([
+            makeRoom({
+                roomId: "!group:home.example",
+                name: "Working Group",
+                directWith: null,
+                joinedCount: 2,
+            }),
+            makeRoom({
+                roomId: "!invite1:other.example",
+                membership: "invite",
+                name: "Hidden Invite Name",
+                topic: "Hidden Invite Topic",
+                directWith: null,
+                invite: {
+                    inviter: "@counsel:other.example",
+                    inviterDisplayName: "External Counsel",
+                    isDirect: true,
+                },
+            }),
+            makeRoom({
+                roomId: "!invite2:home.example",
+                membership: "invite",
+                directWith: null,
+                invite: {
+                    inviter: "@dave:home.example",
+                    inviterDisplayName: "Dave",
+                    isDirect: false,
+                },
+            }),
+        ]);
+        client.setMembers("!group:home.example", [
+            {
+                userId: "@alice:home.example",
+                membership: "join",
+                displayName: "Alice",
+                powerLevel: 100,
+            },
+            {
+                userId: "@pbob:home.example",
+                membership: "join",
+                displayName: "Bob",
+                powerLevel: 0,
+            },
+        ]);
+        client.setTimeline("!group:home.example", []);
+
+        const onSelectRoomRoute = vi.fn();
+        const roomActions: ChatRoomActions = {
+            lookupProfile: vi.fn().mockResolvedValue({
+                ok: true,
+                userId: "@carol:partner.example",
+                displayName: "Carol",
+            }),
+            createDirectRoom: vi.fn().mockImplementation(async (userId) => {
+                client.setRooms([
+                    ...client.rooms(),
+                    makeRoom({
+                        roomId: "!newdm:home.example",
+                        directWith: userId,
+                    }),
+                ]);
+                client.setTimeline("!newdm:home.example", []);
+                return {
+                    ok: true,
+                    roomId: "!newdm:home.example",
+                    directUpdated: true,
+                };
+            }),
+            createGroupRoom: vi.fn().mockResolvedValue({
+                ok: true,
+                roomId: "!newgrp:home.example",
+                directUpdated: false,
+            }),
+            inviteMember: vi.fn().mockResolvedValue({
+                ok: true,
+                roomId: "!group:home.example",
+            }),
+            acceptInvite: vi
+                .fn()
+                .mockResolvedValueOnce({
+                    ok: false,
+                    code: "federation-unreachable",
+                    message: FEDERATION_UNREACHABLE_MESSAGE,
+                })
+                .mockResolvedValueOnce({
+                    ok: true,
+                    roomId: "!invite1:other.example",
+                    directUpdated: true,
+                }),
+            declineInvite: vi.fn().mockResolvedValue({
+                ok: true,
+                roomId: "!invite2:home.example",
+                forgot: true,
+            }),
+            leaveRoom: vi
+                .fn()
+                .mockResolvedValueOnce({
+                    ok: false,
+                    code: "network",
+                    message:
+                        "Couldn't reach your chat server. Check your connection and try again.",
+                })
+                .mockResolvedValueOnce({
+                    ok: true,
+                    roomId: "!group:home.example",
+                    forgot: false,
+                }),
+            listOrganizations: vi
+                .fn()
+                .mockResolvedValue([{ id: "org-1", name: "Acme Legal" }]),
+            resolveContacts: vi.fn().mockResolvedValue({
+                contacts: [
+                    { display_name: "Bob", user_id: "@pbob:home.example" },
+                    { display_name: "Erin", user_id: "@perin:home.example" },
+                ],
+                next_cursor: null,
+            }),
+        };
+
+        render(
+            <ChatShell
+                session={{
+                    status: "ready",
+                    ownUserId: "@alice:home.example",
+                    client,
+                    roomActions,
+                }}
+                initialRoomId="!group:home.example"
+                onSelectRoomRoute={onSelectRoomRoute}
+            />,
+        );
+
+        // Invite never auto-joined and never renders hidden name/topic before acceptance
+        expect(roomActions.acceptInvite).not.toHaveBeenCalled();
+        expect(screen.queryByText("Hidden Invite Name")).toBeNull();
+        expect(screen.queryByText("Hidden Invite Topic")).toBeNull();
+
+        // First accept fails -> shows §D.9 error without leaving room selection broken
+        const acceptButtons = screen.getAllByRole("button", { name: "Accept" });
+        await user.click(acceptButtons[0]!);
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+            FEDERATION_UNREACHABLE_MESSAGE,
+        );
+
+        // Decline second invite calls declineInvite
+        const declineButtons = screen.getAllByRole("button", { name: "Decline" });
+        await user.click(declineButtons[1]!);
+        await waitFor(() =>
+            expect(roomActions.declineInvite).toHaveBeenCalledWith(
+                "!invite2:home.example",
+            ),
+        );
+
+        // Member list "Invite" opens InviteMemberModal and invites Erin
+        await user.click(screen.getByRole("button", { name: "Members" }));
+        await user.click(screen.getByRole("button", { name: "Invite" }));
+        expect(
+            await screen.findByRole("button", { name: /Bob/i }),
+        ).toBeDisabled();
+        await user.click(screen.getByRole("button", { name: /Erin/i }));
+        await user.click(
+            screen.getAllByRole("button", { name: "Invite" }).at(-1)!,
+        );
+        await waitFor(() =>
+            expect(roomActions.inviteMember).toHaveBeenCalledWith(
+                "!group:home.example",
+                "@perin:home.example",
+            ),
+        );
+
+        // Leave room confirmation: failure keeps popup open with error; retry succeeds and clears selection
+        await user.click(screen.getByRole("button", { name: "Room options" }));
+        await user.click(await screen.findByText("Leave room"));
+        await user.click(
+            screen.getAllByRole("button", { name: "Leave room" }).at(-1)!,
+        );
+        expect(
+            await screen.findByText(
+                "Couldn't reach your chat server. Check your connection and try again.",
+            ),
+        ).toBeInTheDocument();
+        await user.click(
+            screen.getAllByRole("button", { name: "Leave room" }).at(-1)!,
+        );
+        await waitFor(() =>
+            expect(onSelectRoomRoute).toHaveBeenCalledWith(null),
+        );
+
+        // New chat button opens NewChatModal and creates a DM
+        await user.click(
+            screen.getAllByRole("button", { name: "New chat" })[0]!,
+        );
+        await user.click(await screen.findByRole("button", { name: /Erin/i }));
+        await user.click(screen.getByRole("button", { name: "Start chat" }));
+        await waitFor(() =>
+            expect(roomActions.createDirectRoom).toHaveBeenCalledWith(
+                "@perin:home.example",
+            ),
+        );
+        expect(onSelectRoomRoute).toHaveBeenCalledWith("!newdm:home.example");
+    });
+
+    it("renders consent-only InviteCard (never RoomView or room name) on direct route entry to an invited room", async () => {
+        const client = new FakeChatWorkspaceClient();
+        client.setRooms([
+            makeRoom({
+                roomId: "!invite-direct:other.example",
+                membership: "invite",
+                name: "Secret Invited Room Name",
+                topic: "Secret Invited Topic",
+                directWith: null,
+                invite: {
+                    inviter: "@counsel:other.example",
+                    inviterDisplayName: "External Counsel",
+                    isDirect: true,
+                },
+            }),
+        ]);
+        client.setTimeline("!invite-direct:other.example", []);
+
+        const acceptInvite = vi.fn().mockResolvedValue({
+            ok: true as const,
+            roomId: "!invite-direct:other.example",
+            directUpdated: true,
+        });
+        const declineInvite = vi.fn().mockResolvedValue({
+            ok: true as const,
+            roomId: "!invite-direct:other.example",
+            forgot: true,
+        });
+
+        const roomActions: ChatRoomActions = {
+            lookupProfile: vi.fn(),
+            createDirectRoom: vi.fn(),
+            createGroupRoom: vi.fn(),
+            inviteMember: vi.fn(),
+            acceptInvite,
+            declineInvite,
+            leaveRoom: vi.fn(),
+        };
+
+        const { rerender } = render(
+            <ChatShell
+                session={{
+                    status: "ready",
+                    ownUserId: "@alice:home.example",
+                    client,
+                    roomActions,
+                }}
+                initialRoomId="!invite-direct:other.example"
+            />,
+        );
+
+        // RoomView must NOT mount and room name/topic must NOT leak before acceptance
+        expect(screen.queryByRole("textbox", { name: "Message" })).toBeNull();
+        expect(screen.queryByRole("button", { name: "Room options" })).toBeNull();
+        expect(screen.queryByRole("button", { name: "Members" })).toBeNull();
+        expect(screen.queryByText("Secret Invited Room Name")).toBeNull();
+        expect(screen.queryByText("Secret Invited Topic")).toBeNull();
+
+        // Invite consent card IS shown in the main pane (alongside sidebar card)
+        expect(
+            screen.getAllByText("Direct message invite").length,
+        ).toBeGreaterThanOrEqual(2);
+        expect(
+            screen.getAllByText("External Counsel").length,
+        ).toBeGreaterThanOrEqual(2);
+        expect(
+            screen.getAllByText("@counsel:other.example").length,
+        ).toBeGreaterThanOrEqual(2);
+        expect(
+            screen.getAllByText("Server: other.example").length,
+        ).toBeGreaterThanOrEqual(2);
+
+        // Left / non-joined / missing room ID falls back to empty selection state
+        rerender(
+            <ChatShell
+                session={{
+                    status: "ready",
+                    ownUserId: "@alice:home.example",
+                    client,
+                    roomActions,
+                }}
+                initialRoomId="!missing:home.example"
+            />,
+        );
+        expect(screen.queryByRole("textbox", { name: "Message" })).toBeNull();
+        expect(screen.getByText("Select a conversation")).toBeInTheDocument();
+
+        // Left room must NOT render RoomView or leak room name
+        act(() => {
+            client.setRooms([
+                makeRoom({
+                    roomId: "!left:home.example",
+                    membership: "leave",
+                    name: "Left Room Should Not Open",
+                }),
+                ...client.rooms(),
+            ]);
+        });
+        rerender(
+            <ChatShell
+                session={{
+                    status: "ready",
+                    ownUserId: "@alice:home.example",
+                    client,
+                    roomActions,
+                }}
+                initialRoomId="!left:home.example"
+            />,
+        );
+        expect(screen.queryByText("Left Room Should Not Open")).toBeNull();
+        expect(screen.getByText("Select a conversation")).toBeInTheDocument();
+    });
+
+    it("prevents synchronous double-invocation of invite actions before React re-renders", async () => {
+        const client = new FakeChatWorkspaceClient();
+        client.setRooms([
+            makeRoom({
+                roomId: "!inv:other.example",
+                membership: "invite",
+                invite: {
+                    inviter: "@counsel:other.example",
+                    inviterDisplayName: "Counsel",
+                    isDirect: true,
+                },
+            }),
+        ]);
+
+        let resolveAccept!: (value: {
+            ok: true;
+            roomId: string;
+            directUpdated: boolean;
+        }) => void;
+        const acceptInvite = vi.fn(
+            () =>
+                new Promise<{
+                    ok: true;
+                    roomId: string;
+                    directUpdated: boolean;
+                }>((resolve) => {
+                    resolveAccept = resolve;
+                }),
+        );
+        const roomActions: ChatRoomActions = {
+            lookupProfile: vi.fn(),
+            createDirectRoom: vi.fn(),
+            createGroupRoom: vi.fn(),
+            inviteMember: vi.fn(),
+            acceptInvite,
+            declineInvite: vi.fn(),
+            leaveRoom: vi.fn(),
+        };
+
+        render(
+            <ChatShell
+                session={{
+                    status: "ready",
+                    ownUserId: "@alice:home.example",
+                    client,
+                    roomActions,
+                }}
+                initialRoomId="!inv:other.example"
+            />,
+        );
+
+        // Two rapid clicks across the rendered Accept buttons before React commits busy state
+        const acceptButtons = screen.getAllByRole("button", { name: "Accept" });
+        await act(async () => {
+            acceptButtons[0]!.click();
+            acceptButtons[1]!.click();
+        });
+        expect(acceptInvite).toHaveBeenCalledTimes(1);
+
+        await act(async () => {
+            resolveAccept({
+                ok: true,
+                roomId: "!inv:other.example",
+                directUpdated: true,
+            });
+        });
+    });
+
+    it("preserves newly selected room if switched while leaveRoom is in flight, and clears left room draft", async () => {
+        const user = userEvent.setup();
+        const client = new FakeChatWorkspaceClient();
+        client.setRooms([
+            makeRoom({
+                roomId: "!r1:home.example",
+                name: "Room One",
+                directWith: null,
+            }),
+            makeRoom({
+                roomId: "!r2:home.example",
+                name: "Room Two",
+                directWith: null,
+            }),
+        ]);
+        client.setTimeline("!r1:home.example", []);
+        client.setTimeline("!r2:home.example", []);
+
+        let resolveLeave!: (value: {
+            ok: true;
+            roomId: string;
+            forgot: boolean;
+        }) => void;
+        const leaveRoom = vi.fn(
+            () =>
+                new Promise<{
+                    ok: true;
+                    roomId: string;
+                    forgot: boolean;
+                }>((resolve) => {
+                    resolveLeave = resolve;
+                }),
+        );
+        const onSelectRoomRoute = vi.fn();
+        const roomActions: ChatRoomActions = {
+            lookupProfile: vi.fn(),
+            createDirectRoom: vi.fn(),
+            createGroupRoom: vi.fn(),
+            inviteMember: vi.fn(),
+            acceptInvite: vi.fn(),
+            declineInvite: vi.fn(),
+            leaveRoom,
+        };
+
+        render(
+            <ChatShell
+                session={{
+                    status: "ready",
+                    ownUserId: "@alice:home.example",
+                    client,
+                    roomActions,
+                }}
+                initialRoomId="!r1:home.example"
+                onSelectRoomRoute={onSelectRoomRoute}
+            />,
+        );
+
+        // Type draft in Room One so beforeunload becomes active
+        await user.type(
+            screen.getByRole("textbox", { name: "Message" }),
+            "Unsent draft in room one",
+        );
+        const beforeLeaveEvent = new Event("beforeunload", { cancelable: true });
+        window.dispatchEvent(beforeLeaveEvent);
+        expect(beforeLeaveEvent.defaultPrevented).toBe(true);
+
+        // Initiate leave on Room One
+        await user.click(screen.getByRole("button", { name: "Room options" }));
+        await user.click(await screen.findByText("Leave room"));
+        await user.click(
+            screen.getAllByRole("button", { name: "Leave room" }).at(-1)!,
+        );
+        expect(leaveRoom).toHaveBeenCalledWith("!r1:home.example");
+
+        // Switch to Room Two before leaveRoom resolves
+        await user.click(screen.getByRole("button", { name: /Room Two/i }));
+        expect(onSelectRoomRoute).toHaveBeenCalledWith("!r2:home.example");
+        expect(
+            screen.getByRole("heading", { name: "Room Two" }),
+        ).toBeInTheDocument();
+
+        // Resolve leaveRoom for Room One
+        await act(async () => {
+            resolveLeave({
+                ok: true,
+                roomId: "!r1:home.example",
+                forgot: false,
+            });
+        });
+
+        // Room Two MUST remain selected and route must NOT be cleared to null
+        expect(onSelectRoomRoute).not.toHaveBeenCalledWith(null);
+        expect(
+            screen.getByRole("heading", { name: "Room Two" }),
+        ).toBeInTheDocument();
+
+        // Left room's draft MUST be deleted so beforeunload is no longer active
+        const afterLeaveEvent = new Event("beforeunload", { cancelable: true });
+        window.dispatchEvent(afterLeaveEvent);
+        expect(afterLeaveEvent.defaultPrevented).toBe(false);
     });
 });

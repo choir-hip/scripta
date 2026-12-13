@@ -6,6 +6,7 @@ import {
     MikeApiError,
     removeAllMatrixDevices,
     removeMatrixDevice,
+    resolveMatrixContacts,
 } from "./mikeApi";
 
 const fetchMock = vi.fn();
@@ -91,5 +92,27 @@ describe("chat bridge API", () => {
             status: 404,
             code: "chat_device_not_found",
         });
+    });
+
+    it("resolves colleagues for one organisation with optional query, cursor, limit, and signal", async () => {
+        const response = {
+            contacts: [{ display_name: "Bob", user_id: "@pbob:home.example" }],
+            next_cursor: "user-2",
+        };
+        fetchMock.mockResolvedValueOnce(json(response));
+        const controller = new AbortController();
+        const req = {
+            org_id: "00000000-0000-4000-8000-000000000001",
+            query: "bob",
+            cursor: "user-1",
+            limit: 25,
+        };
+        await expect(resolveMatrixContacts(req, controller.signal)).resolves.toEqual(response);
+        expect(calls()[0]).toMatchObject({
+            method: "POST",
+            body: JSON.stringify(req),
+            signal: controller.signal,
+        });
+        expect(calls()[0].url).toMatch(/\/api\/matrix\/contacts\/resolve$/);
     });
 });

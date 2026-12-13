@@ -43,6 +43,8 @@ interface RoomListProps {
     onNewChat?: () => void;
     onAcceptInvite?: (roomId: string) => void;
     onDeclineInvite?: (roomId: string) => void;
+    inviteBusy?: Readonly<Record<string, "accept" | "decline">>;
+    inviteErrors?: Readonly<Record<string, string>>;
     onShowDevices?: () => void;
 }
 
@@ -56,6 +58,8 @@ export function RoomList({
     onNewChat,
     onAcceptInvite,
     onDeclineInvite,
+    inviteBusy,
+    inviteErrors,
     onShowDevices,
 }: RoomListProps) {
     const [query, setQuery] = useState("");
@@ -190,6 +194,14 @@ export function RoomList({
                                             room={inviteRoom}
                                             onAccept={onAcceptInvite}
                                             onDecline={onDeclineInvite}
+                                            busyAction={
+                                                inviteBusy?.[inviteRoom.roomId] ??
+                                                null
+                                            }
+                                            error={
+                                                inviteErrors?.[inviteRoom.roomId] ??
+                                                null
+                                            }
                                         />
                                     ))}
                                 </div>

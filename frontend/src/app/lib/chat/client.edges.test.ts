@@ -256,4 +256,29 @@ describe("the outbox and the queue", () => {
         expect(h.client.rooms().map((r) => r.lastActivityTs)).toEqual([null, null]);
         await h.client.stop();
     });
+
+    it("exposes m.direct mappings via directRooms()", async () => {
+        const h = await harness();
+        await started(
+            h,
+            syncBody(
+                "s1",
+                { join: { [ROOM]: joined({ state: [encryptionEvent()] }) } },
+                {
+                    account_data: {
+                        events: [
+                            {
+                                type: "m.direct",
+                                content: {
+                                    [BOB]: [ROOM, ROOM2],
+                                },
+                            },
+                        ],
+                    },
+                },
+            ),
+        );
+        expect(h.client.directRooms()).toEqual({ [BOB]: [ROOM, ROOM2] });
+        await h.client.stop();
+    });
 });

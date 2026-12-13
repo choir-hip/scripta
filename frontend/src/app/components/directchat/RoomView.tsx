@@ -10,8 +10,10 @@ import {
     MessageSquare,
     MoreHorizontal,
     ShieldAlert,
+    UserPlus,
     Users,
 } from "lucide-react";
+import type { RoomActionResult } from "@/app/lib/chat/roomActions";
 import type {
     MemberState,
     RoomSummary,
@@ -72,7 +74,10 @@ interface RoomViewProps {
     memberIdentity?: Readonly<Record<string, MemberIdentityStatus>>;
     onAcceptIdentityChange?: (userIds: readonly string[]) => void;
     onShowIdentityDetails?: (userIds: readonly string[]) => void;
-    onLeaveRoom?: (roomId: string) => void;
+    onInviteMember?: (roomId: string) => void;
+    onLeaveRoom?: (
+        roomId: string,
+    ) => void | Promise<RoomActionResult | void>;
     resolveArtifactEmbed?: ArtifactEmbedResolver;
     timelineLoading?: boolean;
 }
@@ -116,6 +121,7 @@ export function RoomView({
     memberIdentity = {},
     onAcceptIdentityChange,
     onShowIdentityDetails,
+    onInviteMember,
     onLeaveRoom,
     resolveArtifactEmbed,
     timelineLoading = false,
@@ -123,6 +129,8 @@ export function RoomView({
     const [membersOpen, setMembersOpen] = useState(false);
     const [loadingOlder, setLoadingOlder] = useState(false);
     const [leaveConfirmOpen, setLeaveConfirmOpen] = useState(false);
+    const [leaving, setLeaving] = useState(false);
+    const [leaveError, setLeaveError] = useState<string | null>(null);
     const [scrollBottomRoomId, setScrollBottomRoomId] = useState<string | null>(
         null,
     );
@@ -291,9 +299,19 @@ export function RoomView({
                             >
                                 {membersOpen ? "Hide members" : "Show members"}
                             </LiquidDropdownItem>
+                            {!isDirect && onInviteMember && (
+                                <LiquidDropdownItem
+                                    onSelect={() => onInviteMember(room.roomId)}
+                                >
+                                    Invite member
+                                </LiquidDropdownItem>
+                            )}
                             {onLeaveRoom && (
                                 <LiquidDropdownItem
-                                    onSelect={() => setLeaveConfirmOpen(true)}
+                                    onSelect={() => {
+                                        setLeaveError(null);
+                                        setLeaveConfirmOpen(true);
+                                    }}
                                     className="text-red-700 focus:text-red-700"
                                 >
                                     Leave room
@@ -466,9 +484,23 @@ export function RoomView({
                         aria-label="Room members"
                         className="w-full shrink-0 overflow-y-auto p-3 md:w-64 md:border-l md:border-gray-200"
                     >
-                        <h3 className="mb-2 text-xs font-semibold text-gray-500">
-                            Members ({members.length})
-                        </h3>
+                        <div className="mb-2 flex items-center justify-between gap-2">
+                            <h3 className="text-xs font-semibold text-gray-500">
+                                Members ({members.length})
+                            </h3>
+                            {!isDirect && onInviteMember && (
+                                <TextButtonUI
+                                    size="sm"
+                                    onClick={() => onInviteMember(room.roomId)}
+                                >
+                                    <UserPlus
+                                        aria-hidden="true"
+                                        className="h-3.5 w-3.5"
+                                    />
+                                    Invite
+                                </TextButtonUI>
+                            )}
+                        </div>
                         <ul className="space-y-2">
                             {members.map((member) => {
                                 const identity =
@@ -530,14 +562,48 @@ export function RoomView({
             <ConfirmPopup
                 open={leaveConfirmOpen}
                 title="Leave room?"
-                message="You will stop receiving new messages from this room. Past messages on this browser remain hidden unless you rejoin and receive new ones."
+                message={
+                    leaveError ? (
+                        <span role="alert" className="text-red-700">
+                            {leaveError}
+                        </span>
+                    ) : (
+                        "You will stop receiving new messages from this room. Past messages on this browser remain hidden unless you rejoin and receive new ones."
+                    )
+                }
                 confirmLabel="Leave room"
                 confirmVariant="danger"
+                confirmStatus={leaving ? "loading" : "idle"}
                 onConfirm={() => {
-                    setLeaveConfirmOpen(false);
-                    onLeaveRoom?.(room.roomId);
+                    if (leaving) return;
+                    if (!onLeaveRoom) {
+                        setLeaveConfirmOpen(false);
+                        return;
+                    }
+                    setLeaving(true);
+                    setLeaveError(null);
+                    void Promise.resolve(onLeaveRoom(room.roomId))
+                        .then((res) => {
+                            if (res && "ok" in res && !res.ok) {
+                                setLeaveError(res.message);
+                                return;
+                            }
+                            setLeaveConfirmOpen(false);
+                        })
+                        .catch(() => {
+                            setLeaveError(
+                                "Could not leave this room. Please try again.",
+                            );
+                        })
+                        .finally(() => {
+                            setLeaving(false);
+                        });
                 }}
-                onCancel={() => setLeaveConfirmOpen(false)}
+                onCancel={() => {
+                    if (leaving) return;
+                    setLeaveError(null);
+                    setLeaveConfirmOpen(false);
+                }}
             />
         </section>
     );

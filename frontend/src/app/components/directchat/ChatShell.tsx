@@ -1,7 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
-import { MessageSquare } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ArrowLeft, MessageSquare } from "lucide-react";
 import type {
     MemberState,
     RoomSummary,
@@ -10,11 +10,16 @@ import type {
 } from "@/app/lib/chat/model";
 import { EmptyState } from "@/app/components/ui/empty-state";
 import { LIQUID_GLASS_FLOAT_CLASS } from "@/app/components/ui/liquid-surface";
+import { GlassIconButtonUI } from "@/shared/ui/GlassIconButtonUI";
 import { PillButtonUI } from "@/shared/ui/PillButtonUI";
 import { cn } from "@/app/lib/utils";
+import { InviteCard } from "./InviteCard";
+import { InviteMemberModal } from "./InviteMemberModal";
+import { NewChatModal } from "./NewChatModal";
 import { RoomList } from "./RoomList";
 import { RoomView } from "./RoomView";
 import { StatusBanners } from "./StatusBanners";
+import { roomDisplayTitle } from "./messages";
 import type { ChatReadySession, ChatWorkspaceClient } from "./types";
 
 interface ChatShellProps {
@@ -43,17 +48,20 @@ function readClientSnapshot(
     }
     const selectedRoom =
         selectedRoomId !== null ? client.room(selectedRoomId) : null;
+    const isJoinedRoom = selectedRoom?.membership === "join";
     return {
         rooms,
         membersMap,
         status: client.status(),
         selectedRoom,
         selectedMembers:
-            selectedRoom !== null
+            isJoinedRoom && selectedRoom !== null
                 ? (membersMap.get(selectedRoom.roomId) ?? [])
                 : [],
         selectedTimeline:
-            selectedRoom !== null ? client.timeline(selectedRoom.roomId) : null,
+            isJoinedRoom && selectedRoom !== null
+                ? client.timeline(selectedRoom.roomId)
+                : null,
     };
 }
 
@@ -76,9 +84,11 @@ export function ChatShell({
         memberIdentity,
         onAcceptIdentityChange,
         onShowIdentityDetails,
+        roomActions,
         onAcceptInvite,
         onDeclineInvite,
         onLeaveRoom,
+        onInviteMember,
         onNewChat,
         onShowDevices,
         resolveArtifactEmbed,
@@ -89,13 +99,26 @@ export function ChatShell({
     const [selectedRoomId, setSelectedRoomId] = useState<string | null>(
         initialRoomId,
     );
+    const selectedRoomIdRef = useRef<string | null>(initialRoomId);
+    const inviteBusyRef = useRef<Set<string>>(new Set());
     const [snapshot, setSnapshot] = useState<ClientSnapshot>(() =>
         readClientSnapshot(client, initialRoomId),
     );
     // In-memory only (D-UNSENT-TEXT): never written to IndexedDB or Web Storage.
     const [drafts, setDrafts] = useState<Record<string, string>>({});
+    const [newChatOpen, setNewChatOpen] = useState(false);
+    const [inviteModalRoomId, setInviteModalRoomId] = useState<string | null>(
+        null,
+    );
+    const [inviteBusy, setInviteBusy] = useState<
+        Record<string, "accept" | "decline">
+    >({});
+    const [inviteErrors, setInviteErrors] = useState<Record<string, string>>(
+        {},
+    );
 
     useEffect(() => {
+        selectedRoomIdRef.current = initialRoomId;
         setSelectedRoomId(initialRoomId);
     }, [initialRoomId]);
 
@@ -106,11 +129,6 @@ export function ChatShell({
         });
     }, [client, selectedRoomId]);
 
-    useEffect(() => {
-        client.focusRoom(selectedRoomId);
-        return () => client.focusRoom(null);
-    }, [client, selectedRoomId]);
-
     const {
         rooms,
         membersMap,
@@ -119,6 +137,17 @@ export function ChatShell({
         selectedMembers,
         selectedTimeline,
     } = snapshot;
+
+    const selectedJoinedRoom =
+        selectedRoom?.membership === "join" ? selectedRoom : null;
+    const selectedInviteRoom =
+        selectedRoom?.membership === "invite" ? selectedRoom : null;
+    const focusedJoinedRoomId = selectedJoinedRoom?.roomId ?? null;
+
+    useEffect(() => {
+        client.focusRoom(focusedJoinedRoomId);
+        return () => client.focusRoom(null);
+    }, [client, focusedJoinedRoomId]);
 
     const hasUnsentDraft = Object.values(drafts).some(
         (text) => text.trim().length > 0,
@@ -142,11 +171,127 @@ export function ChatShell({
     );
 
     function selectRoom(roomId: string | null) {
+        selectedRoomIdRef.current = roomId;
         setSelectedRoomId(roomId);
         onSelectRoomRoute?.(roomId);
     }
 
-    const showRoomPaneOnMobile = selectedRoom !== null;
+    function clearInviteBusy(roomId: string) {
+        setInviteBusy((prev) => {
+            if (!Object.hasOwn(prev, roomId)) return prev;
+            const next = { ...prev };
+            delete next[roomId];
+            return next;
+        });
+    }
+
+    function clearInviteError(roomId: string) {
+        setInviteErrors((prev) => {
+            if (!Object.hasOwn(prev, roomId)) return prev;
+            const next = { ...prev };
+            delete next[roomId];
+            return next;
+        });
+    }
+
+    async function handleInviteAction(
+        roomId: string,
+        kind: "accept" | "decline",
+    ) {
+        if (inviteBusyRef.current.has(roomId)) return;
+        const handler =
+            kind === "accept"
+                ? roomActions
+                    ? (id: string) => roomActions.acceptInvite(id)
+                    : onAcceptInvite
+                : roomActions
+                  ? (id: string) => roomActions.declineInvite(id)
+                  : onDeclineInvite;
+        if (!handler) return;
+
+        inviteBusyRef.current.add(roomId);
+        clearInviteError(roomId);
+        setInviteBusy((prev) => ({ ...prev, [roomId]: kind }));
+        try {
+            const res = await handler(roomId);
+            if (res && "ok" in res) {
+                if (!res.ok) {
+                    setInviteErrors((prev) => ({
+                        ...prev,
+                        [roomId]: res.message,
+                    }));
+                    return;
+                }
+                if (kind === "accept") {
+                    selectRoom(res.roomId);
+                } else if (selectedRoomIdRef.current === roomId) {
+                    selectRoom(null);
+                }
+            }
+        } catch {
+            setInviteErrors((prev) => ({
+                ...prev,
+                [roomId]:
+                    kind === "accept"
+                        ? "Could not join this room. Please try again."
+                        : "Could not decline this invite. Please try again.",
+            }));
+        } finally {
+            inviteBusyRef.current.delete(roomId);
+            clearInviteBusy(roomId);
+        }
+    }
+
+    async function handleLeaveRoom(roomId: string) {
+        const handler = roomActions
+            ? (id: string) => roomActions.leaveRoom(id)
+            : onLeaveRoom;
+        if (!handler) return;
+        const res = await handler(roomId);
+        const succeeded = !res || !("ok" in res) || res.ok;
+        if (succeeded) {
+            setDrafts((prev) => {
+                if (!Object.hasOwn(prev, roomId)) return prev;
+                const next = { ...prev };
+                delete next[roomId];
+                return next;
+            });
+            if (selectedRoomIdRef.current === roomId) {
+                selectRoom(null);
+            }
+        }
+        return res;
+    }
+
+    const canNewChat = Boolean(roomActions || onNewChat);
+    const canAcceptInvite = Boolean(roomActions || onAcceptInvite);
+    const canDeclineInvite = Boolean(roomActions || onDeclineInvite);
+    const canLeaveRoom = Boolean(roomActions || onLeaveRoom);
+    const canInviteMember = Boolean(roomActions || onInviteMember);
+
+    function handleNewChatTrigger() {
+        if (roomActions) {
+            setNewChatOpen(true);
+        }
+        onNewChat?.();
+    }
+
+    function handleInviteMemberTrigger(roomId: string) {
+        if (roomActions) {
+            setInviteModalRoomId(roomId);
+        }
+        onInviteMember?.(roomId);
+    }
+
+    const inviteModalRoom =
+        inviteModalRoomId !== null
+            ? rooms.find((r) => r.roomId === inviteModalRoomId) ?? null
+            : null;
+    const inviteModalMembers =
+        inviteModalRoom !== null ? membersByRoom(inviteModalRoom.roomId) : [];
+
+    const showRoomPaneOnMobile =
+        selectedJoinedRoom !== null || selectedInviteRoom !== null;
 
     return (
         <div className="flex h-full min-h-0 w-full flex-1 p-2 md:p-3">
@@ -165,13 +310,25 @@ export function ChatShell({
                     <RoomList
                         rooms={rooms}
                         membersByRoom={membersByRoom}
-                        selectedRoomId={selectedRoom?.roomId ?? null}
+                        selectedRoomId={selectedJoinedRoom?.roomId ?? null}
                         status={status}
                         loading={roomsLoading}
                         onSelectRoom={(id) => selectRoom(id)}
-                        onNewChat={onNewChat}
-                        onAcceptInvite={onAcceptInvite}
-                        onDeclineInvite={onDeclineInvite}
+                        onNewChat={
+                            canNewChat ? handleNewChatTrigger : undefined
+                        }
+                        onAcceptInvite={
+                            canAcceptInvite
+                                ? (id) => void handleInviteAction(id, "accept")
+                                : undefined
+                        }
+                        onDeclineInvite={
+                            canDeclineInvite
+                                ? (id) => void handleInviteAction(id, "decline")
+                                : undefined
+                        }
+                        inviteBusy={inviteBusy}
+                        inviteErrors={inviteErrors}
                         onShowDevices={onShowDevices}
                     />
                 </div>
@@ -182,31 +339,31 @@ export function ChatShell({
                         showRoomPaneOnMobile ? "flex" : "hidden md:flex",
                     )}
                 >
-                    {selectedRoom ? (
+                    {selectedJoinedRoom ? (
                         <RoomView
-                            room={selectedRoom}
+                            room={selectedJoinedRoom}
                             ownUserId={ownUserId}
                             members={selectedMembers}
                             timeline={selectedTimeline}
                             status={status}
-                            draft={drafts[selectedRoom.roomId] ?? ""}
+                            draft={drafts[selectedJoinedRoom.roomId] ?? ""}
                             onDraftChange={(value) =>
                                 setDrafts((prev) => ({
                                     ...prev,
-                                    [selectedRoom.roomId]: value,
+                                    [selectedJoinedRoom.roomId]: value,
                                 }))
                             }
                             onSend={(text) =>
-                                client.sendText(selectedRoom.roomId, text)
+                                client.sendText(selectedJoinedRoom.roomId, text)
                             }
                             onRetrySend={(key) =>
-                                client.retrySend(selectedRoom.roomId, key)
+                                client.retrySend(selectedJoinedRoom.roomId, key)
                             }
                             onDiscardSend={(key) =>
-                                client.discardSend(selectedRoom.roomId, key)
+                                client.discardSend(selectedJoinedRoom.roomId, key)
                             }
                             onLoadOlder={() =>
-                                client.loadOlder(selectedRoom.roomId)
+                                client.loadOlder(selectedJoinedRoom.roomId)
                             }
                             onAcknowledgeContentLoss={() =>
                                 client.acknowledgeContentLoss()
@@ -215,14 +372,14 @@ export function ChatShell({
                             newDeviceNotice={newDeviceNotice}
                             onDismissNewDeviceNotice={onDismissNewDeviceNotice}
                             identityChangedUsers={
-                                identityChangedUsers?.[selectedRoom.roomId]
+                                identityChangedUsers?.[selectedJoinedRoom.roomId]
                             }
                             memberIdentity={memberIdentity}
                             onAcceptIdentityChange={
                                 onAcceptIdentityChange
                                     ? (users) =>
                                           onAcceptIdentityChange(
-                                              selectedRoom.roomId,
+                                              selectedJoinedRoom.roomId,
                                               users,
                                           )
                                     : undefined
@@ -231,15 +388,81 @@ export function ChatShell({
                                 onShowIdentityDetails
                                     ? (users) =>
                                           onShowIdentityDetails(
-                                              selectedRoom.roomId,
+                                              selectedJoinedRoom.roomId,
                                               users,
                                           )
                                     : undefined
                             }
-                            onLeaveRoom={onLeaveRoom}
+                            onInviteMember={
+                                canInviteMember
+                                    ? handleInviteMemberTrigger
+                                    : undefined
+                            }
+                            onLeaveRoom={
+                                canLeaveRoom ? handleLeaveRoom : undefined
+                            }
                             resolveArtifactEmbed={resolveArtifactEmbed}
                             timelineLoading={timelineLoading}
                         />
+                    ) : selectedInviteRoom ? (
+                        <div className="flex h-full min-h-0 flex-1 flex-col">
+                            <StatusBanners
+                                status={status}
+                                newDeviceNotice={newDeviceNotice}
+                                onDismissNewDeviceNotice={
+                                    onDismissNewDeviceNotice
+                                }
+                                onAcknowledgeContentLoss={() =>
+                                    client.acknowledgeContentLoss()
+                                }
+                            />
+                            <div className="flex shrink-0 items-center px-4 pt-3 md:hidden">
+                                <GlassIconButtonUI
+                                    aria-label="Back to rooms"
+                                    onClick={() => selectRoom(null)}
+                                >
+                                    <ArrowLeft
+                                        aria-hidden="true"
+                                        className="h-3.5 w-3.5"
+                                    />
+                                </GlassIconButtonUI>
+                            </div>
+                            <div className="flex flex-1 items-center justify-center p-6">
+                                <div className="w-full max-w-md">
+                                    <InviteCard
+                                        room={selectedInviteRoom}
+                                        onAccept={
+                                            canAcceptInvite
+                                                ? (id) =>
+                                                      void handleInviteAction(
+                                                          id,
+                                                          "accept",
+                                                      )
+                                                : undefined
+                                        }
+                                        onDecline={
+                                            canDeclineInvite
+                                                ? (id) =>
+                                                      void handleInviteAction(
+                                                          id,
+                                                          "decline",
+                                                      )
+                                                : undefined
+                                        }
+                                        busyAction={
+                                            inviteBusy[
+                                                selectedInviteRoom.roomId
+                                            ] ?? null
+                                        }
+                                        error={
+                                            inviteErrors[
+                                                selectedInviteRoom.roomId
+                                            ] ?? null
+                                        }
+                                    />
+                                </div>
+                            </div>
+                        </div>
                     ) : (
                         <div className="flex h-full min-h-0 flex-1 flex-col">
                             <StatusBanners
@@ -260,11 +483,11 @@ export function ChatShell({
                                     title="Select a conversation"
                                     description="Choose a direct message or group room from the list to read and send encrypted messages."
                                     action={
-                                        onNewChat ? (
+                                        canNewChat ? (
                                             <PillButtonUI
                                                 tone="black"
                                                 size="sm"
-                                                onClick={onNewChat}
+                                                onClick={handleNewChatTrigger}
                                             >
                                                 New chat
                                             </PillButtonUI>
@@ -276,6 +499,54 @@ export function ChatShell({
                     )}
                 </div>
             </div>
+
+            {roomActions && (
+                <>
+                    <NewChatModal
+                        open={newChatOpen}
+                        ownUserId={ownUserId}
+                        onClose={() => setNewChatOpen(false)}
+                        onCreated={(roomId) => selectRoom(roomId)}
+                        lookupProfile={(userId) =>
+                            roomActions.lookupProfile(userId)
+                        }
+                        createDirectRoom={(userId) =>
+                            roomActions.createDirectRoom(userId)
+                        }
+                        createGroupRoom={(args) =>
+                            roomActions.createGroupRoom(args)
+                        }
+                        listOrganizations={roomActions.listOrganizations}
+                        resolveContacts={roomActions.resolveContacts}
+                    />
+                    <InviteMemberModal
+                        open={inviteModalRoom !== null}
+                        roomId={inviteModalRoom?.roomId ?? ""}
+                        roomTitle={
+                            inviteModalRoom
+                                ? roomDisplayTitle(inviteModalRoom)
+                                : ""
+                        }
+                        ownUserId={ownUserId}
+                        existingMemberIds={inviteModalMembers
+                            .filter(
+                                (m) =>
+                                    m.membership === "join" ||
+                                    m.membership === "invite",
+                            )
+                            .map((m) => m.userId)}
+                        onClose={() => setInviteModalRoomId(null)}
+                        lookupProfile={(userId) =>
+                            roomActions.lookupProfile(userId)
+                        }
+                        inviteMember={(rId, uId) =>
+                            roomActions.inviteMember(rId, uId)
+                        }
+                        listOrganizations={roomActions.listOrganizations}
+                        resolveContacts={roomActions.resolveContacts}
+                    />
+                </>
+            )}
         </div>
     );
 }
