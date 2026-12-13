@@ -256,4 +256,37 @@ describe("SettingsPage Google email changes", () => {
             ),
         ).toBeInTheDocument();
     });
+
+    it("states truthfully what account deletion does and does not remove, and links to /delete-account", async () => {
+        const user = userEvent.setup();
+        render(<SettingsPage />);
+
+        const rowLink = screen.getByRole("link", {
+            name: "What deletion removes",
+        });
+        expect(rowLink).toHaveAttribute("href", "/delete-account");
+        expect(
+            screen.queryByText(/permanently delete your account/i),
+        ).not.toBeInTheDocument();
+
+        await user.click(
+            screen.getByRole("button", { name: "Delete account" }),
+        );
+
+        const dialog = screen.getByRole("dialog", { name: "Delete account?" });
+        expect(dialog).not.toHaveTextContent(/permanently delete/i);
+        expect(dialog).toHaveTextContent(/signs you out everywhere/i);
+        expect(dialog).toHaveTextContent(
+            /assistant's stored conversation transcripts/i,
+        );
+        expect(dialog).toHaveTextContent(
+            /chat-server admin can technically reactivate an erased chat account/i,
+        );
+        expect(dialog).toHaveTextContent(
+            /stay on recipients' devices, other servers, and this server as encrypted copies/i,
+        );
+        expect(
+            screen.getByRole("link", { name: "Full deletion details" }),
+        ).toHaveAttribute("href", "/delete-account");
+    });
 });

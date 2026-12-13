@@ -117,21 +117,26 @@ test("the UI-test target is found by its marker or, once Xcode has dropped the m
   assert.equal(hasUiTestTarget(`${resaved}\t\t${UI_TEST_TARGET_ID} /* AppUITests */ = {\n`), true);
 });
 
-test("Info.plist takes the app's name and scheme from the brand", () => {
+test("Info.plist takes the app's name and scheme from the brand, with name-free permission prompts", () => {
   const plist = infoPlistBrand({ name: "Acme Desk", urlScheme: "acme" });
   assert.equal(plist.displayName, "Acme Desk");
   assert.equal(plist.urlScheme, "acme");
-  assert.match(plist.usageDescriptions.NSCameraUsageDescription, /^Acme Desk uses the camera/);
+  assert.equal(plist.usageDescriptions.NSCameraUsageDescription, "Used when you scan a document.");
   assert.match(plist.usageDescriptions.NSSpeechRecognitionUsageDescription, /\$\(MIKE_DEVICE_NAME\)/);
+  for (const text of Object.values(plist.usageDescriptions)) {
+    assert.doesNotMatch(text, /\bAcme Desk\b/i);
+  }
   assert.throws(() => infoPlistBrand({ name: "Acme", urlScheme: "Bad Scheme" }), /invalid URL scheme/);
   assert.throws(() => infoPlistBrand({ name: " ", urlScheme: "acme" }), /no name/);
 });
 
-test("the repository's brand gives a valid Info.plist", () => {
+test("the repository's brand gives a valid Info.plist without any product name in permission prompts", () => {
   const brand = JSON.parse(readFileSync(new URL("../../packages/brand/brand.json", import.meta.url), "utf8"));
   const plist = infoPlistBrand(brand);
   assert.equal(plist.displayName, brand.name);
   for (const text of Object.values(plist.usageDescriptions)) {
-    for (const former of brand.formerNames) assert.doesNotMatch(text, new RegExp(`\\b${former}\\b`));
+    for (const guarded of [brand.name, ...brand.formerNames]) {
+      assert.doesNotMatch(text, new RegExp(`\\b${guarded}\\b`, "i"));
+    }
   }
 });

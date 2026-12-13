@@ -1,9 +1,11 @@
 "use client";
 
+import Link from "next/link";
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { Trash2 } from "lucide-react";
 import { PillButtonUI } from "@/shared/ui/PillButtonUI";
+import { textButtonUIClassName } from "@/shared/ui/TextButtonUI.styles";
 import { Modal } from "@/app/components/modals/Modal";
 import { FieldLabel } from "@/app/components/ui/form-field";
 import { SettingsTextInput } from "@/app/components/settings/SettingsTextInput";
@@ -382,8 +384,17 @@ export default function SettingsPage() {
             <div className="min-w-0 space-y-1">
               <SettingsLabel>Delete account</SettingsLabel>
               <SettingsDescription>
-                Permanently delete your account and all associated data. This
-                action cannot be undone.
+                Delete your account, personal projects, documents, memory, and
+                app records. Some server copies and sent chat messages stay.{" "}
+                <Link
+                  href="/delete-account"
+                  className={textButtonUIClassName({
+                    className:
+                      "inline px-0 text-[length:inherit] text-blue-600 underline-offset-2 hover:text-blue-700 hover:underline",
+                  })}
+                >
+                  What deletion removes
+                </Link>
               </SettingsDescription>
             </div>
             <PillButtonUI
@@ -403,7 +414,41 @@ export default function SettingsPage() {
       <ConfirmPopup
         open={deleteConfirm}
         title="Delete account?"
-        message="This will permanently delete your account and all associated data. This action cannot be undone."
+        message={
+          <div className="space-y-2 leading-relaxed">
+            <p>
+              This signs you out everywhere and erases your account, profile,
+              stored credentials, personal projects, documents, workflows,
+              tabular reviews, personal and private-project memory, audit log
+              entries, and the app&apos;s chat records. Organization projects
+              and content stay with the organization.
+            </p>
+            <p>
+              Not removed today: the assistant&apos;s stored conversation
+              transcripts and cited source copies, workstation files, backups
+              until they expire, and data sent to model providers.
+            </p>
+            <p>
+              Where chat between people is turned on, your chat account is
+              closed first (devices and keys removed, keeping only an unowned
+              record so its id is not reused), though a chat-server admin can
+              technically reactivate an erased chat account. Chat messages and
+              files you sent stay on recipients&apos; devices, other servers,
+              and this server as encrypted copies, and cannot be recalled.
+            </p>
+            <p>
+              <Link
+                href="/delete-account"
+                className={textButtonUIClassName({
+                  className:
+                    "inline px-0 text-[length:inherit] text-blue-600 underline-offset-2 hover:text-blue-700 hover:underline",
+                })}
+              >
+                Full deletion details
+              </Link>
+            </p>
+          </div>
+        }
         confirmLabel="Delete"
         confirmVariant="danger"
         confirmStatus={isDeleting ? "loading" : "idle"}

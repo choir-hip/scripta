@@ -75,9 +75,10 @@ export function hasUiTestTarget(pbx) {
 
 /**
  * What the app's Info.plist takes from the brand (packages/brand/brand.json):
- * the name under the icon, the permission prompts that name the app, and
- * the URL scheme. `$(MIKE_DEVICE_NAME)` is a build setting: "iPhone", and
- * "Mac" in the Mac build.
+ * the name under the icon and the URL scheme. Permission prompts (`NS*UsageDescription`)
+ * stay free of any product name because iOS already shows the app name in the
+ * prompt (`$(MIKE_DEVICE_NAME)` is a build setting: "iPhone", and "Mac" in the
+ * Mac build).
  */
 export function infoPlistBrand(brand) {
   const name = brand.name;
@@ -87,10 +88,10 @@ export function infoPlistBrand(brand) {
     displayName: name,
     usageDescriptions: {
       NSMicrophoneUsageDescription: "The microphone is used when you dictate a message or talk in voice mode.",
-      NSSpeechRecognitionUsageDescription: `${name} turns your dictation into text on this $(MIKE_DEVICE_NAME). The recording never leaves it.`,
-      NSCameraUsageDescription: `${name} uses the camera when you scan a document.`,
-      NSPhotoLibraryUsageDescription: `${name} opens your photo library when you choose a picture to attach.`,
-      NSPhotoLibraryAddUsageDescription: `${name} saves pictures to your photo library when you ask it to.`,
+      NSSpeechRecognitionUsageDescription: "Speech recognition turns your dictation into text on this $(MIKE_DEVICE_NAME). The recording never leaves it.",
+      NSCameraUsageDescription: "Used when you scan a document.",
+      NSPhotoLibraryUsageDescription: "Opens your photo library when you choose a picture to attach.",
+      NSPhotoLibraryAddUsageDescription: "Saves pictures to your photo library when you ask it to.",
     },
     urlScheme: brand.urlScheme,
   };

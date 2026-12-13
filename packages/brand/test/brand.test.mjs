@@ -4,6 +4,7 @@ import path from "node:path";
 import { after, test } from "node:test";
 
 import { brandProblems, BrandError, guardedNames, parseBrand } from "../brand.mjs";
+import { findPermissionPromptHits, permissionPromptHits } from "../permissions.mjs";
 import { commentRanges, rewriteComments, rewriteMarkdown } from "../prose.mjs";
 import { rename, RenameError, renamedBrand } from "../rename.mjs";
 import { syncBrand, syncSurfaces } from "../sync.mjs";
@@ -309,4 +310,40 @@ test("the chat crypto package is protocol code (class F): guarded, and left alon
     assert.equal(classOf("packages/chat-crypto/src/driver.ts"), "F");
     assert.equal(classOf("packages/matrix-crypto/glue/src/lib.rs"), "F");
     assert.equal(classOf("packages/brand/brand.json"), "brand", "the control: another class");
+});
+
+test("permission prompt guard catches current and former product names while ignoring build-setting placeholders", () => {
+    assert.deepEqual(
+        findPermissionPromptHits(
+            [
+                ["ok-camera", "Used when you scan a document."],
+                ["ok-speech", "Speech recognition turns your dictation into text on this $(ZED_DEVICE_NAME)."],
+                ["bad-current", "Acme uses the camera when you scan a document."],
+                ["bad-former", "Zed saves pictures to your photo library."],
+                ["bad-lower", "zed opens your photo library."],
+            ],
+            BRAND,
+        ),
+        [
+            "bad-current names the product: Acme uses the camera when you scan a document.",
+            "bad-former names the product: Zed saves pictures to your photo library.",
+            "bad-lower names the product: zed opens your photo library.",
+        ],
+    );
+
+    const root = makeTree({
+        ...FILES,
+        "mobile/scripts/ios-project.mjs": `export function infoPlistBrand(brand) {\n  return { usageDescriptions: { NSCameraUsageDescription: \`\${brand.name} uses the camera.\`, NSPhotoLibraryUsageDescription: "Zed opens your photos." } };\n}\n`,
+        "mobile/ios/App/App/Info.plist": `<plist><dict>\n<key>NSCameraUsageDescription</key>\n<string>Zed uses the camera.</string>\n</dict></plist>\n`,
+        "desktop/electron-builder.json": `${JSON.stringify({ appId: BRAND.desktop.appId, productName: BRAND.name, mac: { extendInfo: { NSMicrophoneUsageDescription: "Acme uses the mic." } } }, null, 2)}\n`,
+    });
+    trees.push(root);
+    syncSurfaces(root);
+    const hits = permissionPromptHits(root, BRAND);
+    assert.equal(hits.length, 4);
+    assert.match(hits[0], /mobile\/scripts\/ios-project\.mjs:NSCameraUsageDescription/);
+    assert.match(hits[1], /mobile\/scripts\/ios-project\.mjs:NSPhotoLibraryUsageDescription/);
+    assert.match(hits[2], /mobile\/ios\/App\/App\/Info\.plist:NSCameraUsageDescription/);
+    assert.match(hits[3], /desktop\/electron-builder\.json:mac\.extendInfo\.NSMicrophoneUsageDescription/);
+    assert.deepEqual(syncBrand(root, { check: true }).permissionPrompts, hits);
 });

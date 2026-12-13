@@ -63,8 +63,9 @@ const has = (key) => {
   }
 };
 
-// The name under the icon, the permission prompts and the URL scheme come
-// from the brand (packages/brand/brand.json; ios-project.mjs infoPlistBrand).
+// The name under the icon and the URL scheme come from the brand
+// (packages/brand/brand.json; ios-project.mjs infoPlistBrand). Permission
+// prompts stay free of any product name (iOS shows the app name in the dialog).
 // MIKE_DEVICE_NAME is "iPhone", and "Mac" in the Mac build (MIKE_MAC_CATALYST below).
 const brand = infoPlistBrand(JSON.parse(readFileSync(new URL("../../packages/brand/brand.json", import.meta.url), "utf8")));
 const strings = { CFBundleDisplayName: brand.displayName, ...brand.usageDescriptions };

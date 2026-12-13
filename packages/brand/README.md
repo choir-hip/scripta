@@ -8,8 +8,9 @@ from here:
   by `next.config.ts`), the Word add-in's code through its `@brand` webpack
   alias, and the API through `backend/src/lib/brand.ts`;
 - the phone app's configure scripts (`mobile/scripts/configure-ios.mjs`,
-  `configure-android.mjs`) read it when they run: the name under the icon,
-  the permission prompts and the URL scheme;
+  `configure-android.mjs`) read it when they run: the name under the icon and
+  the URL scheme (iOS permission prompts stay free of any product name and are
+  checked by `brand:check` / `brand:test`);
 - everything that cannot read it at run time is written from it by
   `npm run brand:sync` (`surfaces.mjs` lists each file and the spans it owns):
   the Mac app's `productName` and packaging, its `src/brand.json`, the phone
