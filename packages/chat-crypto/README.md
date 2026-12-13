@@ -582,8 +582,14 @@ and WebKit not run):
   derived material. The page checks in `navigator.locks.query()` that this
   context still holds the owner lock, in its own mode, under the
   `clientId` it learned at acquire. If not, the answer is `not-open`. If
-  `query()` throws, or the `clientId` could not be read, nothing is
-  confirmed (fail closed). Confirms waiting together share one `query()`,
+  `query()` throws, or does not answer within the store's `closeWithinMs`,
+  nothing is confirmed (fail closed). That answer is `not-open` with its
+  own message, so `isOwnershipUnknown(error)` tells it apart from a loss.
+  The hold has NOT ended and `status()` stays `owned`: retry the call, and
+  if it keeps failing, close the store and open it again. A hold whose
+  `clientId` could not be read when the lock came is refused at once:
+  `openOwned` answers `open-failed` (`store-unavailable`), lets the lock
+  go and starts no worker. Confirms waiting together share one `query()`,
   always one started after their answers came. The client's transport,
   through `guard`, sends nothing (key-share requests, uploads) unless the
   same check passes. In Chrome, no `ok` of any kind reached the old page
@@ -688,6 +694,12 @@ discarded tab's realm ends, which lets its locks go; untested).
   `this-context`: this page already has the store; use the store it has
   (a second open is a bug). `held` by `unknown`: the lock manager could
   not be read; offer to try again.
+- `held` after "Use here" also says why, in `while`, when the owner did
+  answer: `busy` (it is serving another tab's request), `deciding` (it is
+  still asking its user, past this tab's `decideWithinMs`), or `closing`
+  (it accepted, but the lock did not come within the wait). With no
+  `while`, the owner did not ask, or a newer owner answered. This field
+  lives in the local result only; nothing on the channel changed.
 - `declined`: say that the other tab kept the chat.
 - `open-failed`: the lock was released again. With `store-in-use`, a
   frozen or stuck tab still has the store's worker: say "Chat is still
@@ -737,13 +749,19 @@ serveCryptoPort(self, (transport) => withStoreLocks(withDeviceSecret(new WasmCry
 `withDeviceSecret` is the web app's (a few lines in its worker module, not
 this package's), and does the following:
 
-- `open(params)` with a `storeName`: read the secret from IndexedDB
-  `<storeName>::device-secret`. If there is none and the store is new,
+- `open(params)` with a `storeName`: refuse a non-null `passphrase` from
+  the page (`invalid-argument`): the page never holds the secret, so one
+  arriving is a bug or a page trying to choose it. Then read the secret
+  from IndexedDB `<storeName>::device-secret`.
+- **The store is new** only when none of its databases exist: neither the
+  secret's database nor any `<storeName>::*` database of the store
+  (`indexedDB.databases()`, read under the worker locks). Only then
   generate 32 bytes with `crypto.getRandomValues`, encode them as unpadded
-  base64url, and write them first. Then call the inner `open` with
-  `{ ...params, passphrase: secret }`. If the read fails, open nothing.
-  Never make a second secret for an existing store
-  (`wrong-passphrase`).
+  base64url, and write them before the first `open`. Then call the inner
+  `open` with `{ ...params, passphrase: secret }`. A store that exists
+  without its secret (cleared in part) is never given a new one: open
+  nothing, and answer as for a lost device (`wrong-passphrase` would follow
+  otherwise). If the read fails, open nothing.
 - `destroy(storeName)`: delete that database after the inner `destroy`
   succeeds.
 - Pass every other method through.
@@ -751,6 +769,14 @@ this package's), and does the following:
 The secret never crosses the worker boundary: the protocol carries the
 page's `null`. Inside `withStoreLocks`, a second tab's worker cannot race
 the first secret's write.
+
+What this does and does not protect: the secret is at rest in IndexedDB
+beside the store it unlocks, and **any script of the origin can read it
+from there**. Keeping it off the page keeps it out of the protocol's
+messages and out of page memory (logs, crash reports, a page-side bug
+that echoes parameters). It does not protect against same-origin code, nor
+against anyone who can read the browser profile. That is the browser
+limit design C.1 states.
 
 **Without the lock** (the Chrome test's control, two tabs opening one
 store directly, with no worker locks either): both machines open
@@ -1403,6 +1429,9 @@ its name; the file limit is an hour, for a loaded machine.
 | A browser worker serves a stored store only through `withStoreLocks` (or the named opt-out) | `serveCryptoPort` | "serveCryptoPort in a browser worker…" (mutations: no check; port not marked; opt-out ignored); Chrome 4e (a bare worker) |
 | The alive lock goes only with the realm, even when its teardown is slow | `WorkerStoreLocks.stopOnLoss` | "a stolen worker whose realm takes a while to end…" (alive lock let go at the loss; both let go) |
 | A worker deletes another store only after closing its own | `refuseOtherStoreDestroy` | "a worker with one store open refuses to delete another…" |
+| A confirm uses a query begun after its answer arrived; the hold re-checked after the query; the mode compared | `Hold.confirm`, `queryHeld` | "an answer that arrives while a query() runs…", "a hold that ends while its confirm's query runs…", "the confirm checks the lock's mode…" |
+| A confirm the lock manager cannot answer (throws, or past the close bound) fails closed, told apart from a loss | `queryHeld`, `isOwnershipUnknown` | "query() throwing…", "a query() that never settles…" |
+| A hold without a `clientId` is refused at open | `refuseUnidentified` | "an owner whose `clientId` could not be read is refused at open…" (opened with every ok refused) |
 | One request served at a time, the others answered `busy`; then the next is served | `busyWhileHandingOver`, `resetAfterHandOver` | "two requesters racing…" (no busy answer); "after one hand-over request is served, the owner serves the next" (never reset) |
 | A stale WORKER stops by itself at the steal: no call after, its calls in flight answered `not-open`, the new machine only once it is gone | `WorkerStoreLocks.writerOptions`, `failInFlight`, `stopOnLoss` | "a busy page with a live worker (seat A's case): the old worker stops by itself…" (no worker lock; calls in flight not failed; not stopped; the writer lock waited for, not stolen); Chrome 4, 4b ×10 |
 | A worker that cannot stop keeps the store: the new open answers `store-in-use` | `WorkerStoreLocks.waitForPreviousWorker` | "an old worker that cannot stop (hung, or frozen with its tab)…" (no wait); Chrome 4c, 4d |

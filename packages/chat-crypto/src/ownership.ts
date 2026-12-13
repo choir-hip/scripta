@@ -167,11 +167,19 @@ export type HoldLoss = Exclude<HoldEnd, "released">;
 export type HoldRole = "owner" | "reader";
 /** Who holds a store this context could not take. */
 export type Holder = "owner" | "readers" | "this-context" | "unknown";
+/**
+ * Why a "Use here" ended `held` by an owner that answered (no field: it
+ * did not ask, or a new owner answered): `busy` (serving another request),
+ * `deciding` (still deciding at this side's cap), `closing` (accepted, but
+ * the lock did not come within the wait). A local result: nothing on the
+ * channel changes.
+ */
+export type HeldWhile = "busy" | "deciding" | "closing";
 
 /** The result of trying to take a store's lock. */
 export type AcquireResult =
     | { readonly status: "acquired"; readonly lock: StoreLock; readonly via: "free" | "hand-over" | "steal" }
-    | { readonly status: "held"; readonly holder: Holder }
+    | { readonly status: "held"; readonly holder: Holder; readonly while?: HeldWhile }
     | { readonly status: "declined" }
     | { readonly status: "unsupported"; readonly missing: readonly MissingFeature[] };
 
@@ -199,6 +207,9 @@ export interface HandOverService {
     readonly resume: () => Promise<boolean>;
 }
 
+/** A confirm's answer: still held, lost, or unknown (the lock manager failed or did not answer within the bound: fail closed). */
+export type Confirmed = "held" | "lost" | "unknown";
+
 /** A held lock on one store. */
 export interface StoreLock {
     readonly storeName: string;
@@ -206,8 +217,10 @@ export interface StoreLock {
     readonly tenure: string;
     readonly held: boolean;
     readonly ended: Promise<HoldEnd>;
-    /** Whether this context still holds the lock in the lock manager's own view (an owner's `clientId`). */
-    confirm(): Promise<boolean>;
+    /** Whether this context still holds the lock in the lock manager's own view (its `clientId`): `unknown` if the lock manager failed or did not answer in time. */
+    confirm(): Promise<Confirmed>;
+    /** Whether this context's `clientId` was read when the lock came (without it nothing can be confirmed). */
+    readonly identified: boolean;
     release(): Promise<void>;
     serveHandOver(service: HandOverService): void;
 }
@@ -274,7 +287,7 @@ export interface OwnedStore {
 
 export type OpenOwnedResult =
     | { readonly status: "opened"; readonly store: OwnedStore; readonly info: OpenInfo; readonly via: "free" | "hand-over" | "steal" }
-    | { readonly status: "held"; readonly holder: Holder }
+    | { readonly status: "held"; readonly holder: Holder; readonly while?: HeldWhile }
     | { readonly status: "declined" }
     | { readonly status: "unsupported"; readonly missing: readonly MissingFeature[] }
     /** The lock was taken and released again: the open failed (`store-in-use`: another tab's worker has not stopped). */
@@ -299,7 +312,7 @@ export interface OpenOwnedOptions {
 export type DestroyStoreResult =
     | { readonly status: "destroyed" }
     | { readonly status: "failed"; readonly error: CryptoError }
-    | { readonly status: "held"; readonly holder: Holder }
+    | { readonly status: "held"; readonly holder: Holder; readonly while?: HeldWhile }
     | { readonly status: "declined" }
     | { readonly status: "unsupported"; readonly missing: readonly MissingFeature[] };
 
@@ -479,19 +492,26 @@ class Hold implements StoreLock {
     }
 
     /** The next query, not yet started: every confirm asked before it starts shares it. */
-    private nextQuery: Promise<boolean> | null = null;
+    private nextQuery: Promise<Confirmed> | null = null;
     /** The query running. */
-    private runningQuery: Promise<boolean> | null = null;
+    private runningQuery: Promise<Confirmed> | null = null;
+    /** How long a confirm waits for `query()` (the owned store's close bound); past it: `unknown`. */
+    confirmWithinMs = DEFAULT_CLOSE_WITHIN_MS;
 
-    confirm(): Promise<boolean> {
-        if (!this.held) return Promise.resolve(false);
-        if (!this.owner.confirmBeforeSending()) return Promise.resolve(this.held);
+    get identified(): boolean {
+        return this.clientId !== null;
+    }
+
+    confirm(): Promise<Confirmed> {
+        const yes = (b: boolean): Confirmed => (b ? "held" : "lost");
+        if (!this.held) return Promise.resolve("lost");
+        if (!this.owner.confirmBeforeSending()) return Promise.resolve(yes(this.held));
         // This context's id could not be read when the lock came: nothing can be confirmed, so nothing is.
-        if (this.clientId === null) return Promise.resolve(this.owner.confirmWithoutClientId() && this.held);
+        if (this.clientId === null) return Promise.resolve(this.owner.confirmWithoutClientId() && this.held ? "held" : "unknown");
         if (this.nextQuery) return this.nextQuery;
         // A query already running may have looked before the answer being confirmed came: the next one starts after it.
-        const after = this.runningQuery ?? Promise.resolve(true);
-        const next: Promise<boolean> = after.then(() => {
+        const after = this.runningQuery ?? Promise.resolve<Confirmed>("held");
+        const next: Promise<Confirmed> = after.then(() => {
             if (this.nextQuery === next) this.nextQuery = null;
             const running = this.queryHeld();
             this.runningQuery = running;
@@ -504,15 +524,20 @@ class Hold implements StoreLock {
         return next;
     }
 
-    private async queryHeld(): Promise<boolean> {
+    private async queryHeld(): Promise<Confirmed> {
+        let q: Awaited<ReturnType<LockManagerLike["query"]>> | null;
         try {
-            const q = await this.owner.env.locks!.query();
-            const name = storeLockName(this.storeName);
-            const mode = this.owner.lockMode(this.role);
-            return this.held && (q.held ?? []).some((h) => h.name === name && h.mode === mode && h.clientId === this.clientId);
+            // A query() that never settles: unknown at the bound.
+            q = await within(this.owner.env.clock, this.owner.env.locks!.query(), this.confirmWithinMs, null);
         } catch {
-            return false;
+            q = null;
         }
+        // The hold may have ended while the query ran (a close, a hand-over's release).
+        if (!this.held) return "lost";
+        if (q === null) return "unknown";
+        const name = storeLockName(this.storeName);
+        const mode = this.owner.lockMode(this.role);
+        return (q.held ?? []).some((h) => h.name === name && h.mode === mode && h.clientId === this.clientId) ? "held" : "lost";
     }
 
     async release(): Promise<void> {
@@ -715,6 +740,11 @@ export class StoreOwnership {
         return true;
     }
 
+    /** A hold whose `clientId` could not be read is refused at open (`open-failed`), not opened with every `ok` refused. */
+    refuseUnidentified(): boolean {
+        return true;
+    }
+
     /** A client whose transport did not go through the guard is refused. */
     requireGuard(): boolean {
         return true;
@@ -910,12 +940,12 @@ export class StoreOwnership {
             if (answer === "granted") return done(queued, "hand-over");
             if (answer === "declined" || answer === "busy") {
                 giveUp();
-                return finish(answer === "declined" ? { status: "declined" } : { status: "held", holder: "owner" });
+                return finish(answer === "declined" ? { status: "declined" } : { status: "held", holder: "owner", while: "busy" });
             }
             // Still deciding at this side's cap: the owner is alive and has not said yes. It keeps the store.
             if (answer === "deciding" && this.holdWhileDeciding()) {
                 giveUp();
-                return finish({ status: "held", holder: "owner" });
+                return finish({ status: "held", holder: "owner", while: "deciding" });
             }
             if (answer === "accepted") {
                 const waitMs = this.waitForOwnersClose(this.capReceivedBound(reply("accepted")!.closeWithinMs, releaseMs), releaseMs);
@@ -923,7 +953,7 @@ export class StoreOwnership {
                 if (got || grantedNow) return done(queued, "hand-over");
                 if (!this.stealAfterAccepted()) {
                     giveUp();
-                    return finish({ status: "held", holder: await this.holderOf(storeName) });
+                    return finish({ status: "held", holder: await this.holderOf(storeName), while: "closing" });
                 }
             }
             if ((answer === null || answer === "deciding") && this.askAgainBeforeSteal()) {
@@ -953,7 +983,7 @@ export class StoreOwnership {
      * codes) the lock manager no longer shows as this context's: answered
      * `not-open` instead.
      */
-    private guardedPort(client: () => CryptoPort, open: () => boolean, handingOver: () => boolean, confirm: () => Promise<boolean>): CryptoPort {
+    private guardedPort(client: () => CryptoPort, open: () => boolean, handingOver: () => boolean, confirm: () => Promise<Confirmed>): CryptoPort {
         const refuse = this.refuseAfterEnd();
         const every = this.confirmEveryResult();
         const port = {} as Record<PortMethod, (...args: unknown[]) => Promise<Result<unknown>>>;
@@ -963,8 +993,10 @@ export class StoreOwnership {
                 if (refuse && !open()) return err(handingOver() ? HANDING_OVER : ENDED_HERE);
                 const r = await (client()[method] as (...a: unknown[]) => Promise<Result<unknown>>).apply(client(), args);
                 const carries = every ? !UNCONFIRMED.has(method) : method === "encryptRoomEvent";
-                if (r.ok && carries && !(await confirm())) return err(ENDED_HERE);
-                return r;
+                if (!r.ok || !carries) return r;
+                const c = await confirm();
+                if (c === "unknown") return err(OWNERSHIP_UNKNOWN);
+                return c === "held" ? r : err(ENDED_HERE);
             };
         }
         return port as unknown as CryptoPort;
@@ -1016,10 +1048,14 @@ export class StoreOwnership {
             handing = false;
             ended(e);
         };
-        const confirm = async () => usable && lock !== null && (await lock.confirm());
+        const confirm = async (): Promise<Confirmed> => (usable && lock !== null ? lock.confirm() : "lost");
         const guard: TransportGuard = (transport) => ({
             send: async (request, o) => {
-                if (this.confirmBeforeSending() && !(await confirm())) return { ok: false, retryable: false, message: "this context no longer owns the store: nothing was sent" };
+                if (this.confirmBeforeSending()) {
+                    const c = await confirm();
+                    if (c === "unknown") return { ok: false, retryable: false, message: OWNERSHIP_UNKNOWN.message };
+                    if (c !== "held") return { ok: false, retryable: false, message: "this context no longer owns the store: nothing was sent" };
+                }
                 return transport.send(request, o);
             },
         });
@@ -1040,6 +1076,13 @@ export class StoreOwnership {
         if (taken.status !== "acquired") return taken;
         lock = taken.lock;
         const held = lock;
+        // Its clientId could not be read: nothing could ever be confirmed. Refused, before any worker starts.
+        if (!held.identified && this.refuseUnidentified()) {
+            await held.release();
+            end("closed");
+            return { status: "open-failed", error: UNIDENTIFIED };
+        }
+        if (held instanceof Hold) held.confirmWithinMs = closeWithinMs;
         client = this.guardedClient(options.newClient, guard);
         if (!client) {
             await held.release();
@@ -1192,6 +1235,18 @@ export class StoreOwnership {
 const LIFECYCLE = new Set<string>(["open", "close", "destroy", "recreate"]);
 /** The one method whose `ok` carries nothing of the store (the worker's health): every other `ok` is confirmed. */
 const UNCONFIRMED = new Set<string>(["health"]);
+/** A confirm the lock manager could not answer (it failed, or not within the bound): nothing handed over, the hold not ended. */
+const OWNERSHIP_UNKNOWN: CryptoError = {
+    code: "not-open",
+    message: "ownership unknown: the lock manager did not answer, so this answer was not handed over; the store is still this context's as far as it knows: retry the call, or close and open again",
+};
+const UNIDENTIFIED: CryptoError = { code: "store-unavailable", message: "the lock manager did not show this context's id, so ownership could never be confirmed: nothing was opened" };
+
+/** Whether `error` is a confirm the lock manager could not answer (`not-open`, the hold NOT ended: retry), not a loss. */
+export function isOwnershipUnknown(error: CryptoError): boolean {
+    return error.code === "not-open" && error.message === OWNERSHIP_UNKNOWN.message;
+}
+
 const NO_GUARD: CryptoError = { code: "invalid-argument", message: "newClient must pass its transport through the guard it is given", argument: "newClient" };
 const ENDED_HERE: CryptoError = { code: "not-open", message: "this context no longer has the store (another context owns it now)" };
 const HANDING_OVER: CryptoError = { code: "not-open", message: "a hand-over to another context is in progress: wait for the store's end, it may still stay here" };

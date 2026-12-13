@@ -19,6 +19,7 @@ import { gate, Machine, PageClient, params, Rig, StoreModel, type WorkerWrap } f
 import {
     DEFAULT_CLOSE_WITHIN_MS,
     handOverChannelName,
+    isOwnershipUnknown,
     MAX_BOUND_MS,
     MIN_BOUND_MS,
     OWNERSHIP_PROTOCOL_VERSION,
@@ -38,7 +39,7 @@ import {
 import { storeAliveLockName, storeWriterLockName, WorkerStoreLocks, withStoreLocks } from "../src/worker-protocol/store-locks.ts";
 import * as main from "../src/index.ts";
 import * as workerEntry from "../src/worker-protocol/index.ts";
-import type { CryptoPort, Result } from "../src/port.ts";
+import { PORT_METHODS, type CryptoPort, type Result } from "../src/port.ts";
 
 type Make = (env: OwnershipEnv) => StoreOwnership;
 const real: Make = (env) => new StoreOwnership(env);
@@ -193,6 +194,7 @@ describe("the owner lock: names, messages and the public entry", () => {
             "err",
             "forbidTestDoubles",
             "indexedDbStorageFactory",
+            "isOwnershipUnknown",
             "memoryStorageFactory",
             "ok",
             "openOwned",
@@ -917,7 +919,7 @@ rule(
                 const loser = (await settledNow(tb)).done ? tb : tc;
                 const early = await settledNow(loser);
                 assert.ok(early.done, "the second requester was answered at once");
-                assert.deepEqual(early.done && early.value, { status: "held", holder: "owner" });
+                assert.deepEqual(early.done && early.value, { status: "held", holder: "owner", while: "busy" });
                 a.machine.gates.close!.open();
             }
             await w.quiet();
@@ -963,7 +965,7 @@ rule(
             await w.advance(1);
             const r = await settledNow(taking);
             assert.ok(r.done, `close ${close}: the requester answered at ${waits} ms`);
-            assert.deepEqual(r.done && r.value, { status: "held", holder: "owner" }, "an owner that accepted is never stolen from");
+            assert.deepEqual(r.done && r.value, { status: "held", holder: "owner", while: "closing" }, "an owner that accepted is never stolen from");
             assert.deepEqual(w.origin.holders(storeLockName(STORE)).map((h) => h.ctx), ["A"], "nothing was stolen");
             a.page.unblock();
             a.machine.gates.close.open();
@@ -1396,7 +1398,7 @@ rule(
         await w.advance(1);
         const r = await settledNow(taking);
         assert.ok(r.done, "the requester answers at its cap");
-        assert.deepEqual(r.done && r.value, { status: "held", holder: "owner" }, "an owner still deciding is never stolen from");
+        assert.deepEqual(r.done && r.value, { status: "held", holder: "owner", while: "deciding" }, "an owner still deciding is never stolen from");
         await w.advance(RELEASE + ANSWER);
         assert.ok(!w.origin.journal.some((e) => e.startsWith(`steal ${storeLockName(STORE)} `)), "nothing was stolen");
         assert.deepEqual(w.origin.holders(storeLockName(STORE)).map((h) => h.ctx), ["A"]);
@@ -1496,6 +1498,20 @@ describe("serveCryptoPort in a browser worker serves a stored store only through
                 assert.equal(code(await client.open({ userId: "@u:test", deviceId: "W", storeName: null, passphrase: null })), "ok", "a memory store has nothing to share");
             } finally {
                 client.terminate();
+            }
+        });
+    });
+
+    test("the opt-out is exactly `storesWithoutLocks: true`: 1, \"true\", \"false\" or false do not opt out", async () => {
+        await inWorker(async () => {
+            for (const value of [1, "true", "false", false]) {
+                const { client, store } = served(false, { storesWithoutLocks: value } as never);
+                try {
+                    assert.equal(code(await client.open(params(STORE, "W"))), "store-unavailable", JSON.stringify(value));
+                    assert.equal(store.machines.size, 0);
+                } finally {
+                    client.terminate();
+                }
             }
         });
     });
@@ -1607,26 +1623,160 @@ describe("results the old page must not act on", () => {
         { "any client accepted": control((o) => set(o, "requireGuard", () => false)) },
     );
 
+    /** A page whose query() shows no clientId. */
+    const noClientId = (a: Tab) => {
+        const query = a.page.locks.query.bind(a.page.locks);
+        (a.page.locks as { query: typeof query }).query = async () => {
+            const q = await query();
+            const strip = (l: readonly { name?: string; mode?: string }[] | undefined) => (l ?? []).map(({ name, mode }) => ({ name, mode }));
+            return { held: strip(q.held), pending: strip(q.pending) };
+        };
+    };
+
     rule(
-        "an owner whose `clientId` could not be read confirms nothing: no `ok` and no send leaves it",
+        "an owner whose `clientId` could not be read is refused at open: `open-failed`, no worker, the lock let go",
         async (make) => {
             const w = world(make);
             const a = w.tab("A");
-            const query = a.page.locks.query.bind(a.page.locks);
-            // This platform's query() shows no clientId.
-            (a.page.locks as { query: typeof query }).query = async () => {
-                const q = await query();
-                const strip = (l: readonly { name?: string; mode?: string }[] | undefined) => (l ?? []).map(({ name, mode }) => ({ name, mode }));
-                return { held: strip(q.held), pending: strip(q.pending) };
-            };
+            noClientId(a);
+            const r = await a.open();
+            assert.equal(r.status, "open-failed", JSON.stringify(r));
+            assert.equal(r.status === "open-failed" && r.error.code, "store-unavailable");
+            assert.deepEqual(a.clients, [], "no worker was started");
+            assert.deepEqual(w.origin.holders(storeLockName(STORE)), [], "the lock was let go");
+        },
+        { "opened with every ok refused": control((o) => set(o, "refuseUnidentified", () => false)) },
+    );
+
+    rule(
+        "…and were it opened, it confirms nothing: every `ok` and send refused as `ownership unknown`",
+        async (make) => {
+            const w = world(make);
+            const a = w.tab("A");
+            noClientId(a);
+            set(a.own, "refuseUnidentified", () => false);
             const sa = opened(await a.open(), "A");
-            assert.equal(code(await sa.port.flushRequests()), "not-open");
+            const r = await sa.port.flushRequests();
+            assert.ok(!r.ok && isOwnershipUnknown(r.error), JSON.stringify(r));
             const sends = w.store.sends.length;
             assert.notEqual(code(await sa.port.encryptRoomEvent({} as never)), "ok");
             assert.equal(w.store.sends.length, sends, "no key share left");
         },
         { "an unknown clientId counts as still the owner": control((o) => set(o, "confirmWithoutClientId", () => true)) },
     );
+
+    /** A owns with no worker locks (only the page refuses); A hears of no steal and no message. */
+    const staleWorld = async () => {
+        const w = world(real, (inner) => inner);
+        const a = w.tab("A");
+        const b = w.tab("B");
+        const sa = opened(await a.open(), "A");
+        w.origin.stealNotice = (ctx) => (ctx === "A" ? "hold" : "deliver");
+        w.origin.policy = (e) => (e.to === "A" ? "drop" : "deliver");
+        const steal = async () => {
+            const taking = b.open({ takeOver: TAKE_OVER });
+            await w.quiet();
+            await w.advance(ANSWER);
+            await w.advance(ANSWER);
+            opened(await taking, "B");
+        };
+        return { w, a, b, sa, steal };
+    };
+    /** A's next query() takes its snapshot at once and answers only when `gate` opens. */
+    const gateNextQuery = (a: Tab) => {
+        const query = a.page.locks.query.bind(a.page.locks);
+        const state = { gate: null as ReturnType<typeof gate> | null, held: 0 };
+        (a.page.locks as { query: typeof query }).query = async () => {
+            const snapshot = await query();
+            const g = state.gate;
+            if (g) {
+                state.gate = null;
+                state.held++;
+                await g.promise;
+            }
+            return snapshot;
+        };
+        return state;
+    };
+
+    test("an answer that arrives while a query() runs is not confirmed by it: the next query, begun after, decides", async () => {
+        const { w, a, sa, steal } = await staleWorld();
+        const q = gateNextQuery(a);
+        const g = gate();
+        q.gate = g;
+        const first = sa.port.flushRequests();
+        await w.quiet();
+        assert.equal(q.held, 1, "the first answer's query runs (its snapshot taken before the steal)");
+        await steal();
+        const second = sa.port.flushRequests();
+        await w.quiet();
+        g.open();
+        assert.equal(code(await first), "ok", "the first answer: confirmed by the query begun after it arrived, before the steal");
+        assert.equal(code(await second), "not-open", "the second answer came while that query ran: a later query, after the steal, refuses it");
+    });
+
+    test("a hold that ends while its confirm's query runs (a close) confirms nothing", async () => {
+        const w = world();
+        const a = w.tab("A");
+        const sa = opened(await a.open(), "A");
+        const q = gateNextQuery(a);
+        const g = gate();
+        q.gate = g;
+        const answer = sa.port.flushRequests();
+        await w.quiet();
+        assert.equal(q.held, 1);
+        const closing = sa.close();
+        await w.waitFor(() => w.origin.holders(storeLockName(STORE)).length === 0);
+        g.open();
+        assert.equal(code(await answer), "not-open", "the query's snapshot predates the release; the hold had ended");
+        assert.equal(code(await closing), "ok");
+    });
+
+    test("the confirm checks the lock's mode: this context holding the store's lock shared does not confirm an owner", async () => {
+        const w = world();
+        const a = w.tab("A");
+        const sa = opened(await a.open(), "A");
+        w.origin.stealNotice = (ctx) => (ctx === "A" ? "hold" : "deliver");
+        const name = storeLockName(STORE);
+        // Another context steals the owner lock and lets it go; then this context (unaware) holds it shared.
+        await new Promise<void>((resolve) => void w.origin.context("X").locks.request(name, { mode: "exclusive", steal: true }, () => (resolve(), null)));
+        void a.page.locks.request(name, { mode: "shared" }, () => new Promise(() => undefined));
+        await w.waitFor(() => w.origin.holders(name).some((h) => h.ctx === "A" && h.mode === "shared"));
+        assert.equal(sa.status(), "owned", "A has not heard of the steal");
+        assert.equal(code(await sa.port.flushRequests()), "not-open");
+    });
+
+    test("every method but `health` has its `ok` confirmed: after the loss each answers `not-open` (the port's full method list)", async () => {
+        const { a, sa, steal } = await staleWorld();
+        await steal();
+        a.machine.shareNext = false;
+        const lifecycle = new Set(["open", "close", "destroy", "recreate"]);
+        const seen: string[] = [];
+        for (const method of PORT_METHODS) {
+            if (lifecycle.has(method)) continue;
+            const r = await (sa.port[method] as () => Promise<Result<unknown>>)();
+            seen.push(`${method}:${code(r)}`);
+        }
+        assert.deepEqual(
+            seen,
+            PORT_METHODS.filter((m) => !lifecycle.has(m)).map((m) => `${m}:${m === "health" ? "ok" : "not-open"}`),
+        );
+    });
+
+    test("a query() that never settles: the confirm answers at the store's close bound, `not-open` told apart from a loss, the hold kept", async () => {
+        const w = world();
+        const a = w.tab("A");
+        const sa = opened(await a.open({ closeWithinMs: 2_000 }), "A");
+        (a.page.locks as unknown as { query: () => Promise<never> }).query = () => new Promise(() => undefined);
+        const answer = sa.port.flushRequests();
+        await w.quiet();
+        await w.advance(2_000 - 1);
+        assert.ok(!(await settledNow(answer)).done, "not before the bound");
+        await w.advance(1);
+        const r = await settledNow(answer);
+        assert.ok(r.done && !r.value.ok && isOwnershipUnknown(r.value.error), JSON.stringify(r));
+        assert.equal(sa.status(), "owned");
+    });
 
     test("query() throwing is never \"still the owner\"", async () => {
         const w = world();
@@ -1637,7 +1787,9 @@ describe("results the old page must not act on", () => {
             throw new Error("the lock manager failed");
         };
         const sends = w.store.sends.length;
-        assert.equal(code(await sa.port.flushRequests()), "not-open");
+        const r = await sa.port.flushRequests();
+        assert.ok(!r.ok && r.error.code === "not-open" && isOwnershipUnknown(r.error), `refused, and told apart from a loss: ${JSON.stringify(r)}`);
+        assert.equal(sa.status(), "owned", "the hold did not end: the caller retries");
         assert.notEqual(code(await sa.port.encryptRoomEvent({} as never)), "ok");
         assert.equal(w.store.sends.length, sends);
     });

@@ -442,7 +442,7 @@ export async function ownerLockTest({ cdp, origin }) {
             await b.tab("waitChannel", "deciding", null, logAt);
             const busyAt = Date.now();
             const second = await c.tab("openOwned", "Cn2", DANA, { takeOver: SHORT });
-            check(J(second) === J({ status: "held", holder: "owner" }) && (await channel()).slice(logAt).some((m) => m.t === "busy"), `a second requester while the owner decides is told \`busy\`: \`held\` (${J(second)})`);
+            check(J(second) === J({ status: "held", holder: "owner", while: "busy" }) && (await channel()).slice(logAt).some((m) => m.t === "busy"), `a second requester while the owner decides is told \`busy\`: \`held\` (${J(second)})`);
             check(Date.now() - busyAt < SHORT.answerWithinMs + 2_000, "and at once, not after a bound");
             const yes = await asking;
             check(yes.status === "opened" && yes.via === "hand-over", `\`deciding\`, then yes: tab B opens by hand-over (${J(yes)})`);
@@ -468,7 +468,7 @@ export async function ownerLockTest({ cdp, origin }) {
             check((await a.tab("openOwned", "N5", DANA, { handOver: { answer: null }, decideWithinMs: 60_000 })).status === "opened", "cap: tab A owns (its bound 60 s)");
             const t5 = Date.now();
             const capped = await b.tab("openOwned", "Bn5", DANA, { takeOver: { ...SHORT, decideWithinMs: 2_000 } });
-            check(J(capped) === J({ status: "held", holder: "owner" }), `an owner still deciding at the requester's cap (2 s): \`held\`, not a steal (${J(capped)})`);
+            check(J(capped) === J({ status: "held", holder: "owner", while: "deciding" }), `an owner still deciding at the requester's cap (2 s): \`held\`, not a steal (${J(capped)})`);
             check(Date.now() - t5 < 30_000, "at the requester's cap, not the owner's 60 s");
             check((await a.tab("status_", "N5")) === "owned" && J(await a.tab("call", "N5", "flushRequests")) === J({ ok: true }), "tab A still owns and works");
             await closeOn(a, "N5", "tab A");
