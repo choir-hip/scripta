@@ -1,3 +1,4 @@
+import type { ArtifactEmbedContent } from "@mike/contracts";
 import type { AgentRefusalReason, ContentKind, SenderKind, TimelineEntry } from "@/app/lib/chat/model";
 import {
     ARTIFACT_KINDS,
@@ -76,8 +77,17 @@ export type ResolvedDecryptedRender =
           readonly segments: readonly TextSegment[];
       }
     | {
+          readonly kind: "embed";
+          readonly embed: ArtifactEmbedContent;
+          readonly ownerConfirmed: boolean;
+      }
+    | {
           readonly kind: "agent-artifact";
           readonly payload: ArtifactEmbedPayload;
+      }
+    | {
+          readonly kind: "agent-refused";
+          readonly reason: AgentRefusalReason;
       }
     | {
           readonly kind: "agent-prose-refused";
@@ -95,8 +105,6 @@ export type ResolvedDecryptedRender =
 
 const AGENT_PROSE_REFUSAL_TEXT =
     "Agent chat messages are refused: agents may only share structured artifacts.";
-
-const AGENT_REFUSED_TEXT = "An agent sent something this app doesn't show.";
 
 const UNKNOWN_SENDER_REFUSAL_TEXT =
     "This message couldn't be linked to a verified sender device and isn't shown.";
@@ -201,13 +209,13 @@ function renderAgentRefusedKind(
 ): ResolvedDecryptedRender {
     if (senderKind === "unknown" || reason === "unknown-sender") {
         return {
-            kind: "unknown-sender-refused",
-            reason: UNKNOWN_SENDER_REFUSAL_TEXT,
+            kind: "agent-refused",
+            reason: "unknown-sender",
         };
     }
     return {
-        kind: "agent-prose-refused",
-        reason: AGENT_REFUSED_TEXT,
+        kind: "agent-refused",
+        reason,
     };
 }
 
@@ -217,35 +225,20 @@ function renderEmbedKind(
 ): ResolvedDecryptedRender {
     if (senderKind === "unknown") {
         return {
-            kind: "unknown-sender-refused",
-            reason: UNKNOWN_SENDER_REFUSAL_TEXT,
+            kind: "agent-refused",
+            reason: "unknown-sender",
         };
     }
     if (senderKind !== "agent") {
         return {
-            kind: "agent-prose-refused",
-            reason: AGENT_REFUSED_TEXT,
+            kind: "agent-refused",
+            reason: "claims-agent",
         };
     }
-    const { embed, ownerConfirmed } = content;
-    let host = "";
-    try {
-        host = new URL(embed.url).hostname;
-    } catch {
-        host = "";
-    }
     return {
-        kind: "agent-artifact",
-        payload: {
-            artifactKind: embed.kind,
-            title: embed.title ?? host,
-            url: embed.url,
-            agentAttribution: ownerConfirmed
-                ? `Agent of ${embed.agent_attribution.on_behalf_of}`
-                : "An agent (owner not confirmed)",
-            version: embed.version.n !== null ? String(embed.version.n) : null,
-            mimeType: embed.mime_type,
-        },
+        kind: "embed",
+        embed: content.embed,
+        ownerConfirmed: content.ownerConfirmed,
     };
 }
 

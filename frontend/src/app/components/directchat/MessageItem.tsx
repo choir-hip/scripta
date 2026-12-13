@@ -16,12 +16,15 @@ import {
     ShieldOff,
     Video,
 } from "lucide-react";
+import type { EmbedOriginConfig } from "@/app/lib/chat/embeds/originPolicy";
 import type { MemberState, TimelineEntry } from "@/app/lib/chat/model";
 import { GlassCardUI } from "@/shared/ui/GlassCardUI";
 import { PillButtonUI } from "@/shared/ui/PillButtonUI";
 import { TextButtonUI } from "@/shared/ui/TextButtonUI";
 import { LIQUID_GLASS_FLAT_CLASS } from "@/app/components/ui/liquid-surface";
 import { cn } from "@/app/lib/utils";
+import { AgentRefusedLine } from "./embeds/AgentRefusedLine";
+import { ArtifactEmbedCard } from "./embeds/ArtifactEmbedCard";
 import {
     artifactKindLabel,
     resolveDecryptedRender,
@@ -42,6 +45,7 @@ interface MessageItemProps {
     ownUserId: string;
     members: readonly MemberState[];
     resolveArtifactEmbed?: ArtifactEmbedResolver;
+    embedOriginConfig?: EmbedOriginConfig;
     onRetrySend?: (key: string) => void;
     onDiscardSend?: (key: string) => void;
     onReviewIdentityChange?: (users: readonly string[]) => void;
@@ -198,6 +202,7 @@ export function MessageItem({
     ownUserId,
     members,
     resolveArtifactEmbed,
+    embedOriginConfig,
     onRetrySend,
     onDiscardSend,
     onReviewIdentityChange,
@@ -216,6 +221,26 @@ export function MessageItem({
                 state.senderKind,
                 resolveArtifactEmbed,
             );
+
+            if (rendered.kind === "embed") {
+                return (
+                    <ArtifactEmbedCard
+                        embed={rendered.embed}
+                        ownerConfirmed={rendered.ownerConfirmed}
+                        members={members}
+                        trust={state.trust}
+                        ts={entry.ts}
+                        caution={caution}
+                        originConfig={embedOriginConfig}
+                    />
+                );
+            }
+
+            if (rendered.kind === "agent-refused") {
+                return (
+                    <AgentRefusedLine reason={rendered.reason} ts={entry.ts} />
+                );
+            }
 
             if (rendered.kind === "agent-artifact") {
                 return (
