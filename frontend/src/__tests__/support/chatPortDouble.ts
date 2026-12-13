@@ -9,8 +9,16 @@
 // - Sync position: one released position; a sync whose `since` is not it
 //   answers `sync-out-of-order` (with `expectedSince`), except the same sync
 //   again (same since, same contents), which answers the stored result with
-//   `fromStore: true`. An initial sync (`since: null`) is always accepted. A
-//   failed sync must be fed again (same since) or start over. Single flight.
+//   `fromStore: true` (an initial sync too). An initial sync (`since: null`)
+//   is otherwise always accepted. A failed sync (`sync-failed`,
+//   `storage-failed`, `module-stopped`, `sync-unprocessable`) must be fed
+//   again (same since) or start over. Single flight: a second sync while one
+//   runs answers `sync-in-flight` (and is recorded as a violation).
+// - The identity gate: `prepareRoom` and `encryptRoomEvent` refuse with
+//   `own-identity-not-ready` while `ownIdentity` names a reason, and with
+//   `identity-needs-acknowledgement` while a member's changed identity is
+//   not acknowledged (`changeIdentity`, `acknowledge`).
+// - A ciphertext decrypts only in the room it was made for.
 // - Room settings written once; another algorithm unsupported for good.
 // - Replay records per (session, index): `same` for the same event,
 //   `replay` for another, `earlierThanFirstSeen` by origin_server_ts.
@@ -20,6 +28,8 @@
 import type {
     ChatCryptoPort,
     CryptoError,
+    CryptoErrorCode,
+    OwnIdentityNotReadyReason,
     CryptoEvent,
     DecryptInput,
     DecryptOutcome,
@@ -40,10 +50,50 @@ export const OTHER_ALGORITHM = "m.megolm.v1.aes-sha2";
 
 type Method = keyof ChatCryptoPort;
 
-const err = (code: string, extra: Record<string, unknown> = {}): CryptoError => ({ code, message: `${code} (double)`, ...extra }) as CryptoError;
-export { err as portError };
+/** An error variant without its log message: every field the real one has, typed. */
+export type PortErrorFields = CryptoError extends infer E ? (E extends CryptoError ? Omit<E, "message"> : never) : never;
+
+/** A port error as the real port answers it (a log message added). */
+export function portError(fields: PortErrorFields): CryptoError {
+    return { ...fields, message: `${fields.code} (double)` };
+}
+
+/** One well-formed error of every code (for tables over all codes). */
+export const SAMPLE_ERRORS: { readonly [C in CryptoErrorCode]: Extract<CryptoError, { code: C }> } = {
+    "module-stopped": { code: "module-stopped", message: "m", restartRealm: true },
+    "not-open": { code: "not-open", message: "m" },
+    "already-open": { code: "already-open", message: "m" },
+    "store-in-use": { code: "store-in-use", message: "m" },
+    "invalid-argument": { code: "invalid-argument", message: "m", argument: "x" },
+    "sync-in-flight": { code: "sync-in-flight", message: "m" },
+    "sync-out-of-order": { code: "sync-out-of-order", message: "m", expectedSince: "x" },
+    "sync-failed": { code: "sync-failed", message: "m" },
+    "sync-unprocessable": { code: "sync-unprocessable", message: "m" },
+    "transport-failed": { code: "transport-failed", message: "m", retryable: true, request: "keys-query" },
+    "room-not-encrypted": { code: "room-not-encrypted", message: "m" },
+    "room-unsupported": { code: "room-unsupported", message: "m", algorithm: null },
+    "identity-needs-acknowledgement": { code: "identity-needs-acknowledgement", message: "m", users: ["@u:hs"] },
+    "own-identity-not-ready": { code: "own-identity-not-ready", message: "m", reason: "device-not-verified" },
+    "room-key-not-shared": { code: "room-key-not-shared", message: "m" },
+    "claims-did-not-settle": { code: "claims-did-not-settle", message: "m" },
+    "retirement-not-needed": { code: "retirement-not-needed", message: "m" },
+    "keys-waiting-for-upload": { code: "keys-waiting-for-upload", message: "m" },
+    "unknown-verification": { code: "unknown-verification", message: "m" },
+    "verification-step-refused": { code: "verification-step-refused", message: "m", phase: "requested" },
+    "identity-exists": { code: "identity-exists", message: "m" },
+    "unknown-identity": { code: "unknown-identity", message: "m" },
+    "storage-failed": { code: "storage-failed", message: "m" },
+    "store-deleted": { code: "store-deleted", message: "m" },
+    "store-unavailable": { code: "store-unavailable", message: "m" },
+    "store-incomplete": { code: "store-incomplete", message: "m" },
+    "wrong-passphrase": { code: "wrong-passphrase", message: "m" },
+    "read-only": { code: "read-only", message: "m" },
+    "protocol-mismatch": { code: "protocol-mismatch", message: "m", expected: 1, received: null },
+    internal: { code: "internal", message: "m" },
+};
 
 interface Plain {
+    readonly roomId: string;
     readonly type: string;
     readonly content: Record<string, unknown>;
     readonly sessionId: string;
@@ -77,6 +127,9 @@ export class PortDouble implements ChatCryptoPort {
     keptStored = false;
     /** Decryptions answer that the replay record could not be written. */
     notRecorded = false;
+    /** Why this device cannot send yet (null: it can). */
+    ownIdentity: OwnIdentityNotReadyReason | null = null;
+    readonly #unacknowledged = new Set<string>();
     /** Contract violations seen (a test asserts none). */
     readonly violations: string[] = [];
 
@@ -127,21 +180,22 @@ export class PortDouble implements ChatCryptoPort {
     async receiveSync(sync: SyncInput): Promise<Result<SyncOutput>> {
         if (this.#inFlight) {
             this.violations.push("two syncs at once");
-            return { ok: false, error: err("sync-in-flight") };
+            return { ok: false, error: portError({ code: "sync-in-flight" }) };
         }
         this.#inFlight = true;
         try {
             const scripted = await this.#enter("receiveSync", [sync]);
             if (scripted) {
-                if (scripted.code === "sync-failed" || scripted.code === "storage-failed" || scripted.code === "module-stopped") this.#failedSince = sync.since;
+                if (scripted.code === "sync-failed" || scripted.code === "storage-failed" || scripted.code === "module-stopped" || scripted.code === "sync-unprocessable") this.#failedSince = sync.since;
                 return { ok: false, error: scripted };
             }
+            // The same sync again (an initial one too): the stored result.
+            if (this.#last !== null && this.#last.since === sync.since && this.#last.digest === digest(sync)) {
+                return { ok: true, value: { ...this.#last.output, fromStore: true } };
+            }
             if (sync.since !== null) {
-                if (this.#last !== null && this.#last.since === sync.since && this.#last.digest === digest(sync)) {
-                    return { ok: true, value: { ...this.#last.output, fromStore: true } };
-                }
-                if (this.#failedSince !== undefined && this.#failedSince !== sync.since) return { ok: false, error: err("sync-out-of-order", { expectedSince: this.#failedSince }) };
-                if (this.#failedSince === undefined && sync.since !== this.released) return { ok: false, error: err("sync-out-of-order", { expectedSince: this.released }) };
+                if (this.#failedSince !== undefined && this.#failedSince !== sync.since) return { ok: false, error: portError({ code: "sync-out-of-order", expectedSince: this.#failedSince }) };
+                if (this.#failedSince === undefined && sync.since !== this.released) return { ok: false, error: portError({ code: "sync-out-of-order", expectedSince: this.released }) };
             }
             for (const u of [...sync.deviceLists.changed, ...sync.deviceLists.left]) if (!/^@[^:]+:.+$/.test(u)) this.violations.push("a malformed user id reached the port");
             const output: SyncOutput = {
@@ -184,30 +238,94 @@ export class PortDouble implements ChatCryptoPort {
 
     #roomCheck(roomId: string): CryptoError | null {
         const room = this.rooms.get(roomId);
-        if (room === undefined) return err("room-not-encrypted");
-        if (room === "unsupported") return err("room-unsupported", { algorithm: null });
+        if (room === undefined) return portError({ code: "room-not-encrypted" });
+        if (room === "unsupported") return portError({ code: "room-unsupported", algorithm: null });
         return null;
     }
 
+    /** The identity gate of the real driver, before a room key is shared. */
+    #identityGate(members: readonly string[]): CryptoError | null {
+        if (this.ownIdentity !== null) return portError({ code: "own-identity-not-ready", reason: this.ownIdentity });
+        const changed = members.filter((u) => this.#unacknowledged.has(u));
+        return changed.length > 0 ? portError({ code: "identity-needs-acknowledgement", users: changed }) : null;
+    }
+
+    /** A member's identity changed: sending to a room with them waits for `acknowledge`. */
+    changeIdentity(userId: string): void {
+        this.#unacknowledged.add(userId);
+    }
+
+    acknowledge(userId: string): void {
+        this.#unacknowledged.delete(userId);
+    }
+
+    // ------------------------------------------------------------ room keys, as the real port shares them
+
+    /** Each room's outbound room key and the users holding it. */
+    readonly #outbound = new Map<string, { id: string; holders: Set<string> }>();
+    readonly #left = new Set<string>();
+    /** Every message encrypted: its room key and who held that key when it was used. */
+    readonly encrypted: Array<{ roomId: string; sessionId: string; holders: string[] }> = [];
+
+    /** A test says this user has left the room: a key shared with them from now on is a violation. */
+    markLeft(roomId: string, userId: string): void {
+        this.#left.add(`${roomId}|${userId}`);
+    }
+
+    /**
+     * Shares the room key with `members`, as the real port does for both
+     * `prepareRoom` and `encryptRoomEvent`: a holder missing from the list
+     * rotates the key (a new one, shared with the list only); otherwise the
+     * new members are added to the current key's holders.
+     */
+    #share(roomId: string, members: readonly string[], leftAtCall: readonly string[]): { id: string; holders: Set<string> } {
+        const current = this.#outbound.get(roomId);
+        let session = current;
+        if (current === undefined || [...current.holders].some((u) => !members.includes(u))) {
+            session = { id: `out-${roomId}-${this.#outbound.size}-${++this.#counter}`, holders: new Set() };
+            this.#outbound.set(roomId, session);
+        }
+        const s = session as { id: string; holders: Set<string> };
+        for (const u of leftAtCall) this.violations.push(`a room key went to ${u}, who had left when the call was made`);
+        for (const u of members) s.holders.add(u);
+        return s;
+    }
+
+    /** The users holding the room key a message (its encrypted content) was encrypted with. */
+    holdersOf(content: unknown): string[] {
+        const id = (content as { session_id?: unknown }).session_id;
+        return this.encrypted.find((e) => e.sessionId === id)?.holders ?? [];
+    }
+
+    /** The users in `members` a test had marked as left when the call was made (the list is fixed then). */
+    #leftIn(roomId: string, members: readonly string[]): string[] {
+        return members.filter((u) => this.#left.has(`${roomId}|${u}`));
+    }
+
     async prepareRoom(roomId: string, members: readonly string[]): Promise<Result<PrepareOutcome>> {
-        const scripted = (await this.#enter("prepareRoom", [roomId, members])) ?? this.#roomCheck(roomId);
+        const leftAtCall = this.#leftIn(roomId, members);
+        const scripted = (await this.#enter("prepareRoom", [roomId, members])) ?? this.#roomCheck(roomId) ?? this.#identityGate(members);
         if (scripted) return { ok: false, error: scripted };
+        this.#share(roomId, members, leftAtCall);
         return { ok: true, value: { claimRounds: 0, sharedWith: members.length } };
     }
 
     async encryptRoomEvent(input: EncryptInput): Promise<Result<EncryptedContent>> {
-        const scripted = (await this.#enter("encryptRoomEvent", [input])) ?? this.#roomCheck(input.roomId);
+        const leftAtCall = this.#leftIn(input.roomId, input.members);
+        const scripted = (await this.#enter("encryptRoomEvent", [input])) ?? this.#roomCheck(input.roomId) ?? this.#identityGate(input.members);
         if (scripted) return { ok: false, error: scripted };
-        return { ok: true, value: { type: "m.room.encrypted", content: this.encryptAs(input.roomId, "@self", input.type, input.content, true) } };
+        const session = this.#share(input.roomId, input.members, leftAtCall);
+        this.encrypted.push({ roomId: input.roomId, sessionId: session.id, holders: [...session.holders] });
+        return { ok: true, value: { type: "m.room.encrypted", content: this.encryptAs(input.roomId, "@self", input.type, input.content, true, session.id) } };
     }
 
     /** Ciphertext content for a message (another member's when `own` is false; its key is not here until `deliverKey`). */
-    encryptAs(roomId: string, sender: string, type: string, content: Record<string, unknown>, own = false): Record<string, unknown> {
-        const key = `${roomId}|${sender}`;
-        const session = this.#sessions.get(key) ?? { id: `sess-${this.#sessions.size + 1}`, index: 0 };
+    encryptAs(roomId: string, sender: string, type: string, content: Record<string, unknown>, own = false, sessionId: string | null = null): Record<string, unknown> {
+        const key = sessionId === null ? `${roomId}|${sender}` : `${roomId}|${sender}|${sessionId}`;
+        const session = this.#sessions.get(key) ?? { id: sessionId ?? `sess-${this.#sessions.size + 1}`, index: 0 };
         this.#sessions.set(key, { ...session, index: session.index + 1 });
         const ciphertext = `opaque-${++this.#counter}`;
-        this.#plain.set(ciphertext, { type, content: JSON.parse(JSON.stringify(content)) as Record<string, unknown>, sessionId: session.id, index: session.index, sender });
+        this.#plain.set(ciphertext, { roomId, type, content: JSON.parse(JSON.stringify(content)) as Record<string, unknown>, sessionId: session.id, index: session.index, sender });
         if (own) this.#keysHere.add(session.id);
         return { algorithm: HYBRID, ciphertext, session_id: session.id, sender_key: "k", device_id: "D" };
     }
@@ -224,6 +342,8 @@ export class PortDouble implements ChatCryptoPort {
         const event = input.event as { event_id: string; content: { ciphertext?: unknown }; origin_server_ts?: number };
         const plain = this.#plain.get(String(event.content.ciphertext));
         if (plain === undefined) return { ok: true, value: { kind: "undecryptable", eventId: event.event_id, reason: "failed", withheldCode: null } };
+        // A ciphertext moved to another room: that room has no such session.
+        if (plain.roomId !== input.roomId) return { ok: true, value: { kind: "undecryptable", eventId: event.event_id, reason: "missing-key", withheldCode: null } };
         if (!this.#keysHere.has(plain.sessionId)) return { ok: true, value: { kind: "undecryptable", eventId: event.event_id, reason: "missing-key", withheldCode: null } };
         const recordKey = `${plain.sessionId}|${plain.index}`;
         const record = this.#records.get(recordKey);
@@ -254,7 +374,8 @@ export class PortDouble implements ChatCryptoPort {
                 type: plain.type,
                 content: plain.content,
                 trust: this.trust,
-                shieldStrict: { color: "none", code: null, message: null },
+                // As the real port: no warning only for a verified sender.
+                shieldStrict: this.trust === "verified" ? { color: "none", code: null, message: null } : { color: "red", code: "UnverifiedIdentity", message: "unverified (double)" },
                 shieldLax: { color: "none", code: null, message: null },
                 sessionId: plain.sessionId,
                 messageIndex: plain.index,

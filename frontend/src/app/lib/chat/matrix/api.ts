@@ -307,11 +307,13 @@ export interface Member {
  * `GET /v3/rooms/{roomId}/members`, filtered by membership. The member
  * list a send goes to is `membership: "join"` (design A.5: history is
  * visible to joined members only, so invited members get no keys).
+ * `at` (a sync token) asks for the membership as of that point in the sync
+ * stream, so a client can apply only the sync changes after it on top.
  * Entries that are not well-formed member events are skipped.
  */
 export function members(
     session: MatrixSession,
-    args: { roomId: string; membership?: Membership; notMembership?: Membership },
+    args: { roomId: string; at?: string; membership?: Membership; notMembership?: Membership },
     options?: CallOptions,
 ): Promise<Result<{ members: Member[] }>> {
     const a = plain(args);
@@ -319,7 +321,9 @@ export function members(
     if (!isRoomId(a.roomId)) return Promise.resolve(invalid("roomId"));
     if (a.membership !== undefined && !isMembership(a.membership)) return Promise.resolve(invalid("membership"));
     if (a.notMembership !== undefined && !isMembership(a.notMembership)) return Promise.resolve(invalid("notMembership"));
+    if (a.at !== undefined && !isToken(a.at)) return Promise.resolve(invalid("at"));
     const query: Record<string, string> = {};
+    if (a.at !== undefined) query.at = a.at;
     if (a.membership !== undefined) query.membership = a.membership;
     if (a.notMembership !== undefined) query.not_membership = a.notMembership;
     return call(session, { name: "members", roomId: a.roomId, query }, null, options, (json) => {

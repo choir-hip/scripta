@@ -82,12 +82,22 @@ export type ContentKind =
     | { readonly kind: "agent-content"; readonly type: string }
     | { readonly kind: "unsupported"; readonly type: string };
 
-/** Who sent it, as far as this client can tell. S5 knows only humans; S6 classifies agent devices. */
-export type SenderKind = "human" | "agent";
+/**
+ * Who sent it, as far as this client can tell. S5 knows only humans; S6
+ * classifies agent devices. `unknown`: the sending device is not known (no
+ * device id): never shown as a person's message (it fails closed).
+ */
+export type SenderKind = "human" | "agent" | "unknown";
 
 export type Caution =
     /** The replay check could not record it (`unverifiable`): show it with its own caution (README). */
     | "unverifiable"
+    /**
+     * A copy of a message (the same room key and index) that arrived under
+     * another event id, shown because the copy first seen is not loaded. Its
+     * shield is derived from its trust, never weaker (README, "Replays").
+     */
+    | "replayed-copy"
     /** A decrypt-only reader saw it first (`not-recorded`): cannot happen on the web; logged, shown as recorded. */
     | null;
 
@@ -96,6 +106,10 @@ export type SendFailure =
     | { readonly code: "own-identity-not-ready"; readonly reason: OwnIdentityNotReadyReason }
     | { readonly code: "room-not-encrypted" }
     | { readonly code: "room-unsupported" }
+    /** The room was left, or forgotten by an initial sync, before the message went. */
+    | { readonly code: "room-gone" }
+    /** The room's members kept changing while its key was being shared (a leave or a join each time): retry. */
+    | { readonly code: "recipients-changing" }
     | { readonly code: "could-not-reach-devices" }
     | { readonly code: "not-sent"; readonly retryable: boolean }
     | { readonly code: "too-long" }
@@ -117,8 +131,6 @@ export type EventState =
           readonly trust: SenderTrust;
           readonly shield: Shield;
           readonly caution: Caution;
-          /** This copy was a replay that arrived with an earlier timestamp: it shows the first copy's content. */
-          readonly replacedLaterCopy: boolean;
       }
     | {
           readonly s: "undecryptable";
@@ -187,6 +199,17 @@ export interface SyncStatus {
     readonly heldUp: boolean;
     /** A verification in progress may need restarting (events possibly processed, refused or trapped). */
     readonly verificationMayNeedRestart: boolean;
+    /** Joined rooms the server named that are not kept (past `LIMITS.rooms`), since the last initial sync. */
+    readonly roomsNotShown: number;
+    /** Invites the server named that are not kept (past `LIMITS.invites`), since the last initial sync. */
+    readonly invitesNotShown: number;
+    /**
+     * Messages a reload would lose: queued and not in the outbox yet (typed
+     * and not encrypted, or encrypted and not stored). Their text is in
+     * memory only: warn before unload while this is above 0. Messages in the
+     * outbox survive a reload and are resent, shown without their text.
+     */
+    readonly unsentAtRisk: number;
 }
 
 /** What the session package (C3) must act on. The loop has stopped when it emits one. */
@@ -202,9 +225,23 @@ export type SessionSignal =
      */
     | { readonly kind: "crypto-unavailable"; readonly code: CryptoErrorCode }
     /** This library's own store failed to open, was closed under it, or could not be read. */
-    | { readonly kind: "client-store-unavailable"; readonly code: StoreErrorCode };
+    | { readonly kind: "client-store-unavailable"; readonly code: StoreErrorCode }
+    /**
+     * The loop stopped on its own for a reason no other signal covers: the
+     * start-over ladder ran out (`sync-refused`), the answer stayed too large
+     * (`sync-too-large`), a redirect, or a bug (`internal`, with the code that
+     * caused it, or `exception`). Report it; `start()` again only after a fix
+     * or a new session.
+     */
+    | { readonly kind: "sync-stopped"; readonly reason: "sync-refused" | "sync-too-large" | "redirect" | "internal"; readonly code: FailureCode | CryptoErrorCode | "exception" | null };
 
-export type StoreErrorCode = "quota" | "unavailable" | "failed" | "closed";
+/**
+ * `closed`: the connection closed (another tab's upgrade, the browser):
+ * reopen the store (`reopen()`) and `start()` the same client again.
+ * `deleted`: another tab deleted the database (a sign-out elsewhere): do
+ * not reopen; sign out here too.
+ */
+export type StoreErrorCode = "quota" | "unavailable" | "failed" | "closed" | "deleted";
 
 export type ChatEvent =
     | { readonly type: "rooms" }

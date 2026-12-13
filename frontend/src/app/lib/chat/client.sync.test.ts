@@ -3,7 +3,7 @@
 // code and every receiveSync error, start-over rules, abort.
 
 import { afterAll, describe, expect, it } from "vitest";
-import { portError, PortDouble } from "@/__tests__/support/chatPortDouble";
+import { portError, PortDouble, SAMPLE_ERRORS } from "@/__tests__/support/chatPortDouble";
 import {
     BOB,
     CAROL,
@@ -21,12 +21,15 @@ import {
     syncBody,
     texts,
     USER,
+    installPlaintextScan,
+    InspectableIdbStore,
 } from "@/__tests__/support/chatHarness";
 import { assertFileInvariants } from "@/__tests__/support/matrixFakeHomeserver";
 import { buildFilter, ChatClient, syncInputOf } from "./client";
 import { MemoryClientStore } from "./store";
 
 afterAll(assertFileInvariants);
+installPlaintextScan();
 
 describe("the first sync", () => {
     it("uploads the filter, makes an initial sync, feeds the port first, stores the position with the rooms", async () => {
@@ -182,7 +185,8 @@ describe("every transport result code of a sync → the documented action", () =
             expect(session).toMatchObject({ signal: { kind: expected.slice(8), code } });
         } else if (expected.startsWith("stop:")) {
             expect(status).toMatchObject({ phase: "stopped", stopReason: expected.slice(5) });
-            expect(session).toBeUndefined();
+            // Every stop of the loop's own carries a typed signal.
+            expect(session).toMatchObject({ signal: { kind: "sync-stopped", reason: expected.slice(5), code } });
         } else if (expected === "start-over:filter") {
             await h.until(() => h.syncRequests().length >= 2, "an initial sync");
             expect(h.syncRequests()[1]).toMatchObject({ since: null, filter: "filter-1" });
@@ -247,7 +251,7 @@ describe("every receiveSync error → the documented action", () => {
         const h = await harness();
         await started(h);
         const metaBefore = JSON.stringify(h.store.meta);
-        h.port.errors.receiveSync = [portError(code, { expectedSince: "s9", restartRealm: false })];
+        h.port.errors.receiveSync = [{ ...SAMPLE_ERRORS[code], ...(code === "sync-out-of-order" ? { expectedSince: "s9" } : {}), ...(code === "module-stopped" ? { restartRealm: false } : {}) }];
         h.syncs.push(syncBody("s2", { join: { [ROOM]: joined({ timeline: [encrypted(h.port, { sender: USER, body: "two" })] }) } }));
         await h.until(() => h.port.callsOf("receiveSync").length === 2, "fed");
         await h.until(() => {
@@ -302,7 +306,7 @@ describe("every receiveSync error → the documented action", () => {
         const h = await harness();
         await started(h);
         for (let i = 1; i <= 3; i += 1) {
-            h.port.errors.receiveSync = [portError("module-stopped", { restartRealm: true })];
+            h.port.errors.receiveSync = [portError({ code: "module-stopped", restartRealm: true })];
             if (i > 1) expect(await h.client.start()).toEqual({ ok: true });
             h.syncs.push(syncBody("s2", {}));
             await h.until(() => h.client.status().phase === "stopped", "stopped");
@@ -318,7 +322,7 @@ describe("every receiveSync error → the documented action", () => {
     it("followUpError: the position is stored first, then a module stop hands over", async () => {
         const h = await harness();
         await started(h);
-        h.port.nextOutput = { followUpError: portError("module-stopped", { restartRealm: true }) };
+        h.port.nextOutput = { followUpError: portError({ code: "module-stopped", restartRealm: true }) };
         h.syncs.push(syncBody("s2", {}));
         await h.until(() => h.client.status().phase === "stopped", "stopped");
         expect((h.store.meta as { since: string }).since).toBe("s2");
@@ -328,7 +332,7 @@ describe("every receiveSync error → the documented action", () => {
     it("followUpError of another kind is logged and the loop goes on", async () => {
         const h = await harness();
         await started(h);
-        h.port.nextOutput = { followUpError: portError("transport-failed", { retryable: true, request: "keys-query" }) };
+        h.port.nextOutput = { followUpError: portError({ code: "transport-failed", retryable: true, request: "keys-query" }) };
         h.syncs.push(syncBody("s2", {}));
         await h.until(() => h.syncRequests().some((r) => r.since === "s2"), "next poll");
         expect(h.logs).toContainEqual({ event: "sync-follow-up", code: "transport-failed", count: null });
@@ -337,7 +341,7 @@ describe("every receiveSync error → the documented action", () => {
 
     it("an initial sync that answers sync-unprocessable is retried after a backoff (never a loop of requests)", async () => {
         const h = await harness();
-        h.port.errors.receiveSync = [portError("sync-unprocessable")];
+        h.port.errors.receiveSync = [portError({ code: "sync-unprocessable" })];
         h.syncs.push(initialRoom(), initialRoom());
         await h.client.start();
         await h.until(() => h.client.status().phase === "backing-off", "backing off");
@@ -395,7 +399,7 @@ describe("starting over", () => {
         const h = await harness();
         await started(h, syncBody("s1", { join: { [ROOM]: joined({ state: [encryptionEvent()] }), [ROOM2]: joined({ state: [encryptionEvent()] }) } }));
         expect(h.client.rooms().map((r) => r.roomId).sort()).toEqual([ROOM2, ROOM].sort());
-        h.port.errors.receiveSync = [portError("sync-out-of-order", { expectedSince: "s7" })];
+        h.port.errors.receiveSync = [portError({ code: "sync-out-of-order", expectedSince: "s7" })];
         h.syncs.push(syncBody("s2", {}), syncBody("s3", { join: { [ROOM]: joined({ state: [encryptionEvent()] }) } }));
         await h.until(() => h.syncRequests().some((r) => r.since === "s3"), "polling from s3");
         expect(h.client.rooms().map((r) => r.roomId)).toEqual([ROOM]);
@@ -408,7 +412,7 @@ describe("starting over", () => {
 
 import type { SyncCommit } from "./store";
 
-class FlakyStore extends MemoryClientStore {
+class FlakyStore extends InspectableIdbStore {
     commitFailures: Array<"failed" | "quota" | "closed" | "unavailable"> = [];
     loadFailure: "unavailable" | null = null;
     commitHold: Promise<void> | null = null;
@@ -484,7 +488,7 @@ describe("the client's store", () => {
         const h = await harness();
         await started(h);
         expect(await h.client.destroy()).toEqual({ ok: true });
-        expect(h.store.destroyed).toBe(true);
+        expect((h.store as InspectableIdbStore).idb.databases.size).toBe(0);
         expect(h.client.rooms()).toEqual([]);
     });
 });
@@ -534,14 +538,16 @@ describe("the position never advances before receiveSync answered ok, and a kill
         if (point === "commit") await h.until(() => port.callsOf("setRoomEncryption").length >= 2, "at the commit");
         const storedBefore = JSON.stringify(store.meta);
         const stopping = h.client.stop();
+        // Observed from the moment stop() is called, before the held step is released.
+        const atStop = { events: h.events.length, calls: port.calls.length };
         release();
         store.commitHold = null;
         await stopping;
-        const after = { events: h.events.length, calls: port.calls.length, meta: JSON.stringify(store.meta) };
         await h.until(() => false, "nothing").catch(() => undefined);
-        // Nothing applied after stop() resolved; before the commit the position did not move.
-        expect({ events: h.events.length, calls: port.calls.length, meta: JSON.stringify(store.meta) }).toEqual(after);
-        if (point === "receiveSync" || point === "setRoomEncryption") expect(JSON.stringify(store.meta)).toBe(storedBefore);
+        // Nothing applied after stop() was called: no event, no port call. Only a commit already
+        // issued (one transaction: the position with its rooms) may land; before it the position did not move.
+        expect({ events: h.events.length, calls: port.calls.length }).toEqual(atStop);
+        if (point !== "commit") expect(JSON.stringify(store.meta)).toBe(storedBefore);
 
         // A new client on the same store and the same port (the driver kept its own position).
         const next = new ChatClient({ session: h.session, crypto: port, store, clock: h.clock, random: () => 0.5 });
@@ -594,7 +600,7 @@ describe("the position never advances before receiveSync answered ok, and a kill
         const starting = h2.client.start();
         const stopping = h2.client.stop();
         releaseLoad();
-        expect(await starting).toEqual({ ok: true });
+        expect(await starting).toEqual({ ok: false, code: "cancelled" });
         await stopping;
         await h2.until(() => false, "nothing").catch(() => undefined);
         expect(h2.hs.to(SYNC)).toHaveLength(0);

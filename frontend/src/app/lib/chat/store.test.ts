@@ -97,7 +97,8 @@ describe.each(implementations)("%s store", (_name, make) => {
             expect(store.destroyed).toBe(true);
             expect(await store.load()).toEqual({ ok: true, value: { meta: emptyMeta(), rooms: [], outbox: [] } });
         } else {
-            expect(await store.load()).toEqual({ ok: false, code: "closed" });
+            expect(await store.load()).toEqual({ ok: false, code: "deleted" });
+            expect(await store.reopen()).toEqual({ ok: false, code: "deleted" });
         }
     });
 });
@@ -244,10 +245,11 @@ describe("IndexedDB", () => {
     });
 
     it("another tab's upgrade or the browser closing the connection: closed from then on", async () => {
-        for (const how of ["versionChange", "closeAll"] as const) {
+        for (const how of ["upgrade", "closeAll"] as const) {
             const { idb, store } = make();
             await store.load();
-            idb[how]();
+            if (how === "upgrade") idb.upgradeElsewhere(clientStoreName(USER));
+            else idb.closeAll();
             expect(await store.load()).toEqual({ ok: false, code: "closed" });
             expect(await store.putOutbox(outbox("t", 1))).toEqual({ ok: false, code: "closed" });
         }
@@ -287,6 +289,126 @@ describe("IndexedDB", () => {
         const writing = store.putOutbox(outbox("t", 1));
         idb.closeAll();
         expect(await writing).toEqual({ ok: false, code: "closed" });
+    });
+
+    it("read-write transactions run one after another, in the order made; one store's commit never undoes another's", async () => {
+        const { store } = make();
+        await store.load();
+        // Overlapping scopes, made in this order without waiting: the delete runs after the put.
+        await Promise.all([store.putOutbox(outbox("t1", 1)), store.deleteOutbox("t1")]);
+        let loaded = await store.load();
+        expect(loaded.ok && loaded.value.outbox).toEqual([]);
+        await Promise.all([store.deleteOutbox("t2"), store.putOutbox(outbox("t2", 2))]);
+        loaded = await store.load();
+        expect(loaded.ok && loaded.value.outbox).toEqual([outbox("t2", 2)]);
+        // A commit (meta and rooms) and an outbox write at once: both land.
+        await Promise.all([store.commit({ meta: meta({ since: "s9" }), put: [room(R1)], remove: [], replaceAll: false }), store.putOutbox(outbox("t3", 3))]);
+        loaded = await store.load();
+        expect(loaded.ok && [loaded.value.meta.since, loaded.value.outbox.map((o) => o.txnId)]).toEqual(["s9", ["t2", "t3"]]);
+    });
+
+    it("closed (another tab's upgrade, the browser) is not deleted (another tab's sign-out): reopen() works only after closed", async () => {
+        const name = clientStoreName(USER);
+        const upgraded = make();
+        await upgraded.store.commit({ meta: meta(), put: [room(R1)], remove: [], replaceAll: false });
+        upgraded.idb.upgradeElsewhere(name);
+        expect(await upgraded.store.load()).toEqual({ ok: false, code: "closed" });
+        expect(await upgraded.store.reopen()).toEqual({ ok: true, value: null });
+        const back = await upgraded.store.load();
+        expect(back.ok && back.value.meta.since).toBe("s1");
+        // Reopening an open store closes its connection and opens a new one at once (and checks it).
+        const before = [...upgraded.idb.connections];
+        expect(await upgraded.store.reopen()).toEqual({ ok: true, value: null });
+        expect(upgraded.idb.connections.size).toBe(1);
+        expect(before.every((c) => !upgraded.idb.connections.has(c))).toBe(true);
+        expect((await upgraded.store.load()).ok).toBe(true);
+
+        const deleted = make();
+        await deleted.store.commit({ meta: meta(), put: [room(R1)], remove: [], replaceAll: false });
+        deleted.idb.deleteElsewhere(name);
+        for (let i = 0; i < 10; i += 1) await Promise.resolve();
+        expect(await deleted.store.load()).toEqual({ ok: false, code: "deleted" });
+        expect(await deleted.store.putOutbox(outbox("t", 1))).toEqual({ ok: false, code: "deleted" });
+        expect(await deleted.store.reopen()).toEqual({ ok: false, code: "deleted" });
+        expect(await deleted.store.load()).toEqual({ ok: false, code: "deleted" });
+        expect(deleted.idb.databases.has(name)).toBe(false);
+
+        const memory = new MemoryClientStore();
+        expect(await memory.reopen()).toEqual({ ok: true, value: null });
+        await memory.destroy();
+        expect(await memory.reopen()).toEqual({ ok: false, code: "deleted" });
+    });
+
+    it("a deletion this connection never saw (it was already closed): reopen() finds another database and answers deleted, writing nothing", async () => {
+        const name = clientStoreName(USER);
+        const { idb, store } = make();
+        await store.commit({ meta: meta(), put: [room(R1)], remove: [], replaceAll: false });
+        idb.closeAll();
+        expect(await store.load()).toEqual({ ok: false, code: "closed" });
+        // Another tab signs out: no connection here to tell.
+        idb.deleteElsewhere(name);
+        for (let i = 0; i < 10; i += 1) await Promise.resolve();
+        expect(idb.databases.has(name)).toBe(false);
+        expect(await store.reopen()).toEqual({ ok: false, code: "deleted" });
+        // The open made a new, empty database: nothing was written to it.
+        expect(idb.records(name, "meta")).toEqual([]);
+        expect(await store.load()).toEqual({ ok: false, code: "deleted" });
+        expect(await store.putOutbox(outbox("t", 1))).toEqual({ ok: false, code: "deleted" });
+        expect(idb.records(name, "outbox")).toEqual([]);
+    });
+
+    it("the instance id: a database from an earlier page is adopted; one without the id on a reopen was replaced", async () => {
+        const name = clientStoreName(USER);
+        const { idb, store } = make();
+        await store.commit({ meta: meta(), put: [], remove: [], replaceAll: false });
+        // A later page (a new store object) adopts the database and its id; its reopen finds the same one.
+        const later = new IndexedDbClientStore(USER, idb.asFactory());
+        expect((await later.load()).ok).toBe(true);
+        idb.closeAll();
+        expect(await later.reopen()).toEqual({ ok: true, value: null });
+        // The id gone (a database written before ids, or replaced and refilled): replaced.
+        idb.databases.get(name)?.stores.get("meta")?.delete("instance");
+        idb.closeAll();
+        expect(await later.reopen()).toEqual({ ok: false, code: "deleted" });
+    });
+
+    it("another tab's upgrade while a write is in flight: the write still lands (as IndexedDB finishes it); later calls answer closed", async () => {
+        const { idb, store } = make();
+        await store.load();
+        const writing = store.putOutbox(outbox("t1", 1));
+        // Once its transaction exists (not finished: requests run on later microtasks).
+        while (!idb.databases.get(clientStoreName(USER))?.queue.length) await Promise.resolve();
+        idb.upgradeElsewhere(clientStoreName(USER));
+        expect(await writing).toEqual({ ok: true, value: null });
+        expect(idb.records(clientStoreName(USER), "outbox")).toEqual([outbox("t1", 1)]);
+        expect(await store.putOutbox(outbox("t2", 2))).toEqual({ ok: false, code: "closed" });
+    });
+
+    it("the instance check failing at open (an exception, an abort): failed, and the next call opens again", async () => {
+        const { idb, store } = make();
+        idb.throwOnTransaction = "InvalidStateError";
+        expect(await store.load()).toEqual({ ok: false, code: "failed" });
+        idb.throwOnTransaction = null;
+        idb.failNextCommit = "failed";
+        expect(await store.load()).toEqual({ ok: false, code: "failed" });
+        expect((await store.load()).ok).toBe(true);
+    });
+
+    it("a blocked open answers unavailable; the connection that opens later is closed at once; the next call opens again", async () => {
+        const name = clientStoreName(USER);
+        const { idb, store } = make();
+        // Another tab holds the database open: this open is blocked.
+        const other = new IndexedDbClientStore(USER, idb.asFactory());
+        await other.load();
+        idb.openOutcome = "blocked";
+        expect(await store.load()).toEqual({ ok: false, code: "unavailable" });
+        idb.openOutcome = "ok";
+        // The other tab closes: the blocked open now succeeds, and the store closes it (never leaked).
+        for (const c of [...idb.connections]) c.close();
+        for (let i = 0; i < 10; i += 1) await Promise.resolve();
+        expect([...idb.connections].filter((c) => c.name === name)).toHaveLength(0);
+        expect((await store.load()).ok).toBe(true);
+        expect(idb.connections.size).toBe(1);
     });
 
     it("destroy: deleted; before any open; and its failures", async () => {

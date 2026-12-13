@@ -4,8 +4,8 @@
 // row (the type-level exhaustiveness check).
 
 import { describe, expect, it } from "vitest";
-import { portError } from "@/__tests__/support/chatPortDouble";
-import type { CryptoErrorCode } from "./cryptoPortTypes";
+import { portError, SAMPLE_ERRORS } from "@/__tests__/support/chatPortDouble";
+import type { CryptoError, CryptoErrorCode } from "./cryptoPortTypes";
 import { isCryptoStop, sendErrorAction, sendTransportAction, syncErrorAction, transportAction } from "./decisions";
 import { decryptErrorAction } from "./eventKinds";
 import { failure, type FailureCode } from "./matrix/result";
@@ -44,17 +44,12 @@ const SYNC_TRANSPORT: Record<FailureCode, { retryable: unknown; notRetryable: un
 describe("transportAction (sync and filter upload)", () => {
     it.each(Object.entries(SYNC_TRANSPORT))("%s", (code, expected) => {
         const f = (retryable: boolean) => failure(code as FailureCode, retryable, { retryAfterMs: 7 });
-        expect(transportAction(f(true), false)).toEqual(expected.retryable);
-        expect(transportAction(f(false), false)).toEqual(expected.notRetryable);
-    });
-
-    it("an abort of the loop's own stop() stops; anything else stopping too", () => {
-        expect(transportAction(failure("aborted", true), true)).toEqual({ a: "stop", reason: "stopped" });
-        expect(transportAction(failure("network", true), true)).toEqual(net);
+        expect(transportAction(f(true))).toEqual(expected.retryable);
+        expect(transportAction(f(false))).toEqual(expected.notRetryable);
     });
 
     it("a code outside the union (a newer transport) is not silently mapped", () => {
-        expect(transportAction(failure("future" as FailureCode, true), false)).toBe("future");
+        expect(transportAction(failure("future" as FailureCode, true))).toBe("future");
     });
 });
 
@@ -131,7 +126,7 @@ const CRYPTO: Record<CryptoErrorCode, Row> = {
     "room-not-encrypted": { sync: { a: "stop" }, send: { a: "refeed-encryption" }, decrypt: "error", stop: false },
     "room-unsupported": { sync: { a: "stop" }, send: S("room-unsupported"), decrypt: "error", stop: false },
     "identity-needs-acknowledgement": { sync: { a: "stop" }, send: { a: "fail", failure: { code: "identity-needs-acknowledgement", users: ["@u:hs"] } }, decrypt: "error", stop: false },
-    "own-identity-not-ready": { sync: { a: "stop" }, send: { a: "fail", failure: { code: "own-identity-not-ready", reason: "r" } }, decrypt: "error", stop: false },
+    "own-identity-not-ready": { sync: { a: "stop" }, send: { a: "fail", failure: { code: "own-identity-not-ready", reason: "device-not-verified" } }, decrypt: "error", stop: false },
     "room-key-not-shared": { sync: { a: "stop" }, send: S("could-not-reach-devices"), decrypt: "error", stop: false },
     "claims-did-not-settle": { sync: { a: "stop" }, send: S("could-not-reach-devices"), decrypt: "error", stop: false },
     "retirement-not-needed": bug,
@@ -144,20 +139,21 @@ const CRYPTO: Record<CryptoErrorCode, Row> = {
 
 describe("crypto errors", () => {
     it.each(Object.entries(CRYPTO))("%s", (code, row) => {
-        const e = portError(code, { users: ["@u:hs"], reason: "r", retryable: true, restartRealm: true, expectedSince: "x" });
+        const e = SAMPLE_ERRORS[code as CryptoErrorCode];
         expect(syncErrorAction(e)).toEqual(row.sync);
         expect(decryptErrorAction(e)).toBe(row.decrypt);
         expect(isCryptoStop(e.code)).toBe(row.stop);
         if (row.send === "by-retryable") {
             expect(sendErrorAction(e)).toEqual({ a: "retry" });
-            expect(sendErrorAction(portError(code, { retryable: false }))).toEqual({ a: "fail", failure: { code: "not-sent", retryable: false } });
+            expect(sendErrorAction(portError({ code: "transport-failed", retryable: false, request: null }))).toEqual({ a: "fail", failure: { code: "not-sent", retryable: false } });
         } else {
             expect(sendErrorAction(e)).toEqual(row.send);
         }
     });
 
     it("a code outside the union is not silently mapped", () => {
-        const e = portError("future");
+        // Deliberately outside the union (a newer port): the one cast here.
+        const e = { code: "future", message: "m" } as unknown as CryptoError;
         expect(syncErrorAction(e)).toBe(e);
         expect(sendErrorAction(e)).toBe(e);
         expect(decryptErrorAction(e)).toBe(e);

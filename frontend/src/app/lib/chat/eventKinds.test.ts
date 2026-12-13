@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 import type { DecryptOutcome } from "./cryptoPortTypes";
-import { claimsAgent, classify, displayable, everyoneHuman, MAX_BODY, outcomeState } from "./eventKinds";
+import { claimsAgent, classify, displayable, failClosed, humanWhenDeviceKnown as everyoneHuman, MAX_BODY, outcomeState, shieldFor } from "./eventKinds";
 
 const shield = { color: "none", code: null, message: null } as const;
 const decrypted = (over: Partial<Extract<DecryptOutcome, { kind: "decrypted" }>> = {}): DecryptOutcome => ({
@@ -63,7 +63,7 @@ describe("displayable", () => {
 
 describe("outcomeState", () => {
     it("decrypted: trust, the strict shield, the caution, the classifier", () => {
-        expect(outcomeState(decrypted(), everyoneHuman)).toEqual({ s: "decrypted", content: { kind: "text", body: "hi" }, senderKind: "human", trust: "verified", shield, caution: null, replacedLaterCopy: false });
+        expect(outcomeState(decrypted(), everyoneHuman)).toEqual({ s: "decrypted", content: { kind: "text", body: "hi" }, senderKind: "human", trust: "verified", shield, caution: null });
         expect(outcomeState(decrypted({ replayCheck: "unverifiable" }), everyoneHuman)).toMatchObject({ caution: "unverifiable" });
         expect(outcomeState(decrypted({ replayCheck: "not-recorded" }), everyoneHuman)).toMatchObject({ caution: null });
         const seen: Array<[string, string | null]> = [];
@@ -89,5 +89,28 @@ describe("outcomeState", () => {
     it("an outcome outside the union is not silently mapped", () => {
         const odd = { kind: "future" } as unknown as DecryptOutcome;
         expect(outcomeState(odd, everyoneHuman)).toBe(odd);
+    });
+});
+
+describe("the sender classifier fails closed", () => {
+    it("no device: never human, whatever a classifier says; a classifier's odd answer is unknown", () => {
+        expect(everyoneHuman("@a:hs", null)).toBe("unknown");
+        expect(everyoneHuman("@a:hs", "D")).toBe("human");
+        const lenient = failClosed(() => "human");
+        expect(lenient("@a:hs", null)).toBe("unknown");
+        expect(lenient("@a:hs", "D")).toBe("human");
+        expect(failClosed(() => "agent")("@a:hs", "D")).toBe("agent");
+        expect(failClosed(() => "robot" as never)("@a:hs", "D")).toBe("unknown");
+    });
+
+    it("a decrypted event whose device the port could not name is never a person's message", () => {
+        expect(outcomeState(decrypted({ senderDevice: null }), failClosed(() => "human"))).toMatchObject({ senderKind: "unknown", content: { kind: "agent-content" } });
+    });
+});
+
+describe("shieldFor", () => {
+    it("no warning only for verified; red otherwise, with the trust as the code", () => {
+        expect(shieldFor("verified")).toEqual({ color: "none", code: null, message: null });
+        for (const t of ["unverified", "identity-changed", "unsigned-device", "unknown-device", "insecure-source"] as const) expect(shieldFor(t)).toEqual({ color: "red", code: t, message: null });
     });
 });

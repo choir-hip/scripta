@@ -78,12 +78,80 @@ describe("rooms and sections", () => {
         expect(room(joined)).toMatchObject({ membership: "join", invite: null });
     });
 
-    it("rooms past the bound are skipped and counted; known rooms still update", () => {
+    it("joined rooms past their bound are skipped and named; known rooms still update; invites keep their own room", () => {
         const before = new Map<string, RoomRecord>();
         for (let i = 0; i < LIMITS.rooms; i += 1) before.set(`!r${i}:hs.example`, emptyRoom(`!r${i}:hs.example`, "join"));
-        const r = reduce({ join: { "!new:hs.example": {}, "!r0:hs.example": { state: { events: [st("m.room.name", { name: "N" })] } } } }, { before });
-        expect(r.skipped).toBe(1);
+        const r = reduce({ join: { "!new:hs.example": {}, "!r0:hs.example": { state: { events: [st("m.room.name", { name: "N" })] } } }, invite: { "!inv:hs.example": {} } }, { before });
+        expect(r.skippedRooms).toEqual(["!new:hs.example"]);
+        expect(r.skippedInvites).toEqual([]);
         expect(room(r, "!r0:hs.example").name).toBe("N");
+        expect(room(r, "!inv:hs.example").membership).toBe("invite");
+    });
+
+    it("invites past their own bound are skipped and named, never silently; accepting one frees its place", () => {
+        const before = new Map<string, RoomRecord>();
+        for (let i = 0; i < LIMITS.invites; i += 1) before.set(`!i${i}:hs.example`, emptyRoom(`!i${i}:hs.example`, "invite"));
+        const r = reduce({ invite: { "!more:hs.example": {} } }, { before });
+        expect(r.skippedInvites).toEqual(["!more:hs.example"]);
+        // One accepted elsewhere (now joined): the next invite fits.
+        const r2 = reduce({ join: { "!i0:hs.example": {} }, invite: { "!more:hs.example": {} } }, { before });
+        expect(r2.skippedInvites).toEqual([]);
+        expect(room(r2, "!more:hs.example").membership).toBe("invite");
+        // A joined room turned back into an invite counts as an invite again.
+        const joinedBefore = new Map([["!j:hs.example", emptyRoom("!j:hs.example", "join")]]);
+        const r3 = reduce({ invite: { "!j:hs.example": {} } }, { before: joinedBefore });
+        expect(room(r3, "!j:hs.example").membership).toBe("invite");
+    });
+
+    it("a room left (or an invite rejected) goes at once, and frees its place; a leave for an unknown room is ignored", () => {
+        const before = new Map<string, RoomRecord>();
+        for (let i = 0; i < LIMITS.rooms; i += 1) before.set(`!r${i}:hs.example`, emptyRoom(`!r${i}:hs.example`, "join"));
+        before.set("!inv:hs.example", emptyRoom("!inv:hs.example", "invite"));
+        const r = reduce({ leave: { "!r0:hs.example": { timeline: { events: [st("m.room.encryption", { algorithm: "x.a" })] } }, "!inv:hs.example": {}, "!unknown:hs.example": {} }, join: { "!new:hs.example": {} } }, { before });
+        expect([...r.removed].sort()).toEqual(["!inv:hs.example", "!r0:hs.example"]);
+        expect(r.rooms.has("!r0:hs.example")).toBe(false);
+        expect(r.rooms.has("!unknown:hs.example")).toBe(false);
+        expect(r.changed.has("!r0:hs.example")).toBe(false);
+        expect(r.encryption).toEqual([]);
+        // The left room's place goes to the new room in the same response.
+        expect(r.skippedRooms).toEqual([]);
+        expect(r.rooms.has("!new:hs.example")).toBe(true);
+    });
+});
+
+describe("bounds on an initial sync", () => {
+    it("count only the rooms it names: a full store does not crowd out what the server names now", () => {
+        const before = new Map<string, RoomRecord>();
+        for (let i = 0; i < LIMITS.rooms; i += 1) before.set(`!r${i}:hs.example`, emptyRoom(`!r${i}:hs.example`, "join"));
+        const r = reduce({ join: { "!new:hs.example": {}, "!r1:hs.example": {} } }, { before, initial: true });
+        expect(r.skippedRooms).toEqual([]);
+        expect([...r.rooms.keys()].sort()).toEqual(["!new:hs.example", "!r1:hs.example"]);
+    });
+
+    it("a kept room past the bound of a new initial sync is skipped and removed, never left stale", () => {
+        const before = new Map([["!last:hs.example", emptyRoom("!last:hs.example", "join")]]);
+        const join: Record<string, unknown> = {};
+        for (let i = 0; i < LIMITS.rooms; i += 1) join[`!r${i}:hs.example`] = {};
+        join["!last:hs.example"] = {};
+        const r = reduce({ join }, { before, initial: true });
+        expect(r.skippedRooms).toEqual(["!last:hs.example"]);
+        expect(r.rooms.has("!last:hs.example")).toBe(false);
+        expect(r.removed.has("!last:hs.example")).toBe(true);
+    });
+});
+
+describe("the inviter", () => {
+    it("comes only from our own member event, whatever other member events say and in whichever order", () => {
+        const CAROL = "@carol:hs.example";
+        const ours = st("m.room.member", { membership: "invite" }, ME, { sender: BOB });
+        const another = st("m.room.member", { membership: "invite" }, "@dave:hs.example", { sender: CAROL });
+        const r = reduce({ invite: { [R]: { invite_state: { events: [ours, another] } } } });
+        expect(room(r).invite?.inviter).toBe(BOB);
+        const r2 = reduce({ invite: { [R]: { invite_state: { events: [another] } } } });
+        expect(room(r2).invite?.inviter).toBeNull();
+        // Our own event that is not an invite names nobody.
+        const r3 = reduce({ invite: { [R]: { invite_state: { events: [st("m.room.member", { membership: "join" }, ME, { sender: CAROL })] } } } });
+        expect(room(r3).invite?.inviter).toBeNull();
     });
 });
 
@@ -124,10 +192,12 @@ describe("state", () => {
         expect(room(r).members["@u0:hs.example"]).toEqual({ m: "leave", n: null });
     });
 
-    it("our own leave or ban makes the room left or banned", () => {
+    it("our own leave or ban in a joined room's state: the room goes", () => {
         for (const m of ["leave", "ban"] as const) {
-            const r = reduce(joinedRoom({ state: { events: [st("m.room.member", { membership: m }, ME)] } }));
-            expect(room(r).membership).toBe(m);
+            const before = new Map([[R, emptyRoom(R, "join")]]);
+            const r = reduce(joinedRoom({ state: { events: [st("m.room.member", { membership: m }, ME)] } }), { before });
+            expect(r.rooms.has(R)).toBe(false);
+            expect([...r.removed]).toEqual([R]);
         }
         const r = reduce(joinedRoom({ state: { events: [st("m.room.member", { membership: "invite" }, ME)] } }));
         expect(room(r).membership).toBe("join");
@@ -237,16 +307,39 @@ describe("timeline", () => {
         expect(JSON.stringify(room(r2))).not.toContain('"ciphertext"');
     });
 
-    it("the window is bounded, cut where a pagination token starts a chunk", () => {
+    it("the window keeps the newest events, never fewer than the bound, with the nearest token at or after the cut", () => {
         const make = (i: number, before: string | null): StoredEvent => ({ k: "plaintext", eventId: `$w${i}:hs`, sender: BOB, ts: 1, txnId: null, before });
         const small = [make(0, null)];
         expect(trimWindow(small)).toBe(small);
+        // A token after the cut: the first kept event carries it (paging back re-reads kept events, then the cut ones: no gap).
         const big = Array.from({ length: LIMITS.window + 10 }, (_, i) => make(i, i === 15 ? "tok" : null));
         const cut = trimWindow(big);
-        expect(cut[0].eventId).toBe("$w15:hs");
-        expect(cut).toHaveLength(LIMITS.window - 5);
-        const noToken = Array.from({ length: LIMITS.window + 1 }, (_, i) => make(i, null));
-        expect(trimWindow(noToken)).toEqual([]);
+        expect(cut).toHaveLength(LIMITS.window);
+        expect(cut[0]).toMatchObject({ eventId: "$w10:hs", before: "tok" });
+        expect(cut.find((e) => e.eventId === "$w15:hs")?.before).toBe("tok");
+        // Exactly at the cut: unchanged.
+        const at = Array.from({ length: LIMITS.window + 3 }, (_, i) => make(i, i === 3 ? "t3" : null));
+        expect(trimWindow(at)[0]).toBe(at[3]);
+        // No token at all after the cut: the window is still kept whole, with no older paging.
+        const noToken = Array.from({ length: LIMITS.window + 1 }, (_, i) => make(i, i === 0 ? "old" : null));
+        const kept = trimWindow(noToken);
+        expect(kept).toHaveLength(LIMITS.window);
+        expect(kept[0].before).toBeNull();
+    });
+
+    it("150 events, then 100 more without prev_batch: the window holds the newest 200, never nothing", () => {
+        const first = reduce(joinedRoom({ timeline: { events: Array.from({ length: 150 }, () => ev()), prev_batch: "p0", limited: true } }));
+        const second = reduce(joinedRoom({ timeline: { events: Array.from({ length: 100 }, () => ev()) } }), { before: first.rooms });
+        expect(room(second).window).toHaveLength(LIMITS.window);
+    });
+
+    it("membership changes of this response are reported per room (state and timeline), past the member cap too", () => {
+        const members: Record<string, { m: "join"; n: null }> = {};
+        for (let i = 0; i < LIMITS.members; i += 1) members[`@u${i}:hs.example`] = { m: "join", n: null };
+        const before = new Map([[R, { ...emptyRoom(R, "join"), members }]]);
+        const r = reduce(joinedRoom({ state: { events: [st("m.room.member", { membership: "join" }, "@new:hs.example")] }, timeline: { events: [{ ...st("m.room.member", { membership: "leave" }, "@u1:hs.example"), origin_server_ts: 1 }] } }), { before });
+        expect(r.memberChanges.get(R)).toEqual({ "@new:hs.example": { m: "join", n: null }, "@u1:hs.example": { m: "leave", n: null } });
+        expect(reduce(joinedRoom({})).memberChanges.size).toBe(0);
     });
 
     it("a timeline longer than the chunk bound keeps its last events", () => {
@@ -327,11 +420,9 @@ describe("pages, m.direct and recipients", () => {
         expect([...none.direct]).toEqual([[R, BOB]]);
     });
 
-    it("recipients by history visibility", () => {
-        const members = { [ME]: { m: "join", n: null }, [BOB]: { m: "invite", n: null }, "@l:hs.example": { m: "leave", n: null }, "@k:hs.example": { m: "knock", n: null } } as const;
-        expect(recipients(members, null)).toEqual([ME, BOB]);
-        for (const v of ["invited", "shared", "world_readable"]) expect(recipients(members, v)).toEqual([ME, BOB]);
-        for (const v of ["joined", "anything"]) expect(recipients(members, v)).toEqual([ME]);
+    it("recipients: joined members only (never invited, left, banned or knocking)", () => {
+        const members = { [ME]: { m: "join", n: null }, [BOB]: { m: "invite", n: null }, "@l:hs.example": { m: "leave", n: null }, "@b:hs.example": { m: "ban", n: null }, "@k:hs.example": { m: "knock", n: null }, "@j:hs.example": { m: "join", n: null } } as const;
+        expect(recipients(members)).toEqual([ME, "@j:hs.example"]);
     });
 
     it("isMembership", () => {
