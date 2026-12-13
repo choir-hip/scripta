@@ -357,14 +357,17 @@ export async function deactivateAgentPrincipalsForOwner(
   const b = config ? bridge(db, { ...overrides, config, store }) : null;
 
   if (b) {
+    const handledAccountIds = new Set<string>();
     for (const principal of principalsFound.data) {
       const accountFound = await store.findById(principal.matrix_account_id);
       if (!accountFound.ok) return internalFailure(accountFound.error);
       const account = accountFound.data;
-      if (!account || account.state === "deactivated") continue;
+      if (!account) continue;
       if (account.kind !== "agent" || !isAgentLocalpart(account.localpart)) {
         return internalFailure(new Error("agent principal is paired with a non-agent matrix account"));
       }
+      handledAccountIds.add(account.id);
+      if (account.state === "deactivated") continue;
       if (account.server_name !== b.config.serverName) continue;
       const closed = await closeRow(b, account);
       if (closed.ok) {
@@ -372,6 +375,27 @@ export async function deactivateAgentPrincipalsForOwner(
       } else {
         log("agent principal matrix account deactivation deferred", {
           principal_id: principal.id,
+          account_id: account.id,
+        });
+      }
+    }
+
+    // Also close any un-paired active/open `kind = 'agent'` rows owned by this
+    // user (for instance left by an interrupted provisioning attempt).
+    const allAccountsFound = await store.findAllForOwner(args.ownerUserId);
+    if (!allAccountsFound.ok) return internalFailure(allAccountsFound.error);
+    for (const account of allAccountsFound.data) {
+      if (handledAccountIds.has(account.id)) continue;
+      if (account.kind !== "agent" || account.state === "deactivated") continue;
+      if (!isAgentLocalpart(account.localpart)) {
+        return internalFailure(new Error("agent matrix account has invalid localpart"));
+      }
+      if (account.server_name !== b.config.serverName) continue;
+      const closed = await closeRow(b, account);
+      if (closed.ok) {
+        closedAccounts += 1;
+      } else {
+        log("agent matrix account deactivation deferred", {
           account_id: account.id,
         });
       }
@@ -494,7 +518,7 @@ export type ChatAccountsAwaitingBridge =
   | { status: "unreadable" };
 
 /**
- * At startup: person accounts the bridge cannot close as configured now
+ * At startup: person and agent accounts the bridge cannot close as configured now
  * (switched off, or on another server name). Their owners' account
  * deletions wait until it can. "unreadable" when the table cannot be read,
  * for example because its migrations were not applied; account deletion
@@ -504,7 +528,7 @@ export async function chatAccountsAwaitingBridge(
   db: Db,
   config = readyMatrixIdentityConfig(),
 ): Promise<ChatAccountsAwaitingBridge> {
-  let query = db.from(MATRIX_ACCOUNTS_TABLE).select("id").eq("kind", "person").neq("state", "deactivated");
+  let query = db.from(MATRIX_ACCOUNTS_TABLE).select("id").in("kind", ["person", "agent"]).neq("state", "deactivated");
   if (config) query = query.neq("server_name", config.serverName);
   const { data, error } = await query;
   if (error) return { status: "unreadable" };

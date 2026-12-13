@@ -202,6 +202,182 @@ describe("provisionAgentPrincipal & getOrCreateAgentPrincipal", () => {
     expect(res).toMatchObject({ ok: false, kind: "error" });
     expect(t.memory.principals()).toEqual([]);
   });
+
+  it("handles concurrent private-agent provisioning without duplicates and cleans up the race loser", async () => {
+    const t = testBridge();
+    await t.provision(OWNER);
+    t.hs.calls.length = 0;
+
+    // Hold both registerUser calls until both callers have passed the initial
+    // findActivePrivateAgent check so both attempt to insertAgentPrincipal.
+    let arrived = 0;
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const gatedOverrides = {
+      ...t.overrides,
+      homeserver: {
+        ...t.hs.homeserver,
+        async registerUser(args: { localpart: string; password: string; displayname?: string }) {
+          arrived += 1;
+          if (arrived === 2) releaseGate();
+          await gate;
+          return t.hs.homeserver.registerUser(args);
+        },
+      },
+    };
+
+    const [first, second] = await Promise.all([
+      getOrCreateAgentPrincipal(db, { ownerUserId: OWNER, runtime: "private-agent" }, gatedOverrides),
+      getOrCreateAgentPrincipal(db, { ownerUserId: OWNER, runtime: "private-agent" }, gatedOverrides),
+    ]);
+
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    if (!first.ok || !second.ok) return;
+
+    expect(first.data.principal.id).toBe(second.data.principal.id);
+    expect(first.data.userId).toBe(second.data.userId);
+    expect([first.data.created, second.data.created].sort()).toEqual([false, true]);
+
+    const activePrivate = t.memory
+      .principals()
+      .filter((p) => p.owner_user_id === OWNER && p.runtime === "private-agent" && p.state === "active");
+    expect(activePrivate).toHaveLength(1);
+    expect(activePrivate[0]!.id).toBe(first.data.principal.id);
+
+    const agentRows = t.memory.rows().filter((r) => r.kind === "agent" && r.owner_user_id === OWNER);
+    expect(agentRows).toHaveLength(2);
+    const winningRow = agentRows.find((r) => r.state === "active");
+    const losingRow = agentRows.find((r) => r.state === "deactivated");
+    expect(winningRow?.id).toBe(first.data.account.id);
+    expect(losingRow).toBeDefined();
+    expect(losingRow?.deactivated_at).not.toBeNull();
+
+    const losingUserId = `@${losingRow!.localpart}:${losingRow!.server_name}`;
+    expect(t.hs.accounts.get(first.data.userId)?.deactivated).toBeFalsy();
+    expect(t.hs.accounts.get(first.data.userId)?.devices).toEqual([]);
+    expect(t.hs.accounts.get(losingUserId)).toMatchObject({ deactivated: true, erased: true, devices: [] });
+    expect(t.audits).toHaveLength(1);
+  });
+
+  it("allows provisioning a new private-agent after the previous one is revoked", async () => {
+    const t = testBridge();
+    await t.provision(OWNER);
+    const first = await getOrCreateAgentPrincipal(db, { ownerUserId: OWNER, runtime: "private-agent" }, t.overrides);
+    if (!first.ok) throw new Error("setup failed");
+    await deactivateAgentPrincipal(db, { principalId: first.data.principal.id, reason: "owner" }, t.overrides);
+
+    const second = await getOrCreateAgentPrincipal(db, { ownerUserId: OWNER, runtime: "private-agent" }, t.overrides);
+    expect(second.ok).toBe(true);
+    if (!second.ok) return;
+    expect(second.data.created).toBe(true);
+    expect(second.data.principal.id).not.toBe(first.data.principal.id);
+    expect(t.memory.principals().filter((p) => p.state === "active")).toHaveLength(1);
+  });
+
+  it("cleans up homeserver user and matrix_accounts row when logout + deleteDevices fail", async () => {
+    const t = testBridge();
+    await t.provision(OWNER);
+    const localpart = "acccccccccccccccccccd";
+    t.hs.failNext("logout", { kind: "server_error", status: 500 });
+    t.hs.failNext("deleteDevices", { kind: "unreachable", reason: "timeout" });
+
+    const res = await provisionAgentPrincipal(
+      db,
+      { ownerUserId: OWNER, runtime: "private-agent" },
+      { ...t.overrides, newLocalpart: () => localpart },
+    );
+    expect(res).toMatchObject({ ok: false, kind: "error" });
+    expect(t.hs.accounts.get(`@${localpart}:home-a.test`)).toMatchObject({
+      deactivated: true,
+      erased: true,
+      devices: [],
+    });
+    const row = t.memory.rows().find((r) => r.localpart === localpart);
+    expect(row?.state).toBe("deactivated");
+    expect(row?.deactivated_at).not.toBeNull();
+    expect(t.memory.principals()).toEqual([]);
+  });
+
+  it("cleans up homeserver user and matrix_accounts row when markActive fails", async () => {
+    const t = testBridge();
+    await t.provision(OWNER);
+    const localpart = "addddddddddddddddddde";
+    t.memory.failNext("markActive");
+
+    const res = await provisionAgentPrincipal(
+      db,
+      { ownerUserId: OWNER, runtime: "private-agent" },
+      { ...t.overrides, newLocalpart: () => localpart },
+    );
+    expect(res).toMatchObject({ ok: false, kind: "error" });
+    expect(t.hs.accounts.get(`@${localpart}:home-a.test`)).toMatchObject({
+      deactivated: true,
+      erased: true,
+      devices: [],
+    });
+    const row = t.memory.rows().find((r) => r.localpart === localpart);
+    expect(row?.state).toBe("deactivated");
+    expect(row?.deactivated_at).not.toBeNull();
+    expect(t.memory.principals()).toEqual([]);
+  });
+
+  it("cleans up homeserver user and matrix_accounts row when insertAgentPrincipal fails", async () => {
+    const t = testBridge();
+    await t.provision(OWNER);
+    const localpart = "aeeeeeeeeeeeeeeeeeeef";
+    t.memory.failNext("insertAgentPrincipal");
+
+    const res = await provisionAgentPrincipal(
+      db,
+      { ownerUserId: OWNER, runtime: "private-agent" },
+      { ...t.overrides, newLocalpart: () => localpart },
+    );
+    expect(res).toMatchObject({ ok: false, kind: "error" });
+    expect(t.hs.accounts.get(`@${localpart}:home-a.test`)).toMatchObject({
+      deactivated: true,
+      erased: true,
+      devices: [],
+    });
+    const row = t.memory.rows().find((r) => r.localpart === localpart);
+    expect(row?.state).toBe("deactivated");
+    expect(row?.deactivated_at).not.toBeNull();
+    expect(t.memory.principals()).toEqual([]);
+  });
+
+  it("cleans up homeserver user and matrix_accounts row when registerUser returns a mismatched userId", async () => {
+    const t = testBridge();
+    await t.provision(OWNER);
+    const localpart = "afffffffffffffffffffg";
+    const res = await provisionAgentPrincipal(
+      db,
+      { ownerUserId: OWNER, runtime: "private-agent" },
+      {
+        ...t.overrides,
+        newLocalpart: () => localpart,
+        homeserver: {
+          ...t.hs.homeserver,
+          async registerUser(args) {
+            const inner = await t.hs.homeserver.registerUser(args);
+            if (!inner.ok) return inner;
+            return { ok: true, data: { ...inner.data, userId: "@amismatcheduseraaaaaa:home-a.test" } };
+          },
+        },
+      },
+    );
+    expect(res).toMatchObject({ ok: false, kind: "error" });
+    expect(t.hs.accounts.get(`@${localpart}:home-a.test`)).toMatchObject({
+      deactivated: true,
+      erased: true,
+      devices: [],
+    });
+    const row = t.memory.rows().find((r) => r.localpart === localpart);
+    expect(row?.state).toBe("deactivated");
+    expect(row?.deactivated_at).not.toBeNull();
+    expect(t.memory.principals()).toEqual([]);
+  });
 });
 
 describe("mintAgentLoginToken", () => {
@@ -325,11 +501,33 @@ describe("mintAgentLoginToken", () => {
     });
   });
 
-  it("refuses to mint when the owner's person account is deactivated or missing", async () => {
+  it("refuses to mint when the owner's person account is deactivated, missing, or belongs to another owner", async () => {
     const t = testBridge();
     const ownerRow = await t.provision(OWNER);
+    const otherRow = await t.provision(OTHER);
     const provisioned = await provisionAgentPrincipal(db, { ownerUserId: OWNER, runtime: "private-agent" }, t.overrides);
     if (!provisioned.ok) throw new Error("setup failed");
+
+    // Defense-in-depth: even if findPerson returned another user's person row, refuse.
+    expect(
+      await mintAgentLoginToken(
+        db,
+        { principalId: provisioned.data.principal.id },
+        {
+          ...t.overrides,
+          store: {
+            ...t.memory.store,
+            async findPerson() {
+              return { ok: true as const, data: otherRow };
+            },
+          },
+        },
+      ),
+    ).toMatchObject({
+      ok: false,
+      kind: "forbidden",
+      code: "owner_chat_account_inactive",
+    });
 
     t.memory.patch(ownerRow.id, { state: "deactivated", deactivated_at: t.now().toISOString() });
     expect(await mintAgentLoginToken(db, { principalId: provisioned.data.principal.id }, t.overrides)).toMatchObject({
@@ -529,6 +727,32 @@ describe("agent principal deactivation & owner deletion cascade", () => {
     expect(t.hs.accounts.get(b1.data.userId)?.deactivated).toBeFalsy();
   });
 
+  it("deactivateAgentPrincipalsForOwner also closes unpaired active agent accounts for the owner", async () => {
+    const t = testBridge();
+    await t.provision(OWNER);
+    const orphanLocalpart = "aorphanagentaaaaaaaaa";
+    const orphanUserId = `@${orphanLocalpart}:home-a.test`;
+    const inserted = await t.memory.store.insertAgentProvisioning({
+      id: "99999999-9999-4999-8999-999999999991",
+      ownerUserId: OWNER,
+      serverName: "home-a.test",
+      localpart: orphanLocalpart,
+    });
+    if (!inserted.ok || inserted.data === "duplicate") throw new Error("setup failed");
+    const leased = await t.memory.store.claimLease(inserted.data, t.now(), new Date(t.now().getTime() + 10_000));
+    if (!leased.ok || !leased.data) throw new Error("setup failed");
+    await t.hs.homeserver.registerUser({ localpart: orphanLocalpart, password: "pw", displayname: AGENT_DISPLAY_NAME });
+    await t.memory.store.markActive(leased.data.id, leased.data.provisioning_attempts, true, t.now());
+
+    const res = await deactivateAgentPrincipalsForOwner(db, { ownerUserId: OWNER, reason: "offboarding" }, t.overrides);
+    expect(res).toEqual({
+      ok: true,
+      data: { deactivatedPrincipals: 0, revokedGrants: 0, revokedCredentials: 0, closedAccounts: 1 },
+    });
+    expect(t.memory.rows().find((r) => r.id === leased.data!.id)?.state).toBe("deactivated");
+    expect(t.hs.accounts.get(orphanUserId)).toMatchObject({ deactivated: true, erased: true, devices: [] });
+  });
+
   it("closeMatrixAccountsForUser cascades owner account deletion to grants, principals, credentials, and agent Matrix accounts", async () => {
     const t = testBridge();
     const ownerPerson = await t.provision(OWNER);
@@ -678,7 +902,15 @@ describe("dbAccountStore agent principal queries", () => {
             }
             if (
               this.table === "agent_principals" &&
-              list.some((r) => r.matrix_account_id === raw.matrix_account_id)
+              list.some(
+                (r) =>
+                  r.matrix_account_id === raw.matrix_account_id ||
+                  (raw.runtime === "private-agent" &&
+                    raw.state === "active" &&
+                    r.owner_user_id === raw.owner_user_id &&
+                    r.runtime === "private-agent" &&
+                    r.state === "active"),
+              )
             ) {
               return { data: null, error: { code: "23505", message: "duplicate" } };
             }
@@ -786,5 +1018,37 @@ describe("dbAccountStore agent principal queries", () => {
     const revokedP = await store.revokeAgentPrincipal("p1", "owner", now);
     expect(revokedP.ok && revokedP.data?.state).toBe("revoked");
     expect(await store.revokeAgentPrincipalsForOwner(OWNER, "offboarding", now)).toEqual({ ok: true, data: [] });
+
+    // Partial unique index allows a new active private-agent once the previous one is revoked,
+    // and rejects a second active private-agent for the same owner.
+    const a2 = await store.insertAgentProvisioning({
+      id: "a2",
+      ownerUserId: OWNER,
+      serverName: "home-a.test",
+      localpart: "abbbbbbbbbbbbbbbbbbbb",
+    });
+    expect(a2.ok && a2.data !== "duplicate").toBe(true);
+    const p2 = await store.insertAgentPrincipal({
+      id: "p2",
+      matrixAccountId: "a2",
+      ownerUserId: OWNER,
+      runtime: "private-agent",
+    });
+    expect(p2.ok && p2.data !== "duplicate" && p2.data.state).toBe("active");
+    const a3 = await store.insertAgentProvisioning({
+      id: "a3",
+      ownerUserId: OWNER,
+      serverName: "home-a.test",
+      localpart: "acccccccccccccccccccc",
+    });
+    expect(a3.ok && a3.data !== "duplicate").toBe(true);
+    expect(
+      await store.insertAgentPrincipal({
+        id: "p3",
+        matrixAccountId: "a3",
+        ownerUserId: OWNER,
+        runtime: "private-agent",
+      }),
+    ).toEqual({ ok: true, data: "duplicate" });
   });
 });

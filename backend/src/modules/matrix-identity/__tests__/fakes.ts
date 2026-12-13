@@ -354,7 +354,16 @@ export function memoryAccountStore(
     async insertAgentPrincipal(principal: NewAgentPrincipal) {
       const injected = fail("insertAgentPrincipal");
       if (injected) return injected;
-      if (principals.some((p) => p.matrix_account_id === principal.matrixAccountId)) {
+      if (
+        principals.some(
+          (p) =>
+            p.matrix_account_id === principal.matrixAccountId ||
+            (principal.runtime === "private-agent" &&
+              p.owner_user_id === principal.ownerUserId &&
+              p.runtime === "private-agent" &&
+              p.state === "active"),
+        )
+      ) {
         return { ok: true, data: "duplicate" as const };
       }
       const row: AgentPrincipalRow = {

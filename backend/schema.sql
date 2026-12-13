@@ -8579,6 +8579,9 @@ create table if not exists public.agent_principals (
 );
 create index if not exists agent_principals_owner_idx
   on public.agent_principals(owner_user_id, state);
+create unique index if not exists agent_principals_one_active_private_agent_per_owner
+  on public.agent_principals(owner_user_id)
+  where runtime = 'private-agent' and state = 'active';
 
 create table if not exists public.agent_thread_grants (
   id uuid primary key default gen_random_uuid(),
@@ -8857,5 +8860,6 @@ insert into public.schema_migrations (filename) values
   ('20261028_02_remove_doc_confidential.sql'),
   ('20261211_01_matrix_accounts.sql'),
   ('20261211_02_matrix_account_lifecycle.sql'),
-  ('20261213_01_agent_threads.sql')
+  ('20261213_01_agent_threads.sql'),
+  ('20261213_02_agent_principals_unique_private.sql')
 on conflict (filename) do nothing;

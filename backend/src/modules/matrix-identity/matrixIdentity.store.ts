@@ -110,6 +110,10 @@ export interface AccountStore {
     ownerUserId: string,
     filter?: { runtime?: AgentRuntime; state?: AgentPrincipalState },
   ): Promise<StoreResult<AgentPrincipalRow[]>>;
+  /**
+   * Insert an active agent principal; returns `"duplicate"` on unique violation
+   * (either `matrix_account_id` or `agent_principals_one_active_private_agent_per_owner`).
+   */
   insertAgentPrincipal(principal: NewAgentPrincipal): Promise<StoreResult<AgentPrincipalRow | "duplicate">>;
   revokeAgentPrincipal(principalId: string, reason: string, now: Date): Promise<StoreResult<AgentPrincipalRow | null>>;
   revokeAgentPrincipalsForOwner(ownerUserId: string, reason: string, now: Date): Promise<StoreResult<AgentPrincipalRow[]>>;
