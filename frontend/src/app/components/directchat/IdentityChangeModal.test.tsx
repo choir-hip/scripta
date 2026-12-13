@@ -32,9 +32,11 @@ describe("IdentityChangeModal", () => {
                 onAccept={vi.fn()}
             />,
         );
-        expect(
-            screen.getByRole("status", { name: "Loading security key details" }),
-        ).toBeInTheDocument();
+        const status = screen.getByRole("status", {
+            name: "Loading security key details",
+        });
+        expect(status).toBeInTheDocument();
+        expect(status.querySelectorAll(".bg-gray-200").length).toBe(4);
 
         rerender(
             <IdentityChangeModal
@@ -160,6 +162,41 @@ describe("IdentityChangeModal", () => {
         expect(onAcceptAndVerifyAgain).toHaveBeenCalledWith("@bob:home.example");
 
         await user.click(screen.getByRole("button", { name: "Accept only" }));
+        expect(onAccept).toHaveBeenCalledWith("@bob:home.example");
+    });
+
+    it("falls back to plain Accept label when requiresReverify is true without onAcceptAndVerifyAgain", async () => {
+        const user = userEvent.setup();
+        const onAccept = vi.fn();
+
+        render(
+            <IdentityChangeModal
+                open
+                onClose={vi.fn()}
+                items={[
+                    {
+                        userId: "@bob:home.example",
+                        displayName: "Bob",
+                        detail: {
+                            userId: "@bob:home.example",
+                            was: "verified",
+                            requiresReverify: true,
+                            newSafetyCode: "ABCD EFGH IJKL",
+                            previousSafetyCode: "1111 2222 3333",
+                            rawMasterKey: "ABCDEFGHIJKL",
+                            rawPreviousMasterKey: "111122223333",
+                        },
+                    },
+                ]}
+                onAccept={onAccept}
+            />,
+        );
+
+        expect(
+            screen.queryByRole("button", { name: "Accept and verify again" }),
+        ).toBeNull();
+        expect(screen.queryByRole("button", { name: "Accept only" })).toBeNull();
+        await user.click(screen.getByRole("button", { name: "Accept" }));
         expect(onAccept).toHaveBeenCalledWith("@bob:home.example");
     });
 });

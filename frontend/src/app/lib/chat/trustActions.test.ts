@@ -85,7 +85,7 @@ function makeFakePort(overrides: Partial<TrustCryptoPort> = {}): TrustCryptoPort
             value: makeVerificationState({ flowId, phase: "cancelled", cancelReason: "m.user" }),
         })),
         verification: vi.fn(async (flowId) => ({ ok: true as const, value: makeVerificationState({ flowId, phase: "ready" }) })),
-        verifications: vi.fn(async () => ({ ok: true as const, value: [] })),
+        verifications: vi.fn(async () => ({ ok: true as const, value: [makeVerificationState({ flowId: "listed-1", phase: "ready" })] })),
         prekeyHealth: vi.fn(async () => ({
             ok: true as const,
             value: {
@@ -149,6 +149,64 @@ describe("trustActions pure helpers", () => {
         }
         expect(cancelReasonMessage(null)).toBe(CANCEL_REASON_MESSAGES["m.unknown"]);
         expect(cancelReasonMessage("some.unrecognized.code")).toBe(CANCEL_REASON_MESSAGES["m.unknown"]);
+        expect(cancelReasonMessage("constructor")).toBe(CANCEL_REASON_MESSAGES["m.unknown"]);
+        expect(cancelReasonMessage("toString")).toBe(CANCEL_REASON_MESSAGES["m.unknown"]);
+    });
+
+    it("guards reduceVerificationState against stale flowIds and backward phase regressions", () => {
+        const readyView = reduceVerificationState(makeVerificationState({ flowId: "flow-1", phase: "ready" }));
+        const sasPendingView = reduceVerificationState(makeVerificationState({ flowId: "flow-1", phase: "sas-started" }), readyView);
+        const emojisView = reduceVerificationState(
+            makeVerificationState({ flowId: "flow-1", phase: "emoji", emoji: SAMPLE_EMOJI }),
+            sasPendingView,
+        );
+        const waitingView = reduceVerificationState(
+            makeVerificationState({ flowId: "flow-1", phase: "confirmed", emoji: SAMPLE_EMOJI }),
+            emojisView,
+        );
+        const doneView = reduceVerificationState(makeVerificationState({ flowId: "flow-1", phase: "done" }), waitingView);
+        const cancelledView = reduceVerificationState(
+            makeVerificationState({ flowId: "flow-2", phase: "cancelled", cancelReason: "m.user" }),
+        );
+
+        // Backward phase regressions within the same flowId are ignored
+        expect(reduceVerificationState(makeVerificationState({ flowId: "flow-1", phase: "ready" }), emojisView)).toBe(emojisView);
+        expect(reduceVerificationState(makeVerificationState({ flowId: "flow-1", phase: "emoji", emoji: SAMPLE_EMOJI }), waitingView)).toBe(
+            waitingView,
+        );
+        expect(reduceVerificationState(makeVerificationState({ flowId: "flow-1", phase: "ready" }), sasPendingView)).toBe(sasPendingView);
+        expect(reduceVerificationState(makeVerificationState({ flowId: "flow-1", phase: "requested" }), readyView)).toBe(readyView);
+
+        const requestedView = reduceVerificationState(makeVerificationState({ flowId: "flow-1", phase: "requested" }));
+        expect(reduceVerificationState(makeVerificationState({ flowId: "flow-1", phase: "incoming" }), requestedView)).toBe(requestedView);
+
+        // Terminal phases never revert or flip to another phase for the same flowId
+        expect(reduceVerificationState(makeVerificationState({ flowId: "flow-1", phase: "emoji", emoji: SAMPLE_EMOJI }), doneView)).toBe(
+            doneView,
+        );
+        expect(reduceVerificationState(makeVerificationState({ flowId: "flow-1", phase: "cancelled" }), doneView)).toBe(doneView);
+        expect(reduceVerificationState(makeVerificationState({ flowId: "flow-2", phase: "ready" }), cancelledView)).toBe(cancelledView);
+
+        // Stale updates for an older flowId are ignored when another flow is active or terminal
+        expect(reduceVerificationState(makeVerificationState({ flowId: "flow-old", phase: "cancelled" }), emojisView)).toBe(emojisView);
+        expect(reduceVerificationState(makeVerificationState({ flowId: "flow-old", phase: "done" }), doneView)).toBe(doneView);
+
+        // Terminal prev allows transitioning to a brand new non-terminal flowId
+        const nextNewFlow = reduceVerificationState(makeVerificationState({ flowId: "flow-new", phase: "incoming" }), doneView);
+        expect(nextNewFlow.flowId).toBe("flow-new");
+        expect(nextNewFlow.phase).toBe("incoming");
+
+        // Explicit activeFlowId mismatch is ignored
+        expect(
+            reduceVerificationState(makeVerificationState({ flowId: "flow-old", phase: "sas-incoming" }), emojisView, {
+                activeFlowId: "flow-1",
+            }),
+        ).toBe(emojisView);
+        expect(
+            reduceVerificationState(makeVerificationState({ flowId: "flow-old", phase: "sas-incoming" }), undefined, {
+                activeFlowId: "flow-1",
+            }),
+        ).toBe(IDLE_VERIFICATION_VIEW);
     });
 
     it("formats safety codes into 4-character groups and handles empty/null", () => {
@@ -257,7 +315,7 @@ describe("trustActions pure helpers", () => {
                     signedByOwner: false,
                     verified: false,
                     blacklisted: false,
-                    isThisDevice: true, // Even if a second says isThisDevice, first wins for thisDevice slot
+                    isThisDevice: false,
                 },
                 {
                     userId: "@alice:home.example",
@@ -291,6 +349,83 @@ describe("trustActions pure helpers", () => {
 
         // Default empty inputs
         expect(mergeDeviceLists({})).toEqual({ thisDevice: null, otherDevices: [] });
+    });
+
+    it("never puts an isThisDevice entry into otherDevices even when cryptoDevices conflicts with ownDeviceId", () => {
+        const result = mergeDeviceLists({
+            bridgeDevices: [
+                { device_id: "OTHER_CLAIMS_THIS", display_name: "Other", last_seen_at: "2026-12-10T10:00:00Z" },
+                { device_id: "REAL_THIS", display_name: "Real Browser", last_seen_at: "2026-12-11T10:00:00Z" },
+                { device_id: "NORMAL_OTHER", display_name: "Phone", last_seen_at: "2026-12-09T10:00:00Z" },
+            ],
+            cryptoDevices: [
+                {
+                    userId: "@alice:home.example",
+                    deviceId: "OTHER_CLAIMS_THIS",
+                    displayName: "Other",
+                    signedByOwner: true,
+                    verified: true,
+                    blacklisted: false,
+                    isThisDevice: true,
+                },
+                {
+                    userId: "@alice:home.example",
+                    deviceId: "REAL_THIS",
+                    displayName: "Real Browser",
+                    signedByOwner: true,
+                    verified: true,
+                    blacklisted: false,
+                    isThisDevice: true,
+                },
+            ],
+            ownDeviceId: "REAL_THIS",
+        });
+
+        expect(result.thisDevice?.deviceId).toBe("REAL_THIS");
+        expect(result.otherDevices.map((d) => d.deviceId)).toEqual(["NORMAL_OTHER"]);
+        expect(result.otherDevices.some((d) => d.isThisDevice)).toBe(false);
+
+        // When ownDeviceId is null and multiple cryptoDevices report isThisDevice: true,
+        // first becomes thisDevice and none are placed into otherDevices
+        const noOwnResult = mergeDeviceLists({
+            matrixDevices: [
+                { deviceId: "DEV_A", displayName: "A", lastSeenTs: 200 },
+                { deviceId: "DEV_B", displayName: "B", lastSeenTs: 100 },
+                { deviceId: "DEV_C", displayName: "C", lastSeenTs: 50 },
+            ],
+            cryptoDevices: [
+                {
+                    userId: "@alice:home.example",
+                    deviceId: "DEV_A",
+                    displayName: "A",
+                    signedByOwner: true,
+                    verified: true,
+                    blacklisted: false,
+                    isThisDevice: true,
+                },
+                {
+                    userId: "@alice:home.example",
+                    deviceId: "DEV_B",
+                    displayName: "B",
+                    signedByOwner: true,
+                    verified: true,
+                    blacklisted: false,
+                    isThisDevice: true,
+                },
+            ],
+            ownDeviceId: null,
+        });
+        expect(noOwnResult.thisDevice?.deviceId).toBe("DEV_A");
+        expect(noOwnResult.otherDevices.map((d) => d.deviceId)).toEqual(["DEV_C"]);
+        expect(noOwnResult.otherDevices.some((d) => d.isThisDevice)).toBe(false);
+
+        // When ownDeviceId is provided but absent from device lists
+        const missingOwnResult = mergeDeviceLists({
+            matrixDevices: [{ deviceId: "OTHER_1", displayName: "Other", lastSeenTs: 100 }],
+            ownDeviceId: "NOT_PRESENT",
+        });
+        expect(missingOwnResult.thisDevice).toBeNull();
+        expect(missingOwnResult.otherDevices.map((d) => d.deviceId)).toEqual(["OTHER_1"]);
     });
 });
 
@@ -379,8 +514,10 @@ describe("createTrustActions", () => {
         expect((await actions.getVerification("f1")).ok).toBe(true);
         expect((await actions.listVerifications()).ok).toBe(true);
 
-        // syncVerificationEvent auto-accepts sas-incoming and reduces other phases directly
-        const autoAccepted = await actions.syncVerificationEvent(makeVerificationState({ flowId: "f2", phase: "sas-incoming" }));
+        // syncVerificationEvent auto-accepts sas-incoming for the active flow and reduces other phases directly
+        const autoAccepted = await actions.syncVerificationEvent(makeVerificationState({ flowId: "f2", phase: "sas-incoming" }), {
+            activeFlowId: "f2",
+        });
         expect(autoAccepted).toMatchObject({ ok: true, value: { phase: "showing-emojis" } });
         const directReduced = await actions.syncVerificationEvent(makeVerificationState({ flowId: "f2", phase: "done" }));
         expect(directReduced).toMatchObject({ ok: true, value: { phase: "done" } });
@@ -404,6 +541,143 @@ describe("createTrustActions", () => {
             ok: false,
             message: "Couldn't load verifications.",
         });
+    });
+
+    it("scopes sas-incoming auto-accept to active flows and deduplicates concurrent syncs", async () => {
+        let resolveAccept!: (value: { ok: true; value: VerificationState }) => void;
+        const acceptSasMock = vi.fn(
+            () =>
+                new Promise<{ ok: true; value: VerificationState }>((resolve) => {
+                    resolveAccept = resolve;
+                }),
+        );
+        const port = makeFakePort({ acceptSas: acceptSasMock });
+        const actions = createTrustActions({ crypto: port, ownUserId: "@alice:home.example" });
+
+        // 1. Unsolicited sas-incoming with no active flow is NOT auto-accepted
+        const unsolicited = await actions.syncVerificationEvent(makeVerificationState({ flowId: "unsolicited", phase: "sas-incoming" }));
+        expect(unsolicited).toEqual({ ok: true, value: IDLE_VERIFICATION_VIEW });
+        expect(acceptSasMock).not.toHaveBeenCalled();
+
+        // 2. Incoming request that has not been accepted yet must NOT auto-accept sas-incoming
+        const incoming = await actions.syncVerificationEvent(makeVerificationState({ flowId: "peer-flow", phase: "incoming" }));
+        expect(incoming).toMatchObject({ ok: true, value: { phase: "incoming", flowId: "peer-flow" } });
+        const prematureSas = await actions.syncVerificationEvent(makeVerificationState({ flowId: "peer-flow", phase: "sas-incoming" }));
+        expect(prematureSas).toMatchObject({ ok: true, value: { phase: "incoming", flowId: "peer-flow" } });
+        expect(acceptSasMock).not.toHaveBeenCalled();
+
+        // 3. Accept verification, then fire duplicate concurrent sas-incoming events -> acceptSas called ONCE
+        await actions.acceptVerification("peer-flow");
+        const unrelatedWhileActive = await actions.syncVerificationEvent(
+            makeVerificationState({ flowId: "other-flow", phase: "sas-incoming" }),
+        );
+        expect(unrelatedWhileActive).toMatchObject({ ok: true, value: { flowId: "peer-flow", phase: "ready" } });
+        expect(acceptSasMock).not.toHaveBeenCalled();
+
+        const firstSync = actions.syncVerificationEvent(makeVerificationState({ flowId: "peer-flow", phase: "sas-incoming" }));
+        const secondSync = actions.syncVerificationEvent(makeVerificationState({ flowId: "peer-flow", phase: "sas-incoming" }));
+        expect(acceptSasMock).toHaveBeenCalledTimes(1);
+        expect((await secondSync)).toMatchObject({ ok: true, value: { flowId: "peer-flow", phase: "ready" } });
+
+        resolveAccept({ ok: true, value: makeVerificationState({ flowId: "peer-flow", phase: "emoji", emoji: SAMPLE_EMOJI }) });
+        expect(await firstSync).toMatchObject({ ok: true, value: { flowId: "peer-flow", phase: "showing-emojis" } });
+
+        // Even with a stale currentView passed by caller, already-handled sas-incoming is not re-accepted
+        const staleViewRes = await actions.syncVerificationEvent(
+            makeVerificationState({ flowId: "peer-flow", phase: "sas-incoming" }),
+            {
+                currentView: reduceVerificationState(makeVerificationState({ flowId: "peer-flow", phase: "ready" })),
+            },
+        );
+        expect(staleViewRes).toMatchObject({ ok: true, value: { flowId: "peer-flow", phase: "ready" } });
+        expect(acceptSasMock).toHaveBeenCalledTimes(1);
+
+        // Null currentView with explicit matching activeFlowId works and covers prevView === null branch on duplicate
+        let resolveFlow2!: (value: { ok: true; value: VerificationState }) => void;
+        const acceptFlow2 = vi.fn(
+            () =>
+                new Promise<{ ok: true; value: VerificationState }>((resolve) => {
+                    resolveFlow2 = resolve;
+                }),
+        );
+        const actions2 = createTrustActions({ crypto: makeFakePort({ acceptSas: acceptFlow2 }), ownUserId: "@alice:home.example" });
+        const p1 = actions2.syncVerificationEvent(makeVerificationState({ flowId: "f-opt", phase: "sas-incoming" }), {
+            activeFlowId: "f-opt",
+            currentView: null,
+        });
+        const p2 = actions2.syncVerificationEvent(makeVerificationState({ flowId: "f-opt", phase: "sas-incoming" }), {
+            activeFlowId: "f-opt",
+            currentView: null,
+        });
+        expect(acceptFlow2).toHaveBeenCalledTimes(1);
+        expect(await p2).toMatchObject({ ok: true, value: { flowId: "f-opt", phase: "ready", sasIncoming: true } });
+        resolveFlow2({ ok: true, value: makeVerificationState({ flowId: "f-opt", phase: "emoji", emoji: SAMPLE_EMOJI }) });
+        expect(await p1).toMatchObject({ ok: true, value: { flowId: "f-opt", phase: "showing-emojis" } });
+
+        // Mismatched options.activeFlowId is ignored
+        expect(
+            await actions2.syncVerificationEvent(makeVerificationState({ flowId: "other", phase: "ready" }), {
+                activeFlowId: "f-opt",
+                currentView: null,
+            }),
+        ).toEqual({ ok: true, value: IDLE_VERIFICATION_VIEW });
+        expect(
+            await actions2.syncVerificationEvent(makeVerificationState({ flowId: "other", phase: "ready" }), {
+                activeFlowId: "f-opt",
+            }),
+        ).toMatchObject({ ok: true, value: { flowId: "f-opt", phase: "showing-emojis" } });
+
+        // Unsolicited sas-incoming with currentView: null (without activeFlowId) is NOT auto-accepted
+        const nullCurrentViewRes = await actions.syncVerificationEvent(
+            makeVerificationState({ flowId: "unsolicited-null-view", phase: "sas-incoming" }),
+            { currentView: null },
+        );
+        expect(nullCurrentViewRes).toEqual({ ok: true, value: IDLE_VERIFICATION_VIEW });
+        expect(acceptSasMock).toHaveBeenCalledTimes(1);
+
+        // Cancelled flow is never auto-accepted even if caller passes activeFlowId
+        await actions.cancelVerification("peer-flow");
+        const afterCancel = await actions.syncVerificationEvent(
+            makeVerificationState({ flowId: "peer-flow", phase: "sas-incoming" }),
+            { activeFlowId: "peer-flow" },
+        );
+        expect(afterCancel).toMatchObject({ ok: true, value: { flowId: "peer-flow", phase: "cancelled" } });
+        const afterCancelNullView = await actions.syncVerificationEvent(
+            makeVerificationState({ flowId: "peer-flow", phase: "sas-incoming" }),
+            { activeFlowId: "peer-flow", currentView: null },
+        );
+        expect(afterCancelNullView).toEqual({ ok: true, value: IDLE_VERIFICATION_VIEW });
+        expect(acceptSasMock).toHaveBeenCalledTimes(1);
+
+        // Cancel on a flow when another flow is active leaves activeFlowId intact; errors clear handledSasFlows
+        const errPort = makeFakePort({
+            acceptSas: vi
+                .fn()
+                .mockResolvedValueOnce({ ok: false, error: { code: "transport-failed", message: "raw", retryable: true, request: null } })
+                .mockRejectedValueOnce(new Error("boom"))
+                .mockResolvedValueOnce({ ok: true, value: makeVerificationState({ flowId: "f-retry", phase: "emoji", emoji: SAMPLE_EMOJI }) }),
+        });
+        const retryActions = createTrustActions({ crypto: errPort, ownUserId: "@alice:home.example" });
+        await retryActions.startVerification("@alice:home.example", null); // activeFlowId = flow-1
+        await retryActions.cancelVerification("other-cancelled"); // activeFlowId !== "other-cancelled"
+        expect(
+            await retryActions.syncVerificationEvent(makeVerificationState({ flowId: "f-retry", phase: "sas-incoming" }), {
+                activeFlowId: "f-retry",
+                currentView: null,
+            }),
+        ).toEqual({ ok: false, message: "Couldn't reach the server. Try again." });
+        await expect(
+            retryActions.syncVerificationEvent(makeVerificationState({ flowId: "f-retry", phase: "sas-incoming" }), {
+                activeFlowId: "f-retry",
+                currentView: null,
+            }),
+        ).rejects.toThrow("boom");
+        expect(
+            await retryActions.syncVerificationEvent(makeVerificationState({ flowId: "f-retry", phase: "sas-incoming" }), {
+                activeFlowId: "f-retry",
+                currentView: null,
+            }),
+        ).toMatchObject({ ok: true, value: { flowId: "f-retry", phase: "showing-emojis" } });
     });
 
     it("loads identity changes for pinned vs verified contacts and handles errors", async () => {

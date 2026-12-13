@@ -1,7 +1,8 @@
 "use client";
 
+import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, Info, Loader2, ShieldCheck } from "lucide-react";
-import type { VerificationView } from "@/app/lib/chat/trustActions";
+import type { VerificationUiPhase, VerificationView } from "@/app/lib/chat/trustActions";
 import { Modal } from "@/app/components/modals/Modal";
 import { LIQUID_GLASS_FLAT_CLASS } from "@/app/components/ui/liquid-surface";
 import { GlassCardUI } from "@/shared/ui/GlassCardUI";
@@ -16,21 +17,26 @@ export interface VerificationModalProps {
     busy?: boolean;
     error?: string | null;
     verificationMayNeedRestart?: boolean;
-    onAcceptRequest?: (flowId: string) => void;
-    onDeclineRequest?: (flowId: string) => void;
-    onStartComparison?: (flowId: string) => void;
-    onAcceptComparison?: (flowId: string) => void;
-    onConfirmMatch?: (flowId: string) => void;
-    onRejectMismatch?: (flowId: string) => void;
-    onCancel?: (flowId: string) => void;
-    onRestart?: () => void;
+    onAcceptRequest?: (flowId: string) => void | Promise<unknown>;
+    onDeclineRequest?: (flowId: string) => void | Promise<unknown>;
+    onStartComparison?: (flowId: string) => void | Promise<unknown>;
+    onAcceptComparison?: (flowId: string) => void | Promise<unknown>;
+    onConfirmMatch?: (flowId: string) => void | Promise<unknown>;
+    onRejectMismatch?: (flowId: string) => void | Promise<unknown>;
+    onCancel?: (flowId: string) => void | Promise<unknown>;
+    onRestart?: () => void | Promise<unknown>;
 }
 
 /**
  * Emoji verification dialog (S5 D.4 / H2: emoji comparison only, never QR).
  * Works for approving this browser (own device) and verifying another member.
  */
-export function VerificationModal({
+export function VerificationModal(props: VerificationModalProps) {
+    if (!props.open) return null;
+    return <VerificationModalContent {...props} />;
+}
+
+function VerificationModalContent({
     open,
     onClose,
     view,
@@ -47,6 +53,93 @@ export function VerificationModal({
     onCancel,
     onRestart,
 }: VerificationModalProps) {
+    const [localBusy, setLocalBusy] = useState(false);
+    const [localError, setLocalError] = useState<{
+        flowId: string | null;
+        phase: VerificationUiPhase;
+        message: string;
+    } | null>(null);
+    const actionInFlightRef = useRef(false);
+    const mountedRef = useRef(true);
+
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+        };
+    }, []);
+
+    const isBusy = busy || localBusy;
+    const scopedLocalError =
+        localError &&
+        localError.flowId === view.flowId &&
+        localError.phase === view.phase
+            ? localError.message
+            : null;
+    const displayedError = error ?? scopedLocalError;
+
+    const runAction = (callback: () => void | Promise<unknown>) => {
+        if (
+            !mountedRef.current ||
+            busy ||
+            localBusy ||
+            actionInFlightRef.current
+        ) {
+            return;
+        }
+        actionInFlightRef.current = true;
+        setLocalError(null);
+        const targetFlowId = view.flowId;
+        const targetPhase = view.phase;
+
+        try {
+            const result = callback();
+            if (
+                result !== null &&
+                typeof result === "object" &&
+                "then" in result &&
+                typeof result.then === "function"
+            ) {
+                setLocalBusy(true);
+                Promise.resolve(result).then(
+                    () => {
+                        actionInFlightRef.current = false;
+                        if (mountedRef.current) {
+                            setLocalBusy(false);
+                        }
+                    },
+                    () => {
+                        actionInFlightRef.current = false;
+                        if (mountedRef.current) {
+                            setLocalBusy(false);
+                            setLocalError({
+                                flowId: targetFlowId,
+                                phase: targetPhase,
+                                message:
+                                    "Couldn't complete that verification step. Try again.",
+                            });
+                        }
+                    },
+                );
+            } else {
+                queueMicrotask(() => {
+                    actionInFlightRef.current = false;
+                });
+            }
+        } catch {
+            actionInFlightRef.current = false;
+            if (mountedRef.current) {
+                setLocalBusy(false);
+                setLocalError({
+                    flowId: targetFlowId,
+                    phase: targetPhase,
+                    message:
+                        "Couldn't complete that verification step. Try again.",
+                });
+            }
+        }
+    };
+
     const title = view.ownDevice ? "Verify device" : "Verify contact";
     const flowId = view.flowId;
     const isActiveFlow =
@@ -107,6 +200,7 @@ export function VerificationModal({
 
                 {verificationMayNeedRestart && isActiveFlow && (
                     <div
+                        role="status"
                         className={`flex items-start gap-2 rounded-xl px-3 py-2 text-xs text-gray-700 ${LIQUID_GLASS_FLAT_CLASS}`}
                     >
                         <Info
@@ -117,12 +211,12 @@ export function VerificationModal({
                     </div>
                 )}
 
-                {error && (
+                {displayedError && (
                     <div
                         role="alert"
                         className="rounded-xl bg-red-50 px-3 py-2 text-xs text-red-700"
                     >
-                        {error}
+                        {displayedError}
                     </div>
                 )}
 
@@ -152,8 +246,8 @@ export function VerificationModal({
                             <div className="flex justify-end">
                                 <TextButtonUI
                                     size="sm"
-                                    disabled={busy}
-                                    onClick={() => onCancel(flowId)}
+                                    disabled={isBusy}
+                                    onClick={() => runAction(() => onCancel(flowId))}
                                 >
                                     Cancel verification
                                 </TextButtonUI>
@@ -173,8 +267,8 @@ export function VerificationModal({
                             {onDeclineRequest && (
                                 <TextButtonUI
                                     size="sm"
-                                    disabled={busy}
-                                    onClick={() => onDeclineRequest(flowId)}
+                                    disabled={isBusy}
+                                    onClick={() => runAction(() => onDeclineRequest(flowId))}
                                 >
                                     Decline
                                 </TextButtonUI>
@@ -183,8 +277,8 @@ export function VerificationModal({
                                 <PillButtonUI
                                     tone="black"
                                     size="sm"
-                                    loading={busy}
-                                    onClick={() => onAcceptRequest(flowId)}
+                                    loading={isBusy}
+                                    onClick={() => runAction(() => onAcceptRequest(flowId))}
                                 >
                                     Accept
                                 </PillButtonUI>
@@ -204,8 +298,8 @@ export function VerificationModal({
                                     {onCancel && (
                                         <TextButtonUI
                                             size="sm"
-                                            disabled={busy}
-                                            onClick={() => onCancel(flowId)}
+                                            disabled={isBusy}
+                                            onClick={() => runAction(() => onCancel(flowId))}
                                         >
                                             Cancel
                                         </TextButtonUI>
@@ -214,8 +308,8 @@ export function VerificationModal({
                                         <PillButtonUI
                                             tone="black"
                                             size="sm"
-                                            loading={busy}
-                                            onClick={() => onAcceptComparison(flowId)}
+                                            loading={isBusy}
+                                            onClick={() => runAction(() => onAcceptComparison(flowId))}
                                         >
                                             Show emoji
                                         </PillButtonUI>
@@ -235,8 +329,8 @@ export function VerificationModal({
                                     <div className="flex justify-end">
                                         <TextButtonUI
                                             size="sm"
-                                            disabled={busy}
-                                            onClick={() => onCancel(flowId)}
+                                            disabled={isBusy}
+                                            onClick={() => runAction(() => onCancel(flowId))}
                                         >
                                             Cancel
                                         </TextButtonUI>
@@ -252,8 +346,8 @@ export function VerificationModal({
                                     {onCancel && (
                                         <TextButtonUI
                                             size="sm"
-                                            disabled={busy}
-                                            onClick={() => onCancel(flowId)}
+                                            disabled={isBusy}
+                                            onClick={() => runAction(() => onCancel(flowId))}
                                         >
                                             Cancel
                                         </TextButtonUI>
@@ -262,8 +356,8 @@ export function VerificationModal({
                                         <PillButtonUI
                                             tone="black"
                                             size="sm"
-                                            loading={busy}
-                                            onClick={() => onStartComparison(flowId)}
+                                            loading={isBusy}
+                                            onClick={() => runAction(() => onStartComparison(flowId))}
                                         >
                                             Compare emoji
                                         </PillButtonUI>
@@ -315,8 +409,8 @@ export function VerificationModal({
                                 {onCancel && (
                                     <TextButtonUI
                                         size="sm"
-                                        disabled={busy}
-                                        onClick={() => onCancel(flowId)}
+                                        disabled={isBusy}
+                                        onClick={() => runAction(() => onCancel(flowId))}
                                     >
                                         Cancel
                                     </TextButtonUI>
@@ -327,8 +421,8 @@ export function VerificationModal({
                                 {onCancel ? (
                                     <TextButtonUI
                                         size="sm"
-                                        disabled={busy}
-                                        onClick={() => onCancel(flowId)}
+                                        disabled={isBusy}
+                                        onClick={() => runAction(() => onCancel(flowId))}
                                     >
                                         Cancel
                                     </TextButtonUI>
@@ -340,8 +434,8 @@ export function VerificationModal({
                                         <PillButtonUI
                                             tone="white"
                                             size="sm"
-                                            disabled={busy}
-                                            onClick={() => onRejectMismatch(flowId)}
+                                            disabled={isBusy}
+                                            onClick={() => runAction(() => onRejectMismatch(flowId))}
                                         >
                                             They don&apos;t match
                                         </PillButtonUI>
@@ -350,8 +444,8 @@ export function VerificationModal({
                                         <PillButtonUI
                                             tone="black"
                                             size="sm"
-                                            loading={busy}
-                                            onClick={() => onConfirmMatch(flowId)}
+                                            loading={isBusy}
+                                            onClick={() => runAction(() => onConfirmMatch(flowId))}
                                         >
                                             They match
                                         </PillButtonUI>
@@ -408,8 +502,8 @@ export function VerificationModal({
                                 <PillButtonUI
                                     tone="black"
                                     size="sm"
-                                    disabled={busy}
-                                    onClick={onRestart}
+                                    disabled={isBusy}
+                                    onClick={() => runAction(() => onRestart())}
                                 >
                                     Start again
                                 </PillButtonUI>

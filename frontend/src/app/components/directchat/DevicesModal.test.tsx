@@ -173,4 +173,129 @@ describe("DevicesModal", () => {
             "You changed your sign-in details recently. Wait 24 hours before removing chat devices.",
         );
     });
+
+    it("dismisses single and remove-all ConfirmPopups when closed and keeps them dismissed on reopen", async () => {
+        const user = userEvent.setup();
+        const { rerender } = render(
+            <DevicesModal
+                open
+                onClose={vi.fn()}
+                thisDevice={THIS_DEVICE}
+                otherDevices={[OTHER_DEVICE]}
+                onRemoveDevice={vi.fn()}
+                onRemoveAllDevices={vi.fn()}
+            />,
+        );
+
+        await user.click(screen.getByRole("button", { name: "Remove" }));
+        expect(screen.getByText("Remove this device?")).toBeInTheDocument();
+
+        rerender(
+            <DevicesModal
+                open={false}
+                onClose={vi.fn()}
+                thisDevice={THIS_DEVICE}
+                otherDevices={[OTHER_DEVICE]}
+                onRemoveDevice={vi.fn()}
+                onRemoveAllDevices={vi.fn()}
+            />,
+        );
+        expect(screen.queryByText("Remove this device?")).toBeNull();
+
+        rerender(
+            <DevicesModal
+                open
+                onClose={vi.fn()}
+                thisDevice={THIS_DEVICE}
+                otherDevices={[OTHER_DEVICE]}
+                onRemoveDevice={vi.fn()}
+                onRemoveAllDevices={vi.fn()}
+            />,
+        );
+        expect(screen.queryByText("Remove this device?")).toBeNull();
+
+        await user.click(screen.getByRole("button", { name: "Sign out of chat everywhere" }));
+        expect(screen.getByText("Sign out of chat everywhere?")).toBeInTheDocument();
+
+        rerender(
+            <DevicesModal
+                open={false}
+                onClose={vi.fn()}
+                thisDevice={THIS_DEVICE}
+                otherDevices={[OTHER_DEVICE]}
+                onRemoveDevice={vi.fn()}
+                onRemoveAllDevices={vi.fn()}
+            />,
+        );
+        expect(screen.queryByText("Sign out of chat everywhere?")).toBeNull();
+    });
+
+    it("disables Refresh and other Remove buttons while removingDeviceId is set and never renders Remove for isThisDevice", () => {
+        const secondOther: ManagedDevice = {
+            deviceId: "OTHER_PHONE_2",
+            displayName: "Backup phone",
+            lastSeenTs: 1_698_000_000_000,
+            isThisDevice: false,
+            verified: false,
+            signedByOwner: false,
+        };
+        const sneakyThisInOther: ManagedDevice = {
+            ...THIS_DEVICE,
+            deviceId: "SNEAKY_THIS",
+            displayName: "Current browser duplicate",
+            isThisDevice: true,
+        };
+
+        render(
+            <DevicesModal
+                open
+                onClose={vi.fn()}
+                thisDevice={THIS_DEVICE}
+                otherDevices={[OTHER_DEVICE, secondOther, sneakyThisInOther]}
+                removingDeviceId="OTHER_LAPTOP_99"
+                onRefresh={vi.fn()}
+                onVerifyDevice={vi.fn()}
+                onRemoveDevice={vi.fn()}
+                onRemoveAllDevices={vi.fn()}
+            />,
+        );
+
+        expect(screen.getByRole("button", { name: "Refresh" })).toBeDisabled();
+        expect(
+            screen.getByRole("button", { name: "Sign out of chat everywhere" }),
+        ).toBeDisabled();
+
+        // Only OTHER_DEVICE and secondOther get Remove buttons (never sneakyThisInOther), and all are disabled
+        const removeButtons = screen.getAllByRole("button", { name: "Remove" });
+        expect(removeButtons).toHaveLength(2);
+        for (const btn of removeButtons) {
+            expect(btn).toBeDisabled();
+        }
+        for (const verifyBtn of screen.getAllByRole("button", { name: "Verify" })) {
+            expect(verifyBtn).toBeDisabled();
+        }
+    });
+
+    it("handles async remove rejection with a redacted alert", async () => {
+        const user = userEvent.setup();
+        const onRemoveDevice = vi.fn().mockRejectedValueOnce(new Error("INTERNAL_DB_ERROR"));
+
+        render(
+            <DevicesModal
+                open
+                onClose={vi.fn()}
+                thisDevice={THIS_DEVICE}
+                otherDevices={[OTHER_DEVICE]}
+                onRemoveDevice={onRemoveDevice}
+            />,
+        );
+
+        await user.click(screen.getByRole("button", { name: "Remove" }));
+        const confirmButtons = screen.getAllByRole("button", { name: "Remove" });
+        await user.click(confirmButtons[confirmButtons.length - 1]);
+
+        const alert = await screen.findByRole("alert");
+        expect(alert).toHaveTextContent("Couldn't remove that device. Try again.");
+        expect(alert.textContent).not.toContain("INTERNAL_DB_ERROR");
+    });
 });

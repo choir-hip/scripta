@@ -3,6 +3,7 @@
 import Link from "next/link";
 import {
     AlertTriangle,
+    Loader2,
     Lock,
     Monitor,
     RefreshCw,
@@ -97,7 +98,10 @@ export function ChatGate({
                     aria-label={gate.message}
                     className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-sm text-gray-600"
                 >
-                    <div className="h-6 w-6 animate-spin rounded-full border-2 border-gray-200 border-t-gray-700" />
+                    <Loader2
+                        className="h-5 w-5 animate-spin text-gray-500"
+                        aria-hidden="true"
+                    />
                     <p>{gate.message}</p>
                 </div>
             );

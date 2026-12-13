@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
     AlertTriangle,
     CheckCircle2,
@@ -34,8 +34,8 @@ export interface DevicesModalProps {
     removingDeviceId?: string | null;
     removingAll?: boolean;
     onRefresh?: () => void;
-    onRemoveDevice?: (deviceId: string) => void;
-    onRemoveAllDevices?: () => void;
+    onRemoveDevice?: (deviceId: string) => void | Promise<unknown>;
+    onRemoveAllDevices?: () => void | Promise<unknown>;
     onVerifyDevice?: (deviceId: string) => void;
     onSignInAgain?: () => void;
 }
@@ -76,7 +76,12 @@ function DeviceVerificationStatus({ device }: { device: ManagedDevice }) {
  * attention, browser threat-model help, and licence links.
  * Never offers an identity reset or QR login.
  */
-export function DevicesModal({
+export function DevicesModal(props: DevicesModalProps) {
+    if (!props.open) return null;
+    return <DevicesModalContent {...props} />;
+}
+
+function DevicesModalContent({
     open,
     onClose,
     loading = false,
@@ -97,12 +102,102 @@ export function DevicesModal({
         null,
     );
     const [confirmAllOpen, setConfirmAllOpen] = useState(false);
+    const [localRemovingDeviceId, setLocalRemovingDeviceId] = useState<
+        string | null
+    >(null);
+    const [localRemovingAll, setLocalRemovingAll] = useState(false);
+    const [localError, setLocalError] = useState<string | null>(null);
+    const actionInFlightRef = useRef(false);
+    const mountedRef = useRef(true);
+
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+        };
+    }, []);
+
+    const effectiveRemovingDeviceId =
+        removingDeviceId ?? localRemovingDeviceId;
+    const effectiveRemovingAll = removingAll || localRemovingAll;
+    const isMutating =
+        effectiveRemovingDeviceId !== null || effectiveRemovingAll;
+    const displayedError = error ?? localError;
+
+    const handleClose = () => {
+        setPendingRemove(null);
+        setConfirmAllOpen(false);
+        onClose();
+    };
+
+    const runRemoveAction = (
+        kind: { type: "single"; deviceId: string } | { type: "all" },
+    ) => {
+        if (!mountedRef.current || isMutating || actionInFlightRef.current) {
+            return;
+        }
+        const cb =
+            kind.type === "single"
+                ? () => onRemoveDevice?.(kind.deviceId)
+                : () => onRemoveAllDevices?.();
+        const fallbackError =
+            kind.type === "single"
+                ? "Couldn't remove that device. Try again."
+                : "Couldn't sign out of chat everywhere. Try again.";
+
+        actionInFlightRef.current = true;
+        setLocalError(null);
+
+        try {
+            const result = cb();
+            if (
+                result !== null &&
+                typeof result === "object" &&
+                "then" in result &&
+                typeof result.then === "function"
+            ) {
+                if (kind.type === "single") {
+                    setLocalRemovingDeviceId(kind.deviceId);
+                } else {
+                    setLocalRemovingAll(true);
+                }
+                Promise.resolve(result).then(
+                    () => {
+                        actionInFlightRef.current = false;
+                        if (mountedRef.current) {
+                            setLocalRemovingDeviceId(null);
+                            setLocalRemovingAll(false);
+                        }
+                    },
+                    () => {
+                        actionInFlightRef.current = false;
+                        if (mountedRef.current) {
+                            setLocalRemovingDeviceId(null);
+                            setLocalRemovingAll(false);
+                            setLocalError(fallbackError);
+                        }
+                    },
+                );
+            } else {
+                queueMicrotask(() => {
+                    actionInFlightRef.current = false;
+                });
+            }
+        } catch {
+            actionInFlightRef.current = false;
+            if (mountedRef.current) {
+                setLocalRemovingDeviceId(null);
+                setLocalRemovingAll(false);
+                setLocalError(fallbackError);
+            }
+        }
+    };
 
     return (
         <>
             <Modal
                 open={open}
-                onClose={onClose}
+                onClose={handleClose}
                 size="lg"
                 breadcrumbs={["Chat devices"]}
                 className="h-auto max-h-[min(720px,calc(100vh-2rem))]"
@@ -110,14 +205,17 @@ export function DevicesModal({
                     onRefresh ? (
                         <TextButtonUI
                             size="sm"
-                            disabled={loading || removingAll}
-                            onClick={onRefresh}
+                            disabled={loading || isMutating}
+                            onClick={() => {
+                                setLocalError(null);
+                                onRefresh();
+                            }}
                         >
                             Refresh
                         </TextButtonUI>
                     ) : undefined
                 }
-                cancelAction={{ label: "Close", onClick: onClose }}
+                cancelAction={{ label: "Close", onClick: handleClose }}
             >
                 <div className="min-h-0 flex-1 space-y-5 overflow-y-auto pb-5 pt-1">
                     {prekeyAttention && (
@@ -160,12 +258,12 @@ export function DevicesModal({
                             )}
                         </div>
                     ) : (
-                        error && (
+                        displayedError && (
                             <div
                                 role="alert"
                                 className="rounded-xl bg-red-50 px-3 py-2 text-xs text-red-700"
                             >
-                                {error}
+                                {displayedError}
                             </div>
                         )
                     )}
@@ -253,7 +351,8 @@ export function DevicesModal({
                             <ul className="space-y-2">
                                 {otherDevices.map((device) => {
                                     const isRemoving =
-                                        removingDeviceId === device.deviceId;
+                                        effectiveRemovingDeviceId ===
+                                        device.deviceId;
                                     return (
                                         <li key={device.deviceId}>
                                             <GlassCardUI>
@@ -283,8 +382,7 @@ export function DevicesModal({
                                                                 <TextButtonUI
                                                                     size="sm"
                                                                     disabled={
-                                                                        isRemoving ||
-                                                                        removingAll
+                                                                        isMutating
                                                                     }
                                                                     onClick={() =>
                                                                         onVerifyDevice(
@@ -295,25 +393,26 @@ export function DevicesModal({
                                                                     Verify
                                                                 </TextButtonUI>
                                                             )}
-                                                        {onRemoveDevice && (
-                                                            <TextButtonUI
-                                                                size="sm"
-                                                                loading={
-                                                                    isRemoving
-                                                                }
-                                                                disabled={
-                                                                    removingAll
-                                                                }
-                                                                className="text-red-700 hover:text-red-800"
-                                                                onClick={() =>
-                                                                    setPendingRemove(
-                                                                        device,
-                                                                    )
-                                                                }
-                                                            >
-                                                                Remove
-                                                            </TextButtonUI>
-                                                        )}
+                                                        {onRemoveDevice &&
+                                                            !device.isThisDevice && (
+                                                                <TextButtonUI
+                                                                    size="sm"
+                                                                    loading={
+                                                                        isRemoving
+                                                                    }
+                                                                    disabled={
+                                                                        isMutating
+                                                                    }
+                                                                    className="text-red-700 hover:text-red-800"
+                                                                    onClick={() =>
+                                                                        setPendingRemove(
+                                                                            device,
+                                                                        )
+                                                                    }
+                                                                >
+                                                                    Remove
+                                                                </TextButtonUI>
+                                                            )}
                                                     </div>
                                                 </div>
                                             </GlassCardUI>
@@ -336,10 +435,8 @@ export function DevicesModal({
                                 <PillButtonUI
                                     tone="danger"
                                     size="sm"
-                                    loading={removingAll}
-                                    disabled={
-                                        loading || removingDeviceId !== null
-                                    }
+                                    loading={effectiveRemovingAll}
+                                    disabled={loading || isMutating}
                                     onClick={() => setConfirmAllOpen(true)}
                                 >
                                     Sign out of chat everywhere
@@ -353,7 +450,7 @@ export function DevicesModal({
             </Modal>
 
             <ConfirmPopup
-                open={pendingRemove !== null}
+                open={open && pendingRemove !== null}
                 title="Remove this device?"
                 message={
                     pendingRemove ? (
@@ -367,31 +464,27 @@ export function DevicesModal({
                 }
                 confirmLabel="Remove"
                 confirmVariant="danger"
-                confirmStatus={
-                    pendingRemove &&
-                    removingDeviceId === pendingRemove.deviceId
-                        ? "loading"
-                        : "idle"
-                }
                 onConfirm={() => {
-                    if (!pendingRemove) return;
+                    if (!pendingRemove || pendingRemove.isThisDevice) {
+                        setPendingRemove(null);
+                        return;
+                    }
                     const id = pendingRemove.deviceId;
                     setPendingRemove(null);
-                    onRemoveDevice?.(id);
+                    runRemoveAction({ type: "single", deviceId: id });
                 }}
                 onCancel={() => setPendingRemove(null)}
             />
 
             <ConfirmPopup
-                open={confirmAllOpen}
+                open={open && confirmAllOpen}
                 title="Sign out of chat everywhere?"
                 message="Every chat device on this account will be removed, including this browser. Messages only those devices could read will be lost."
                 confirmLabel="Sign out everywhere"
                 confirmVariant="danger"
-                confirmStatus={removingAll ? "loading" : "idle"}
                 onConfirm={() => {
                     setConfirmAllOpen(false);
-                    onRemoveAllDevices?.();
+                    runRemoveAction({ type: "all" });
                 }}
                 onCancel={() => setConfirmAllOpen(false)}
             />

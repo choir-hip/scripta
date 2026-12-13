@@ -68,17 +68,32 @@ export const CANCEL_REASON_MESSAGES: Readonly<Record<string, string>> = {
 
 /** Maps a Matrix verification cancel code to plain user-facing text. */
 export function cancelReasonMessage(reason: string | null): string {
-    if (reason === null) return CANCEL_REASON_MESSAGES["m.unknown"];
-    return CANCEL_REASON_MESSAGES[reason] ?? CANCEL_REASON_MESSAGES["m.unknown"];
+    if (reason !== null && Object.hasOwn(CANCEL_REASON_MESSAGES, reason)) {
+        return CANCEL_REASON_MESSAGES[reason];
+    }
+    return CANCEL_REASON_MESSAGES["m.unknown"];
 }
 
-/**
- * Pure reducer mapping a `CryptoPort` `VerificationState` into the S5 emoji
- * verification UI state machine. QR phases are treated as ready without QR UI (H2).
- */
-export function reduceVerificationState(state: VerificationState | null): VerificationView {
-    if (state === null) return IDLE_VERIFICATION_VIEW;
+export interface ReduceVerificationOptions {
+    readonly activeFlowId?: string | null;
+}
 
+const PHASE_RANK: Readonly<Record<VerificationUiPhase, number>> = {
+    idle: 0,
+    requested: 1,
+    incoming: 1,
+    ready: 2,
+    "showing-emojis": 3,
+    "waiting-confirm": 4,
+    done: 5,
+    cancelled: 5,
+};
+
+function isTerminalPhase(phase: VerificationUiPhase): boolean {
+    return phase === "done" || phase === "cancelled";
+}
+
+function mapVerificationState(state: VerificationState): VerificationView {
     const base = {
         flowId: state.flowId,
         otherUserId: state.otherUserId,
@@ -118,6 +133,55 @@ export function reduceVerificationState(state: VerificationState | null): Verifi
                 cancelMessage: cancelReasonMessage(state.cancelReason),
             };
     }
+}
+
+/**
+ * Pure reducer mapping a `CryptoPort` `VerificationState` into the S5 emoji
+ * verification UI state machine. Guards against stale `flowId`s and backward
+ * phase regressions when `prev` (or `options.activeFlowId`) is supplied.
+ * QR phases are treated as ready without QR UI (H2).
+ */
+export function reduceVerificationState(
+    state: VerificationState | null,
+    prev?: VerificationView | null,
+    options?: ReduceVerificationOptions,
+): VerificationView {
+    if (state === null) return IDLE_VERIFICATION_VIEW;
+
+    if (options?.activeFlowId !== undefined && state.flowId !== options.activeFlowId) {
+        return prev ?? IDLE_VERIFICATION_VIEW;
+    }
+
+    const mapped = mapVerificationState(state);
+
+    if (!prev || prev.flowId === null) {
+        return mapped;
+    }
+
+    if (mapped.flowId !== prev.flowId) {
+        if (!isTerminalPhase(prev.phase) || isTerminalPhase(mapped.phase)) {
+            return prev;
+        }
+        return mapped;
+    }
+
+    if (isTerminalPhase(prev.phase)) {
+        return prev;
+    }
+
+    if (PHASE_RANK[mapped.phase] < PHASE_RANK[prev.phase]) {
+        return prev;
+    }
+
+    if (prev.phase !== mapped.phase && PHASE_RANK[mapped.phase] === PHASE_RANK[prev.phase]) {
+        return prev;
+    }
+
+    if (prev.phase === "ready" && mapped.phase === "ready" && prev.sasPending && !mapped.sasPending) {
+        return prev;
+    }
+
+    return mapped;
 }
 
 /** Formats a base64 safety key into space-separated 4-character groups for comparison. */
@@ -314,12 +378,17 @@ export function mergeDeviceLists({
         existing.signedByOwner = c.signedByOwner;
     }
 
-    let thisDevice: ManagedDevice | null = null;
+    const ownMatch = ownDeviceId !== null ? (merged.get(ownDeviceId) ?? null) : null;
+    let thisDevice: ManagedDevice | null = ownMatch;
     const otherDevices: ManagedDevice[] = [];
 
     for (const device of merged.values()) {
-        if (device.isThisDevice && thisDevice === null) thisDevice = device;
-        else otherDevices.push(device);
+        if (device === ownMatch) continue;
+        if (device.isThisDevice) {
+            if (thisDevice === null) thisDevice = device;
+            continue;
+        }
+        otherDevices.push(device);
     }
 
     otherDevices.sort((a, b) => {
@@ -346,12 +415,39 @@ function selectVerificationDevice(devices: readonly DeviceInfo[]): DeviceInfo | 
     return active.find((d) => d.signedByOwner) ?? active[0];
 }
 
+export interface SyncVerificationOptions {
+    readonly activeFlowId?: string | null;
+    readonly currentView?: VerificationView | null;
+}
+
 export function createTrustActions(deps: TrustActionsDeps) {
     const getCrypto = (): TrustCryptoPort | null => (typeof deps.crypto === "function" ? deps.crypto() : deps.crypto);
 
     const requireCrypto = (): TrustCryptoPort | { readonly ok: false; readonly message: string } => {
         const crypto = getCrypto();
         return crypto ?? { ok: false, message: "Chat isn't ready right now. Try again." };
+    };
+
+    let activeFlowId: string | null = null;
+    let lastView: VerificationView | null = null;
+    const handledSasFlows = new Set<string>();
+    const closedFlows = new Set<string>();
+
+    const recordVerificationView = (view: VerificationView): VerificationView => {
+        lastView = view;
+        // All callers pass views derived from non-null VerificationState, which always carry a string flowId.
+        const flowId = view.flowId!;
+        if (view.phase === "done" || view.phase === "cancelled") {
+            closedFlows.add(flowId);
+            handledSasFlows.delete(flowId);
+            if (activeFlowId === flowId) {
+                activeFlowId = null;
+            }
+        } else if (view.phase !== "incoming") {
+            closedFlows.delete(flowId);
+            activeFlowId = flowId;
+        }
+        return view;
     };
 
     const runVerificationStep = async (
@@ -362,7 +458,8 @@ export function createTrustActions(deps: TrustActionsDeps) {
         if ("ok" in crypto) return crypto;
         const result = await op(crypto);
         if (!result.ok) return { ok: false, message: cryptoErrorToMessage(result.error, fallback) };
-        return { ok: true, value: reduceVerificationState(result.value) };
+        const prev = lastView?.flowId === result.value.flowId ? lastView : null;
+        return { ok: true, value: recordVerificationView(reduceVerificationState(result.value, prev)) };
     };
 
     return {
@@ -381,7 +478,7 @@ export function createTrustActions(deps: TrustActionsDeps) {
 
             const started = await crypto.startVerification(userId, targetDeviceId);
             if (!started.ok) return { ok: false, message: cryptoErrorToMessage(started.error, "Couldn't start verification.") };
-            return { ok: true, value: reduceVerificationState(started.value) };
+            return { ok: true, value: recordVerificationView(reduceVerificationState(started.value)) };
         },
 
         acceptVerification(flowId: string): Promise<TrustActionResult<VerificationView>> {
@@ -417,14 +514,64 @@ export function createTrustActions(deps: TrustActionsDeps) {
             if ("ok" in crypto) return crypto;
             const res = await crypto.verifications();
             if (!res.ok) return { ok: false, message: cryptoErrorToMessage(res.error, "Couldn't load verifications.") };
-            return { ok: true, value: res.value.map(reduceVerificationState) };
+            return { ok: true, value: res.value.map((v) => reduceVerificationState(v)) };
         },
 
-        async syncVerificationEvent(state: VerificationState): Promise<TrustActionResult<VerificationView>> {
-            if (state.phase === "sas-incoming") {
-                return runVerificationStep("Couldn't accept the emoji comparison.", (c) => c.acceptSas(state.flowId));
+        async syncVerificationEvent(
+            state: VerificationState,
+            options?: SyncVerificationOptions,
+        ): Promise<TrustActionResult<VerificationView>> {
+            const prevView = options?.currentView !== undefined ? options.currentView : lastView;
+            const expectedActiveFlowId =
+                options?.activeFlowId !== undefined
+                    ? options.activeFlowId
+                    : options?.currentView !== undefined
+                      ? (options.currentView?.flowId ?? null)
+                      : activeFlowId;
+
+            if (closedFlows.has(state.flowId)) {
+                return { ok: true, value: prevView ?? IDLE_VERIFICATION_VIEW };
             }
-            return { ok: true, value: reduceVerificationState(state) };
+
+            if (options?.activeFlowId !== undefined && state.flowId !== options.activeFlowId) {
+                return { ok: true, value: prevView ?? IDLE_VERIFICATION_VIEW };
+            }
+
+            const reduced = reduceVerificationState(state, prevView);
+
+            if (reduced === prevView) {
+                return { ok: true, value: reduced };
+            }
+
+            if (state.phase === "sas-incoming") {
+                const prevAllowsAutoAccept = prevView === null || prevView.phase !== "incoming";
+                const isMatchingActiveFlow = expectedActiveFlowId !== null && state.flowId === expectedActiveFlowId;
+
+                if (!isMatchingActiveFlow || !prevAllowsAutoAccept) {
+                    return { ok: true, value: prevView ?? IDLE_VERIFICATION_VIEW };
+                }
+
+                if (handledSasFlows.has(state.flowId)) {
+                    return { ok: true, value: prevView ?? reduced };
+                }
+
+                handledSasFlows.add(state.flowId);
+                try {
+                    const accepted = await runVerificationStep(
+                        "Couldn't accept the emoji comparison.",
+                        (c) => c.acceptSas(state.flowId),
+                    );
+                    if (!accepted.ok) {
+                        handledSasFlows.delete(state.flowId);
+                    }
+                    return accepted;
+                } catch (error) {
+                    handledSasFlows.delete(state.flowId);
+                    throw error;
+                }
+            }
+
+            return { ok: true, value: recordVerificationView(reduced) };
         },
 
         async loadIdentityChange(userId: string): Promise<TrustActionResult<IdentityChangeDetail | null>> {

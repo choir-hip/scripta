@@ -86,12 +86,12 @@ export function IdentityChangeModal({
                                             className="grid grid-cols-1 gap-3 sm:grid-cols-2"
                                         >
                                             <TextSlabUI className="space-y-1.5">
-                                                <SkeletonLine className="h-2.5 w-24" />
-                                                <SkeletonLine className="h-3.5 w-full" />
+                                                <SkeletonLine className="h-2.5 w-24 bg-gray-200" />
+                                                <SkeletonLine className="h-3.5 w-full bg-gray-200" />
                                             </TextSlabUI>
                                             <TextSlabUI className="space-y-1.5">
-                                                <SkeletonLine className="h-2.5 w-24" />
-                                                <SkeletonLine className="h-3.5 w-full" />
+                                                <SkeletonLine className="h-2.5 w-24 bg-gray-200" />
+                                                <SkeletonLine className="h-3.5 w-full bg-gray-200" />
                                             </TextSlabUI>
                                         </div>
                                     ) : item.error ? (
@@ -135,26 +135,24 @@ export function IdentityChangeModal({
                                             </div>
 
                                             <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-                                                {detail.requiresReverify ? (
+                                                {detail.requiresReverify &&
+                                                onAcceptAndVerifyAgain ? (
                                                     <>
-                                                        {onAcceptAndVerifyAgain && (
-                                                            <TextButtonUI
-                                                                size="sm"
-                                                                disabled={busy}
-                                                                onClick={() =>
-                                                                    onAccept(item.userId)
-                                                                }
-                                                            >
-                                                                Accept only
-                                                            </TextButtonUI>
-                                                        )}
+                                                        <TextButtonUI
+                                                            size="sm"
+                                                            disabled={busy}
+                                                            onClick={() =>
+                                                                onAccept(item.userId)
+                                                            }
+                                                        >
+                                                            Accept only
+                                                        </TextButtonUI>
                                                         <PillButtonUI
                                                             tone="black"
                                                             size="sm"
                                                             loading={busy}
                                                             onClick={() =>
-                                                                (onAcceptAndVerifyAgain ??
-                                                                    onAccept)(
+                                                                onAcceptAndVerifyAgain(
                                                                     item.userId,
                                                                 )
                                                             }

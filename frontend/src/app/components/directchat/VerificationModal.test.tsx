@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -174,9 +174,10 @@ describe("VerificationModal", () => {
             />,
         );
 
-        expect(
-            screen.getByText("If a verification was in progress, start it again."),
-        ).toBeInTheDocument();
+        const restartBanner = screen.getByRole("status");
+        expect(restartBanner).toHaveTextContent(
+            "If a verification was in progress, start it again.",
+        );
         expect(screen.getByRole("alert")).toHaveTextContent(
             "Could not reach the server. Try again.",
         );
@@ -252,5 +253,82 @@ describe("VerificationModal", () => {
 
         await user.click(screen.getByRole("button", { name: "Start again" }));
         expect(onRestart).toHaveBeenCalledTimes(1);
+    });
+
+    it("prevents rapid double-clicks on Confirm/Mismatch and handles rejected promises with redacted alert", async () => {
+        let resolveConfirm!: () => void;
+        const onConfirmMatch = vi.fn(
+            () =>
+                new Promise<void>((resolve) => {
+                    resolveConfirm = resolve;
+                }),
+        );
+        let rejectMismatch!: (err: Error) => void;
+        const onRejectMismatch = vi.fn(
+            () =>
+                new Promise<void>((_, reject) => {
+                    rejectMismatch = reject;
+                }),
+        );
+
+        const { rerender } = render(
+            <VerificationModal
+                open
+                onClose={vi.fn()}
+                view={makeView({
+                    phase: "showing-emojis",
+                    emoji: SEVEN_EMOJI,
+                })}
+                onConfirmMatch={onConfirmMatch}
+                onRejectMismatch={onRejectMismatch}
+            />,
+        );
+
+        const matchBtn = screen.getByRole("button", { name: "They match" });
+        // Same-tick rapid double-click before React commits busy state fires only once
+        fireEvent.click(matchBtn);
+        fireEvent.click(matchBtn);
+        expect(onConfirmMatch).toHaveBeenCalledTimes(1);
+
+        resolveConfirm();
+        await waitFor(() => expect(matchBtn).not.toBeDisabled());
+
+        // Rapid double-click on Mismatch fires only once and handles rejection with redacted alert
+        const mismatchBtn = screen.getByRole("button", { name: "They don't match" });
+        fireEvent.click(mismatchBtn);
+        fireEvent.click(mismatchBtn);
+        expect(onRejectMismatch).toHaveBeenCalledTimes(1);
+
+        rejectMismatch(new Error("SECRET_INTERNAL_STACK"));
+        const alert = await screen.findByRole("alert");
+        expect(alert).toHaveTextContent("Couldn't complete that verification step. Try again.");
+        expect(alert.textContent).not.toContain("SECRET_INTERNAL_STACK");
+
+        // Closing resets local busy/error state cleanly
+        rerender(
+            <VerificationModal
+                open={false}
+                onClose={vi.fn()}
+                view={makeView({
+                    phase: "showing-emojis",
+                    emoji: SEVEN_EMOJI,
+                })}
+                onConfirmMatch={onConfirmMatch}
+                onRejectMismatch={onRejectMismatch}
+            />,
+        );
+        rerender(
+            <VerificationModal
+                open
+                onClose={vi.fn()}
+                view={makeView({
+                    phase: "showing-emojis",
+                    emoji: SEVEN_EMOJI,
+                })}
+                onConfirmMatch={onConfirmMatch}
+                onRejectMismatch={onRejectMismatch}
+            />,
+        );
+        expect(screen.queryByRole("alert")).toBeNull();
     });
 });
