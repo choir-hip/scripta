@@ -105,6 +105,9 @@ const MODULES = existsSync(join(SRC, "modules"))
 // nothing for app.ts to mount. Being listed here is a reviewed decision — the
 // module still must have exactly one facade, and it must not import express.
 const ROUTELESS_MODULES: Record<string, true> = {
+  // Agent threads currently exposes only the S6 V1 embed validator; HTTP
+  // surfaces for grants and delivery arrive in later S6 packages.
+  "agent-threads": true,
   // Retrieval chunks and searches document text for chat context assembly
   // (wiring deferred); it is never called over HTTP.
   retrieval: true,
