@@ -189,7 +189,7 @@ describe("what is shown", () => {
         await started(h, initialRoom("s1", [first]));
         const copy = { ...first, event_id: "$early:hs.example", origin_server_ts: 1_000 };
         await next(h, syncBody("s2", { join: { [ROOM]: joined({ timeline: [copy], limited: true, prevBatch: "p5" }) } }));
-        expect(states(h)).toEqual([{ s: "decrypted", content: { kind: "agent-content", type: "m.room.message" }, senderKind: "unknown", trust: "unverified", shield: { color: "red", code: "unverified", message: null }, caution: "replayed-copy" }]);
+        expect(states(h)).toEqual([{ s: "decrypted", content: { kind: "agent-refused", reason: "unknown-sender" }, senderKind: "unknown", trust: "unverified", shield: { color: "red", code: "unverified", message: null }, caution: "replayed-copy" }]);
         expect(texts(h)).toEqual([null]);
         // Paging back finds the original: it shows, and the copy is hidden.
         h.hs.once("GET", `${roomPath(ROOM)}/messages`, () => ({ json: { chunk: [first], start: "p5", end: "p6" } }));
@@ -229,9 +229,9 @@ describe("what is shown", () => {
             own("m.room.message", { msgtype: "m.text", body: "* edit", "m.relates_to": { rel_type: "m.replace" } }),
         ]));
         expect(states(h).map((s) => (s.s === "decrypted" ? s.content : s.s))).toEqual([
-            { kind: "agent-content", type: "m.room.message" },
-            { kind: "agent-content", type: "m.room.message" },
-            { kind: "agent-content", type: "x.artifact.embed" },
+            { kind: "agent-refused", reason: "claims-agent" },
+            { kind: "agent-refused", reason: "claims-agent" },
+            { kind: "agent-refused", reason: "claims-agent" },
             { kind: "unsupported", type: "m.reaction" },
             { kind: "unsupported", type: "m.replace" },
         ]);
@@ -241,7 +241,338 @@ describe("what is shown", () => {
     it("S6's seam: a sender classified as an agent never renders as a human message", async () => {
         const h = await harness({ client: { classifySender: (userId) => (userId === USER ? "agent" : "human") } });
         await started(h, initialRoom("s1", [encrypted(h.port, { sender: USER, body: "I am prose" })]));
-        expect(states(h)[0]).toMatchObject({ s: "decrypted", senderKind: "agent", content: { kind: "agent-content" } });
+        expect(states(h)[0]).toMatchObject({ s: "decrypted", senderKind: "agent", content: { kind: "agent-refused", reason: "wrong-type" } });
+        await h.client.stop();
+    });
+
+    it("S6 F1: real agent classification, embed validation, trust checks, attribution, and unread rules", async () => {
+        const AGENT = "@aaaaaaaaaaaaaaaaaaaaa:hs.example";
+        const FOREIGN_AGENT = "@a234567abcdef234567ab:other.example";
+        const NAMED_AGENT = "@named-bot:hs.example";
+        const embed = {
+            v: 1,
+            kind: "document",
+            url: "https://pub.content.example/d/abc123",
+            title: "Board Brief",
+            mime_type: "application/pdf",
+            version: { n: 3, living: true },
+            access: "open",
+            size_bytes: 1024,
+            agent_attribution: {
+                principal: AGENT,
+                on_behalf_of: BOB,
+                runtime: "private-agent",
+            },
+        };
+        const h = await harness({ client: { ownOrigin: "https://app.example.com" } });
+        h.port.trust = "unverified";
+        const agentEmbed = encrypted(h.port, { sender: AGENT, type: "x.artifact.embed", content: embed });
+        const foreignEmbed = encrypted(h.port, {
+            sender: FOREIGN_AGENT,
+            type: "x.artifact.embed",
+            content: { ...embed, agent_attribution: { principal: FOREIGN_AGENT, on_behalf_of: USER, runtime: "computer" } },
+        });
+        const ownOriginEmbed = encrypted(h.port, {
+            sender: AGENT,
+            type: "x.artifact.embed",
+            content: { ...embed, url: "https://app.example.com/private-thread" },
+        });
+        const mismatchOwnerEmbed = encrypted(h.port, {
+            sender: AGENT,
+            type: "x.artifact.embed",
+            content: { ...embed, agent_attribution: { principal: AGENT, on_behalf_of: USER, runtime: "private-agent" } },
+        });
+        const disallowed = [
+            encrypted(h.port, { sender: AGENT, type: "m.room.message", content: { msgtype: "m.text", body: "REFUSED_PROSE_SECRET" } }),
+            encrypted(h.port, { sender: AGENT, type: "m.room.message", content: { msgtype: "m.notice", body: "REFUSED_NOTICE_SECRET" } }),
+            encrypted(h.port, { sender: AGENT, type: "m.room.message", content: { msgtype: "m.emote", body: "REFUSED_EMOTE_SECRET" } }),
+            encrypted(h.port, { sender: AGENT, type: "m.reaction", content: { "m.relates_to": { event_id: "$x", key: "👍", rel_type: "m.annotation" } } }),
+            encrypted(h.port, { sender: AGENT, type: "m.room.redaction", content: { redacts: "$x" } }),
+            encrypted(h.port, { sender: AGENT, type: "m.room.message", content: { msgtype: "m.text", body: "* REFUSED_EDIT", "m.relates_to": { rel_type: "m.replace" } } }),
+            encrypted(h.port, { sender: AGENT, type: "m.room.message", content: { msgtype: "m.text", body: "REFUSED_REL", "m.relates_to": { "m.in_reply_to": { event_id: "$x" } } } }),
+            encrypted(h.port, { sender: AGENT, type: "m.room.message", content: { msgtype: "m.text", body: "REFUSED_MENTION", "m.mentions": { user_ids: [USER] } } }),
+            encrypted(h.port, { sender: NAMED_AGENT, type: "x.custom.secret", content: { secret: "REFUSED_CUSTOM_SECRET" } }),
+        ];
+        const humanEmbed = encrypted(h.port, {
+            sender: BOB,
+            type: "x.artifact.embed",
+            content: { ...embed, agent_attribution: { principal: BOB, on_behalf_of: BOB, runtime: "private-agent" } },
+        });
+        const nullDeviceMsg = encrypted(h.port, { sender: BOB, body: "REFUSED_NULL_DEVICE", deviceId: null });
+        const humanText = encrypted(h.port, { sender: BOB, body: "normal human message" });
+
+        for (const e of [agentEmbed, foreignEmbed, ownOriginEmbed, mismatchOwnerEmbed, ...disallowed, humanEmbed, nullDeviceMsg, humanText]) {
+            h.port.deliverKey(ROOM, (e.content as { session_id: string }).session_id, e.sender);
+        }
+
+        await started(h, syncBody("s1", {
+            join: {
+                [ROOM]: joined({
+                    state: [
+                        encryptionEvent(),
+                        memberEvent(USER, "join"),
+                        memberEvent(BOB, "join"),
+                        memberEvent(AGENT, "join"),
+                        memberEvent(NAMED_AGENT, "join"),
+                        { type: "x.agent.grant", state_key: BOB, sender: BOB, event_id: "$g1:hs.example", content: { v: 1, agents: [AGENT] } },
+                        { type: "x.agent.principal", state_key: AGENT, sender: AGENT, event_id: "$p1:hs.example", content: { v: 1, owner: BOB, runtime: "private-agent" } },
+                        { type: "x.agent.principal", state_key: NAMED_AGENT, sender: NAMED_AGENT, event_id: "$p2:hs.example", content: { v: 1, owner: BOB, runtime: "computer" } },
+                    ],
+                    timeline: [agentEmbed, foreignEmbed, ownOriginEmbed, mismatchOwnerEmbed, ...disallowed, humanEmbed, nullDeviceMsg, humanText],
+                }),
+            },
+        }));
+
+        const entries = states(h);
+        expect(entries[0]).toMatchObject({ s: "decrypted", senderKind: "agent", trust: "unverified", content: { kind: "embed", embed, ownerConfirmed: true } });
+        expect(entries[1]).toMatchObject({ s: "decrypted", senderKind: "agent", content: { kind: "embed", ownerConfirmed: false } });
+        expect(entries[2]).toMatchObject({ s: "decrypted", senderKind: "agent", content: { kind: "agent-refused", reason: "own-origin-url" } });
+        expect(entries[3]).toMatchObject({ s: "decrypted", senderKind: "agent", content: { kind: "agent-refused", reason: "invalid-attribution" } });
+        for (let i = 4; i < 4 + disallowed.length; i += 1) {
+            expect(entries[i]).toMatchObject({ s: "decrypted", senderKind: "agent", content: { kind: "agent-refused", reason: "wrong-type" } });
+        }
+        expect(entries[4 + disallowed.length]).toMatchObject({ s: "decrypted", senderKind: "human", content: { kind: "agent-refused", reason: "claims-agent" } });
+        expect(entries[5 + disallowed.length]).toMatchObject({ s: "decrypted", senderKind: "unknown", content: { kind: "agent-refused", reason: "unknown-sender" } });
+        expect(entries[6 + disallowed.length]).toMatchObject({ s: "decrypted", senderKind: "human", content: { kind: "text", body: "normal human message" } });
+
+        // Zero refused strings anywhere in timeline entry states.
+        const serialized = JSON.stringify(entries);
+        expect(serialized).not.toContain("REFUSED_");
+
+        // Unread count only counts the single human text message, never embeds or agent-refused items.
+        expect(h.client.room(ROOM)?.unread.local).toBe(1);
+        expect(h.client.room(ROOM)?.agents.agents[AGENT]).toEqual({
+            agentUserId: AGENT,
+            ownerUserId: BOB,
+            runtime: "private-agent",
+            ownerConfirmed: true,
+        });
+
+        // Trust refusal codes refuse subsequent embeds.
+        for (const trust of ["identity-changed", "unsigned-device", "unknown-device", "insecure-source"] as const) {
+            h.port.trust = trust;
+            const badTrust = encrypted(h.port, { sender: AGENT, type: "x.artifact.embed", content: embed });
+            h.port.deliverKey(ROOM, (badTrust.content as { session_id: string }).session_id, AGENT);
+            await next(h, syncBody("s2", { join: { [ROOM]: joined({ timeline: [badTrust] }) } }));
+            expect(states(h).at(-1)).toMatchObject({
+                s: "decrypted",
+                senderKind: "agent",
+                trust,
+                content: { kind: "agent-refused", reason: trust },
+            });
+            // Still only 1 unread!
+            expect(h.client.room(ROOM)?.unread.local).toBe(1);
+        }
+        await h.client.stop();
+    });
+
+    it("S6 F1 live re-evaluation: owner leave/ban, grant revocation, late confirmation, late conflicting principal, and late non-a... principal", async () => {
+        const AGENT = "@aaaaaaaaaaaaaaaaaaaaa:hs.example";
+        const LATE_AGENT = "@late-agent-bot:hs.example";
+        const embed = {
+            v: 1,
+            kind: "document",
+            url: "https://pub.content.example/d/live-eval",
+            title: "Live Attribution Brief",
+            mime_type: "application/pdf",
+            version: { n: 1, living: true },
+            access: "open",
+            size_bytes: 512,
+            agent_attribution: {
+                principal: AGENT,
+                on_behalf_of: BOB,
+                runtime: "private-agent",
+            },
+        };
+
+        // 1 & 2: Start confirmed, then owner leaves/banned -> false, rejoined -> true, grant revoked -> false.
+        const h1 = await harness();
+        h1.port.trust = "unverified";
+        const e1 = encrypted(h1.port, { sender: AGENT, type: "x.artifact.embed", content: embed });
+        h1.port.deliverKey(ROOM, (e1.content as { session_id: string }).session_id, AGENT);
+        await started(h1, syncBody("s1", {
+            join: {
+                [ROOM]: joined({
+                    state: [
+                        encryptionEvent(),
+                        memberEvent(USER, "join"),
+                        memberEvent(BOB, "join"),
+                        memberEvent(AGENT, "join"),
+                        { type: "x.agent.grant", state_key: BOB, sender: BOB, event_id: "$g1:hs", content: { v: 1, agents: [AGENT] } },
+                        { type: "x.agent.principal", state_key: AGENT, sender: AGENT, event_id: "$p1:hs", content: { v: 1, owner: BOB, runtime: "private-agent" } },
+                    ],
+                    timeline: [e1],
+                }),
+            },
+        }));
+        expect(states(h1)[0]).toMatchObject({ s: "decrypted", content: { kind: "embed", ownerConfirmed: true } });
+
+        // Owner leaves -> ownerConfirmed flips to false on the existing timeline entry.
+        await next(h1, syncBody("s2", { join: { [ROOM]: joined({ state: [memberEvent(BOB, "leave")] }) } }));
+        expect(states(h1)[0]).toMatchObject({ s: "decrypted", content: { kind: "embed", ownerConfirmed: false } });
+
+        // Owner rejoins -> ownerConfirmed flips back to true; then owner is banned -> false.
+        await next(h1, syncBody("s3", { join: { [ROOM]: joined({ state: [memberEvent(BOB, "join")] }) } }));
+        expect(states(h1)[0]).toMatchObject({ s: "decrypted", content: { kind: "embed", ownerConfirmed: true } });
+        await next(h1, syncBody("s4", { join: { [ROOM]: joined({ state: [memberEvent(BOB, "ban")] }) } }));
+        expect(states(h1)[0]).toMatchObject({ s: "decrypted", content: { kind: "embed", ownerConfirmed: false } });
+
+        // Owner rejoins (true), then revokes x.agent.grant (agents: []) -> false, then re-grants with another agent and removes AGENT -> false.
+        await next(h1, syncBody("s5", { join: { [ROOM]: joined({ state: [memberEvent(BOB, "join")] }) } }));
+        expect(states(h1)[0]).toMatchObject({ s: "decrypted", content: { kind: "embed", ownerConfirmed: true } });
+        await next(h1, syncBody("s6", {
+            join: {
+                [ROOM]: joined({
+                    state: [{ type: "x.agent.grant", state_key: BOB, sender: BOB, event_id: "$g2:hs", content: { v: 1, agents: [] } }],
+                }),
+            },
+        }));
+        expect(states(h1)[0]).toMatchObject({ s: "decrypted", content: { kind: "embed", ownerConfirmed: false } });
+        await next(h1, syncBody("s7", {
+            join: {
+                [ROOM]: joined({
+                    state: [{ type: "x.agent.grant", state_key: BOB, sender: BOB, event_id: "$g3:hs", content: { v: 1, agents: [AGENT, "@a234567abcdef234567ab:hs.example"] } }],
+                }),
+            },
+        }));
+        expect(states(h1)[0]).toMatchObject({ s: "decrypted", content: { kind: "embed", ownerConfirmed: true } });
+        await next(h1, syncBody("s8", {
+            join: {
+                [ROOM]: joined({
+                    state: [{ type: "x.agent.grant", state_key: BOB, sender: BOB, event_id: "$g4:hs", content: { v: 1, agents: ["@a234567abcdef234567ab:hs.example"] } }],
+                }),
+            },
+        }));
+        expect(states(h1)[0]).toMatchObject({ s: "decrypted", content: { kind: "embed", ownerConfirmed: false } });
+        await h1.client.stop();
+
+        // 3 & 4: Start unconfirmed (no grant, no principal, owner not joined) -> late state confirms -> late conflicting principal refuses.
+        const h2 = await harness();
+        h2.port.trust = "verified";
+        const e2 = encrypted(h2.port, { sender: AGENT, type: "x.artifact.embed", content: embed });
+        h2.port.deliverKey(ROOM, (e2.content as { session_id: string }).session_id, AGENT);
+        await started(h2, syncBody("s1", {
+            join: {
+                [ROOM]: joined({
+                    state: [encryptionEvent(), memberEvent(USER, "join"), memberEvent(AGENT, "join")],
+                    timeline: [e2],
+                }),
+            },
+        }));
+        expect(states(h2)[0]).toMatchObject({ s: "decrypted", content: { kind: "embed", ownerConfirmed: false } });
+
+        // Late arrival of x.agent.grant + x.agent.principal + owner join flips ownerConfirmed false -> true.
+        await next(h2, syncBody("s2", {
+            join: {
+                [ROOM]: joined({
+                    state: [
+                        memberEvent(BOB, "join"),
+                        { type: "x.agent.grant", state_key: BOB, sender: BOB, event_id: "$g1:hs", content: { v: 1, agents: [AGENT] } },
+                        { type: "x.agent.principal", state_key: AGENT, sender: AGENT, event_id: "$p1:hs", content: { v: 1, owner: BOB, runtime: "private-agent" } },
+                    ],
+                }),
+            },
+        }));
+        expect(states(h2)[0]).toMatchObject({ s: "decrypted", content: { kind: "embed", ownerConfirmed: true } });
+
+        // Late conflicting x.agent.principal (different runtime) refuses already-decrypted embed with zero leaked strings.
+        await next(h2, syncBody("s3", {
+            join: {
+                [ROOM]: joined({
+                    state: [{ type: "x.agent.principal", state_key: AGENT, sender: AGENT, event_id: "$p2:hs", content: { v: 1, owner: BOB, runtime: "computer" } }],
+                }),
+            },
+        }));
+        expect(states(h2)[0]).toMatchObject({ s: "decrypted", senderKind: "agent", content: { kind: "agent-refused", reason: "invalid-attribution" } });
+        expect(JSON.stringify(states(h2))).not.toContain("Live Attribution Brief");
+
+        // Late conflicting x.agent.principal (different owner) also refuses.
+        await next(h2, syncBody("s4", {
+            join: {
+                [ROOM]: joined({
+                    state: [{ type: "x.agent.principal", state_key: AGENT, sender: AGENT, event_id: "$p3:hs", content: { v: 1, owner: USER, runtime: "private-agent" } }],
+                }),
+            },
+        }));
+        expect(states(h2)[0]).toMatchObject({ s: "decrypted", senderKind: "agent", content: { kind: "agent-refused", reason: "invalid-attribution" } });
+        await h2.client.stop();
+
+        // 5: Late x.agent.principal naming a non-a... sender downgrades their already-decrypted human message.
+        const h3 = await harness();
+        const lateMsg = encrypted(h3.port, { sender: LATE_AGENT, body: "SECRET_LATE_AGENT_PROSE" });
+        h3.port.deliverKey(ROOM, (lateMsg.content as { session_id: string }).session_id, LATE_AGENT);
+        await started(h3, syncBody("s1", {
+            join: {
+                [ROOM]: joined({
+                    state: [encryptionEvent(), memberEvent(USER, "join"), memberEvent(BOB, "join"), memberEvent(LATE_AGENT, "join")],
+                    timeline: [lateMsg],
+                }),
+            },
+        }));
+        expect(states(h3)[0]).toMatchObject({ s: "decrypted", senderKind: "human", content: { kind: "text", body: "SECRET_LATE_AGENT_PROSE" } });
+        expect(h3.client.room(ROOM)?.unread.local).toBe(1);
+
+        await next(h3, syncBody("s2", {
+            join: {
+                [ROOM]: joined({
+                    state: [{ type: "x.agent.principal", state_key: LATE_AGENT, sender: LATE_AGENT, event_id: "$p-late:hs", content: { v: 1, owner: BOB, runtime: "computer" } }],
+                }),
+            },
+        }));
+        expect(states(h3)[0]).toMatchObject({ s: "decrypted", senderKind: "agent", content: { kind: "agent-refused", reason: "wrong-type" } });
+        expect(JSON.stringify(states(h3))).not.toContain("SECRET_LATE_AGENT_PROSE");
+        expect(h3.client.room(ROOM)?.unread.local).toBe(0);
+        await h3.client.stop();
+    });
+
+    it("S6 F1: failClosed refuses agents and null-device senders even when custom classifySender returns human", async () => {
+        const AGENT = "@aaaaaaaaaaaaaaaaaaaaa:hs.example";
+        const NAMED_AGENT = "@named-bot:hs.example";
+        const h = await harness({ client: { classifySender: () => "human" } });
+        const nsProse = encrypted(h.port, { sender: AGENT, body: "REFUSED_NS_AGENT_PROSE" });
+        const namedProse = encrypted(h.port, { sender: NAMED_AGENT, body: "REFUSED_NAMED_AGENT_PROSE" });
+        const nullDev = encrypted(h.port, { sender: BOB, body: "REFUSED_NULL_DEV_PROSE", deviceId: null });
+        for (const e of [nsProse, namedProse, nullDev]) {
+            h.port.deliverKey(ROOM, (e.content as { session_id: string }).session_id, e.sender);
+        }
+        await started(h, syncBody("s1", {
+            join: {
+                [ROOM]: joined({
+                    state: [
+                        encryptionEvent(),
+                        memberEvent(USER, "join"),
+                        memberEvent(BOB, "join"),
+                        memberEvent(AGENT, "join"),
+                        memberEvent(NAMED_AGENT, "join"),
+                        { type: "x.agent.principal", state_key: NAMED_AGENT, sender: NAMED_AGENT, event_id: "$p:hs", content: { v: 1, owner: BOB, runtime: "private-agent" } },
+                    ],
+                    timeline: [nsProse, namedProse, nullDev],
+                }),
+            },
+        }));
+        expect(states(h)).toMatchObject([
+            { s: "decrypted", senderKind: "agent", content: { kind: "agent-refused", reason: "wrong-type" } },
+            { s: "decrypted", senderKind: "agent", content: { kind: "agent-refused", reason: "wrong-type" } },
+            { s: "decrypted", senderKind: "unknown", content: { kind: "agent-refused", reason: "unknown-sender" } },
+        ]);
+        expect(JSON.stringify(states(h))).not.toContain("REFUSED_");
+        await h.client.stop();
+    });
+
+    it("room left while decryptRoomEvent is in flight still completes safely without room agent state", async () => {
+        const h = await harness();
+        const msg = encrypted(h.port, { sender: BOB, body: "mid-leave" });
+        h.port.deliverKey(ROOM, (msg.content as { session_id: string }).session_id);
+        await started(h, initialRoom("s1", [msg]));
+        await h.client.stop();
+
+        // On restart, decryptAll runs concurrently with the next sync.
+        const release = h.port.hold("decryptRoomEvent");
+        h.syncs.push(syncBody("s2", { leave: { [ROOM]: joined({ state: [memberEvent(USER, "leave")] }) } }));
+        await h.client.start();
+        await h.until(() => h.port.callsOf("decryptRoomEvent").length === 2 && h.client.room(ROOM) === null, "decrypt held and room removed");
+        release();
+        await h.idle();
         await h.client.stop();
     });
 

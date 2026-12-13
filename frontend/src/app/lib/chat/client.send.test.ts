@@ -171,6 +171,86 @@ describe("one message", () => {
         expect(h.port.callsOf("prepareRoom")[0][1]).toEqual([USER]);
         await h.client.stop();
     });
+
+    it("always drops agents (namespace, x.agent.principal, x.agent.grant) from prepareRoom and encryptRoomEvent even without filterRecipients or with a permissive filter", async () => {
+        const NS_AGENT = "@aaaaaaaaaaaaaaaaaaaaa:hs.example";
+        const FOREIGN_NS_AGENT = "@a234567abcdef234567ab:foreign.example";
+        const PRINCIPAL_AGENT = "@principal-bot:hs.example";
+        const GRANT_AGENT = "@grant-bot:hs.example";
+        const membersReply = {
+            json: {
+                chunk: [
+                    memberEvent(USER, "join"),
+                    memberEvent(BOB, "join"),
+                    memberEvent(NS_AGENT, "join"),
+                    memberEvent(FOREIGN_NS_AGENT, "join"),
+                    memberEvent(PRINCIPAL_AGENT, "join"),
+                    memberEvent(GRANT_AGENT, "join"),
+                ],
+            },
+        };
+
+        // Case 1: default options (no filterRecipients passed)
+        const h1 = await harness({ members: () => membersReply });
+        await started(h1, syncBody("s1", {
+            join: {
+                [ROOM]: joined({
+                    state: [
+                        encryptionEvent(),
+                        memberEvent(USER, "join"),
+                        memberEvent(BOB, "join"),
+                        memberEvent(NS_AGENT, "join"),
+                        memberEvent(FOREIGN_NS_AGENT, "join"),
+                        memberEvent(PRINCIPAL_AGENT, "join"),
+                        memberEvent(GRANT_AGENT, "join"),
+                        { type: "x.agent.principal", state_key: PRINCIPAL_AGENT, sender: PRINCIPAL_AGENT, event_id: "$p1:hs.example", content: { v: 1, owner: BOB, runtime: "private-agent" } },
+                        { type: "x.agent.grant", state_key: BOB, sender: BOB, event_id: "$g1:hs.example", content: { v: 1, agents: [GRANT_AGENT] } },
+                    ],
+                }),
+            },
+        }));
+        await send(h1, "human secret for humans only");
+        await h1.until(() => own(h1)[0]?.s === "sent", "sent");
+        expect(h1.port.callsOf("prepareRoom")[0][1]).toEqual([USER, BOB]);
+        expect((h1.port.callsOf("encryptRoomEvent")[0][0] as EncryptInput).members).toEqual([USER, BOB]);
+        expect(h1.port.holdersOf(JSON.parse(sends(h1)[0].body as string))).toEqual([USER, BOB]);
+        await h1.client.stop();
+
+        // Case 2: custom filterRecipients that tries to keep everyone, re-inject an agent, or inject unjoined/malformed ids cannot bypass exclusion
+        const h2 = await harness({
+            members: () => membersReply,
+            client: {
+                filterRecipients: (_room, users) => [
+                    ...users,
+                    "@abbbbbbbbbbbbbbbbbbbb:hs.example",
+                    "@carol-unjoined:hs.example",
+                    "not-a-user",
+                ],
+            },
+        });
+        await started(h2, syncBody("s1", {
+            join: {
+                [ROOM]: joined({
+                    state: [
+                        encryptionEvent(),
+                        memberEvent(USER, "join"),
+                        memberEvent(BOB, "join"),
+                        memberEvent(NS_AGENT, "join"),
+                        memberEvent(FOREIGN_NS_AGENT, "join"),
+                        memberEvent(PRINCIPAL_AGENT, "join"),
+                        memberEvent(GRANT_AGENT, "join"),
+                        { type: "x.agent.principal", state_key: PRINCIPAL_AGENT, sender: PRINCIPAL_AGENT, event_id: "$p2:hs.example", content: { v: 1, owner: BOB, runtime: "computer" } },
+                        { type: "x.agent.grant", state_key: BOB, sender: BOB, event_id: "$g2:hs.example", content: { v: 1, agents: [GRANT_AGENT] } },
+                    ],
+                }),
+            },
+        }));
+        await send(h2, "cannot bypass");
+        await h2.until(() => own(h2)[0]?.s === "sent", "sent");
+        expect(h2.port.callsOf("prepareRoom")[0][1]).toEqual([USER, BOB]);
+        expect((h2.port.callsOf("encryptRoomEvent")[0][0] as EncryptInput).members).toEqual([USER, BOB]);
+        await h2.client.stop();
+    });
 });
 
 describe("order and retries", () => {

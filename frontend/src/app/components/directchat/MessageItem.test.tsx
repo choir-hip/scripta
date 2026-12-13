@@ -395,4 +395,168 @@ describe("MessageItem and event-kind registry", () => {
         expect(links[0]).toHaveAttribute("href", "https://example.com/ok");
         expect(screen.getByText(/Broken link https:\/\/\./)).toBeInTheDocument();
     });
+
+    it("handles S6 embed and agent-refused ContentKinds without leaking refused details", () => {
+        const agentId = "@aaaaaaaaaaaaaaaaaaaaa:home.example";
+        const { rerender } = render(
+            <MessageItem
+                entry={makeEntry({
+                    sender: agentId,
+                    state: {
+                        s: "decrypted",
+                        content: {
+                            kind: "embed",
+                            ownerConfirmed: true,
+                            embed: {
+                                v: 1,
+                                kind: "document",
+                                url: "https://pub.content.example/d/1",
+                                title: "Quarterly Report",
+                                mime_type: "application/pdf",
+                                version: { n: 2, living: false },
+                                access: "open",
+                                size_bytes: 100,
+                                agent_attribution: {
+                                    principal: agentId,
+                                    on_behalf_of: "@bob:partner-very-long-domain.example.org",
+                                    runtime: "private-agent",
+                                },
+                            },
+                        },
+                        senderKind: "agent",
+                        trust: "unverified",
+                        shield: { color: "red", code: "unverified", message: null },
+                        caution: null,
+                    },
+                })}
+                ownUserId="@alice:home.example"
+                members={MEMBERS}
+            />,
+        );
+        expect(screen.getByText("Quarterly Report")).toBeInTheDocument();
+        expect(screen.getByText("Agent of @bob:partner-very-long-domain.example.org")).toBeInTheDocument();
+
+        rerender(
+            <MessageItem
+                entry={makeEntry({
+                    sender: agentId,
+                    state: {
+                        s: "decrypted",
+                        content: { kind: "agent-refused", reason: "wrong-type" },
+                        senderKind: "agent",
+                        trust: "unverified",
+                        shield: { color: "red", code: "unverified", message: null },
+                        caution: null,
+                    },
+                })}
+                ownUserId="@alice:home.example"
+                members={MEMBERS}
+            />,
+        );
+        expect(screen.getByText("An agent sent something this app doesn't show.")).toBeInTheDocument();
+        expect(screen.queryByText(/wrong-type/)).toBeNull();
+
+        const embedPayload = {
+            v: 1 as const,
+            kind: "document" as const,
+            url: "https://pub.content.example/d/2",
+            title: "Unconfirmed Brief",
+            mime_type: "application/pdf",
+            version: { n: 1, living: true },
+            access: "open" as const,
+            size_bytes: 50,
+            agent_attribution: {
+                principal: agentId,
+                on_behalf_of: "@bob:partner-very-long-domain.example.org",
+                runtime: "private-agent" as const,
+            },
+        };
+
+        // ownerConfirmed: false
+        rerender(
+            <MessageItem
+                entry={makeEntry({
+                    sender: agentId,
+                    state: {
+                        s: "decrypted",
+                        content: { kind: "embed", ownerConfirmed: false, embed: embedPayload },
+                        senderKind: "agent",
+                        trust: "unverified",
+                        shield: { color: "red", code: "unverified", message: null },
+                        caution: null,
+                    },
+                })}
+                ownUserId="@alice:home.example"
+                members={MEMBERS}
+            />,
+        );
+        expect(screen.getByText("Unconfirmed Brief")).toBeInTheDocument();
+        expect(screen.getByText("An agent (owner not confirmed)")).toBeInTheDocument();
+
+        // embed with senderKind: "human" refuses to render embed
+        rerender(
+            <MessageItem
+                entry={makeEntry({
+                    sender: "@bob:partner-very-long-domain.example.org",
+                    state: {
+                        s: "decrypted",
+                        content: { kind: "embed", ownerConfirmed: false, embed: embedPayload },
+                        senderKind: "human",
+                        trust: "verified",
+                        shield: { color: "none", code: null, message: null },
+                        caution: null,
+                    },
+                })}
+                ownUserId="@alice:home.example"
+                members={MEMBERS}
+            />,
+        );
+        expect(screen.queryByText("Unconfirmed Brief")).toBeNull();
+        expect(screen.getByText("An agent sent something this app doesn't show.")).toBeInTheDocument();
+
+        // embed with senderKind: "unknown" refuses to render embed
+        rerender(
+            <MessageItem
+                entry={makeEntry({
+                    sender: "@bob:partner-very-long-domain.example.org",
+                    state: {
+                        s: "decrypted",
+                        content: { kind: "embed", ownerConfirmed: false, embed: embedPayload },
+                        senderKind: "unknown",
+                        trust: "unknown-device",
+                        shield: { color: "red", code: "unknown-device", message: null },
+                        caution: null,
+                    },
+                })}
+                ownUserId="@alice:home.example"
+                members={MEMBERS}
+            />,
+        );
+        expect(screen.queryByText("Unconfirmed Brief")).toBeNull();
+        expect(
+            screen.getByText("This message couldn't be linked to a verified sender device and isn't shown."),
+        ).toBeInTheDocument();
+
+        // agent-refused with senderKind: "unknown"
+        rerender(
+            <MessageItem
+                entry={makeEntry({
+                    sender: agentId,
+                    state: {
+                        s: "decrypted",
+                        content: { kind: "agent-refused", reason: "wrong-type" },
+                        senderKind: "unknown",
+                        trust: "unknown-device",
+                        shield: { color: "red", code: "unknown-device", message: null },
+                        caution: null,
+                    },
+                })}
+                ownUserId="@alice:home.example"
+                members={MEMBERS}
+            />,
+        );
+        expect(
+            screen.getByText("This message couldn't be linked to a verified sender device and isn't shown."),
+        ).toBeInTheDocument();
+    });
 });

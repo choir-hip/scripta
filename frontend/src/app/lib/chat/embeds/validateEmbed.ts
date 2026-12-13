@@ -310,3 +310,5 @@ export function validateEmbed(
         },
     };
 }
+
+export { validateEmbed as validateArtifactEmbed };

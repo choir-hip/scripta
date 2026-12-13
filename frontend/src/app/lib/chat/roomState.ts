@@ -7,10 +7,15 @@
 // event is kept whole (ciphertext and metadata), any other message event
 // only by its id, sender and time.
 
+import type { ArtifactEmbedRuntime } from "@mike/contracts";
 import type { RoomEncryptionContent } from "./cryptoPortTypes";
 import { own, type JsonObject } from "./matrix/http";
 import { isCount, isDisplayText, isEventId, isEventType, isRoomId, isToken, isTxnId, isUserId } from "./matrix/validate";
-import type { InviteState, Membership } from "./model";
+import type { InviteState, Membership, RoomAgentAttribution, RoomAgentState } from "./model";
+
+export const AGENT_GRANT_EVENT_TYPE = "x.agent.grant" as const;
+export const AGENT_PRINCIPAL_EVENT_TYPE = "x.agent.principal" as const;
+export const MAX_AGENT_GRANT_AGENTS = 8;
 
 export const LIMITS = {
     /** Joined rooms kept. Left rooms are not kept: they go as they leave. */
@@ -68,6 +73,11 @@ export interface StoredEncryption {
     readonly content: RoomEncryptionContent | null;
 }
 
+export interface StoredAgentPrincipal {
+    readonly owner: string;
+    readonly runtime: ArtifactEmbedRuntime;
+}
+
 export interface RoomRecord {
     readonly roomId: string;
     readonly membership: Membership;
@@ -76,6 +86,8 @@ export interface RoomRecord {
     readonly topic: string | null;
     readonly historyVisibility: string | null;
     readonly members: Readonly<Record<string, StoredMember>>;
+    readonly agentGrants: Readonly<Record<string, readonly string[]>>;
+    readonly agentPrincipals: Readonly<Record<string, StoredAgentPrincipal>>;
     readonly power: { readonly users: Readonly<Record<string, number>>; readonly usersDefault: number } | null;
     readonly heroes: readonly string[];
     readonly joinedCount: number | null;
@@ -148,6 +160,8 @@ export function emptyRoom(roomId: string, membership: Membership): RoomRecord {
         topic: null,
         historyVisibility: null,
         members: {},
+        agentGrants: {},
+        agentPrincipals: {},
         power: null,
         heroes: [],
         joinedCount: null,
@@ -185,6 +199,8 @@ interface Draft {
     historyVisibility: string | null;
     members: Record<string, StoredMember>;
     memberCount: number;
+    agentGrants: Record<string, readonly string[]>;
+    agentPrincipals: Record<string, StoredAgentPrincipal>;
     /** Membership changes seen in this response (not stored). */
     memberChanges: Record<string, StoredMember>;
     power: RoomRecord["power"];
@@ -201,7 +217,15 @@ interface Draft {
 }
 
 function draftOf(r: RoomRecord): Draft {
-    return { ...r, members: { ...r.members }, memberCount: Object.keys(r.members).length, memberChanges: {}, window: [...r.window] };
+    return {
+        ...r,
+        members: { ...r.members },
+        memberCount: Object.keys(r.members).length,
+        agentGrants: { ...r.agentGrants },
+        agentPrincipals: { ...r.agentPrincipals },
+        memberChanges: {},
+        window: [...r.window],
+    };
 }
 
 function recordOf(d: Draft): RoomRecord {
@@ -213,6 +237,8 @@ function recordOf(d: Draft): RoomRecord {
         topic: d.topic,
         historyVisibility: d.historyVisibility,
         members: d.members,
+        agentGrants: d.agentGrants,
+        agentPrincipals: d.agentPrincipals,
         power: d.power,
         heroes: d.heroes,
         joinedCount: d.joinedCount,
@@ -457,6 +483,42 @@ function applyState(d: Draft, e: JsonObject, ownUserId: string, encryption: Arra
             d.power = { users: out, usersDefault: typeof def === "number" && Number.isSafeInteger(def) ? def : 0 };
             return;
         }
+        case AGENT_GRANT_EVENT_TYPE: {
+            if (!isUserId(stateKey)) return;
+            const sender = own(e, "sender");
+            if (!isUserId(sender) || sender !== stateKey) return;
+            const rawContent = own(e, "content");
+            if (!isObject(rawContent) || own(rawContent, "v") !== 1) return;
+            const agentsRaw = own(rawContent, "agents");
+            if (!Array.isArray(agentsRaw) || agentsRaw.length > MAX_AGENT_GRANT_AGENTS) return;
+            const agents: string[] = [];
+            const seenAgents = new Set<string>();
+            for (const a of agentsRaw) {
+                if (!isUserId(a) || seenAgents.has(a)) return;
+                seenAgents.add(a);
+                agents.push(a);
+            }
+            if (agents.length === 0) {
+                delete d.agentGrants[stateKey];
+                return;
+            }
+            if (own(d.agentGrants as JsonObject, stateKey) === undefined && Object.keys(d.agentGrants).length >= LIMITS.members) return;
+            d.agentGrants[stateKey] = agents;
+            return;
+        }
+        case AGENT_PRINCIPAL_EVENT_TYPE: {
+            if (!isUserId(stateKey)) return;
+            const sender = own(e, "sender");
+            if (!isUserId(sender) || sender !== stateKey) return;
+            const rawContent = own(e, "content");
+            if (!isObject(rawContent) || own(rawContent, "v") !== 1) return;
+            const owner = own(rawContent, "owner");
+            const runtime = own(rawContent, "runtime");
+            if (!isUserId(owner) || (runtime !== "private-agent" && runtime !== "computer")) return;
+            if (own(d.agentPrincipals as JsonObject, stateKey) === undefined && Object.keys(d.agentPrincipals).length >= LIMITS.members) return;
+            d.agentPrincipals[stateKey] = { owner, runtime };
+            return;
+        }
         default:
             return;
     }
@@ -598,4 +660,65 @@ function readDirect(response: JsonObject, current: ReadonlyMap<string, string>):
  */
 export function recipients(members: Readonly<Record<string, StoredMember>>): string[] {
     return Object.keys(members).filter((u) => members[u].m === "join");
+}
+
+export function emptyRoomAgentState(): RoomAgentState {
+    return { grants: {}, principals: {}, knownAgents: [], agents: {} };
+}
+
+/**
+ * Derives typed room agent state from `x.agent.grant`, `x.agent.principal`,
+ * and current room membership. An agent has a confirmed owner ONLY when
+ * `x.agent.grant[owner]` lists the agent, `x.agent.principal[agent]` names
+ * that owner, AND `owner` is a currently joined member of the room.
+ */
+export function deriveRoomAgentState(
+    agentGrants: Readonly<Record<string, readonly string[]>>,
+    agentPrincipals: Readonly<Record<string, StoredAgentPrincipal>>,
+    members: Readonly<Record<string, StoredMember>>,
+): RoomAgentState {
+    const knownSet = new Set<string>();
+    for (const agentId of Object.keys(agentPrincipals)) knownSet.add(agentId);
+    for (const list of Object.values(agentGrants)) {
+        for (const agentId of list) knownSet.add(agentId);
+    }
+    const knownAgents = [...knownSet];
+    const agents: Record<string, RoomAgentAttribution> = {};
+    for (const agentId of knownAgents) {
+        const principal = own(agentPrincipals as JsonObject, agentId) as StoredAgentPrincipal | undefined;
+        if (principal !== undefined) {
+            const owner = principal.owner;
+            const grantList = own(agentGrants as JsonObject, owner) as readonly string[] | undefined;
+            const ownerJoined = (own(members as JsonObject, owner) as StoredMember | undefined)?.m === "join";
+            const ownerConfirmed = grantList !== undefined && grantList.includes(agentId) && ownerJoined;
+            agents[agentId] = {
+                agentUserId: agentId,
+                ownerUserId: owner,
+                runtime: principal.runtime,
+                ownerConfirmed,
+            };
+        } else {
+            agents[agentId] = {
+                agentUserId: agentId,
+                ownerUserId: null,
+                runtime: null,
+                ownerConfirmed: false,
+            };
+        }
+    }
+    return {
+        grants: agentGrants,
+        principals: agentPrincipals,
+        knownAgents,
+        agents,
+    };
+}
+
+export function roomAgentState(room: Pick<RoomRecord, "agentGrants" | "agentPrincipals" | "members">): RoomAgentState {
+    return deriveRoomAgentState(room.agentGrants, room.agentPrincipals, room.members);
+}
+
+export function isConfirmedAgentOwner(agentState: RoomAgentState, agentUserId: string, ownerUserId: string): boolean {
+    const attr = own(agentState.agents as JsonObject, agentUserId) as RoomAgentAttribution | undefined;
+    return attr !== undefined && attr.ownerConfirmed && attr.ownerUserId === ownerUserId;
 }

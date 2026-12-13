@@ -314,10 +314,10 @@ export function encryptionEvent(algorithm: unknown = HYBRID) {
 }
 
 /** An encrypted message from `sender` (its key is not here until `port.deliverKey`, unless it is ours). */
-export function encrypted(port: PortDouble, opts: { roomId?: string; sender?: string; body?: string; ts?: number; eventId?: string; txnId?: string; content?: Record<string, unknown>; type?: string }) {
+export function encrypted(port: PortDouble, opts: { roomId?: string; sender?: string; body?: string; ts?: number; eventId?: string; txnId?: string; content?: Record<string, unknown>; type?: string; deviceId?: string | null }) {
     const roomId = opts.roomId ?? ROOM;
     const sender = opts.sender ?? BOB;
-    const content = port.encryptAs(roomId, sender, opts.type ?? "m.room.message", opts.content ?? { msgtype: "m.text", body: opts.body ?? "hello" }, sender === USER);
+    const content = port.encryptAs(roomId, sender, opts.type ?? "m.room.message", opts.content ?? { msgtype: "m.text", body: opts.body ?? "hello" }, sender === USER, null, opts.deviceId);
     return {
         type: "m.room.encrypted",
         event_id: opts.eventId ?? nextId(),
