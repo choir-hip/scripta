@@ -1,6 +1,6 @@
 import { render } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import MikeLayout from "./layout";
+import MikeLayout from "./PagesLayoutClient";
 
 const navigation = vi.hoisted(() => ({ pathname: "/published", push: vi.fn() }));
 vi.mock("next/navigation", () => ({

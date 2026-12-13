@@ -2,7 +2,7 @@ import { act } from "@testing-library/react";
 import { hydrateRoot } from "react-dom/client";
 import { renderToString } from "react-dom/server";
 import { expect, it, vi } from "vitest";
-import MikeLayout from "./layout";
+import MikeLayout from "./PagesLayoutClient";
 
 const state = vi.hoisted(() => ({ loading: true }));
 vi.mock("next/navigation", () => ({

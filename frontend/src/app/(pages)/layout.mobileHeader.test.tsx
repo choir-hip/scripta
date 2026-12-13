@@ -1,7 +1,7 @@
 import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import MikeLayout from "./layout";
+import MikeLayout from "./PagesLayoutClient";
 
 const navigation = vi.hoisted(() => ({
     pathname: "/assistant/chat/chat-1",

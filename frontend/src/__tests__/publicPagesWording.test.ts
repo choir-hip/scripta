@@ -28,6 +28,7 @@ const ALLOWED_IMPORTS = new Set([
     "react",
     "lucide-react",
     "@/app/lib/brand",
+    "@/app/lib/chat/clientFlag", // chat feature flag check in proxy.ts when CHAT_CLIENT_ENABLED is off
     "@/app/lib/publicSite",
     "@/app/components/chat/mike-icon",
     "@/app/components/public/LandingPage",

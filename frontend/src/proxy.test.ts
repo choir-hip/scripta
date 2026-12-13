@@ -11,8 +11,8 @@ function request(cookie?: string, path = "/?next=elsewhere") {
 describe("the root proxy", () => {
     afterEach(() => vi.unstubAllEnvs());
 
-    it("runs for the root only", () => {
-        expect(config.matcher).toBe("/");
+    it("runs for the root and chat routes only", () => {
+        expect(config.matcher).toEqual(["/", "/chat", "/chat/:path*"]);
     });
 
     it("answers 307 to /assistant when the public pages are off (the default)", () => {
@@ -53,5 +53,23 @@ describe("the root proxy", () => {
         expect(response.status).toBe(307);
         expect(response.headers.get("cache-control")).toBe("no-store");
         expect(new URL(response.headers.get("location") ?? "").pathname).toBe("/assistant");
+    });
+
+    it("rewrites /chat and /chat/* to 404 when CHAT_CLIENT_ENABLED is off", () => {
+        vi.stubEnv("CHAT_CLIENT_ENABLED", "false");
+        for (const path of ["/chat", "/chat/!r1%3Ahome"]) {
+            const response = proxy(request(undefined, path));
+            expect(response.status).toBe(404);
+            expect(response.headers.get("cache-control")).toBe("no-store");
+            expect(response.headers.get("x-middleware-next")).toBeNull();
+        }
+    });
+
+    it("passes /chat and /chat/* through when CHAT_CLIENT_ENABLED is true", () => {
+        vi.stubEnv("CHAT_CLIENT_ENABLED", "true");
+        for (const path of ["/chat", "/chat/!r1%3Ahome"]) {
+            const response = proxy(request(undefined, path));
+            expect(response.headers.get("x-middleware-next")).toBe("1");
+        }
     });
 });

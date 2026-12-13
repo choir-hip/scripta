@@ -14,11 +14,13 @@ import {
   ChevronsUpDown,
   ChevronDown,
   Loader2,
+  MessageSquare,
 } from "lucide-react";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useUserProfile } from "@/app/contexts/UserProfileContext";
 import { useChatHistoryContext } from "@/app/contexts/ChatHistoryContext";
 import { useSidebar } from "@/app/contexts/SidebarContext";
+import { useChatAvailability } from "@/app/hooks/useChatAvailability";
 import { useRouter, usePathname } from "next/navigation";
 import Link from "next/link";
 import { MikeIcon } from "@/app/components/chat/mike-icon";
@@ -88,6 +90,14 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
     const { profile } = useUserProfile();
     const { chats, loadingMoreChats, loadMoreChats, setCurrentChatId } =
         useChatHistoryContext();
+    const { enabled: chatEnabled } = useChatAvailability();
+    const navItems = useMemo(
+        () =>
+            chatEnabled
+                ? [...NAV_ITEMS, { href: "/chat", label: "Chat", icon: MessageSquare }]
+                : NAV_ITEMS,
+        [chatEnabled],
+    );
     const [signOutWarningOpen, setSignOutWarningOpen] = useState(false);
     const router = useRouter();
     const pathname = usePathname();
@@ -385,7 +395,7 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
 
                 {/* Nav items */}
                 <div className="pt-1.5">
-                    {NAV_ITEMS.map(({ href, label, icon: Icon }) => {
+                    {navItems.map(({ href, label, icon: Icon }) => {
                         const isActive =
                             href === "/assistant"
                                 ? pathname === href
