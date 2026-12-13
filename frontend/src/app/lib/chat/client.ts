@@ -1223,13 +1223,17 @@ export class ChatClient {
     #restoreOutbox(records: readonly OutboxRecord[]): void {
         const echoed = new Set<string>();
         for (const r of this.#rooms.values()) for (const e of r.window) if (e.txnId !== null) echoed.add(e.txnId);
-        const inMemory = new Set([...this.#queues.values()].flat().map((m) => m.txnId));
+        const inMemory = new Map([...this.#queues.values()].flat().map((m) => [m.txnId, m]));
         for (const rec of [...records].sort((a, b) => a.seq - b.seq)) {
             if (echoed.has(rec.txnId)) {
                 this.#spawn(this.#gen, this.#store.deleteOutbox(rec.txnId));
                 continue;
             }
-            if (inMemory.has(rec.txnId)) continue;
+            const existing = inMemory.get(rec.txnId);
+            if (existing !== undefined) {
+                existing.stored = true;
+                continue;
+            }
             this.#seq = Math.max(this.#seq, rec.seq);
             // The text was not kept: the entry says "sending", without it.
             this.#queue(rec.roomId).unshift({ key: `local:${rec.txnId}`, roomId: rec.roomId, txnId: rec.txnId, seq: rec.seq, text: null, content: rec.content, state: { s: "pending", phase: "queued", text: null }, attempts: 0, eventId: null, echoed: false, refed: false, stored: true, recipients: null });
@@ -1450,15 +1454,25 @@ export class ChatClient {
             if (!current) {
                 // Changed, or the room is gone: this ciphertext is never stored or sent. Made again (the next share rotates the key), or failed (room-gone).
                 this.#log({ event: "ciphertext-discarded", code: null, count: null });
-                m.content = null;
-                m.recipients = null;
                 if (m.stored) {
-                    // Its outbox record is the stale ciphertext: removed (the same txn id gets the new one), so a reload never sends it.
+                    // Its outbox record is the stale ciphertext: remove it before clearing in-memory state,
+                    // so a failed delete pauses without losing track of the stale record on disk.
+                    const deleted = await this.#store.deleteOutbox(m.txnId);
+                    if (gen !== this.#gen) return false;
+                    if (!deleted.ok) {
+                        this.#log({ event: "outbox-write-failed", code: deleted.code, count: null });
+                        if (deleted.code === "closed" || deleted.code === "unavailable" || deleted.code === "deleted") {
+                            this.#halt(gen, { kind: "client-store-unavailable", code: deleted.code }, "client-store");
+                            return false;
+                        }
+                        this.#pause(m);
+                        return false;
+                    }
                     m.stored = false;
                     this.#updateUnsent();
-                    await this.#store.deleteOutbox(m.txnId);
-                    if (gen !== this.#gen) return false;
                 }
+                m.content = null;
+                m.recipients = null;
                 continue;
             }
             if (m.stored) break;

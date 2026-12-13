@@ -8,7 +8,6 @@ import { afterAll, describe, expect, it } from "vitest";
 import { portError, PortDouble } from "@/__tests__/support/chatPortDouble";
 import {
     BOB,
-    CAROL,
     encrypted,
     encryptionEvent,
     harness,

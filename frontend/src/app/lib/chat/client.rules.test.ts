@@ -1546,6 +1546,103 @@ describe("a message already stored is checked again before every attempt to send
         expect(own(h)[0]).toMatchObject({ s: "failed", failure: { code: "room-gone" } });
         await h.client.stop();
     });
+
+    it("deleteOutbox returning failed/quota pauses without clearing m.stored and retries deleting stale ciphertext before re-encrypting", async () => {
+        const store = new InspectableIdbStore();
+        const del = store.deleteOutbox.bind(store);
+        let failDelete = true;
+        store.deleteOutbox = async (txnId) => {
+            if (failDelete) return { ok: false, code: "failed" };
+            return del(txnId);
+        };
+        let erinJoined = true;
+        const h = await harness({
+            store,
+            members: () => (erinJoined ? threeMembers() : membersReply([USER, "join"], [BOB, "join"])),
+        });
+        await started(h);
+        h.sends.push({ status: 500, json: {} });
+        sendOk(h, "delete outbox fails then recovers");
+        await h.until(() => sends(h).length === 1 && store.outbox.size === 1, "first attempt failed and stored");
+        erinJoined = false;
+        await erinLeaves(h, "s2");
+        h.clock.advance(60_000);
+        await h.until(() => h.logs.some((l) => l.event === "outbox-write-failed" && l.code === "failed"), "deleteOutbox failed and paused");
+        expect(sends(h)).toHaveLength(1);
+        expect(store.outbox.size).toBe(1);
+        expect(h.client.status().phase).toBe("storage-full");
+        expect(h.client.status().unsentAtRisk).toBe(0);
+        failDelete = false;
+        h.syncs.push(syncBody("s3", { join: { [ROOM]: joined({ timeline: [memberEvent(BOB, "join")] }) } }));
+        await h.until(() => own(h)[0]?.s === "sent", "deleted stale outbox, re-encrypted and sent");
+        expect(sends(h)).toHaveLength(2);
+        expect(store.outbox.size).toBe(0);
+        expect(h.port.holdersOf(putBodies(h)[1])).toEqual([USER, BOB]);
+        await h.client.stop();
+    });
+
+    it("deleteOutbox returning unavailable halts the client with client-store-unavailable instead of sending stale ciphertext", async () => {
+        const store = new InspectableIdbStore();
+        const del = store.deleteOutbox.bind(store);
+        let failDelete = true;
+        store.deleteOutbox = async (txnId) => {
+            if (failDelete) return { ok: false, code: "unavailable" };
+            return del(txnId);
+        };
+        let erinJoined = true;
+        const h = await harness({
+            store,
+            members: () => (erinJoined ? threeMembers() : membersReply([USER, "join"], [BOB, "join"])),
+        });
+        await started(h);
+        h.sends.push({ status: 500, json: {} });
+        sendOk(h, "delete outbox unavailable");
+        await h.until(() => sends(h).length === 1 && store.outbox.size === 1, "first attempt failed and stored");
+        erinJoined = false;
+        await erinLeaves(h, "s2");
+        h.clock.advance(60_000);
+        await h.until(
+            () => sessions(h).some((e) => e.signal.kind === "client-store-unavailable" && e.signal.code === "unavailable"),
+            "halted on unavailable deleteOutbox",
+        );
+        expect(sends(h)).toHaveLength(1);
+        expect(h.client.status().phase).toBe("stopped");
+        failDelete = false;
+        await h.client.stop();
+    });
+
+    it("stop() right after putOutbox commits reconciles m.stored on restart so a subsequent leave still deletes the outbox record", async () => {
+        const store = new InspectableIdbStore();
+        const put = store.putOutbox.bind(store);
+        let gate: Promise<void> | null = null;
+        let open: () => void = () => undefined;
+        let erinJoined = true;
+        const h = await harness({
+            store,
+            members: () => (erinJoined ? threeMembers() : membersReply([USER, "join"], [BOB, "join"])),
+        });
+        store.putOutbox = async (rec) => {
+            const res = await put(rec);
+            if (gate !== null) await gate;
+            return res;
+        };
+        await started(h);
+        gate = new Promise((r) => (open = r));
+        sendOk(h, "stopped while putOutbox returned");
+        await h.until(() => store.outbox.size === 1, "putOutbox committed to store");
+        const stopping = h.client.stop();
+        gate = null;
+        open();
+        await stopping;
+        expect(sends(h)).toHaveLength(0);
+        expect(store.outbox.size).toBe(1);
+        erinJoined = false;
+        h.syncs.push(syncBody("s2", { leave: { [ROOM]: joined({ state: [memberEvent(USER, "leave")] }) } }));
+        await h.client.start();
+        await h.until(() => h.client.room(ROOM) === null && store.outbox.size === 0, "stale outbox reconciled and deleted on room-gone");
+        expect(sends(h)).toHaveLength(0);
+        await h.client.stop();
+    });
 });
 
 describe("a busy room on a server that refuses at: the member-list requests are bounded", () => {
