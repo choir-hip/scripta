@@ -1,9 +1,11 @@
 import type { Metadata, Viewport } from "next";
+import { Suspense } from "react";
 import { brand } from "@/app/lib/brand";
 // Self-hosted Inter and EB Garamond; sets --font-inter and --font-eb-garamond.
 import "./fonts/fonts.css";
 import "./globals.css";
-import { Providers } from "@/app/components/providers";
+import { ChatFlagBridge } from "@/app/components/ChatFlagBridge";
+import { FullScreenLoader } from "@/app/components/shared/FullScreenLoader";
 
 export const metadata: Metadata = {
     // The deployment's address, from packages/brand/brand.json (`website`).
@@ -58,7 +60,9 @@ export default function RootLayout({
             <body
                 className="font-sans antialiased"
             >
-                <Providers>{children}</Providers>
+                <Suspense fallback={<FullScreenLoader />}>
+                    <ChatFlagBridge>{children}</ChatFlagBridge>
+                </Suspense>
             </body>
         </html>
     );
