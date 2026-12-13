@@ -1966,5 +1966,74 @@ describe("edge cases, races, and error branches", () => {
         });
         s4.setAppUser(null);
         await vi.waitFor(() => expect(state(s4)).toMatchObject({ phase: "failed", notice: "something-went-wrong" }));
+
+        // 4) queued #expire() preempted by #ended (without remoteSignOut) + subsequent start() does NOT stop/abort the new rig when prior settles
+        const h5 = makeHarness();
+        await h5.seed(A, "DEV1");
+        let resolveStart5!: (v: unknown) => void;
+        let first5 = true;
+        const origCreate5 = h5.deps.createMatrixSession;
+        h5.deps = {
+            ...h5.deps,
+            createMatrixSession: (opts) => {
+                if (first5) {
+                    first5 = false;
+                    return {
+                        userId: A,
+                        deviceId: opts.deviceId,
+                        start: () => new Promise((r) => (resolveStart5 = r)) as never,
+                        logout: vi.fn(async () => ok(null)),
+                        leftovers: vi.fn(async () => ok([])),
+                        abortAll: vi.fn(),
+                    };
+                }
+                return origCreate5(opts);
+            },
+        };
+        const s5 = h5.createSession();
+        s5.setAppUser("u1");
+        await vi.waitFor(() => expect(resolveStart5).toBeDefined());
+        s5.setAppUser(null); // queues #expire() behind prior
+        h5.owned[0].state = "ended";
+        h5.owned[0].endWith("stolen"); // preempts #expire() -> phase: "expired"
+        await vi.waitFor(() => expect(phase(s5)).toBe("expired"));
+        s5.setAppUser("u1"); // starts fresh rig2 while prior (rig1.session.start) is still pending
+        await vi.waitFor(() => expect(phase(s5)).toBe("ready"));
+        const rig2Client = h5.clients[0];
+        const rig2Session = h5.sessions[0];
+        resolveStart5(failure("aborted", true));
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(phase(s5)).toBe("ready");
+        expect(rig2Client.stop).not.toHaveBeenCalled();
+        expect(rig2Session.abortAll).not.toHaveBeenCalled();
+
+        // 5) queued #expire() preempted by #ended WITH remoteSignOut signs out cleanly
+        const h6 = makeHarness();
+        await h6.seed(A, "DEV1");
+        let resolveStart6!: (v: unknown) => void;
+        h6.deps = {
+            ...h6.deps,
+            createMatrixSession: ({ deviceId }) => ({
+                userId: A,
+                deviceId,
+                start: vi.fn().mockImplementationOnce(() => new Promise((r) => (resolveStart6 = r))).mockResolvedValue(ok({ userId: A, deviceId })) as never,
+                logout: vi.fn(async () => ok(null)),
+                leftovers: vi.fn(async () => ok([])),
+                abortAll: vi.fn(),
+            }),
+        };
+        const s6 = h6.createSession();
+        s6.setAppUser("u1");
+        await vi.waitFor(() => expect(resolveStart6).toBeDefined());
+        s6.setAppUser(null); // queues #expire()
+        h6.openCalls[0].handOver!({ id: "r", reason: "sign-out" });
+        h6.owned[0].state = "ended";
+        h6.owned[0].endWith("handed-over");
+        await vi.waitFor(() => expect(phase(s6)).toBe("signed-out"));
+        resolveStart6(failure("aborted", true));
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(phase(s6)).toBe("signed-out");
     });
 });

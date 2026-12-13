@@ -218,6 +218,7 @@ export class ChatSession {
         this.#active = false;
         this.#running = (async () => {
             await prior.catch(swallow);
+            if (gen !== this.#gen) return;
             await this.#teardown();
             this.#set(gen, state);
         })().catch((e) => this.#crash(gen, e));
@@ -242,6 +243,7 @@ export class ChatSession {
         }
         this.#running = (async () => {
             await prior.catch(swallow);
+            if (gen !== this.#gen) return;
             const rig = this.#rig;
             await rig?.client?.stop().catch(swallow);
             rig?.session.abortAll();
