@@ -1,8 +1,10 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { FEDERATION_UNREACHABLE_MESSAGE } from "@/app/lib/chat/roomActions";
 import { ChatShell } from "./ChatShell";
 import { FakeChatWorkspaceClient, makeRoom } from "./__tests__/fakeChatClient";
+import type { ChatRoomActions } from "./types";
 
 describe("ChatShell", () => {
     it("warns beforeunload while unsent draft text or unsentAtRisk exists, and stops once clear", async () => {
@@ -226,5 +228,210 @@ describe("ChatShell", () => {
             screen.queryByRole("button", { name: "Scroll to latest messages" }),
         ).toBeNull();
         expect(timelineEl.scrollTop).toBe(1000);
+    });
+
+    it("wires New Chat, invite accept/decline consent, member invite, and leave room via roomActions", async () => {
+        const user = userEvent.setup();
+        const client = new FakeChatWorkspaceClient();
+        client.setRooms([
+            makeRoom({
+                roomId: "!group:home.example",
+                name: "Working Group",
+                directWith: null,
+                joinedCount: 2,
+            }),
+            makeRoom({
+                roomId: "!invite1:other.example",
+                membership: "invite",
+                name: "Hidden Invite Name",
+                topic: "Hidden Invite Topic",
+                directWith: null,
+                invite: {
+                    inviter: "@counsel:other.example",
+                    inviterDisplayName: "External Counsel",
+                    isDirect: true,
+                },
+            }),
+            makeRoom({
+                roomId: "!invite2:home.example",
+                membership: "invite",
+                directWith: null,
+                invite: {
+                    inviter: "@dave:home.example",
+                    inviterDisplayName: "Dave",
+                    isDirect: false,
+                },
+            }),
+        ]);
+        client.setMembers("!group:home.example", [
+            {
+                userId: "@alice:home.example",
+                membership: "join",
+                displayName: "Alice",
+                powerLevel: 100,
+            },
+            {
+                userId: "@pbob:home.example",
+                membership: "join",
+                displayName: "Bob",
+                powerLevel: 0,
+            },
+        ]);
+        client.setTimeline("!group:home.example", []);
+
+        const onSelectRoomRoute = vi.fn();
+        const roomActions: ChatRoomActions = {
+            lookupProfile: vi.fn().mockResolvedValue({
+                ok: true,
+                userId: "@carol:partner.example",
+                displayName: "Carol",
+            }),
+            createDirectRoom: vi.fn().mockImplementation(async (userId) => {
+                client.setRooms([
+                    ...client.rooms(),
+                    makeRoom({
+                        roomId: "!newdm:home.example",
+                        directWith: userId,
+                    }),
+                ]);
+                client.setTimeline("!newdm:home.example", []);
+                return {
+                    ok: true,
+                    roomId: "!newdm:home.example",
+                    directUpdated: true,
+                };
+            }),
+            createGroupRoom: vi.fn().mockResolvedValue({
+                ok: true,
+                roomId: "!newgrp:home.example",
+                directUpdated: false,
+            }),
+            inviteMember: vi.fn().mockResolvedValue({
+                ok: true,
+                roomId: "!group:home.example",
+            }),
+            acceptInvite: vi
+                .fn()
+                .mockResolvedValueOnce({
+                    ok: false,
+                    code: "federation-unreachable",
+                    message: FEDERATION_UNREACHABLE_MESSAGE,
+                })
+                .mockResolvedValueOnce({
+                    ok: true,
+                    roomId: "!invite1:other.example",
+                    directUpdated: true,
+                }),
+            declineInvite: vi.fn().mockResolvedValue({
+                ok: true,
+                roomId: "!invite2:home.example",
+                forgot: true,
+            }),
+            leaveRoom: vi
+                .fn()
+                .mockResolvedValueOnce({
+                    ok: false,
+                    code: "network",
+                    message:
+                        "Couldn't reach your chat server. Check your connection and try again.",
+                })
+                .mockResolvedValueOnce({
+                    ok: true,
+                    roomId: "!group:home.example",
+                    forgot: false,
+                }),
+            listOrganizations: vi
+                .fn()
+                .mockResolvedValue([{ id: "org-1", name: "Acme Legal" }]),
+            resolveContacts: vi.fn().mockResolvedValue({
+                contacts: [
+                    { display_name: "Bob", user_id: "@pbob:home.example" },
+                    { display_name: "Erin", user_id: "@perin:home.example" },
+                ],
+                next_cursor: null,
+            }),
+        };
+
+        render(
+            <ChatShell
+                session={{
+                    status: "ready",
+                    ownUserId: "@alice:home.example",
+                    client,
+                    roomActions,
+                }}
+                initialRoomId="!group:home.example"
+                onSelectRoomRoute={onSelectRoomRoute}
+            />,
+        );
+
+        // Invite never auto-joined and never renders hidden name/topic before acceptance
+        expect(roomActions.acceptInvite).not.toHaveBeenCalled();
+        expect(screen.queryByText("Hidden Invite Name")).toBeNull();
+        expect(screen.queryByText("Hidden Invite Topic")).toBeNull();
+
+        // First accept fails -> shows §D.9 error without leaving room selection broken
+        const acceptButtons = screen.getAllByRole("button", { name: "Accept" });
+        await user.click(acceptButtons[0]!);
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+            FEDERATION_UNREACHABLE_MESSAGE,
+        );
+
+        // Decline second invite calls declineInvite
+        const declineButtons = screen.getAllByRole("button", { name: "Decline" });
+        await user.click(declineButtons[1]!);
+        await waitFor(() =>
+            expect(roomActions.declineInvite).toHaveBeenCalledWith(
+                "!invite2:home.example",
+            ),
+        );
+
+        // Member list "Invite" opens InviteMemberModal and invites Erin
+        await user.click(screen.getByRole("button", { name: "Members" }));
+        await user.click(screen.getByRole("button", { name: "Invite" }));
+        expect(
+            await screen.findByRole("button", { name: /Bob/i }),
+        ).toBeDisabled();
+        await user.click(screen.getByRole("button", { name: /Erin/i }));
+        await user.click(
+            screen.getAllByRole("button", { name: "Invite" }).at(-1)!,
+        );
+        await waitFor(() =>
+            expect(roomActions.inviteMember).toHaveBeenCalledWith(
+                "!group:home.example",
+                "@perin:home.example",
+            ),
+        );
+
+        // Leave room confirmation: failure keeps popup open with error; retry succeeds and clears selection
+        await user.click(screen.getByRole("button", { name: "Room options" }));
+        await user.click(await screen.findByText("Leave room"));
+        await user.click(
+            screen.getAllByRole("button", { name: "Leave room" }).at(-1)!,
+        );
+        expect(
+            await screen.findByText(
+                "Couldn't reach your chat server. Check your connection and try again.",
+            ),
+        ).toBeInTheDocument();
+        await user.click(
+            screen.getAllByRole("button", { name: "Leave room" }).at(-1)!,
+        );
+        await waitFor(() =>
+            expect(onSelectRoomRoute).toHaveBeenCalledWith(null),
+        );
+
+        // New chat button opens NewChatModal and creates a DM
+        await user.click(
+            screen.getAllByRole("button", { name: "New chat" })[0]!,
+        );
+        await user.click(await screen.findByRole("button", { name: /Erin/i }));
+        await user.click(screen.getByRole("button", { name: "Start chat" }));
+        await waitFor(() =>
+            expect(roomActions.createDirectRoom).toHaveBeenCalledWith(
+                "@perin:home.example",
+            ),
+        );
+        expect(onSelectRoomRoute).toHaveBeenCalledWith("!newdm:home.example");
     });
 });

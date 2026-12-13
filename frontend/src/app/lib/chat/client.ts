@@ -1048,6 +1048,15 @@ export class ChatClient {
         return r === undefined ? null : this.#summary(r);
     }
 
+    /** Current `m.direct` account-data map (`userId -> roomId[]`), for merging without clobbering. */
+    directRooms(): Record<string, string[]> {
+        const out: Record<string, string[]> = {};
+        for (const [roomId, userId] of this.#direct) {
+            (out[userId] ??= []).push(roomId);
+        }
+        return out;
+    }
+
     #summary(r: RoomRecord): RoomSummary {
         const directWith = this.#direct.get(r.roomId) ?? null;
         let local = 0;
