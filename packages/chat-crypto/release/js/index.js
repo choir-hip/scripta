@@ -9,3 +9,4 @@ export { SealedDriverStorage, driverKeys } from "./sealed-storage.js";
 export { BUCKET, MAX_INDEX, ReplayGuard } from "./replay.js";
 export { WINDOW as DEDUPE_WINDOW } from "./dedupe.js";
 export { forbidTestDoubles, testDoublesForbidden } from "./guard.js";
+export { OWNERSHIP_PROTOCOL_VERSION, MIN_BOUND_MS, MAX_BOUND_MS, RELEASE_MARGIN_MS, DEFAULT_CLOSE_WITHIN_MS, DEFAULT_DECIDE_WITHIN_MS, storeLockName, browserOwnershipEnv, ownershipSupport, openOwned, openReader, destroyStore, takeOverAndDestroy, isOwnershipUnknown, } from "./ownership.js";

@@ -55,6 +55,13 @@ export interface ServeOptions {
     /** How long a "transport" message may wait before the client is asked to abort it. Default 120 s. */
     readonly transportTimeoutMs?: number;
     readonly clock?: Clock;
+    /**
+     * The opt-out: serve stored stores in a browser worker without
+     * `withStoreLocks`. Only for tests and hosts where nothing else can open
+     * the store (no other tab, window or worker of the origin): two workers on
+     * one store corrupt it.
+     */
+    readonly storesWithoutLocks?: true;
 }
 /**
  * Serves a port on an endpoint. `makePort` receives the transport that
@@ -177,4 +184,4 @@ export declare class CryptoWorkerClient implements CryptoPort {
 }
 /** A `Result`'s shape: a success carries a value that is not `undefined` (JSON has none), a failure a typed error. */
 export declare function isResult(x: unknown): x is Result<unknown>;
-export {};
+export { withStoreLocks, storeWriterLockName, storeAliveLockName, type StoreLocksOptions } from "./store-locks.ts";
