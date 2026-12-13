@@ -37,6 +37,7 @@ export class WasmCrypto extends CryptoDriver {
             // A stopped module stays stopped in its realm: re-creation is a new worker.
             recreateAfterStop: false,
             limits: options.limits,
+            refuseUsers: options.refuseUsers,
         });
     }
 }

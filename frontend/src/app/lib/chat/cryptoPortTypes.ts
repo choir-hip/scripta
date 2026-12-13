@@ -39,6 +39,7 @@ export type CryptoError =
     | { readonly code: "verification-step-refused"; readonly message: string; readonly phase: VerificationPhase }
     | { readonly code: "identity-exists"; readonly message: string }
     | { readonly code: "unknown-identity"; readonly message: string }
+    | { readonly code: "recipient-refused"; readonly message: string }
     | { readonly code: "storage-failed"; readonly message: string }
     | { readonly code: "store-deleted"; readonly message: string }
     | { readonly code: "store-unavailable"; readonly message: string }

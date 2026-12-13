@@ -54,3 +54,9 @@ export declare function bytes(value: unknown, argument: string, max?: number): U
 export declare function openMode(value: unknown): "full" | "decrypt-only";
 /** An event's origin_server_ts, if it is a plausible one. */
 export declare function originTs(value: unknown): number | null;
+export interface CheckedRefuseUsers {
+    readonly localpartPattern: RegExp | null;
+    readonly userIds: readonly string[];
+}
+/** Validates serializable recipient refusal rules (localpart regex pattern and/or explicit user ids). */
+export declare function refuseUsersConfig(value: unknown, argument?: string): CheckedRefuseUsers | null;

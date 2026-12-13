@@ -58,7 +58,7 @@ test, in place and behind `CryptoWorkerClient` over JSON.
 |---|---|
 | Lifecycle and health | `open`, `close`, `destroy`, `health`, `recreate` |
 | The sync pump's crypto half | `receiveSync`, `flushRequests` |
-| Rooms | `setRoomEncryption`, `roomSupport`, `prepareRoom`, `encryptRoomEvent`, `decryptRoomEvent` |
+| Rooms | `setRoomEncryption`, `roomSupport`, `prepareRoom`, `encryptRoomEvent`, `discardRoomKey`, `setRefusedUsers`, `decryptRoomEvent` |
 | Devices and identities | `userDevices`, `identityState`, `acknowledgeIdentityChange`, `withdrawVerification` |
 | Cross-signing | `crossSigningStatus`, `bootstrapCrossSigning` |
 | Verification | `startVerification`, `acceptVerification`, emoji: `startSas`, `acceptSas`, `confirmSas`, `rejectSas`; QR: `showQrCode`, `scanQrCode`, `confirmQrScanned`; `cancelVerification`, `verification`, `verifications` |
@@ -130,6 +130,8 @@ transport:
 | `setRoomEncryption`, `roomSupport` | allowed | local settings: nothing signed or sent |
 | `decryptRoomEvent` | allowed | reading signs nothing |
 | `prepareRoom`, `encryptRoomEvent` | refused | room keys from a device whose identity the server does not hold: no recipient could trust them, and the message could never be read. The UI keeps the message and offers the bootstrap |
+| `discardRoomKey` | allowed | discarding an outbound room session touches only local room state and signs or sends nothing |
+| `setRefusedUsers` | allowed | updating local recipient refusal policy signs and sends nothing |
 | `userDevices`, `identityState`, `crossSigningStatus`, `verification`, `verifications`, `prekeyHealth`, `takeEvents` | allowed | read only |
 | `acknowledgeIdentityChange`, `withdrawVerification` | refused | trust decisions about others are made with our identity |
 | `bootstrapCrossSigning` | allowed | the way on: it uploads the keys held |
@@ -1444,6 +1446,8 @@ its name; the file limit is an hour, for a loaded machine.
 | A request is for one hold only (its tenure) | `addressedToThisHold` | "a stale request cannot release a later owner…" (any tenure) |
 | One hold of a store per context | `heldInThisContext` | "no deadlock when both sides call each other's operations" (not kept); "two holds of one store in one context…" |
 | `destroy` under the lock: refused while another context owns or reads | `StoreOwnership.destroy`, `lockBeforeOpen` | "destroyStore() while another context owns or reads…" (no lock); "takeOverAndDestroy…"; Chrome 8 |
+| Listed refused recipients never receive a key share or query | `checkRefusedUsers`, `setRefusedUsers`, `DriverOptions.refuseUsers`, `OpenParams.refuseUsers` | `rules.test.ts` "listed refused recipients…": predicate, open config, dynamic list, no user ids in message, zero requests, `userDevices` and `identityState` still allowed (control: no check); `integration.test.ts`; `fake-crypto.test.ts` |
+| Discarding a room key forces a fresh outbound session on the next share | `discardRoomKey`, `WasmCore.discardRoomKey` | `rules.test.ts` "discarding a room key…" (serialized in room queue, writable, closed/stopped state); `wasm-core.test.ts`; `integration.test.ts` (next encrypt creates a new session and excludes removed members); `fake-crypto.test.ts` |
 
 ## What the port does not offer, and why
 
@@ -1615,7 +1619,7 @@ declarations (`any`, casts through `unknown`, computed members, eval).
 
 The crypto runs in a dedicated worker; the page holds a
 `CryptoWorkerClient`, which implements `CryptoPort`. Messages carry the
-protocol version `v` (6) and survive both structured cloning and JSON:
+protocol version `v` (7) and survive both structured cloning and JSON:
 
 | Direction | Message |
 |---|---|
@@ -1664,10 +1668,16 @@ A native app can speak the same messages over its bridge, or implement
   room's joined members, then send the content it returns. To show a
   message: `decryptRoomEvent`, then render by `kind`, `trust` and
   `replayCheck`. It develops against `FakeCrypto` until the build lands.
-- **S6 (agents)**: an agent is excluded from a room's keys only by not
-  being in the member list the client passes to `encryptRoomEvent` and
-  `prepareRoom`: the port shares with exactly those users' trusted
-  devices. Keeping agents out is the client's member list, not the port's.
+- **S6 (agents)**: an agent is excluded from a room's keys by the
+  client's member list filter and backed up at the port by `refuseUsers`
+  (a predicate on `DriverOptions`/`WasmCryptoOptions`/`FakeCryptoOptions`,
+  plus serializable `OpenParams.refuseUsers` `{ localpartPattern, userIds }`
+  and `setRefusedUsers(userIds)` across the worker boundary): `prepareRoom`
+  and `encryptRoomEvent` return `recipient-refused` (with no user ids in the
+  message) before any query, claim, or share, while `userDevices` and
+  `identityState` stay allowed so the client can inspect agent devices and
+  identities. `discardRoomKey(roomId)` invalidates a room's active outbound
+  session so the next share creates a fresh one.
 - **S7 (native)**: implements `CryptoCore` over the native binding and
   reuses `CryptoDriver` (with a `DriverStorage` of its own, meeting the
   two-process contract above), or implements `CryptoPort` natively and

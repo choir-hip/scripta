@@ -26,6 +26,7 @@ export interface WasmCryptoOptions {
     readonly storage?: DriverStorageFactory;
     readonly timeouts?: Partial<WasmCoreOptions>;
     readonly limits?: Partial<DriverLimits>;
+    readonly refuseUsers?: (userId: string) => boolean;
 }
 
 export class WasmCrypto extends CryptoDriver {
@@ -54,6 +55,7 @@ export class WasmCrypto extends CryptoDriver {
             // A stopped module stays stopped in its realm: re-creation is a new worker.
             recreateAfterStop: false,
             limits: options.limits,
+            refuseUsers: options.refuseUsers,
         });
     }
 }

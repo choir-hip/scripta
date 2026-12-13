@@ -158,6 +158,9 @@ export class ScriptedCore implements CryptoCore {
         if (e) throw e;
         return JSON.stringify({ algorithm: HYBRID_ROOM_ALGORITHM, scripted: { type, content } });
     }
+    async discardRoomKey(roomId: string): Promise<void> {
+        this.alive(`discardRoomKey:${roomId}`);
+    }
     async decryptRoomEvent(roomId: string, event: string): Promise<CoreDecrypted> {
         this.alive(`decryptRoomEvent:${roomId}`);
         return this.decrypt(roomId, event, this.decryptAttempts++);

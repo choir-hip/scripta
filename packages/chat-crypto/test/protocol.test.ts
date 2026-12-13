@@ -30,8 +30,8 @@ const fakeSide = (options: Parameters<typeof jsonSide>[2] = {}, hold?: { side?: 
     jsonSide((t) => (hold ? (hold.side = new FakeCrypto({ transport: testTransport(t) })) : new FakeCrypto({ transport: testTransport(t) })), violations, options);
 
 describe("the protocol", () => {
-    test("the protocol version is the documented one (README, \"The worker protocol\": 6)", () => {
-        assert.equal(PROTOCOL_VERSION, 6);
+    test("the protocol version is the documented one (README, \"The worker protocol\": 7)", () => {
+        assert.equal(PROTOCOL_VERSION, 7);
     });
 
     test("recreate() after store-deleted passes the answer on and starts no new worker", async () => {
@@ -145,6 +145,74 @@ describe("the protocol", () => {
             const r = await answered(client.decryptRoomEvent({ roomId: "!r:a.test", event: { f: () => 1 } as unknown as Record<string, unknown> }), "an argument that cannot be sent");
             assert.deepEqual(!r.ok && [r.error.code, r.error.code === "invalid-argument" && r.error.argument], ["invalid-argument", "args"]);
             must(await client.health());
+        } finally {
+            client.terminate();
+        }
+    });
+
+    test("serializable refuseUsers on open and setRefusedUsers cross the worker boundary and survive recreate() after a stop", async () => {
+        const hold: { side?: FakeCrypto } = {};
+        const sent: unknown[] = [];
+        const client = new CryptoWorkerClient({
+            spawn: fakeSide({}, hold),
+            transport: testTransport({
+                send: async (r) => {
+                    sent.push(r);
+                    return { ok: true, body: "{}" };
+                },
+            }),
+        });
+        try {
+            const AGENT = "@a22222222222222222222:a.test";
+            const EXTRA = "@extra:a.test";
+            must(await client.open({ ...OPEN, refuseUsers: { localpartPattern: "^a[a-z2-7]{20}$" } }));
+            must(await client.bootstrapCrossSigning());
+            must(await client.setRoomEncryption("!r:a.test", { algorithm: "x.test-double.not-encrypted.megolm" }));
+            const requestsBefore = sent.length;
+
+            const r1 = await client.prepareRoom("!r:a.test", [ALICE, AGENT]);
+            assert.equal(!r1.ok && r1.error.code, "recipient-refused");
+            if (!r1.ok) assert.ok(!r1.error.message.includes(AGENT), "error message must not contain user ids");
+            assert.equal(sent.length, requestsBefore, "zero transport requests for refused recipient");
+
+            must(await client.setRefusedUsers([EXTRA]));
+            const r2 = await client.encryptRoomEvent({ roomId: "!r:a.test", members: [ALICE, EXTRA], type: "m.room.message", content: { body: "hi" } });
+            assert.equal(!r2.ok && r2.error.code, "recipient-refused");
+            assert.equal(sent.length, requestsBefore);
+
+            // Simulate worker stop -> recreate() in place preserves both open's refuseUsers and setRefusedUsers.
+            hold.side?.controls.stop("trap (test)");
+            const stopped = await client.flushRequests();
+            assert.equal(!stopped.ok && stopped.error.code, "module-stopped");
+            must(await client.recreate());
+            const afterBefore = sent.length;
+            const r3 = await client.prepareRoom("!r:a.test", [ALICE, AGENT]);
+            assert.equal(!r3.ok && r3.error.code, "recipient-refused");
+            const r4 = await client.prepareRoom("!r:a.test", [ALICE, EXTRA]);
+            assert.equal(!r4.ok && r4.error.code, "recipient-refused");
+            assert.equal(sent.length, afterBefore);
+        } finally {
+            client.terminate();
+        }
+    });
+
+    test("unknown error codes from either side are rejected by isResult as malformed", async () => {
+        const [side, end] = jsonPair(violations);
+        const client = new CryptoWorkerClient({
+            spawn: () => ({ endpoint: end, terminate: () => undefined }),
+            transport: { send: ok },
+            clock: new ManualClock(),
+        });
+        try {
+            side.addEventListener("message", (e) => {
+                const m = e.data as { t?: string; id?: number };
+                if (m.t === "call" && typeof m.id === "number") {
+                    side.postMessage({ v: PROTOCOL_VERSION, t: "result", id: m.id, result: { ok: false, error: { code: "unknown-code", message: "bad" } } });
+                }
+            });
+            side.postMessage({ v: PROTOCOL_VERSION, t: "ready", protocol: PROTOCOL_VERSION });
+            const r = await client.health();
+            assert.equal(!r.ok && r.error.code, "internal");
         } finally {
             client.terminate();
         }

@@ -1,6 +1,6 @@
 import { type CryptoPort, type OpenInfo, type OpenParams, type PortMethod, type Result } from "../port.ts";
 import type { CryptoTransport, OutgoingRequest, TransportResponse } from "../transport.ts";
-export declare const PROTOCOL_VERSION = 6;
+export declare const PROTOCOL_VERSION = 7;
 type V = typeof PROTOCOL_VERSION;
 export type ClientMessage = {
     readonly v: V;
@@ -105,6 +105,7 @@ export declare class CryptoWorkerClient implements CryptoPort {
     private readonly transports;
     private nextId;
     private lastOpen;
+    private lastRefusedUsers;
     /** Set when this side decided the crypto side is gone (a timeout); cleared by `recreate()`. */
     private stopped;
     /** The version a crypto side announced, when it is not ours. */
@@ -159,6 +160,8 @@ export declare class CryptoWorkerClient implements CryptoPort {
     roomSupport: (...a: Parameters<CryptoPort["roomSupport"]>) => Promise<Result<import("../port.ts").RoomSupport>>;
     prepareRoom: (...a: Parameters<CryptoPort["prepareRoom"]>) => Promise<Result<import("../port.ts").PrepareOutcome>>;
     encryptRoomEvent: (...a: Parameters<CryptoPort["encryptRoomEvent"]>) => Promise<Result<import("../port.ts").EncryptedContent>>;
+    discardRoomKey: (...a: Parameters<CryptoPort["discardRoomKey"]>) => Promise<Result<null>>;
+    setRefusedUsers(userIds: readonly string[]): Promise<Result<null>>;
     decryptRoomEvent: (...a: Parameters<CryptoPort["decryptRoomEvent"]>) => Promise<Result<import("../port.ts").DecryptOutcome>>;
     userDevices: (...a: Parameters<CryptoPort["userDevices"]>) => Promise<Result<readonly import("../port.ts").DeviceInfo[]>>;
     identityState: (...a: Parameters<CryptoPort["identityState"]>) => Promise<Result<import("../port.ts").IdentityState>>;

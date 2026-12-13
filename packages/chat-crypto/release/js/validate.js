@@ -230,3 +230,22 @@ export function openMode(value) {
 export function originTs(value) {
     return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
+/** Validates serializable recipient refusal rules (localpart regex pattern and/or explicit user ids). */
+export function refuseUsersConfig(value, argument = "refuseUsers") {
+    if (value === undefined || value === null)
+        return null;
+    if (!isPlainObject(value))
+        throw new InvalidArgument(argument, "must be an object");
+    let localpartPattern = null;
+    if (value.localpartPattern !== undefined && value.localpartPattern !== null) {
+        const pattern = text(value.localpartPattern, `${argument}.localpartPattern`, MAX_ID);
+        try {
+            localpartPattern = new RegExp(pattern);
+        }
+        catch {
+            throw new InvalidArgument(`${argument}.localpartPattern`, "must be a valid regular expression");
+        }
+    }
+    const userIds = value.userIds === undefined || value.userIds === null ? [] : users(value.userIds, `${argument}.userIds`);
+    return { localpartPattern, userIds };
+}

@@ -31,6 +31,8 @@ export const PORT_METHODS = [
     "roomSupport",
     "prepareRoom",
     "encryptRoomEvent",
+    "discardRoomKey",
+    "setRefusedUsers",
     "decryptRoomEvent",
     "userDevices",
     "identityState",
@@ -81,6 +83,9 @@ export const UNACCEPTED_IDENTITY_POLICY = {
     // trust it, so the message would be unreadable for good. Refused; the UI keeps the message.
     prepareRoom: "refused",
     encryptRoomEvent: "refused",
+    // Local session invalidation and local refusal policy: nothing signed or sent.
+    discardRoomKey: "allowed",
+    setRefusedUsers: "allowed",
     // Reading signs nothing.
     decryptRoomEvent: "allowed",
     userDevices: "allowed",

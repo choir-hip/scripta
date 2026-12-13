@@ -455,6 +455,11 @@ export class FakeCore implements CryptoCore {
         });
     }
 
+    async discardRoomKey(roomId: string): Promise<void> {
+        this.alive();
+        this.s.outbound.delete(roomId);
+    }
+
     async decryptRoomEvent(roomId: string, eventText: string): Promise<CoreDecrypted> {
         this.alive();
         const event = JSON.parse(eventText) as Record<string, unknown>;

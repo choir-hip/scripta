@@ -234,6 +234,54 @@ for (const via of ["in place", "over JSON"] as const) describe(`the contract (${
         must(await port.close());
         resetFakeStores();
     });
+
+    test("refuseUsers refuses prepareRoom and encryptRoomEvent before any request, allows userDevices and identityState, and discardRoomKey rotates the outbound session", async () => {
+        const net = new Net();
+        const AGENT = "@a22222222222222222222:a.test";
+        const isAgent = (u: string) => /^@a[a-z2-7]{20}:/.test(u);
+        const alicePort = via === "in place"
+            ? new FakeCrypto({ transport: testTransport(net.transport(ALICE, "ALICE1")), refuseUsers: isAgent })
+            : new CryptoWorkerClient({
+                  spawn: jsonSide((inner) => new FakeCrypto({ transport: testTransport(inner), refuseUsers: isAgent }), violations),
+                  transport: testTransport(net.transport(ALICE, "ALICE1")),
+              });
+        const alice = new Party(net, ALICE, "ALICE1", alicePort);
+        const bob = fake(net, BOB, "BOB1", via);
+        const carol = fake(net, "@carol:c.test", "CAROL1", via);
+        for (const p of [alice, bob, carol]) {
+            await p.open();
+            assert.equal(must(await p.port.bootstrapCrossSigning()).status, "ready");
+            must(await p.port.setRoomEncryption(ROOM, { algorithm: FAKE_ROOM_ALGORITHM }));
+        }
+        await settle([alice, bob, carol], 1);
+
+        const sentBefore = net.sentBy(ALICE, "ALICE1").length;
+        const prep = await alice.port.prepareRoom(ROOM, [ALICE, BOB, AGENT]);
+        assert.equal(!prep.ok && prep.error.code, "recipient-refused");
+        if (!prep.ok) assert.ok(!prep.error.message.includes(AGENT));
+        const enc = await alice.port.encryptRoomEvent({ roomId: ROOM, members: [ALICE, BOB, AGENT], type: "m.room.message", content: { body: "x" } });
+        assert.equal(!enc.ok && enc.error.code, "recipient-refused");
+        if (!enc.ok) assert.ok(!enc.error.message.includes(AGENT));
+        assert.equal(net.sentBy(ALICE, "ALICE1").length, sentBefore, "zero requests sent on refused call");
+
+        // Inspection remains allowed for refused users.
+        assert.equal((await alice.port.userDevices(AGENT)).ok, true);
+        assert.equal((await alice.port.identityState(AGENT)).ok, true);
+
+        // discardRoomKey forces a new outbound session and excludes removed members.
+        const first = await alice.send(ROOM, [ALICE, BOB, carol.user], "first", "$f1");
+        await settle([bob, carol], 2);
+        assert.equal(await bob.body(ROOM, first), "first");
+        assert.equal(await carol.body(ROOM, first), "first");
+
+        must(await alice.port.discardRoomKey(ROOM));
+        const second = await alice.send(ROOM, [ALICE, BOB], "second", "$f2");
+        assert.notEqual((second.content as { session_id?: string }).session_id, (first.content as { session_id?: string }).session_id);
+        await settle([bob, carol], 2);
+        assert.equal(await bob.body(ROOM, second), "second");
+        const carolRead = await carol.read(ROOM, second);
+        assert.equal(carolRead.kind === "undecryptable" && carolRead.reason, "missing-key");
+    });
 });
 
 describe("two processes on one store", () => {

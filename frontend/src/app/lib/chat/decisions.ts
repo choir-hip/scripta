@@ -142,6 +142,7 @@ export function syncErrorAction(e: CryptoError): SyncErrorAction {
         case "verification-step-refused":
         case "identity-exists":
         case "unknown-identity":
+        case "recipient-refused":
             return { a: "stop" };
         default: {
             const unhandled: never = e;
@@ -201,6 +202,7 @@ export function sendErrorAction(e: CryptoError): SendErrorAction {
         case "verification-step-refused":
         case "identity-exists":
         case "unknown-identity":
+        case "recipient-refused":
         case "internal":
             return { a: "fail", failure: { code: "internal" } };
         default: {

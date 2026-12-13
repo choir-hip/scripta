@@ -1893,6 +1893,8 @@ const EXPECTED_UNACCEPTED_POLICY: Record<string, "allowed" | "refused"> = {
     roomSupport: "allowed",
     prepareRoom: "refused",
     encryptRoomEvent: "refused",
+    discardRoomKey: "allowed",
+    setRefusedUsers: "allowed",
     decryptRoomEvent: "allowed",
     userDevices: "allowed",
     identityState: "allowed",
@@ -3835,5 +3837,97 @@ describe("while an open restores the identity gate, no call gets through: the ma
                 })(o),
         );
         assert.ok(c.answers.includes("ok") || c.sentInWindow.length > 0, `control: a call got through during the restore: ${JSON.stringify(c)}`);
+    });
+});
+
+// ---------------------------------------------------------------- recipient refusal and room-key discard
+
+rule(
+    "listed refused recipients never receive a key share or query: prepareRoom and encryptRoomEvent fail with recipient-refused and no user ids in the message",
+    async (make) => {
+        const AGENT = "@a00000000000000000001:test";
+        const h = await setup((o) => make({ ...o, refuseUsers: (u) => u.startsWith("@a") }));
+        await hybridRoom(h);
+        const sentBefore = h.sent.length;
+        const logBefore = h.core.log.length;
+
+        const prep = await h.d.prepareRoom(ROOM, ["@alice:test", AGENT]);
+        const prepErr = failed(prep, "recipient-refused");
+        assert.ok(!prepErr.message.includes(AGENT), "error message must not contain user ids");
+        assert.ok(!prepErr.message.includes("@alice:test"), "error message must not contain user ids");
+
+        const enc = await h.d.encryptRoomEvent(encryptInput(["@alice:test", AGENT]));
+        const encErr = failed(enc, "recipient-refused");
+        assert.ok(!encErr.message.includes(AGENT), "error message must not contain user ids");
+
+        // Zero transport requests and zero core calls (no updateTrackedUsers, no queryMembers, no shareRoomKey).
+        assert.equal(h.sent.length, sentBefore);
+        assert.equal(h.core.log.length, logBefore);
+
+        // userDevices and identityState remain allowed for refused users.
+        assert.equal((await h.d.userDevices(AGENT)).ok, true);
+        assert.equal((await h.d.identityState(AGENT)).ok, true);
+
+        // OpenParams.refuseUsers and setRefusedUsers also enforce refusal, and close() resets per-open refusal.
+        const DYN = "@bot:test";
+        const g = await setup(make, { params: { ...ALICE, refuseUsers: { localpartPattern: "^agent_" } } });
+        await hybridRoom(g);
+        failed(await g.d.prepareRoom(ROOM, ["@alice:test", "@agent_1:test"]), "recipient-refused");
+        must(await g.d.setRefusedUsers([DYN]));
+        failed(await g.d.encryptRoomEvent(encryptInput(["@alice:test", DYN])), "recipient-refused");
+        // recreate() preserves both OpenParams.refuseUsers and setRefusedUsers.
+        must(await g.d.recreate());
+        failed(await g.d.prepareRoom(ROOM, ["@alice:test", "@agent_1:test"]), "recipient-refused");
+        failed(await g.d.prepareRoom(ROOM, ["@alice:test", DYN]), "recipient-refused");
+        // close() resets per-open refusal state before the next open.
+        must(await g.d.close());
+        must(await g.d.open(ALICE));
+        must(await g.d.setRoomEncryption(ROOM, { algorithm: HYBRID_ROOM_ALGORITHM }));
+        must(await g.d.prepareRoom(ROOM, ["@alice:test", "@agent_1:test", DYN]));
+    },
+    {
+        "no recipient refusal check": (o) =>
+            new (class extends CryptoDriver {
+                protected override checkRefusedUsers(): CryptoError | null {
+                    return null;
+                }
+            })(o),
+    },
+);
+
+describe("discardRoomKey()", () => {
+    test("validates roomId, requires open and writable mode, and serializes in the room queue", async () => {
+        const closed = real({ core: async () => new ScriptedCore(), transport: { send: async () => ({ ok: true, body: "{}" }) }, storage: memoryStorageFactory(), recreateAfterStop: true });
+        failed(await closed.discardRoomKey(ROOM), "not-open");
+
+        const h = await setup(real);
+        failed(await h.d.discardRoomKey("not-a-room"), "invalid-argument");
+
+        // Serializes in roomQueues behind an in-flight share.
+        await hybridRoom(h);
+        const inShare = deferred();
+        const releaseShare = deferred();
+        h.core.shareGate = async () => {
+            inShare.resolve();
+            await releaseShare.promise;
+        };
+        const prep = h.d.prepareRoom(ROOM, ["@alice:test"]);
+        await inShare.promise;
+        const discarding = h.d.discardRoomKey(ROOM);
+        await settled();
+        assert.equal(h.core.calls("discardRoomKey"), 0, "discardRoomKey waits for the room's in-flight share");
+        releaseShare.resolve();
+        must(await prep);
+        must(await discarding);
+        assert.equal(h.core.calls("discardRoomKey"), 1);
+
+        // Decrypt-only mode refuses discardRoomKey with read-only.
+        const params = ALICE_STORE();
+        const storage = memoryStorageFactory();
+        const main = await setup(real, { params, storage });
+        must(await main.d.close());
+        const reader = await setup(real, { params: { ...params, mode: "decrypt-only" }, storage });
+        failed(await reader.d.discardRoomKey(ROOM), "read-only");
+        must(await reader.d.close());
     });
 });

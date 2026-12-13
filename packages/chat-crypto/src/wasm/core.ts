@@ -363,6 +363,23 @@ export class WasmCore implements CryptoCore {
         return this.call("encryptRoomEventChecked", () => this.b.encryptRoomEventChecked(this.m, room, t, content));
     }
 
+    async discardRoomKey(roomId: string): Promise<void> {
+        const id = v.roomId(roomId);
+        await this.call("invalidateGroupSession", async () => {
+            const room = new this.b.RoomId(id);
+            let stopped = false;
+            try {
+                await this.m.invalidateGroupSession(room);
+            } catch (e) {
+                const name = typeof e === "object" && e !== null ? String((e as { name?: unknown }).name ?? "") : "";
+                if (name === "ModuleStoppedError" || isRuntimeError(e)) stopped = true;
+                throw e;
+            } finally {
+                if (!stopped && !moduleStopped(this.b)) room.free?.();
+            }
+        });
+    }
+
     async decryptRoomEvent(roomId: string, event: string): Promise<CoreDecrypted> {
         const room = v.roomId(roomId);
         v.jsonObject(JSON.parse(event) as unknown, "event");

@@ -114,6 +114,8 @@ export type CryptoError =
     | { readonly code: "identity-exists"; readonly message: string }
     /** No identity is known for this user yet. */
     | { readonly code: "unknown-identity"; readonly message: string }
+    /** Sending or preparing was refused because one or more listed recipients are disallowed by policy; the message carries no user ids. */
+    | { readonly code: "recipient-refused"; readonly message: string }
     /** The driver's own storage refused a read or write: nothing was handed out; try again. */
     | { readonly code: "storage-failed"; readonly message: string }
     /**
@@ -161,6 +163,13 @@ export type CryptoErrorCode = CryptoError["code"];
 
 // ---------------------------------------------------------------- lifecycle
 
+export interface RefuseUsersConfig {
+    /** JavaScript regular expression pattern tested against a user id's localpart (between `@` and `:`). */
+    readonly localpartPattern?: string | null;
+    /** Exact Matrix user ids to refuse. */
+    readonly userIds?: readonly string[] | null;
+}
+
 export interface OpenParams {
     /** `@local:server`. */
     readonly userId: string;
@@ -185,6 +194,8 @@ export interface OpenParams {
      * while holding the store's lease.
      */
     readonly mode?: OpenMode | null;
+    /** Serializable recipient refusal rules enforced by `prepareRoom` and `encryptRoomEvent` (crosses worker boundaries). */
+    readonly refuseUsers?: RefuseUsersConfig | null;
 }
 
 export type OpenMode = "full" | "decrypt-only";
@@ -687,6 +698,10 @@ export interface CryptoPort {
     prepareRoom(roomId: string, members: readonly string[]): Promise<Result<PrepareOutcome>>;
     /** Prepares the room, then encrypts (the checked call only). */
     encryptRoomEvent(input: EncryptInput): Promise<Result<EncryptedContent>>;
+    /** Discards this room's active outbound session so the next share creates a fresh one. */
+    discardRoomKey(roomId: string): Promise<Result<null>>;
+    /** Updates the dynamic list of refused recipient user ids for this open. */
+    setRefusedUsers(userIds: readonly string[]): Promise<Result<null>>;
     /** Decrypts (the checked call only), with explicit trust and the replay verdict. */
     decryptRoomEvent(input: DecryptInput): Promise<Result<DecryptOutcome>>;
 
@@ -746,6 +761,8 @@ export const PORT_METHODS = [
     "roomSupport",
     "prepareRoom",
     "encryptRoomEvent",
+    "discardRoomKey",
+    "setRefusedUsers",
     "decryptRoomEvent",
     "userDevices",
     "identityState",
@@ -799,6 +816,9 @@ export const UNACCEPTED_IDENTITY_POLICY = {
     // trust it, so the message would be unreadable for good. Refused; the UI keeps the message.
     prepareRoom: "refused",
     encryptRoomEvent: "refused",
+    // Local session invalidation and local refusal policy: nothing signed or sent.
+    discardRoomKey: "allowed",
+    setRefusedUsers: "allowed",
     // Reading signs nothing.
     decryptRoomEvent: "allowed",
     userDevices: "allowed",

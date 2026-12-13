@@ -82,6 +82,7 @@ export const SAMPLE_ERRORS: { readonly [C in CryptoErrorCode]: Extract<CryptoErr
     "verification-step-refused": { code: "verification-step-refused", message: "m", phase: "requested" },
     "identity-exists": { code: "identity-exists", message: "m" },
     "unknown-identity": { code: "unknown-identity", message: "m" },
+    "recipient-refused": { code: "recipient-refused", message: "m" },
     "storage-failed": { code: "storage-failed", message: "m" },
     "store-deleted": { code: "store-deleted", message: "m" },
     "store-unavailable": { code: "store-unavailable", message: "m" },
