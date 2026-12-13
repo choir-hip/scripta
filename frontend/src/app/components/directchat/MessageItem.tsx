@@ -108,7 +108,7 @@ function AgentArtifactCard({
                         )}
                     </div>
 
-                    <div className="flex items-start gap-2.5 rounded-lg bg-gray-100/80 px-3 py-2">
+                    <div className="flex items-start gap-2.5 rounded-lg bg-gray-100/70 px-3 py-2">
                         <span className="mt-0.5 text-gray-600">
                             <ArtifactKindIcon kind={payload.artifactKind} />
                         </span>
@@ -174,9 +174,9 @@ function NoticeLine({
             className={cn(
                 "flex items-start justify-between gap-2 rounded-xl px-3 py-2 text-xs",
                 tone === "error"
-                    ? "bg-red-50/70 text-red-700"
+                    ? "bg-red-50 text-red-700"
                     : tone === "warning"
-                      ? "bg-amber-50/70 text-amber-800"
+                      ? "bg-amber-50 text-amber-800"
                       : "text-gray-500",
             )}
         >

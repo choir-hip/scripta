@@ -129,7 +129,8 @@ describe("ChatGate", () => {
         expect(onRetry).toHaveBeenCalledTimes(1);
     });
 
-    it("renders the chat shell when gate is ready", () => {
+    it("renders the chat shell when gate is ready and clears drafts across account switches", async () => {
+        const user = userEvent.setup();
         const client = new FakeChatWorkspaceClient();
         client.setRooms([
             makeRoom({
@@ -137,18 +138,36 @@ describe("ChatGate", () => {
                 directWith: "@bob:other.example",
             }),
         ]);
+        client.setTimeline("!dm:home.example", []);
 
-        render(
+        const { rerender } = render(
             <ChatGate
                 gate={{
                     status: "ready",
                     ownUserId: "@alice:home.example",
                     client,
                 }}
+                initialRoomId="!dm:home.example"
             />,
         );
 
-        expect(screen.getByText("@bob:other.example")).toBeInTheDocument();
+        expect(screen.getAllByText("@bob:other.example").length).toBeGreaterThan(0);
+        const textbox = screen.getByRole("textbox", { name: "Message" });
+        await user.type(textbox, "Alice secret draft");
+        expect(textbox).toHaveValue("Alice secret draft");
+
+        rerender(
+            <ChatGate
+                gate={{
+                    status: "ready",
+                    ownUserId: "@carol:home.example",
+                    client,
+                }}
+                initialRoomId="!dm:home.example"
+            />,
+        );
+
+        expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("");
     });
 
     it("stub gate transitions from loading to unsupported-browser when Web Locks are absent", async () => {

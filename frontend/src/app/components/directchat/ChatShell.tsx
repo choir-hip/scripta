@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { MessageSquare } from "lucide-react";
 import type {
     MemberState,
@@ -136,6 +136,11 @@ export function ChatShell({
             window.removeEventListener("beforeunload", handleBeforeUnload);
     }, [warnBeforeUnload]);
 
+    const membersByRoom = useCallback(
+        (id: string) => membersMap.get(id) ?? [],
+        [membersMap],
+    );
+
     function selectRoom(roomId: string | null) {
         setSelectedRoomId(roomId);
         onSelectRoomRoute?.(roomId);
@@ -159,7 +164,7 @@ export function ChatShell({
                 >
                     <RoomList
                         rooms={rooms}
-                        membersByRoom={(id) => membersMap.get(id) ?? []}
+                        membersByRoom={membersByRoom}
                         selectedRoomId={selectedRoom?.roomId ?? null}
                         status={status}
                         loading={roomsLoading}

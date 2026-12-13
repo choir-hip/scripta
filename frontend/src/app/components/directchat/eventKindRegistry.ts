@@ -21,12 +21,24 @@ const TRAILING_PUNCT_RE = /[.,;:!?)]+$/;
  */
 export function splitTextWithLinks(text: string): TextSegment[] {
     const segments: TextSegment[] = [];
+    const pushText = (value: string) => {
+        if (!value) return;
+        const last = segments[segments.length - 1];
+        if (last && last.type === "text") {
+            segments[segments.length - 1] = {
+                type: "text",
+                text: last.text + value,
+            };
+        } else {
+            segments.push({ type: "text", text: value });
+        }
+    };
     let lastIndex = 0;
     URL_RE.lastIndex = 0;
     for (const match of text.matchAll(URL_RE)) {
         const start = match.index ?? 0;
         if (start > lastIndex) {
-            segments.push({ type: "text", text: text.slice(lastIndex, start) });
+            pushText(text.slice(lastIndex, start));
         }
         let raw = match[0];
         const punct = TRAILING_PUNCT_RE.exec(raw);
@@ -42,16 +54,17 @@ export function splitTextWithLinks(text: string): TextSegment[] {
                 raw = raw.slice(0, raw.length - trailing.length);
             }
         }
-        if (raw.length > 0) {
-            segments.push({ type: "link", text: raw, href: raw });
-        }
-        if (trailing) {
-            segments.push({ type: "text", text: trailing });
+        const href = raw.length > 0 ? safeExternalHref(raw) : null;
+        if (href !== null) {
+            segments.push({ type: "link", text: raw, href });
+            pushText(trailing);
+        } else {
+            pushText(raw + trailing);
         }
         lastIndex = start + match[0].length;
     }
     if (lastIndex < text.length) {
-        segments.push({ type: "text", text: text.slice(lastIndex) });
+        pushText(text.slice(lastIndex));
     }
     return segments;
 }
@@ -125,6 +138,15 @@ function renderAgentContentKind(
     senderKind: SenderKind,
     resolveArtifactEmbed?: ArtifactEmbedResolver,
 ): ResolvedDecryptedRender {
+    // Refuse unattributed senders before artifact resolution or inference so an
+    // unknown sender carrying x.artifact.* never renders as an agent artifact.
+    if (senderKind === "unknown") {
+        return {
+            kind: "unknown-sender-refused",
+            reason: UNKNOWN_SENDER_REFUSAL_TEXT,
+        };
+    }
+
     // Try S6 resolver first when supplied.
     const resolved = resolveArtifactEmbed?.(entry, content) ?? null;
     if (resolved !== null) {
@@ -146,14 +168,8 @@ function renderAgentContentKind(
         };
     }
 
-    // Any conversational prose or notice from an agent (or unknown sender
-    // claiming agent) is refused and never rendered as chat text.
-    if (senderKind === "unknown") {
-        return {
-            kind: "unknown-sender-refused",
-            reason: UNKNOWN_SENDER_REFUSAL_TEXT,
-        };
-    }
+    // Any conversational prose or notice from an agent is refused and never
+    // rendered as chat text.
     return {
         kind: "agent-prose-refused",
         reason: AGENT_PROSE_REFUSAL_TEXT,

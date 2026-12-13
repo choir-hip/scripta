@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useChatWebFlag } from "@/app/contexts/ChatFlagContext";
 import { getMatrixAccount } from "@/app/lib/mikeApi";
@@ -35,6 +35,7 @@ export function useChatAvailability(): ChatAvailability {
     const userId = user?.id ?? null;
 
     const [attempt, setAttempt] = useState(0);
+    const retry = useCallback(() => setAttempt((n) => n + 1), []);
     const [resolved, setResolved] = useState<{
         userId: string;
         attempt: number;
@@ -79,7 +80,7 @@ export function useChatAvailability(): ChatAvailability {
             loading: false,
             account: null,
             error: null,
-            retry: () => setAttempt((n) => n + 1),
+            retry,
         };
     }
 
@@ -98,7 +99,7 @@ export function useChatAvailability(): ChatAvailability {
             loading: true,
             account: null,
             error: null,
-            retry: () => setAttempt((n) => n + 1),
+            retry,
         };
     }
 
@@ -110,6 +111,6 @@ export function useChatAvailability(): ChatAvailability {
         loading: false,
         account: current.account,
         error: current.error,
-        retry: () => setAttempt((n) => n + 1),
+        retry,
     };
 }

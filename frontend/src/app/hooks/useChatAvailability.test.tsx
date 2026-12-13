@@ -108,7 +108,9 @@ describe("useChatAvailability", () => {
         expect(result.current.error).toBeInstanceOf(Error);
         expect(result.current.enabled).toBe(false);
 
+        const firstRetry = result.current.retry;
         act(() => result.current.retry());
         await waitFor(() => expect(result.current.enabled).toBe(true));
+        expect(result.current.retry).toBe(firstRetry);
     });
 });

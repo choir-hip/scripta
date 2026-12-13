@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { TimelineEntry } from "@/app/lib/chat/model";
 import { MessageItem } from "./MessageItem";
+import { resolveDecryptedRender, splitTextWithLinks } from "./eventKindRegistry";
 import { ARTIFACT_KINDS, type ArtifactKind } from "./types";
 
 const MEMBERS = [
@@ -318,5 +319,80 @@ describe("MessageItem and event-kind registry", () => {
         expect(onRetry).toHaveBeenCalledWith("local:txn-9");
         await user.click(screen.getByRole("button", { name: "Discard" }));
         expect(onDiscard).toHaveBeenCalledWith("local:txn-9");
+    });
+
+    it("refuses unknown sender even when carrying x.artifact.* or resolver match", () => {
+        const resolver = vi.fn(() => ({
+            artifactKind: "document" as const,
+            title: "Should not resolve",
+            url: "https://example.com/doc",
+            agentAttribution: "@spoof:home.example",
+        }));
+        const entry = makeEntry({
+            sender: "@spoof:home.example",
+            state: {
+                s: "decrypted",
+                content: { kind: "agent-content", type: "x.artifact.embed" },
+                senderKind: "unknown",
+                trust: "unknown-device",
+                shield: { color: "red", code: "unknown-device", message: null },
+                caution: null,
+            },
+        });
+
+        const rendered = resolveDecryptedRender(
+            entry,
+            { kind: "agent-content", type: "x.artifact.embed" },
+            "unknown",
+            resolver,
+        );
+        expect(rendered.kind).toBe("unknown-sender-refused");
+        expect(resolver).not.toHaveBeenCalled();
+
+        render(
+            <MessageItem
+                entry={entry}
+                ownUserId="@alice:home.example"
+                members={MEMBERS}
+                resolveArtifactEmbed={resolver}
+            />,
+        );
+        expect(screen.queryByText("Agent artifact")).toBeNull();
+        expect(
+            screen.getByText(
+                "This message couldn't be linked to a verified sender device and isn't shown.",
+            ),
+        ).toBeInTheDocument();
+    });
+
+    it("does not linkify degenerate URL strings such as https://.", () => {
+        expect(splitTextWithLinks("See https://. for details")).toEqual([
+            { type: "text", text: "See https://. for details" },
+        ]);
+
+        render(
+            <MessageItem
+                entry={makeEntry({
+                    state: {
+                        s: "decrypted",
+                        content: {
+                            kind: "text",
+                            body: "Broken link https://. and valid https://example.com/ok.",
+                        },
+                        senderKind: "human",
+                        trust: "verified",
+                        shield: { color: "none", code: null, message: null },
+                        caution: null,
+                    },
+                })}
+                ownUserId="@alice:home.example"
+                members={MEMBERS}
+            />,
+        );
+
+        const links = screen.getAllByRole("link");
+        expect(links).toHaveLength(1);
+        expect(links[0]).toHaveAttribute("href", "https://example.com/ok");
+        expect(screen.getByText(/Broken link https:\/\/\./)).toBeInTheDocument();
     });
 });

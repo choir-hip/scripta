@@ -31,10 +31,10 @@ import {
 } from "@/app/components/ui/liquid-dropdown";
 import {
     LIQUID_GLASS_FLAT_CLASS,
+    LIQUID_GLASS_SELECTED_CLASS,
     LIQUID_GLASS_TRANSLUCENT_ACTION_CLASS,
 } from "@/app/components/ui/liquid-surface";
 import { GlassIconButtonUI } from "@/shared/ui/GlassIconButtonUI";
-import { PillButtonUI } from "@/shared/ui/PillButtonUI";
 import { TextButtonUI } from "@/shared/ui/TextButtonUI";
 import { SkeletonLine } from "@/app/components/shared/TablePrimitive";
 import { ConfirmPopup } from "@/app/components/popups/ConfirmPopup";
@@ -123,8 +123,13 @@ export function RoomView({
     const [membersOpen, setMembersOpen] = useState(false);
     const [loadingOlder, setLoadingOlder] = useState(false);
     const [leaveConfirmOpen, setLeaveConfirmOpen] = useState(false);
-    const [showScrollBottom, setShowScrollBottom] = useState(false);
+    const [scrollBottomRoomId, setScrollBottomRoomId] = useState<string | null>(
+        null,
+    );
     const scrollRef = useRef<HTMLDivElement | null>(null);
+    const nearBottomRef = useRef(true);
+    const prevRoomIdRef = useRef(room.roomId);
+    const showScrollBottom = scrollBottomRoomId === room.roomId;
 
     const isDirect = room.directWith !== null;
     const otherDisplayName = roomOtherMemberName(room, members);
@@ -143,10 +148,13 @@ export function RoomView({
 
     useEffect(() => {
         const el = scrollRef.current;
+        const roomChanged = prevRoomIdRef.current !== room.roomId;
+        if (roomChanged) {
+            prevRoomIdRef.current = room.roomId;
+            nearBottomRef.current = true;
+        }
         if (!el) return;
-        const nearBottom =
-            el.scrollHeight - el.scrollTop - el.clientHeight < 120;
-        if (nearBottom) {
+        if (roomChanged || nearBottomRef.current) {
             el.scrollTop = el.scrollHeight;
         }
     }, [entries.length, room.roomId]);
@@ -155,14 +163,16 @@ export function RoomView({
         const el = scrollRef.current;
         if (!el) return;
         const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-        setShowScrollBottom(distance > 160);
+        nearBottomRef.current = distance < 120;
+        setScrollBottomRoomId(distance > 160 ? room.roomId : null);
     }
 
     function scrollToBottom() {
         const el = scrollRef.current;
         if (!el) return;
         el.scrollTop = el.scrollHeight;
-        setShowScrollBottom(false);
+        nearBottomRef.current = true;
+        setScrollBottomRoomId(null);
     }
 
     async function handleLoadOlder() {
@@ -181,7 +191,7 @@ export function RoomView({
             className="relative flex h-full min-h-0 flex-1 flex-col"
         >
             {/* Header */}
-            <header className="flex shrink-0 flex-wrap items-start justify-between gap-3 border-b border-gray-200/70 px-4 py-3">
+            <header className="flex shrink-0 flex-wrap items-start justify-between gap-3 border-b border-gray-200 px-4 py-3">
                 <div className="flex min-w-0 flex-1 items-start gap-2.5">
                     {onBack && (
                         <GlassIconButtonUI
@@ -256,6 +266,9 @@ export function RoomView({
                         aria-pressed={membersOpen}
                         title="Members"
                         onClick={() => setMembersOpen((open) => !open)}
+                        className={
+                            membersOpen ? LIQUID_GLASS_SELECTED_CLASS : undefined
+                        }
                     >
                         <Users aria-hidden="true" className="h-3.5 w-3.5" />
                     </GlassIconButtonUI>
@@ -315,7 +328,10 @@ export function RoomView({
                 <div
                     ref={scrollRef}
                     onScroll={handleScroll}
-                    className="min-h-0 flex-1 overflow-y-auto px-4 py-4"
+                    className={cn(
+                        "min-h-0 min-w-0 flex-1 overflow-y-auto px-4 py-4",
+                        membersOpen && "hidden md:block",
+                    )}
                 >
                     {timelineLoading ? (
                         <div
@@ -323,22 +339,23 @@ export function RoomView({
                             aria-label="Loading messages"
                             className="space-y-4"
                         >
-                            {[60, 45, 72, 50].map((width, index) => (
-                                <div
-                                    key={index}
-                                    className={cn(
-                                        "flex max-w-md flex-col gap-2 rounded-2xl p-3.5",
-                                        LIQUID_GLASS_FLAT_CLASS,
-                                        index % 2 === 1 ? "ml-auto" : "mr-auto",
-                                    )}
-                                >
-                                    <SkeletonLine className="h-2.5 w-32" />
+                            {["w-3/5", "w-2/5", "w-3/4", "w-1/2"].map(
+                                (widthClass, index) => (
                                     <div
-                                        className="h-3 animate-pulse rounded bg-gray-100"
-                                        style={{ width: `${width}%` }}
-                                    />
-                                </div>
-                            ))}
+                                        key={index}
+                                        className={cn(
+                                            "flex max-w-md flex-col gap-2 rounded-2xl p-3.5",
+                                            LIQUID_GLASS_FLAT_CLASS,
+                                            index % 2 === 1
+                                                ? "ml-auto"
+                                                : "mr-auto",
+                                        )}
+                                    >
+                                        <SkeletonLine className="h-2.5 w-32" />
+                                        <SkeletonLine className={widthClass} />
+                                    </div>
+                                ),
+                            )}
                         </div>
                     ) : (
                         <div className="flex flex-col gap-3">
@@ -422,7 +439,12 @@ export function RoomView({
                 </div>
 
                 {showScrollBottom && (
-                    <div className="pointer-events-none absolute right-5 bottom-4">
+                    <div
+                        className={cn(
+                            "pointer-events-none absolute right-5 bottom-4",
+                            membersOpen && "hidden md:block",
+                        )}
+                    >
                         <GlassIconButtonUI
                             aria-label="Scroll to latest messages"
                             onClick={scrollToBottom}
@@ -442,7 +464,7 @@ export function RoomView({
                 {membersOpen && (
                     <aside
                         aria-label="Room members"
-                        className="w-64 shrink-0 overflow-y-auto border-l border-gray-200/70 p-3"
+                        className="w-full shrink-0 overflow-y-auto p-3 md:w-64 md:border-l md:border-gray-200"
                     >
                         <h3 className="mb-2 text-xs font-semibold text-gray-500">
                             Members ({members.length})

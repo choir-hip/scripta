@@ -1,18 +1,31 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { chatClientEnabled } from "@/app/lib/chat/clientFlag";
 import { readPublicSiteConfig, rootDestination } from "@/app/lib/publicSite";
 
-// Acts only on `/` (the matcher below, narrowed in the function). With the public pages off, the
-// default, it answers 307 to /assistant before anything renders, as a plain
-// server redirect; the app then sends a signed-out visitor to sign in, as it
-// always has. With PUBLIC_SITE_ENABLED=true a visitor without a session
-// cookie goes on to the landing page (app/page.tsx). Settings are read at
-// request time: proxy runs on Node.js (docs/public-pages.md).
+// Acts on `/` (public landing gate) and `/chat*` (chat feature gate, design G.0).
+// Next compiles a `/` matcher to also match `/index` and its data variants, so
+// anything else passes through untouched.
+//
+// For `/`: with public pages off (the default), answers 307 to `/assistant`.
+// With `PUBLIC_SITE_ENABLED=true`, visitors without a session cookie go on to
+// `app/page.tsx`.
+//
+// For `/chat` and `/chat/*`: when `CHAT_CLIENT_ENABLED` is off, rewrites to
+// `/_not-found` with HTTP 404 before `(pages)/layout.tsx` streams its loader,
+// so no `/chat` client chunks are emitted and the HTTP status is a true 404.
 export function proxy(request: NextRequest) {
-    // Next also matches `/index` (and its data variants) for a "/" matcher,
-    // and offers no exact form; anything but `/` itself goes on untouched,
-    // as it did before this file existed. Should a variant of `/` slip past
-    // here, app/page.tsx makes the same decision.
-    if (request.nextUrl.pathname !== "/") return NextResponse.next();
+    const { pathname } = request.nextUrl;
+    if (pathname === "/chat" || pathname.startsWith("/chat/")) {
+        if (chatClientEnabled()) return NextResponse.next();
+        const notFoundUrl = request.nextUrl.clone();
+        notFoundUrl.pathname = "/_not-found";
+        notFoundUrl.search = "";
+        const response = NextResponse.rewrite(notFoundUrl, { status: 404 });
+        response.headers.set("Cache-Control", "no-store");
+        return response;
+    }
+
+    if (pathname !== "/") return NextResponse.next();
     const config = readPublicSiteConfig();
     const names = request.cookies.getAll().map((cookie) => cookie.name);
     if (rootDestination(config, names) === "landing") return NextResponse.next();
@@ -28,5 +41,5 @@ export function proxy(request: NextRequest) {
 }
 
 export const config = {
-    matcher: "/",
+    matcher: ["/", "/chat", "/chat/:path*"],
 };

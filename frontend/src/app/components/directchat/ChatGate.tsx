@@ -61,7 +61,7 @@ function GateCard({
                         )}
 
                         {footer && (
-                            <div className="border-t border-gray-200/70 pt-3 text-xs text-gray-500">
+                            <div className="border-t border-gray-200 pt-3 text-xs text-gray-500">
                                 {footer}
                             </div>
                         )}
@@ -229,6 +229,7 @@ export function ChatGate({
         case "ready":
             return (
                 <ChatShell
+                    key={gate.ownUserId}
                     session={gate}
                     initialRoomId={initialRoomId}
                     onSelectRoomRoute={onSelectRoomRoute}

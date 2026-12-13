@@ -1,9 +1,10 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Loader2 } from "lucide-react";
 import { SiteLogo } from "@/app/components/site-logo";
+import { FullScreenLoader } from "@/app/components/shared/FullScreenLoader";
 import { PillButtonUI } from "@/shared/ui/PillButtonUI";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { challengeAndVerifyMfa, listMfaFactors } from "@/app/lib/authApi";
@@ -20,7 +21,7 @@ type MfaFactor = {
     factor_type: string;
 };
 
-export default function VerifyMfaPage() {
+function VerifyMfaContent() {
     const router = useRouter();
     const searchParams = useSearchParams();
     const { user, authLoading, signOut } = useAuth();
@@ -216,6 +217,14 @@ export default function VerifyMfaPage() {
                 </div>
             </div>
         </div>
+    );
+}
+
+export default function VerifyMfaPage() {
+    return (
+        <Suspense fallback={<FullScreenLoader />}>
+            <VerifyMfaContent />
+        </Suspense>
     );
 }
 

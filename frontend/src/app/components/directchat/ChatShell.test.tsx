@@ -148,13 +148,83 @@ describe("ChatShell", () => {
             [longOtherId],
         );
 
-        // Toggle member list and verify long IDs wrap
-        await user.click(screen.getByRole("button", { name: "Members" }));
+        // Toggle member list and verify long IDs wrap + selected state + responsive classes
+        const membersButton = screen.getByRole("button", { name: "Members" });
+        await user.click(membersButton);
+        expect(membersButton).toHaveClass("liquid-glass-selected");
+        const membersAside = screen.getByRole("complementary", {
+            name: "Room members",
+        });
+        expect(membersAside).toHaveClass("w-full", "md:w-64");
+
         const memberIdElements = screen.getAllByText(longOtherId);
         expect(memberIdElements.length).toBeGreaterThan(0);
         for (const el of memberIdElements) {
             expect(el.className).toContain("[overflow-wrap:anywhere]");
         }
         expect(screen.getByText("Identity changed")).toBeInTheDocument();
+    });
+
+    it("resets scroll-to-bottom state and scrolls to bottom when switching rooms", async () => {
+        const user = userEvent.setup();
+        const client = new FakeChatWorkspaceClient();
+        client.setRooms([
+            makeRoom({
+                roomId: "!r1:home.example",
+                name: "Room One",
+                directWith: null,
+            }),
+            makeRoom({
+                roomId: "!r2:home.example",
+                name: "Room Two",
+                directWith: null,
+            }),
+        ]);
+        client.setTimeline("!r1:home.example", []);
+        client.setTimeline("!r2:home.example", []);
+
+        render(
+            <ChatShell
+                session={{
+                    status: "ready",
+                    ownUserId: "@alice:home.example",
+                    client,
+                }}
+                initialRoomId="!r1:home.example"
+            />,
+        );
+
+        const timelineEl = document.querySelector(
+            ".overflow-y-auto.min-w-0",
+        ) as HTMLDivElement;
+        expect(timelineEl).not.toBeNull();
+
+        Object.defineProperty(timelineEl, "scrollHeight", {
+            configurable: true,
+            value: 1000,
+        });
+        Object.defineProperty(timelineEl, "clientHeight", {
+            configurable: true,
+            value: 300,
+        });
+        Object.defineProperty(timelineEl, "scrollTop", {
+            configurable: true,
+            writable: true,
+            value: 0,
+        });
+
+        act(() => {
+            timelineEl.dispatchEvent(new Event("scroll"));
+        });
+        expect(
+            screen.getByRole("button", { name: "Scroll to latest messages" }),
+        ).toBeInTheDocument();
+
+        await user.click(screen.getByRole("button", { name: /Room Two/i }));
+
+        expect(
+            screen.queryByRole("button", { name: "Scroll to latest messages" }),
+        ).toBeNull();
+        expect(timelineEl.scrollTop).toBe(1000);
     });
 });

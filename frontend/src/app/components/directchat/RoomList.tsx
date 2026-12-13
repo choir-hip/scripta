@@ -88,7 +88,7 @@ export function RoomList({
     return (
         <aside
             aria-label="Conversations"
-            className="flex h-full min-h-0 flex-col border-b border-gray-200/70 md:border-r md:border-b-0"
+            className="flex h-full min-h-0 flex-col border-b border-gray-200 md:border-r md:border-b-0"
         >
             <div className="flex shrink-0 items-center justify-between gap-2 px-3 pt-3 pb-2">
                 <h1 className="font-serif text-xl font-medium text-gray-900">
@@ -156,21 +156,25 @@ export function RoomList({
                         aria-label="Loading conversations"
                         className="space-y-2 px-1 py-1"
                     >
-                        {[72, 58, 80, 64].map((width, idx) => (
-                            <div
-                                key={idx}
-                                className="flex flex-col gap-1.5 rounded-xl px-2.5 py-2.5"
-                            >
-                                <div className="flex items-center justify-between gap-2">
-                                    <SkeletonLine className="h-3.5 w-1/2" />
-                                    <SkeletonLine className="h-2.5 w-10" />
-                                </div>
+                        {["w-3/4", "w-3/5", "w-4/5", "w-2/3"].map(
+                            (widthClass, idx) => (
                                 <div
-                                    className="h-2.5 animate-pulse rounded bg-gray-100"
-                                    style={{ width: `${width}%` }}
-                                />
-                            </div>
-                        ))}
+                                    key={idx}
+                                    className="flex items-start gap-2.5 rounded-xl px-2.5 py-2"
+                                >
+                                    <SkeletonLine className="mt-0.5 h-6 w-6 shrink-0 rounded-lg" />
+                                    <div className="min-w-0 flex-1 space-y-1.5">
+                                        <div className="flex items-center justify-between gap-2">
+                                            <SkeletonLine className="h-3.5 w-1/2" />
+                                            <SkeletonLine className="h-2.5 w-10" />
+                                        </div>
+                                        <SkeletonLine
+                                            className={cn("h-2.5", widthClass)}
+                                        />
+                                    </div>
+                                </div>
+                            ),
+                        )}
                     </div>
                 ) : (
                     <div className="flex flex-col gap-3">
