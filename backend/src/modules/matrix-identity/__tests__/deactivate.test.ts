@@ -3,7 +3,7 @@
 // the homeserver fails or the process dies between steps.
 import { describe, expect, it } from "vitest";
 import type { Db } from "../../../lib/db";
-import { closeMatrixAccountsForUser, describeCloseFailure } from "../matrixIdentity.deactivate";
+import { chatAccountsAwaitingBridge, closeMatrixAccountsForUser, describeCloseFailure } from "../matrixIdentity.deactivate";
 import { memoryAccountStore } from "./fakes";
 import { SERVER, testBridge, userIdOf } from "./bridge";
 
@@ -193,5 +193,59 @@ describe("closeMatrixAccountsForUser", () => {
     expect(text).not.toContain(password);
     expect(text).not.toContain("syt_admin_token");
     expect(text).toContain("errcode=M_FORBIDDEN");
+  });
+});
+
+describe("chatAccountsAwaitingBridge", () => {
+  function makeAwaitingDb(
+    rows: Array<{ id: string; kind: string; state: string; server_name: string }>,
+    failRead = false,
+  ): Db {
+    const from = () => {
+      const filters: Array<(row: Record<string, unknown>) => boolean> = [];
+      const builder = {
+        select() {
+          return builder;
+        },
+        in(col: string, vals: readonly unknown[]) {
+          filters.push((r) => vals.includes(r[col]));
+          return builder;
+        },
+        neq(col: string, val: unknown) {
+          filters.push((r) => r[col] !== val);
+          return builder;
+        },
+        then<T>(resolve: (val: { data: unknown; error: unknown }) => T) {
+          if (failRead) return Promise.resolve({ data: null, error: { message: "unreadable" } }).then(resolve);
+          const matched = rows.filter((r) => filters.every((f) => f(r)));
+          return Promise.resolve({ data: matched.map((r) => ({ id: r.id })), error: null }).then(resolve);
+        },
+      };
+      return builder;
+    };
+    return { from } as unknown as Db;
+  }
+
+  it("counts both open person and agent accounts (ignoring reset_sink and deactivated) on unconfigured homes", async () => {
+    const t = testBridge();
+    const awaitingDb = makeAwaitingDb([
+      { id: "1", kind: "person", state: "active", server_name: SERVER },
+      { id: "2", kind: "agent", state: "active", server_name: SERVER },
+      { id: "3", kind: "agent", state: "deactivating", server_name: "home-b.test" },
+      { id: "4", kind: "person", state: "deactivated", server_name: "home-b.test" },
+      { id: "5", kind: "agent", state: "deactivated", server_name: "home-b.test" },
+      { id: "6", kind: "reset_sink", state: "active", server_name: "home-b.test" },
+    ]);
+
+    expect(await chatAccountsAwaitingBridge(awaitingDb, null)).toEqual({ status: "waiting", open: 3 });
+    expect(await chatAccountsAwaitingBridge(awaitingDb, t.config)).toEqual({ status: "waiting", open: 1 });
+
+    const onlyLocalDb = makeAwaitingDb([
+      { id: "1", kind: "person", state: "active", server_name: SERVER },
+      { id: "2", kind: "agent", state: "active", server_name: SERVER },
+      { id: "3", kind: "reset_sink", state: "active", server_name: "home-b.test" },
+    ]);
+    expect(await chatAccountsAwaitingBridge(onlyLocalDb, t.config)).toEqual({ status: "fine" });
+    expect(await chatAccountsAwaitingBridge(makeAwaitingDb([], true), t.config)).toEqual({ status: "unreadable" });
   });
 });

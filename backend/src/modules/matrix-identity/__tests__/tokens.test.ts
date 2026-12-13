@@ -1,9 +1,10 @@
 import crypto from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { LOGIN_TOKEN_TTL_SECONDS, mintLoginToken } from "../matrixIdentity.tokens";
+import { LOGIN_TOKEN_TTL_SECONDS, mintAgentJwtToken, mintLoginToken } from "../matrixIdentity.tokens";
 
 const { privateKey, publicKey } = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
 const LOCALPART = "pabcdefghijklmnopqrst";
+const AGENT_LOCALPART = "aabcdefghijklmnopqrst";
 const decode = (part: string) => JSON.parse(Buffer.from(part, "base64url").toString("utf8"));
 
 function mint(now = 1_800_000_000) {
@@ -63,4 +64,43 @@ describe("mintLoginToken", () => {
     expect(() => mintLoginToken({ localpart: LOCALPART, serverName: "", issuer: "i", signingKey: privateKey })).toThrow();
     expect(() => mintLoginToken({ localpart: LOCALPART, serverName: "home-a.test", issuer: "", signingKey: privateKey })).toThrow();
   });
+});
+
+describe("mintAgentJwtToken", () => {
+  it("signs an ES256 compact JWS strictly for an agent localpart", () => {
+    const { token, claims } = mintAgentJwtToken({
+      localpart: AGENT_LOCALPART,
+      serverName: "home-a.test",
+      issuer: "chat-identity/home-a",
+      signingKey: privateKey,
+      now: 1_800_000_000,
+    });
+    const [header, payload, signature] = token.split(".");
+    expect(decode(header)).toEqual({ alg: "ES256", typ: "JWT" });
+    expect(decode(payload)).toEqual(claims);
+    expect(claims).toMatchObject({
+      sub: AGENT_LOCALPART,
+      iss: "chat-identity/home-a",
+      aud: "home-a.test",
+      iat: 1_800_000_000,
+      exp: 1_800_000_060,
+    });
+    expect(
+      crypto.verify(
+        "sha256",
+        Buffer.from(`${header}.${payload}`),
+        { key: publicKey, dsaEncoding: "ieee-p1363" },
+        Buffer.from(signature, "base64url"),
+      ),
+    ).toBe(true);
+  });
+
+  it.each(["admin", "@aabcdefghijklmnopqrst:home-a.test", "aABCDEFGHIJKLMNOPQRST", "aabc", "pabcdefghijklmnopqrst", ""])(
+    "refuses to mint for %j, which is not an agent localpart",
+    (localpart) => {
+      expect(() =>
+        mintAgentJwtToken({ localpart, serverName: "home-a.test", issuer: "i", signingKey: privateKey }),
+      ).toThrow(/agent localparts/);
+    },
+  );
 });

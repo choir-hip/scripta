@@ -4,15 +4,46 @@ import crypto from "node:crypto";
 import { carriesProductName } from "../../lib/matrixIdentityConfig";
 
 export const MATRIX_ACCOUNTS_TABLE = "matrix_accounts";
+export const AGENT_PRINCIPALS_TABLE = "agent_principals";
+export const AGENT_THREAD_GRANTS_TABLE = "agent_thread_grants";
+export const AGENT_DELIVERY_CREDENTIALS_TABLE = "agent_delivery_credentials";
 
+export type MatrixAccountKind = "person" | "reset_sink" | "agent";
 export type MatrixAccountState = "provisioning" | "active" | "conflict" | "deactivating" | "deactivated";
 
-/** One row of public.matrix_accounts (backend/migrations/20261211_01_matrix_accounts.sql). */
+export const AGENT_RUNTIMES = ["private-agent", "computer"] as const;
+export type AgentRuntime = (typeof AGENT_RUNTIMES)[number];
+
+export const AGENT_PRINCIPAL_STATES = ["active", "revoked"] as const;
+export type AgentPrincipalState = (typeof AGENT_PRINCIPAL_STATES)[number];
+
+export const AGENT_GRANT_REVOKE_REASONS = [
+  "owner",
+  "removed",
+  "owner-left",
+  "offboarding",
+  "account-deleted",
+  "identity-changed",
+  "expired",
+] as const;
+export type AgentGrantRevokeReason = (typeof AGENT_GRANT_REVOKE_REASONS)[number];
+
+/**
+ * Fixed neutral homeserver display name for provisioned agent principals (§C.8):
+ * never user/agent free text and never the product name.
+ */
+export const AGENT_DISPLAY_NAME = "Agent";
+
+/** One row of public.matrix_accounts (backend/migrations/20261211_01_matrix_accounts.sql & 20261213_01_agent_threads.sql). */
 export interface MatrixAccountRow {
   id: string;
-  /** `reset_sink`: the one owner-less account per home that closes reset sessions (matrixIdentity.sink.ts). */
-  kind: "person" | "reset_sink";
-  /** Null only on a closed row whose owner was deleted (a tombstone). */
+  /**
+   * `person`: a human user's account;
+   * `reset_sink`: the one owner-less account per home that closes reset sessions (matrixIdentity.sink.ts);
+   * `agent`: a write-only agent principal account (`^a[a-z2-7]{20}$`).
+   */
+  kind: MatrixAccountKind;
+  /** Null only on a closed row whose owner was deleted (a tombstone) or on `reset_sink`. */
   owner_user_id: string | null;
   server_name: string;
   localpart: string;
@@ -63,8 +94,34 @@ export const MATRIX_ACCOUNT_COLUMNS = [
   "identity_reset_session_close_after",
 ].join(", ");
 
+export interface AgentPrincipalRow {
+  id: string;
+  matrix_account_id: string;
+  owner_user_id: string;
+  runtime: AgentRuntime;
+  device_id: string | null;
+  state: AgentPrincipalState;
+  created_at: string;
+  revoked_at: string | null;
+  revoked_reason: string | null;
+}
+
+export const AGENT_PRINCIPAL_COLUMNS = [
+  "id",
+  "matrix_account_id",
+  "owner_user_id",
+  "runtime",
+  "device_id",
+  "state",
+  "created_at",
+  "revoked_at",
+  "revoked_reason",
+].join(", ");
+
 /** A person's localpart: `p` and 20 characters of lower-case base32 (RFC 4648). */
 export const PERSON_LOCALPART = /^p[a-z2-7]{20}$/;
+/** An agent principal's localpart: `a` and 20 characters of lower-case base32 (RFC 4648). */
+export const AGENT_LOCALPART = /^a[a-z2-7]{20}$/;
 const BASE32 = "abcdefghijklmnopqrstuvwxyz234567";
 
 /**
@@ -85,8 +142,32 @@ export function newPersonLocalpart(
   }
 }
 
+/**
+ * A new random agent localpart (100 bits, `a` + 20 base32 chars).
+ * Uses `crypto.randomBytes` by default so each character draws 5 uniform bits.
+ */
+export function newAgentLocalpart(
+  randomIndex?: (size: number) => number,
+  productName?: string,
+): string {
+  for (;;) {
+    let out = "a";
+    if (randomIndex) {
+      for (let i = 0; i < 20; i += 1) out += BASE32[randomIndex(BASE32.length)];
+    } else {
+      const bytes = crypto.randomBytes(20);
+      for (let i = 0; i < 20; i += 1) out += BASE32[bytes[i]! & 31];
+    }
+    if (!carriesProductName(out, productName)) return out;
+  }
+}
+
 export function isPersonLocalpart(value: unknown): value is string {
   return typeof value === "string" && PERSON_LOCALPART.test(value);
+}
+
+export function isAgentLocalpart(value: unknown): value is string {
+  return typeof value === "string" && AGENT_LOCALPART.test(value);
 }
 
 export function matrixUserId(localpart: string, serverName: string): string {

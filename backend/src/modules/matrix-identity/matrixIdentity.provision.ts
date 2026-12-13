@@ -63,6 +63,7 @@ import {
 } from "./matrixIdentity.homeserver";
 import { openReauthSecret, sealReauthSecret, type SealedSecret, type SecretBinding } from "./matrixIdentity.secrets";
 import {
+  isPersonLocalpart,
   matrixUserId,
   newPersonLocalpart,
   newReauthPassword,
@@ -135,6 +136,9 @@ export async function ensureAccount(deps: ProvisionDeps, ownerUserId: string): P
     const found = await store.findPerson(ownerUserId, serverName);
     if (!found.ok) return { ok: false, failure: { kind: "error", error: found.error } };
     let row = found.data;
+    if (row && (row.kind !== "person" || !isPersonLocalpart(row.localpart))) {
+      return { ok: false, failure: { kind: "error", error: new Error("matrix account row is not a person account") } };
+    }
 
     if (!row) {
       const id = (deps.newId ?? crypto.randomUUID)();

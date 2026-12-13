@@ -14,7 +14,7 @@
 //   `iat`; the token travels only in a no-store response over the caller's
 //   own authenticated session, and is never logged.
 import crypto from "node:crypto";
-import { isPersonLocalpart } from "./matrixIdentity.shared";
+import { isAgentLocalpart, isPersonLocalpart } from "./matrixIdentity.shared";
 
 export const LOGIN_TOKEN_TTL_SECONDS = 60;
 
@@ -29,17 +29,13 @@ export interface LoginTokenClaims {
 
 const b64url = (value: object): string => Buffer.from(JSON.stringify(value)).toString("base64url");
 
-export function mintLoginToken(args: {
+function signLoginJwt(args: {
   localpart: string;
   serverName: string;
   issuer: string;
   signingKey: crypto.KeyObject;
-  /** Seconds since the epoch; tests pin it. */
   now?: number;
 }): { token: string; claims: LoginTokenClaims } {
-  if (!isPersonLocalpart(args.localpart)) {
-    throw new Error("login tokens are minted only for person localparts");
-  }
   if (!args.serverName || !args.issuer) throw new Error("login token needs an audience and an issuer");
   const iat = args.now ?? Math.floor(Date.now() / 1000);
   const claims: LoginTokenClaims = {
@@ -57,4 +53,36 @@ export function mintLoginToken(args: {
     dsaEncoding: "ieee-p1363",
   });
   return { token: `${input}.${signature.toString("base64url")}`, claims };
+}
+
+export function mintLoginToken(args: {
+  localpart: string;
+  serverName: string;
+  issuer: string;
+  signingKey: crypto.KeyObject;
+  /** Seconds since the epoch; tests pin it. */
+  now?: number;
+}): { token: string; claims: LoginTokenClaims } {
+  if (!isPersonLocalpart(args.localpart)) {
+    throw new Error("login tokens are minted only for person localparts");
+  }
+  return signLoginJwt(args);
+}
+
+/**
+ * Mint an ES256 login token strictly for an agent principal's `a…` localpart.
+ * Refuses `p…` person localparts and any non-agent localpart.
+ */
+export function mintAgentJwtToken(args: {
+  localpart: string;
+  serverName: string;
+  issuer: string;
+  signingKey: crypto.KeyObject;
+  /** Seconds since the epoch; tests pin it. */
+  now?: number;
+}): { token: string; claims: LoginTokenClaims } {
+  if (!isAgentLocalpart(args.localpart)) {
+    throw new Error("agent login tokens are minted only for agent localparts");
+  }
+  return signLoginJwt(args);
 }

@@ -36,6 +36,9 @@ export async function getMatrixAccount(
   const found = await (overrides.store ?? dbAccountStore(db)).findPerson(args.userId, config.serverName);
   if (!found.ok) return internalFailure(found.error);
   const row = found.data;
+  if (row && (row.kind !== "person" || !isPersonLocalpart(row.localpart))) {
+    return internalFailure(new Error("matrix account row is not a person account"));
+  }
   const state: Extract<MatrixAccountResponse, { enabled: true }>["state"] = !row
     ? "none"
     : row.state === "active"

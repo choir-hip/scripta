@@ -10,12 +10,13 @@
 //   matrixIdentity.notice.ts     — the email notice a reset must send first
 //   matrixIdentity.sink.ts       — the owner-less account that closes reset sessions
 //   matrixIdentity.contacts.ts   — colleagues' chat ids, within one shared organisation
-//   matrixIdentity.deactivate.ts — closing a person's chat account (account deletion)
+//   matrixIdentity.deactivate.ts — closing a person's chat account and agent principals
+//   matrixIdentity.agents.ts     — agent principal provisioning and login token minting
 //   matrixIdentity.context.ts    — configuration, clients and the caller's active account
 //   matrixIdentity.homeserver.ts — the homeserver calls made with the bridge's credentials
 //   matrixIdentity.tokens.ts     — ES256 login tokens
 //   matrixIdentity.secrets.ts    — the encrypted re-authentication password
-//   matrixIdentity.store.ts      — public.matrix_accounts
+//   matrixIdentity.store.ts      — public.matrix_accounts & agent principal lifecycle
 //
 // See docs/matrix-identity.md for what the bridge holds and what that allows.
 
@@ -38,5 +39,37 @@ export {
   chatAccountsAwaitingBridge,
   closeMatrixAccountsForUser,
   countOpenChatAccounts,
+  deactivateAgentPrincipal,
+  deactivateAgentPrincipalsForOwner,
   describeCloseFailure,
 } from "./matrixIdentity.deactivate";
+export type {
+  CloseSummary,
+  DeactivateAgentPrincipalResult,
+  DeactivateAgentPrincipalsForOwnerResult,
+} from "./matrixIdentity.deactivate";
+export {
+  getOrCreateAgentPrincipal,
+  mintAgentLoginToken,
+  provisionAgentPrincipal,
+} from "./matrixIdentity.agents";
+export type {
+  AgentLoginTokenResult,
+  AgentPrincipalOverrides,
+  AgentPrincipalProvisioned,
+} from "./matrixIdentity.agents";
+export {
+  AGENT_DISPLAY_NAME,
+  AGENT_LOCALPART,
+  PERSON_LOCALPART,
+  isAgentLocalpart,
+  isPersonLocalpart,
+} from "./matrixIdentity.shared";
+export type {
+  AgentPrincipalRow,
+  AgentPrincipalState,
+  AgentRuntime,
+  MatrixAccountKind,
+  MatrixAccountRow,
+  MatrixAccountState,
+} from "./matrixIdentity.shared";

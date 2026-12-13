@@ -8,12 +8,47 @@ import type {
   HomeserverUser,
   UiaSessionState,
 } from "../matrixIdentity.homeserver";
-import type { MatrixAccountRow } from "../matrixIdentity.shared";
-import type { AccountStore, NewAccount, StoreResult } from "../matrixIdentity.store";
+import type { AgentPrincipalRow, AgentPrincipalState, AgentRuntime, MatrixAccountRow } from "../matrixIdentity.shared";
+import type {
+  AccountStore,
+  NewAccount,
+  NewAgentAccount,
+  NewAgentPrincipal,
+  RevokedAgentGrantSummary,
+  StoreResult,
+} from "../matrixIdentity.store";
 
-export function memoryAccountStore(seed: MatrixAccountRow[] = [], clock: () => Date = () => new Date()) {
+export interface FakeAgentGrant {
+  id: string;
+  principal_id: string;
+  owner_user_id: string;
+  room_id: string;
+  state: "pending" | "active" | "revoked";
+  revoke_reason: string | null;
+  revoked_at: string | null;
+}
+
+export interface FakeAgentCredential {
+  id: string;
+  principal_id: string;
+  revoked_at: string | null;
+}
+
+export function memoryAccountStore(
+  seed: MatrixAccountRow[] = [],
+  clock: () => Date = () => new Date(),
+  agentSeed: {
+    principals?: AgentPrincipalRow[];
+    grants?: FakeAgentGrant[];
+    credentials?: FakeAgentCredential[];
+  } = {},
+) {
   const rows: MatrixAccountRow[] = seed.map((row) => ({ ...row }));
+  const principals: AgentPrincipalRow[] = (agentSeed.principals ?? []).map((p) => ({ ...p }));
+  const grants: FakeAgentGrant[] = (agentSeed.grants ?? []).map((g) => ({ ...g }));
+  const credentials: FakeAgentCredential[] = (agentSeed.credentials ?? []).map((c) => ({ ...c }));
   const copy = (row: MatrixAccountRow) => ({ ...row });
+  const copyPrincipal = (row: AgentPrincipalRow) => ({ ...row });
   let failNext: string | null = null;
   const fail = (op: string): StoreResult<never> | null => {
     if (failNext !== op) return null;
@@ -125,7 +160,14 @@ export function memoryAccountStore(seed: MatrixAccountRow[] = [], clock: () => D
       return {
         ok: true,
         data: rows
-          .filter((r) => r.owner_user_id !== null && ownerUserIds.includes(r.owner_user_id) && r.server_name === serverName && r.state === "active")
+          .filter(
+            (r) =>
+              r.kind === "person" &&
+              r.owner_user_id !== null &&
+              ownerUserIds.includes(r.owner_user_id) &&
+              r.server_name === serverName &&
+              r.state === "active",
+          )
           .map(copy),
       };
     },
@@ -252,10 +294,156 @@ export function memoryAccountStore(seed: MatrixAccountRow[] = [], clock: () => D
       Object.assign(row, { state: "active", provisioned_at: now.toISOString(), updated_at: now.toISOString() });
       return { ok: true, data: copy(row) };
     },
+    async insertAgentProvisioning(account: NewAgentAccount) {
+      const injected = fail("insertAgentProvisioning");
+      if (injected) return injected;
+      const taken = rows.some((r) => r.server_name === account.serverName && r.localpart === account.localpart);
+      if (taken) return { ok: true, data: "duplicate" as const };
+      const now = clock().toISOString();
+      const row: MatrixAccountRow = {
+        id: account.id,
+        kind: "agent",
+        owner_user_id: account.ownerUserId,
+        server_name: account.serverName,
+        localpart: account.localpart,
+        state: "provisioning",
+        reauth_secret_ciphertext: null,
+        reauth_secret_iv: null,
+        reauth_secret_tag: null,
+        provisioning_attempts: 0,
+        provisioning_lease_until: null,
+        created_at: now,
+        updated_at: now,
+        provisioned_at: null,
+        conflict_detected_at: null,
+        deactivation_requested_at: null,
+        deactivated_at: null,
+        identity_reset_times: [],
+        identity_reset_session_ciphertext: null,
+        identity_reset_session_iv: null,
+        identity_reset_session_tag: null,
+        identity_reset_session_close_after: null,
+      };
+      rows.push(row);
+      return { ok: true, data: copy(row) };
+    },
+    async findAgentPrincipalById(principalId: string) {
+      const injected = fail("findAgentPrincipalById");
+      if (injected) return injected;
+      const found = principals.find((p) => p.id === principalId);
+      return { ok: true, data: found ? copyPrincipal(found) : null };
+    },
+    async findAgentPrincipalByAccountId(matrixAccountId: string) {
+      const found = principals.find((p) => p.matrix_account_id === matrixAccountId);
+      return { ok: true, data: found ? copyPrincipal(found) : null };
+    },
+    async findAgentPrincipalsForOwner(ownerUserId: string, filter?: { runtime?: AgentRuntime; state?: AgentPrincipalState }) {
+      const injected = fail("findAgentPrincipalsForOwner");
+      if (injected) return injected;
+      const found = principals
+        .filter(
+          (p) =>
+            p.owner_user_id === ownerUserId &&
+            (!filter?.runtime || p.runtime === filter.runtime) &&
+            (!filter?.state || p.state === filter.state),
+        )
+        .sort((a, b) => a.created_at.localeCompare(b.created_at))
+        .map(copyPrincipal);
+      return { ok: true, data: found };
+    },
+    async insertAgentPrincipal(principal: NewAgentPrincipal) {
+      const injected = fail("insertAgentPrincipal");
+      if (injected) return injected;
+      if (
+        principals.some(
+          (p) =>
+            p.matrix_account_id === principal.matrixAccountId ||
+            (principal.runtime === "private-agent" &&
+              p.owner_user_id === principal.ownerUserId &&
+              p.runtime === "private-agent" &&
+              p.state === "active"),
+        )
+      ) {
+        return { ok: true, data: "duplicate" as const };
+      }
+      const row: AgentPrincipalRow = {
+        id: principal.id,
+        matrix_account_id: principal.matrixAccountId,
+        owner_user_id: principal.ownerUserId,
+        runtime: principal.runtime,
+        device_id: null,
+        state: "active",
+        created_at: clock().toISOString(),
+        revoked_at: null,
+        revoked_reason: null,
+      };
+      principals.push(row);
+      return { ok: true, data: copyPrincipal(row) };
+    },
+    async revokeAgentPrincipal(principalId: string, reason: string, now: Date) {
+      const injected = fail("revokeAgentPrincipal");
+      if (injected) return injected;
+      const row = principals.find((p) => p.id === principalId && p.state === "active");
+      if (!row) return { ok: true, data: null };
+      row.state = "revoked";
+      row.revoked_at = now.toISOString();
+      row.revoked_reason = reason;
+      return { ok: true, data: copyPrincipal(row) };
+    },
+    async revokeAgentPrincipalsForOwner(ownerUserId: string, reason: string, now: Date) {
+      const injected = fail("revokeAgentPrincipalsForOwner");
+      if (injected) return injected;
+      const updated: AgentPrincipalRow[] = [];
+      for (const row of principals) {
+        if (row.owner_user_id === ownerUserId && row.state === "active") {
+          row.state = "revoked";
+          row.revoked_at = now.toISOString();
+          row.revoked_reason = reason;
+          updated.push(copyPrincipal(row));
+        }
+      }
+      return { ok: true, data: updated };
+    },
+    async revokeAgentGrants(scope, reason, now) {
+      const injected = fail("revokeAgentGrants");
+      if (injected) return injected;
+      const out: RevokedAgentGrantSummary[] = [];
+      for (const g of grants) {
+        if (g.state !== "pending" && g.state !== "active") continue;
+        if (scope.ownerUserId && g.owner_user_id !== scope.ownerUserId) continue;
+        if (scope.principalIds && !scope.principalIds.includes(g.principal_id)) continue;
+        g.state = "revoked";
+        g.revoke_reason = reason;
+        g.revoked_at = now.toISOString();
+        out.push({ id: g.id, principal_id: g.principal_id, owner_user_id: g.owner_user_id, room_id: g.room_id });
+      }
+      return { ok: true, data: out };
+    },
+    async revokeAgentDeliveryCredentials(principalIds, now) {
+      const injected = fail("revokeAgentDeliveryCredentials");
+      if (injected) return injected;
+      let count = 0;
+      for (const c of credentials) {
+        if (principalIds.includes(c.principal_id) && c.revoked_at === null) {
+          c.revoked_at = now.toISOString();
+          count += 1;
+        }
+      }
+      return { ok: true, data: count };
+    },
   };
   return {
     store,
     rows: () => rows.map(copy),
+    principals: () => principals.map(copyPrincipal),
+    grants: () => grants.map((g) => ({ ...g })),
+    credentials: () => credentials.map((c) => ({ ...c })),
+    seedAgentGrant(grant: FakeAgentGrant) {
+      grants.push({ ...grant });
+    },
+    seedAgentCredential(cred: FakeAgentCredential) {
+      credentials.push({ ...cred });
+    },
     failNext(
       op:
         | "findPerson"
@@ -268,7 +456,15 @@ export function memoryAccountStore(seed: MatrixAccountRow[] = [], clock: () => D
         | "markDeactivated"
         | "takeResetSlot"
         | "clearResetSession"
-        | "findSink",
+        | "findSink"
+        | "insertAgentProvisioning"
+        | "findAgentPrincipalById"
+        | "findAgentPrincipalsForOwner"
+        | "insertAgentPrincipal"
+        | "revokeAgentPrincipal"
+        | "revokeAgentPrincipalsForOwner"
+        | "revokeAgentGrants"
+        | "revokeAgentDeliveryCredentials",
     ) {
       failNext = op;
     },
@@ -276,12 +472,16 @@ export function memoryAccountStore(seed: MatrixAccountRow[] = [], clock: () => D
     patch(id: string, patch: Partial<MatrixAccountRow>) {
       Object.assign(rows.find((r) => r.id === id)!, patch);
     },
+    patchPrincipal(id: string, patch: Partial<AgentPrincipalRow>) {
+      Object.assign(principals.find((p) => p.id === id)!, patch);
+    },
   };
 }
 
 export interface FakeAccount {
   password: string;
   admin: boolean;
+  displayname?: string;
   creationTimeMs: number;
   devices: string[];
   deactivated?: boolean;
@@ -323,14 +523,20 @@ export function fakeHomeserver(serverName: string, clock: () => number = () => D
   };
 
   const homeserver: HomeserverAdmin = {
-    async registerUser({ localpart, password }) {
-      calls.push({ op: "registerUser", args: { localpart } });
+    async registerUser({ localpart, password, displayname }) {
+      calls.push({ op: "registerUser", args: { localpart, ...(displayname !== undefined ? { displayname } : {}) } });
       const injected = failed("registerUser");
       if (injected) return injected;
       const userId = `@${localpart}:${serverName}`;
       if (accounts.has(userId)) return { ok: false, failure: { kind: "user_in_use" } };
       const deviceId = `REG${(seq += 1)}`;
-      accounts.set(userId, { password, admin: false, creationTimeMs: clock(), devices: [deviceId] });
+      accounts.set(userId, {
+        password,
+        admin: false,
+        ...(displayname !== undefined ? { displayname } : {}),
+        creationTimeMs: clock(),
+        devices: [deviceId],
+      });
       const accessToken = `syt_reg_${seq}`;
       tokens.set(accessToken, { userId, deviceId });
       if (afterRegister) await afterRegister();

@@ -461,7 +461,7 @@ maybeDescribe("matrix_accounts on Postgres", () => {
   it("counts, for the startup check, the person accounts chat as configured cannot close", async () => {
     await activeUser();
     const count = async (sql: string, params: unknown[] = []) => Number((await stackSql(sql, params))[0].n);
-    const open = "select count(*) as n from public.matrix_accounts where kind = 'person' and state <> 'deactivated'";
+    const open = "select count(*) as n from public.matrix_accounts where kind in ('person', 'agent') and state <> 'deactivated'";
     // Switched off: every open person account waits.
     expect(await chatAccountsAwaitingBridge(db, null)).toEqual({ status: "waiting", open: await count(open) });
     // Configured for this home: only those on other homes wait.
