@@ -1180,3 +1180,93 @@ export type ArtifactEmbedRefusalReason =
   | "principal-mismatch"
   | "wrong-type"
   | "claims-agent";
+
+// ── Safety moderation (S8b: reports, blocks, Terms of Use acceptance) ──
+
+export type SafetyReportTargetKind = "message" | "user" | "embed";
+
+export type SafetyReportReason =
+  | "harassment"
+  | "spam"
+  | "impersonation"
+  | "illegal_content"
+  | "malicious_link"
+  | "other";
+
+export type SafetyReportStatus = "open" | "reviewing" | "actioned" | "dismissed";
+
+export interface SafetyReportFrankedPayload {
+  body?: string;
+  embedUrl?: string;
+  embedTitle?: string;
+  embedKind?: ArtifactEmbedKind;
+  senderDeviceId?: string;
+}
+
+export interface CreateSafetyReportRequest {
+  targetKind: SafetyReportTargetKind;
+  roomId?: string;
+  eventId?: string;
+  reportedMatrixUserId?: string;
+  reportedServerName?: string;
+  reason: SafetyReportReason;
+  details?: string;
+  frankedPayload?: SafetyReportFrankedPayload;
+}
+
+export interface SafetyReportResponse {
+  id: string;
+  targetKind: SafetyReportTargetKind;
+  reason: SafetyReportReason;
+  status: SafetyReportStatus;
+  reviewQueue: string;
+  createdAt: string;
+}
+
+export interface SafetyReviewQueueReport {
+  id: string;
+  reporterUserId: string;
+  targetKind: SafetyReportTargetKind;
+  roomId: string | null;
+  eventId: string | null;
+  reportedMatrixUserId: string | null;
+  reportedServerName: string | null;
+  reason: SafetyReportReason;
+  details: string | null;
+  frankedPayload: SafetyReportFrankedPayload | null;
+  reviewQueue: string;
+  status: SafetyReportStatus;
+  reviewerUserId: string | null;
+  resolutionNote: string | null;
+  createdAt: string;
+  reviewedAt: string | null;
+}
+
+export interface ResolveSafetyReportRequest {
+  status: Exclude<SafetyReportStatus, "open">;
+  resolutionNote?: string;
+}
+
+export type SafetyBlockKind = "user" | "server";
+
+export interface SafetyBlockEntry {
+  id: string;
+  blockKind: SafetyBlockKind;
+  target: string;
+  createdAt: string;
+}
+
+export interface CreateSafetyBlockRequest {
+  blockKind: SafetyBlockKind;
+  target: string;
+}
+
+export interface TermsAcceptanceStatusResponse {
+  currentVersion: string;
+  accepted: boolean;
+  acceptedAt: string | null;
+}
+
+export interface AcceptTermsRequest {
+  termsVersion: string;
+}

@@ -28,6 +28,7 @@ import { citationsRouter } from "./modules/citations/citations.routes";
 import { computersRouter } from "./modules/computers/computers.routes";
 import { matrixIdentityRouter } from "./modules/matrix-identity/matrixIdentity.routes";
 import { agentThreadsRouter } from "./modules/agent-threads/agentThreads.routes";
+import { safetyRouter } from "./modules/safety/safety.routes";
 import {
   publicationContentRouter,
   publicationsRouter,
@@ -274,6 +275,7 @@ app.use("/publications", publicationsRouter);
 app.use("/computers", computersRouter);
 app.use("/matrix", matrixIdentityRouter);
 app.use("/agent-threads", agentThreadsRouter);
+app.use("/safety", safetyRouter);
 // /diligence (RLM deep runs) is not mounted: the work is tabled until its
 // sandbox and model lane are redone (goals/STATUS.md).
 
