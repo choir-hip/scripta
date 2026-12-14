@@ -556,7 +556,13 @@ describe("organization invitations", () => {
             .post(`/user/invitations/${invitationId}/accept`)
             .set(...AUTH);
         expect(accepted.status).toBe(200);
-        expect(accepted.body).toEqual({ org_id: "org-1", role: "admin" });
+        expect(accepted.body).toEqual({
+            org_id: "org-1",
+            role: "admin",
+            defaultRoomId: null,
+            hasOrgAgent: false,
+            privateAgentThreadReady: true,
+        });
         expect(
             tables.org_members.find((m) => m.user_id === "new-hire"),
         ).toMatchObject({ role: "admin" });
@@ -898,5 +904,36 @@ describe("sendOrgFailure db_error", () => {
         expect(res.body.detail).toBe(
             "An organization must keep at least one admin.",
         );
+    });
+});
+
+describe("organization chat onboarding", () => {
+    it("reads and updates the org default human room through /orgs/:orgId/chat-onboarding", async () => {
+        as("admin-1", "admin@firm.example");
+        const setRes = await request(app)
+            .put("/orgs/org-1/chat-onboarding")
+            .set(...AUTH)
+            .send({ defaultRoomId: "!orgroom:home.test" });
+        expect(setRes.status).toBe(200);
+        expect(setRes.body).toEqual({
+            orgId: "org-1",
+            defaultRoomId: "!orgroom:home.test",
+            hasOrgAgent: false,
+            inviteAcceptRequired: true,
+            privateAgentThreadReady: true,
+        });
+
+        as("member-1", "member@firm.example");
+        const getRes = await request(app)
+            .get("/orgs/org-1/chat-onboarding")
+            .set(...AUTH);
+        expect(getRes.status).toBe(200);
+        expect(getRes.body.defaultRoomId).toBe("!orgroom:home.test");
+
+        const memberPut = await request(app)
+            .put("/orgs/org-1/chat-onboarding")
+            .set(...AUTH)
+            .send({ defaultRoomId: "!other:home.test" });
+        expect(memberPut.status).toBe(403);
     });
 });

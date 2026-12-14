@@ -12,6 +12,7 @@
 //   matrixIdentity.contacts.ts   — colleagues' chat ids, within one shared organisation
 //   matrixIdentity.deactivate.ts — closing a person's chat account and agent principals
 //   matrixIdentity.agents.ts     — agent principal provisioning and login token minting
+//   matrixIdentity.rooms.ts      — admin room membership lookups
 //   matrixIdentity.context.ts    — configuration, clients and the caller's active account
 //   matrixIdentity.homeserver.ts — the homeserver calls made with the bridge's credentials
 //   matrixIdentity.tokens.ts     — ES256 login tokens
@@ -65,6 +66,11 @@ export {
   isAgentLocalpart,
   isPersonLocalpart,
 } from "./matrixIdentity.shared";
+export {
+  checkHomeserverRoomMembership,
+  listHomeserverRoomMembers,
+} from "./matrixIdentity.rooms";
+export type { HomeserverRoomOverrides } from "./matrixIdentity.rooms";
 export type {
   AgentPrincipalRow,
   AgentPrincipalState,

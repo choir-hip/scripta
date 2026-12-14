@@ -15,6 +15,7 @@ import { requireAuth } from "../../middleware/auth";
 import { asyncRoute, routerErrorHandler } from "../../middleware/asyncRoute";
 import { createDb } from "../../lib/db";
 import { sendOrgFailure } from "../../lib/orgFailure";
+import { sendServiceFailure } from "../../lib/serviceResult";
 import {
     listMyOrgs,
     createOrg,
@@ -24,7 +25,9 @@ import {
     listOrgResources,
     listMembers,
     updateMember,
-    removeMember,
+    offboardOrgMember,
+    getOrgChatOnboarding,
+    setOrgDefaultChatRoom,
     createInvitation,
     listInvitations,
     cancelInvitation,
@@ -128,12 +131,55 @@ orgsRouter.patch("/:orgId/members/:userId", requireAuth, asyncRoute(async (req, 
     res.json(result.member);
 }));
 
-// DELETE /orgs/:orgId/members/:userId — remove a member (admin, or self).
+// GET /orgs/:orgId/chat-onboarding — org default human room + private-agent posture (any member).
+orgsRouter.get("/:orgId/chat-onboarding", requireAuth, asyncRoute(async (req, res) => {
+    const userId = res.locals.userId as string;
+    const db = createDb();
+    const result = await getOrgChatOnboarding(db, {
+        userId,
+        orgId: req.params.orgId,
+    });
+    if (!result.ok) return void sendServiceFailure(res, result);
+    res.json(result.data);
+}));
+
+// PUT /orgs/:orgId/chat-onboarding — set or clear the org's default human room (admin only).
+orgsRouter.put("/:orgId/chat-onboarding", requireAuth, asyncRoute(async (req, res) => {
+    const userId = res.locals.userId as string;
+    const body = req.body as unknown;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return void res.status(400).json({
+            code: "invalid_request",
+            detail: "Request body must be a JSON object.",
+        });
+    }
+    const obj = body as Record<string, unknown>;
+    const hasCamel = Object.prototype.hasOwnProperty.call(obj, "defaultRoomId");
+    const hasSnake = Object.prototype.hasOwnProperty.call(obj, "default_room_id");
+    if (hasCamel && hasSnake && obj.defaultRoomId !== obj.default_room_id) {
+        return void res.status(400).json({
+            code: "invalid_room_id",
+            detail: "Conflicting defaultRoomId and default_room_id fields.",
+        });
+    }
+    const roomId = hasCamel ? obj.defaultRoomId : hasSnake ? obj.default_room_id : undefined;
+    const db = createDb();
+    const result = await setOrgDefaultChatRoom(db, {
+        userId,
+        userEmail: res.locals.userEmail as string | undefined,
+        orgId: req.params.orgId,
+        roomId,
+    });
+    if (!result.ok) return void sendServiceFailure(res, result);
+    res.json(result.data);
+}));
+
+// DELETE /orgs/:orgId/members/:userId — remove a member and offboard in one act (admin, or self).
 orgsRouter.delete("/:orgId/members/:userId", requireAuth, asyncRoute(async (req, res) => {
     const userId = res.locals.userId as string;
     const db = createDb();
-    const result = await removeMember(db, {
-        actorId: userId,
+    const result = await offboardOrgMember(db, {
+        actorUserId: userId,
         actorEmail: res.locals.userEmail as string | undefined,
         orgId: req.params.orgId,
         targetUserId: req.params.userId,

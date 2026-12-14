@@ -611,16 +611,18 @@ export async function revokeGrantsForOwner(
   }
 
   const orgDetail = input.orgId ? { orgId: input.orgId } : undefined;
+  const auditUserId = input.actorUserId ?? input.ownerUserId;
   if (revokedGrants.length > 0) {
-    await emitRevokedGrantAudits(audit, revokedGrants, reason, input.ownerUserId, orgDetail);
+    await emitRevokedGrantAudits(audit, revokedGrants, reason, auditUserId, orgDetail);
   }
   for (const principal of deactivatedPrincipals) {
     await audit({
-      userId: input.ownerUserId,
+      userId: auditUserId,
       action: "agent.principal.revoked",
       surface: "agent-threads",
       detail: {
         principalId: principal.id,
+        ...(input.actorUserId ? { ownerUserId: input.ownerUserId } : {}),
         reason,
         ...(orgDetail ?? {}),
       },

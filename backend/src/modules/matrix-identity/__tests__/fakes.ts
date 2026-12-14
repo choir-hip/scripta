@@ -505,6 +505,7 @@ export interface FakeUiaSession {
 /** A homeserver whose accounts live in a map; every call is recorded. */
 export function fakeHomeserver(serverName: string, clock: () => number = () => Date.now()) {
   const accounts = new Map<string, FakeAccount>();
+  const rooms = new Map<string, Set<string>>();
   const tokens = new Map<string, { userId: string; deviceId: string }>();
   const calls: Array<{ op: string; args: unknown }> = [];
   const failures = new Map<string, HomeserverFailure>();
@@ -626,6 +627,14 @@ export function fakeHomeserver(serverName: string, clock: () => number = () => D
       for (const [token, session] of tokens) if (session.userId === userId) tokens.delete(token);
       return { ok: true, data: null };
     },
+    async listRoomMembers(roomId) {
+      calls.push({ op: "listRoomMembers", args: { roomId } });
+      const injected = failed("listRoomMembers");
+      if (injected) return injected;
+      const members = rooms.get(roomId);
+      if (!members) return { ok: false, failure: { kind: "not_found" } };
+      return { ok: true, data: [...members] };
+    },
     async adminUserId() {
       calls.push({ op: "adminUserId", args: {} });
       const injected = failed("adminUserId");
@@ -670,6 +679,7 @@ export function fakeHomeserver(serverName: string, clock: () => number = () => D
   return {
     homeserver,
     accounts,
+    rooms,
     calls,
     sessions,
     /** The account's own client opens a session, as the homeserver's 401 answer to its key upload would. */

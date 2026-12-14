@@ -36,6 +36,7 @@ import {
     listMyInvitations,
 } from "../../lib/orgs";
 import { sendOrgFailure } from "../../lib/orgFailure";
+import { getOrgInviteAcceptOnboarding } from "../orgs/orgs.service";
 import { userExportFilename } from "./user.dataExport";
 import { configuredApiPublicUrl } from "../../lib/runtimeConfig";
 import {
@@ -235,7 +236,17 @@ userRouter.post(
             invitationId: req.params.invitationId,
         });
         if (!result.ok) return sendOrgFailure(res, result);
-        res.json({ org_id: result.org_id, role: result.role });
+        const onboarding = await getOrgInviteAcceptOnboarding(db, {
+            userId,
+            orgId: result.org_id,
+        });
+        res.json({
+            org_id: result.org_id,
+            role: result.role,
+            defaultRoomId: onboarding.defaultRoomId,
+            hasOrgAgent: onboarding.hasOrgAgent,
+            privateAgentThreadReady: onboarding.privateAgentThreadReady,
+        });
     }),
 );
 

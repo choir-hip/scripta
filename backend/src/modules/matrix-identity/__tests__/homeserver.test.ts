@@ -95,6 +95,20 @@ beforeAll(async () => {
       }
       if (user?.[2] === "/devices") return void send(res, 200, { devices: [{ device_id: "AAA" }, { device_id: "BBB" }], total: 2 });
       if (user?.[2] === "/delete_devices") return void send(res, 200, {});
+      const room = /^\/_synapse\/admin\/v1\/rooms\/([^/]+)\/members$/.exec(url);
+      if (room && req.method === "GET") {
+        const roomId = decodeURIComponent(room[1]);
+        if (roomId === "!missing:home-a.test") {
+          return void send(res, 404, { errcode: "M_NOT_FOUND", error: "Room not found" });
+        }
+        if (roomId === "!broken:home-a.test") {
+          return void send(res, 200, { members: "not-an-array" });
+        }
+        return void send(res, 200, {
+          members: ["@u1:home-a.test", "@u2:home-a.test"],
+          total: 2,
+        });
+      }
       send(res, 404, { errcode: "M_UNRECOGNIZED", error: "Unrecognized request" });
     });
   });
@@ -244,6 +258,30 @@ describe("homeserver client", () => {
     expect(await client().queryKeys("@broken:home-a.test")).toEqual({ ok: false, failure: { kind: "invalid_response" } });
   });
 
+  it("lists room members with the admin token and maps failures safely", async () => {
+    expect(await client().listRoomMembers("!room:home-a.test")).toEqual({
+      ok: true,
+      data: ["@u1:home-a.test", "@u2:home-a.test"],
+    });
+    expect(seen[0]).toMatchObject({
+      method: "GET",
+      url: "/_synapse/admin/v1/rooms/!room%3Ahome-a.test/members",
+      authorization: `Bearer ${ADMIN_TOKEN}`,
+    });
+    expect(await client().listRoomMembers("!missing:home-a.test")).toEqual({
+      ok: false,
+      failure: { kind: "not_found" },
+    });
+    expect(await client().listRoomMembers("!broken:home-a.test")).toEqual({
+      ok: false,
+      failure: { kind: "invalid_response" },
+    });
+    mode = "error500";
+    const errRes = await client().listRoomMembers("!room:home-a.test");
+    expect(errRes).toEqual({ ok: false, failure: { kind: "server_error", status: 500 } });
+    expect(JSON.stringify(errRes)).not.toContain("hunter2");
+  });
+
   it("has no way to use the admin 'log in as user' route", () => {
     const methods = Object.keys(client()).sort();
     expect(methods).toEqual([
@@ -254,6 +292,7 @@ describe("homeserver client", () => {
       "getUser",
       "listDeviceDetails",
       "listDevices",
+      "listRoomMembers",
       "logout",
       "queryKeys",
       "registerUser",
