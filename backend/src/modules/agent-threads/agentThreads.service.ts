@@ -188,6 +188,7 @@ export {
   isContentOriginUrl,
   listAgentGrantDeliveries,
   normalizeOwnOrigin,
+  normalizePublicationTitle,
 } from "./agentThreads.deliveries";
 export {
   AgentDeliveryRetryableError,

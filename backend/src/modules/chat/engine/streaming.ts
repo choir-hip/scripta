@@ -45,6 +45,7 @@ import {
   WORKFLOW_TOOLS,
   VAULT_TOOLS,
   PUBLISH_TOOLS,
+  DELIVER_THREAD_TOOLS,
   computerToolsFor,
   WORKSTATION_TOOLS,
   toolName,
@@ -96,6 +97,8 @@ import {
 } from "../../../lib/workstation";
 import { vaultEnabled } from "../../../lib/vault/client";
 import { publishingConfig } from "../../publications/publications.service";
+import { agentThreadsEnabled } from "../../agent-threads/agentThreads.service";
+import { DELIVER_TO_THREAD_TOOL_NAME } from "./tools/deliverThreadTools";
 import { listOnlineDevices, takeComputerScreenshot, type ComputerImage } from "../../computers/computers.service";
 import { endOwnerTurn, startGuestTurn } from "../../../lib/vault/occupancy";
 import {
@@ -701,6 +704,10 @@ export async function runLLMStream(params: {
     ...workstationTools,
     // Publishing pauses for the person, like ask_inputs.
     ...(includeAskInputs && !autoMode && !isGuest && publishingConfig().enabled ? PUBLISH_TOOLS : []),
+    // Thread delivery acts as the owner and pauses for approval (never in shared, guest, Auto Mode, or non-interactive turns).
+    ...(includeAskInputs && !autoMode && !isGuest && !personalToolsFenced && agentThreadsEnabled()
+      ? DELIVER_THREAD_TOOLS
+      : []),
     // Never in a shared or guest turn: it is the signed-in person's computer.
     ...(computers.length > 0 ? computerToolsFor(computers) : []),
   ];
@@ -1611,9 +1618,17 @@ export async function runLLMStream(params: {
       // The same holds for the sender's personal connectors and computer in a
       // shared or guest turn: the call never reaches a gate, classifier or
       // the dispatcher, and the model reads the ordinary "not available".
-      const reachableCalls = personalToolsFenced
-        ? calls.filter((c) => !isPersonalTool(c.name))
-        : calls;
+      const canDeliverToThread =
+        scope === "parent" &&
+        includeAskInputs &&
+        !autoMode &&
+        !personalToolsFenced &&
+        agentThreadsEnabled();
+      const reachableCalls = calls.filter(
+        (c) =>
+          !(personalToolsFenced && isPersonalTool(c.name)) &&
+          !(c.name === DELIVER_TO_THREAD_TOOL_NAME && !canDeliverToThread),
+      );
       let permittedCalls: NormalizedToolCall[];
       if (autoMode) {
         // Every call in the round is judged at once: the gate runs before
@@ -1706,6 +1721,7 @@ export async function runLLMStream(params: {
           signal,
           allowAccountDocAccess,
           ensureAccountDocs,
+          deliverToThreadStandingDisabled: !canDeliverToThread,
         },
       );
       throwIfAborted(signal);

@@ -1,7 +1,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { localKernelLauncher } from "../../../../lib/codemode/kernel/manager";
 import { KernelSession } from "../../../../lib/codemode/kernel/session";
@@ -13,6 +13,7 @@ import { COURTLISTENER_TOOLS } from "../tools/courtlistenerTools";
 import {
   AGENT_TOOLS,
   COMPUTER_TOOLS,
+  DELIVER_THREAD_TOOLS,
   HISTORY_TOOLS,
   MEMORY_TOOLS,
   PROJECT_EXTRA_TOOLS,
@@ -37,6 +38,7 @@ const ALL_TOOLS: readonly unknown[] = [
   ...WORKSTATION_TOOLS,
   ...VAULT_TOOLS,
   ...PUBLISH_TOOLS,
+  ...DELIVER_THREAD_TOOLS,
   ...COURTLISTENER_TOOLS,
   ...WORD_CLIENT_TOOLS,
   ...AGENT_TOOLS,
@@ -105,12 +107,14 @@ describe("Python tool docs match the tool schemas", () => {
 
 describe("the kernel's help() says the same as the prompt", () => {
   let session: KernelSession | null = null;
+  beforeAll(async () => {
+    session = await KernelSession.start(localKernelLauncher(mkdtempSync(path.join(tmpdir(), "mike-tooldocs-"))).spawn);
+    await session.configure(specs);
+  });
   afterAll(() => session?.kill());
 
   it("signs every tool the same way", async () => {
-    session = await KernelSession.start(localKernelLauncher(mkdtempSync(path.join(tmpdir(), "mike-tooldocs-"))).spawn);
-    await session.configure(specs);
-    const outcome = await session.execute("for name in tools:\n    print(getattr(tools, name).signature())", {
+    const outcome = await session!.execute("for name in tools:\n    print(getattr(tools, name).signature())", {
       timeoutMs: 20_000,
       onHostRequest: async () => ({ ok: false, error: "no tools here" }),
     });

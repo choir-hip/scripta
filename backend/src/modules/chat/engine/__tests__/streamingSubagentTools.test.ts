@@ -41,6 +41,7 @@ import { localKernelDir } from "./pythonToolIndex";
 const CHILD_TOOLS: Spec[] = [
   ...pythonToolSpecs(TOOLS),
   { name: "mcp_gmail__send", description: "Send an email", parameters: { type: "object", properties: {} } },
+  { name: "deliver_to_thread", description: "Deliver to thread", parameters: { type: "object", properties: {} } },
 ];
 
 /** One cell of the child `key`, in its own kernel; resolves with what its model reads. */
@@ -126,6 +127,20 @@ describe("a subagent's tool calls", () => {
     await runLLMStream(params() as never);
     const options = mocks.runToolCalls.mock.calls[0].at(-1) as { connectorApprovals: boolean };
     expect(options.connectorApprovals).toBe(false);
+  });
+
+  it("refuses deliver_to_thread at call-time inside a subagent even when agent threads are enabled", async () => {
+    vi.stubEnv("CHAT_AGENTS_ENABLED", "true");
+    vi.stubEnv("MATRIX_IDENTITY_ENABLED", "true");
+    mocks.runToolCalls.mockResolvedValue(empty);
+    let out = "";
+    mocks.duringTurn = async () => {
+      out = await childCell("child-c", 'print(await tools.deliver_to_thread(grant_id="g1", kind="external"))');
+    };
+    await runLLMStream(params() as never);
+    const dispatchedCalls = mocks.runToolCalls.mock.calls.flatMap(([calls]) => calls as unknown[]);
+    expect(dispatchedCalls).toEqual([]);
+    expect(out).toContain("Tool 'deliver_to_thread' is not available.");
   });
 
   it("take turns when two subagents write at once, while their reads overlap", async () => {

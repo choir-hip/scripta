@@ -182,6 +182,10 @@ export const TOOL_STUBS: Readonly<Record<string, ToolStub>> = {
     group: "Drafting and editing",
     text: "ask the person to publish a document as a link (they choose who can open it and set any password); the turn pauses until they do.",
   },
+  deliver_to_thread: {
+    group: "Drafting and editing",
+    text: "ask the person to deliver an existing published document or external HTTPS link to an authorized thread via their agent.",
+  },
 
   // Credentials
   vault_secrets: {

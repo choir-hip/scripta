@@ -510,6 +510,56 @@ export const PUBLISH_TOOLS = [
   },
 ];
 
+/**
+ * Offered when agent threads are enabled, the turn is private to the owner,
+ * and the conversation can pause for approval.
+ */
+export const DELIVER_THREAD_TOOLS = [
+  {
+    type: "function",
+    function: {
+      name: "deliver_to_thread",
+      description:
+        "Ask the person to deliver an existing published document or external HTTPS link to one of their authorized threads via their agent. Pass a grant_id handle (never a room id), an embed kind, and either doc_id (for a document in this conversation that already has a live publication) or url (for an external link or an existing published link). Never creates a publication: if a document is not published yet, use publish_document first. By default the turn pauses on an approval card showing the thread label, link host, and any living-link warning; grants with standing permission deliver immediately.",
+      parameters: {
+        type: "object",
+        properties: {
+          grant_id: {
+            type: "string",
+            description: "The grant handle (UUID) identifying the authorized target thread.",
+          },
+          kind: {
+            type: "string",
+            enum: ["document", "image", "video", "audio", "interactive_code", "external"],
+            description: "The embed kind to deliver.",
+          },
+          doc_id: {
+            type: "string",
+            description:
+              "Optional: doc_id in this conversation whose existing live publication should be delivered.",
+          },
+          url: {
+            type: "string",
+            description:
+              "Optional: HTTPS URL to deliver (for an external link or an existing published link).",
+          },
+          title: {
+            type: "string",
+            description:
+              "Optional: concise single-line title (up to 80 characters) for an external link. Ignored for your own publications.",
+          },
+          purpose: {
+            type: "string",
+            description:
+              "Optional: one sentence for the person explaining why this item is being delivered.",
+          },
+        },
+        required: ["grant_id", "kind"],
+      },
+    },
+  },
+];
+
 export const TOOLS = [
   {
     type: "function",

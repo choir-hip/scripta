@@ -10,10 +10,12 @@ import { FileTypeIcon } from "../shared/FileTypeIcon";
 import { ConnectorActionCard } from "../shared/ConnectorActionCard";
 import { AddDocumentsModal } from "../modals/AddDocumentsModal";
 import { SecretRequestField } from "../vault/SecretRequestField";
+import type { DeliverEmbedResponse } from "@mike/contracts";
 import {
     PublishRequestField,
     type PublishedLink,
 } from "../modals/PublishRequestField";
+import { DeliverToThreadRequestField } from "./DeliverToThreadRequestField";
 import {
     LIQUID_GLASS_SUBTLE_CLASS,
     LIQUID_GLASS_TRANSLUCENT_CLASS,
@@ -29,6 +31,7 @@ type AskInputsResponse = Extract<
     AssistantEvent,
     { type: "ask_inputs_response" }
 >;
+type AskInputResponseItem = AskInputsResponse["responses"][number];
 type ApprovalDecision = "approve" | "reject";
 /** A decision made by the handler that is about to submit, before its state lands. */
 type PendingDecision = { id: string; decision: ApprovalDecision };
@@ -36,6 +39,8 @@ type PendingDecision = { id: string; decision: ApprovalDecision };
 type PendingSecret = { id: string; name: string };
 /** A publication created by the handler that is about to submit. */
 type PendingPublication = { id: string; publicationId: string };
+/** A thread delivery approved by the handler that is about to submit. */
+type PendingDelivery = { id: string; deliveryId: string };
 
 const OPEN_TEXT_MAX_LENGTH = 5_000;
 
@@ -68,6 +73,9 @@ export function AskInputPopup({
     const [published, setPublished] = useState<Record<string, PublishedLink>>(
         {},
     );
+    const [delivered, setDelivered] = useState<
+        Record<string, DeliverEmbedResponse>
+    >({});
     const [skipped, setSkipped] = useState<Set<string>>(() => new Set());
     const [confirmed, setConfirmed] = useState<Set<string>>(() => new Set());
     const [submitted, setSubmitted] = useState(false);
@@ -109,7 +117,8 @@ export function AskInputPopup({
             if (
                 item.kind === "approval" ||
                 item.kind === "secret" ||
-                item.kind === "publish"
+                item.kind === "publish" ||
+                item.kind === "deliver_to_thread"
             )
                 return !!answers[item.id];
             if (item.kind === "multi_choice") {
@@ -255,8 +264,31 @@ export function AskInputPopup({
         pendingDecision?: PendingDecision,
         pendingSecret?: PendingSecret,
         pendingPublication?: PendingPublication,
+        pendingDelivery?: PendingDelivery,
     ): AskInputsResponse => {
-        const responses = event.items.map((item) => {
+        const responses: AskInputResponseItem[] = event.items.map(
+            (item): AskInputResponseItem => {
+            if (item.kind === "deliver_to_thread") {
+                const deliveryId =
+                    pendingDelivery?.id === item.id
+                        ? pendingDelivery.deliveryId
+                        : answers[item.id];
+                return deliveryId &&
+                    !skipped.has(item.id) &&
+                    item.id !== pendingSkipId
+                    ? {
+                          id: item.id,
+                          kind: "deliver_to_thread" as const,
+                          decision: "allow" as const,
+                          delivery_id: deliveryId,
+                      }
+                    : {
+                          id: item.id,
+                          kind: "deliver_to_thread" as const,
+                          decision: "decline" as const,
+                          skipped: true,
+                      };
+            }
             if (item.kind === "publish") {
                 const publicationId =
                     pendingPublication?.id === item.id
@@ -307,9 +339,25 @@ export function AskInputPopup({
                         skipped: true,
                     };
                 }
+                if (item.kind === "multi_choice") {
+                    return {
+                        id: item.id,
+                        kind: "multi_choice" as const,
+                        question: item.question,
+                        skipped: true,
+                    };
+                }
+                if (item.kind === "choice") {
+                    return {
+                        id: item.id,
+                        kind: "choice" as const,
+                        question: item.question,
+                        skipped: true,
+                    };
+                }
                 return {
                     id: item.id,
-                    kind: item.kind,
+                    kind: "text" as const,
                     question: item.question,
                     skipped: true,
                 };
@@ -329,10 +377,18 @@ export function AskInputPopup({
                             : selected,
                 };
             }
-            if (item.kind !== "documents") {
+            if (item.kind === "choice") {
                 return {
                     id: item.id,
-                    kind: item.kind,
+                    kind: "choice" as const,
+                    question: item.question,
+                    answer: answers[item.id]?.trim() ?? "",
+                };
+            }
+            if (item.kind === "text") {
+                return {
+                    id: item.id,
+                    kind: "text" as const,
                     question: item.question,
                     answer: answers[item.id]?.trim() ?? "",
                 };
@@ -388,6 +444,13 @@ export function AskInputPopup({
     const buildContent = (response: AskInputsResponse) => {
         const itemsById = new Map(event.items.map((item) => [item.id, item]));
         const lines = response.responses.map((item, index) => {
+            if (item.kind === "deliver_to_thread") {
+                return item.skipped ||
+                    item.decision === "decline" ||
+                    !item.delivery_id
+                    ? `${index + 1}. Declined`
+                    : `${index + 1}. Sent to thread`;
+            }
             if (item.kind === "publish") {
                 const asked = itemsById.get(item.id);
                 const requested =
@@ -431,7 +494,8 @@ export function AskInputPopup({
             (item) =>
                 item.kind !== "approval" &&
                 item.kind !== "secret" &&
-                item.kind !== "publish",
+                item.kind !== "publish" &&
+                item.kind !== "deliver_to_thread",
         );
         // Skipping every question is declining them, not "go ahead with
         // defaults"; say so plainly so the assistant does not start the task.
@@ -454,6 +518,7 @@ export function AskInputPopup({
         pendingDecision?: PendingDecision,
         pendingSecret?: PendingSecret,
         pendingPublication?: PendingPublication,
+        pendingDelivery?: PendingDelivery,
     ) => {
         if (submitted || !onSubmit) return;
         const response = buildResponse(
@@ -461,6 +526,7 @@ export function AskInputPopup({
             pendingDecision,
             pendingSecret,
             pendingPublication,
+            pendingDelivery,
         );
         setSubmitted(true);
         onSubmit(response, buildContent(response), responseFiles(response));
@@ -494,6 +560,20 @@ export function AskInputPopup({
             submit(undefined, undefined, undefined, {
                 id,
                 publicationId: link.publication.id,
+            });
+    };
+
+    const threadDelivered = (id: string, response: DeliverEmbedResponse) => {
+        if (submitted) return;
+        setDelivered((prev) => ({ ...prev, [id]: response }));
+        setAnswers((prev) => ({ ...prev, [id]: response.deliveryId }));
+        setSkippedFor(id, false);
+        setConfirmed((prev) => new Set(prev).add(id));
+        goToNextUnresolved(id);
+        if (!firstUnresolvedId(id))
+            submit(undefined, undefined, undefined, undefined, {
+                id,
+                deliveryId: response.deliveryId,
             });
     };
 
@@ -542,7 +622,10 @@ export function AskInputPopup({
                                                     ? "Credential"
                                                     : item.kind === "publish"
                                                       ? "Publish link"
-                                                      : "Question";
+                                                      : item.kind ===
+                                                          "deliver_to_thread"
+                                                        ? "Send to thread"
+                                                        : "Question";
                                         return (
                                             <TabPillButtonUI
                                                 key={item.id}
@@ -598,6 +681,11 @@ export function AskInputPopup({
                                         ) : activeItem.kind === "publish" ? (
                                             <p className="text-sm text-gray-800">
                                                 Publish this as a link?
+                                            </p>
+                                        ) : activeItem.kind ===
+                                          "deliver_to_thread" ? (
+                                            <p className="text-sm text-gray-800">
+                                                Send this item to your thread?
                                             </p>
                                         ) : (
                                             <p className="text-sm text-gray-800">
@@ -742,6 +830,25 @@ export function AskInputPopup({
                                                 setSkippedFor(activeItem.id)
                                             }
                                         />
+                                    ) : activeItem.kind ===
+                                      "deliver_to_thread" ? (
+                                        <DeliverToThreadRequestField
+                                            item={activeItem}
+                                            delivered={delivered[activeItem.id]}
+                                            disabled={
+                                                submitted ||
+                                                skipped.has(activeItem.id)
+                                            }
+                                            onDelivered={(response) =>
+                                                threadDelivered(
+                                                    activeItem.id,
+                                                    response,
+                                                )
+                                            }
+                                            onDecline={() =>
+                                                setSkippedFor(activeItem.id)
+                                            }
+                                        />
                                     ) : activeItem.kind === "text" ? (
                                         <OpenTextInput
                                             item={activeItem}
@@ -835,9 +942,10 @@ export function AskInputPopup({
                             )}
                             {!submitted &&
                                 activeItem.kind !== "approval" &&
-                                // A publish card has Don't publish beside
-                                // Publish, until it is declined.
-                                (activeItem.kind !== "publish" ||
+                                // Publish and thread-delivery cards show their own decline
+                                // action beside their primary action, until declined.
+                                ((activeItem.kind !== "publish" &&
+                                    activeItem.kind !== "deliver_to_thread") ||
                                     skipped.has(activeItem.id)) && (
                                 <div className="mt-auto flex items-center justify-end gap-2 pt-3">
                                     <button
@@ -854,10 +962,15 @@ export function AskInputPopup({
                                             ? "Unskip"
                                             : activeItem.kind === "publish"
                                               ? "Don't publish"
-                                              : "Skip"}
+                                              : activeItem.kind ===
+                                                  "deliver_to_thread"
+                                                ? "Decline"
+                                                : "Skip"}
                                     </button>
                                     {activeItem.kind !== "secret" &&
-                                        activeItem.kind !== "publish" && (
+                                        activeItem.kind !== "publish" &&
+                                        activeItem.kind !==
+                                            "deliver_to_thread" && (
                                     <PillButtonUI
                                         tone="black"
                                         size="xs"

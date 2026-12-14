@@ -79,6 +79,7 @@ describe("subagent types", () => {
     it.each([
         [{ tools: "read_document, delegate" }, "tool delegate is never given to a subagent"],
         [{ tools: "ask_inputs" }, "tool ask_inputs is never given to a subagent"],
+        [{ tools: "deliver_to_thread" }, "tool deliver_to_thread is never given to a subagent"],
         [{ tools: "*, read_document" }, "tools: * stands alone"],
         [{ tools: "" }, "tools must be * or list at least one tool"],
         [{ name: "Document-Review" }, "name must be snake_case"],
@@ -327,9 +328,11 @@ describe("subagent host", () => {
     });
 
     it("gives a general child every tool the parent has, except delegate, ask_inputs and memory", async () => {
-        const { host, promptSection } = await createSubagentHost(
-            args({ types: new Map([[generalType.name, generalType]]) }).hostArgs,
-        );
+        const base = args({ types: new Map([[generalType.name, generalType]]) }).hostArgs;
+        const { host, promptSection } = await createSubagentHost({
+            ...base,
+            offeredTools: [...base.offeredTools, schema("deliver_to_thread")],
+        });
         expect(promptSection).toContain("- general:");
         const spec = (await host.prepare({ type: "general", task: "x" })) as SubagentSpec;
         expect(spec.tools).toEqual(["run_python"]);
@@ -339,6 +342,7 @@ describe("subagent host", () => {
             "edit_document",
             "web_search",
         ]);
+        expect(pythonFunctionNames(spec.instructions)).not.toContain("deliver_to_thread");
     });
 
     it("runs the child's cells in a kernel of its own, refuses other tools, and ends the kernel on cleanup", async () => {

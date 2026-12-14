@@ -115,7 +115,31 @@ export type AskInputItem =
     }
   | ConnectorApprovalItem
   | SecretRequestItem
-  | PublishRequestItem;
+  | PublishRequestItem
+  | DeliverToThreadRequestItem;
+
+/**
+ * The assistant asks the owner to deliver an existing published document or
+ * external HTTPS link to an authorized thread via their agent. Never carries
+ * Matrix room IDs or agent IDs, and never creates a publication.
+ */
+export type DeliverToThreadRequestItem = {
+  id: string;
+  kind: "deliver_to_thread";
+  grant_id: string;
+  /** Owner's own label for the target thread; never a Matrix room ID or room name. */
+  grant_label: string;
+  embed_kind: ArtifactEmbedKind;
+  url: string;
+  host: string;
+  title: string | null;
+  is_own_publication: boolean;
+  version_n: number | null;
+  living: boolean;
+  access: ArtifactEmbedAccess;
+  /** Why the assistant suggests delivering this item; shown as untrusted text. */
+  purpose: string;
+};
 
 /**
  * The assistant asks the user to publish a document as a link
@@ -285,6 +309,15 @@ export type AskInputResponseItem =
       audience?: "public" | "password";
       require_sign_in?: boolean;
       expires_at?: string | null;
+    }
+  | {
+      id: string;
+      kind: "deliver_to_thread";
+      /** Decision made on the thread delivery approval card. */
+      decision?: "allow" | "decline";
+      /** Delivery row id returned on allow; never a Matrix event or room id. */
+      delivery_id?: string;
+      skipped?: boolean;
     };
 
 export type AskInputsResponseRequest = {
@@ -1195,6 +1228,9 @@ export interface DeliverEmbedRequest {
   mimeType?: string | null;
   sizeBytes?: number | null;
 }
+
+/** Typed delivery request for POST /agent-threads/grants/:grantId/deliver (owner approval). */
+export type OwnerDeliverEmbedRequest = Omit<DeliverEmbedRequest, "grantId">;
 
 export interface DeliverEmbedResponse {
   deliveryId: string;

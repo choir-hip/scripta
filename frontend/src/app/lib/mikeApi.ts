@@ -71,6 +71,7 @@ import type {
     CreateSafetyBlockRequest,
     CreateSafetyReportRequest,
     CreatedComputerDevice,
+    DeliverEmbedResponse,
     MatrixAccountResponse,
     MatrixContact,
     MatrixContactsResolveRequest,
@@ -80,6 +81,7 @@ import type {
     MatrixDevicesResponse,
     MatrixSessionResponse,
     MessageOrigin,
+    OwnerDeliverEmbedRequest,
     SafetyBlockEntry,
     SafetyReportResponse,
     TermsAcceptanceStatusResponse,
@@ -659,10 +661,32 @@ export async function removeAllMatrixDevices(): Promise<MatrixDevicesRemovedResp
 }
 
 export type {
+    DeliverEmbedResponse,
     MatrixContact,
     MatrixContactsResolveRequest,
     MatrixContactsResolveResponse,
+    OwnerDeliverEmbedRequest,
 };
+
+/**
+ * Deliver a typed embed to an authorized thread on the owner's behalf
+ * (`POST /agent-threads/grants/:grantId/deliver`).
+ */
+export async function deliverToAgentThread(
+    grantId: string,
+    payload: OwnerDeliverEmbedRequest,
+    signal?: AbortSignal,
+): Promise<DeliverEmbedResponse> {
+    return apiRequest<DeliverEmbedResponse>(
+        `/agent-threads/grants/${encodeURIComponent(grantId)}/deliver`,
+        {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+            signal,
+        },
+    );
+}
 
 /**
  * Resolve colleagues in one organisation who have an active chat account

@@ -100,6 +100,7 @@ const PERSONAL = {
   gmail: "gmail_search_messages",
   calendar: "google_calendar_list_events",
   computer: "computer_observe",
+  deliver: "deliver_to_thread",
 } as const;
 const PERSONAL_NAMES = Object.values(PERSONAL);
 // What each source would put in front of the model besides a tool name.
@@ -186,6 +187,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   offered.tools = null;
   vi.stubEnv("CODE_MODE_LOCAL_KERNEL_DIR", kernelDir);
+  vi.stubEnv("CHAT_AGENTS_ENABLED", "true");
+  vi.stubEnv("MATRIX_IDENTITY_ENABLED", "true");
   configureSender();
 });
 afterEach(() => vi.unstubAllEnvs());
@@ -202,7 +205,7 @@ describe("isPersonalTool", () => {
 });
 
 describe("a private turn (control)", () => {
-  it("offers the sender's connectors and computer", async () => {
+  it("offers the sender's connectors, computer, and deliver_to_thread", async () => {
     await runLLMStream(baseParams() as never);
     const names = pythonToolNames(request());
     for (const name of PERSONAL_NAMES) expect(names).toContain(name);
@@ -210,6 +213,28 @@ describe("a private turn (control)", () => {
     expect(builders.mcp).toHaveBeenCalledWith("sender", expect.anything());
     expect(builders.devices).toHaveBeenCalledWith(expect.anything(), "sender");
     for (const name of PERSONAL_NAMES) expect(offered.tools).toContain(name);
+  });
+
+  it("withholds and refuses deliver_to_thread when CHAT_AGENTS_ENABLED is off, in Auto Mode, or non-interactive", async () => {
+    for (const [envAgents, extra] of [
+      ["false", {}],
+      ["true", { autoMode: true }],
+      ["true", { includeAskInputs: false }],
+    ] as const) {
+      vi.clearAllMocks();
+      vi.stubEnv("CHAT_AGENTS_ENABLED", envAgents);
+      await runLLMStream({ ...baseParams(), ...extra } as never);
+      expect(pythonToolNames(request())).not.toContain(PERSONAL.deliver);
+
+      const results = await forceCalls(extra);
+      expect(dispatched()).not.toContain(PERSONAL.deliver);
+      const deliverResult = results.find(
+        (r) => r.tool_use_id === `forced-${PERSONAL_NAMES.indexOf(PERSONAL.deliver)}`,
+      );
+      expect(deliverResult?.content).toBe(
+        JSON.stringify({ error: `Tool '${PERSONAL.deliver}' is not available.` }),
+      );
+    }
   });
 
   it("runs a call for one", async () => {
@@ -251,7 +276,9 @@ describe.each(AUDIENCES)("%s", (_label, audience) => {
 
   it("holds in Auto Mode, before any classifier sees the call", async () => {
     const results = await forceCalls({ ...audience(), autoMode: true });
-    expect(dispatched()).not.toEqual(expect.arrayContaining([expect.stringMatching(/^(mcp_|google_|gmail_|computer_)/)]));
+    expect(dispatched()).not.toEqual(
+      expect.arrayContaining([expect.stringMatching(/^(mcp_|google_|gmail_|computer_|deliver_to_thread)/)]),
+    );
     for (const [i, name] of PERSONAL_NAMES.entries()) {
       expect(results[i]!.content).toBe(JSON.stringify({ error: `Tool '${name}' is not available.` }));
     }

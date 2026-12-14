@@ -200,7 +200,7 @@ function isMimeAllowedForKind(kind: ArtifactEmbedKind, mimeType: unknown): mimeT
  * Agent-supplied titles for external URLs NEVER pass through here and are
  * rejected strictly by `validateEmbed`.
  */
-function normalizePublicationTitle(rawTitle: string): string | null {
+export function normalizePublicationTitle(rawTitle: string): string | null {
   let withoutLoneSurrogates = "";
   for (let i = 0; i < rawTitle.length; i += 1) {
     const code = rawTitle.charCodeAt(i);

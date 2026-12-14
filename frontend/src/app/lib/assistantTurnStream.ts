@@ -7,6 +7,7 @@ import type { AssistantEvent, Citation } from "@/app/components/shared/types";
 import type { AssistantTurnHandle } from "@/app/lib/assistantTurns";
 import type {
     ConnectorApprovalItem,
+    DeliverToThreadRequestItem,
     PublishRequestItem,
     SecretRequestItem,
     StepSummary,
@@ -84,6 +85,37 @@ function isPublishRequestItem(
         (item.audience === "public" || item.audience === "password") &&
         typeof item.require_sign_in === "boolean" &&
         (item.expires_in_days === null || typeof item.expires_in_days === "number") &&
+        typeof item.purpose === "string"
+    );
+}
+
+const DELIVER_EMBED_KINDS = new Set([
+    "document",
+    "image",
+    "video",
+    "audio",
+    "interactive_code",
+    "external",
+]);
+
+/** A thread delivery approval card the server built (deliver_to_thread). */
+function isDeliverToThreadRequestItem(
+    item: Record<string, unknown>,
+): item is DeliverToThreadRequestItem {
+    return (
+        item.kind === "deliver_to_thread" &&
+        hasText(item.id) &&
+        hasText(item.grant_id) &&
+        hasText(item.grant_label) &&
+        typeof item.embed_kind === "string" &&
+        DELIVER_EMBED_KINDS.has(item.embed_kind) &&
+        hasText(item.url) &&
+        hasText(item.host) &&
+        (item.title === null || typeof item.title === "string") &&
+        typeof item.is_own_publication === "boolean" &&
+        (item.version_n === null || typeof item.version_n === "number") &&
+        typeof item.living === "boolean" &&
+        (item.access === null || item.access === "open" || item.access === "gated") &&
         typeof item.purpose === "string"
     );
 }
@@ -1239,10 +1271,20 @@ export async function consumeAssistantTurnStream(
               if (isConnectorApprovalItem(row)) acc.push(row);
               return acc;
             }
-            // Publish cards and credential requests are built by the server
-            // too: keep them whole, or the live pause shows no card at all.
-            if (row.kind === "publish" || row.kind === "secret") {
-              if (isPublishRequestItem(row) || isSecretRequestItem(row)) acc.push(row);
+            // Publish cards, thread delivery cards, and credential requests are built
+            // by the server too: keep them whole, or the live pause shows no card at all.
+            if (
+                row.kind === "publish" ||
+                row.kind === "secret" ||
+                row.kind === "deliver_to_thread"
+            ) {
+              if (
+                  isPublishRequestItem(row) ||
+                  isSecretRequestItem(row) ||
+                  isDeliverToThreadRequestItem(row)
+              ) {
+                  acc.push(row);
+              }
               return acc;
             }
             const id =

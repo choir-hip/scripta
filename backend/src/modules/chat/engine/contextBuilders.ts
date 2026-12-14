@@ -306,7 +306,11 @@ export async function enrichWithPriorEvents(
         unknown
       >[];
       const count = items.filter(
-        (item) => item?.kind !== "approval" && item?.kind !== "secret" && item?.kind !== "publish",
+        (item) =>
+          item?.kind !== "approval" &&
+          item?.kind !== "secret" &&
+          item?.kind !== "publish" &&
+          item?.kind !== "deliver_to_thread",
       ).length;
       if (count > 0)
         lines.push(`- asked user for ${count} input${count === 1 ? "" : "s"}`);
@@ -317,6 +321,16 @@ export async function enrichWithPriorEvents(
         }
         if (item?.kind === "publish") {
           lines.push(`- asked user to publish ${untrustedRef(item.filename)} as a link`);
+          continue;
+        }
+        if (item?.kind === "deliver_to_thread") {
+          const itemTitle =
+            typeof item.title === "string" && item.title.trim()
+              ? item.title
+              : item.host;
+          lines.push(
+            `- asked user to deliver ${untrustedRef(itemTitle)} to thread ${untrustedRef(item.grant_label)}`,
+          );
           continue;
         }
         if (item?.kind !== "approval") continue;
@@ -369,6 +383,14 @@ export async function enrichWithPriorEvents(
         const row = response as Record<string, unknown>;
         if (row.kind === "publish") {
           lines.push(publishedLine(row, untrustedRef));
+          continue;
+        }
+        if (row.kind === "deliver_to_thread") {
+          lines.push(
+            row.skipped || row.decision === "decline" || typeof row.delivery_id !== "string"
+              ? "- user declined delivering the item to the thread"
+              : "- user allowed delivery to the thread; it has been queued",
+          );
           continue;
         }
         if (row.kind === "secret") {
@@ -875,7 +897,8 @@ export function parseAskInputsResponsePayload(
           kind !== "documents" &&
           kind !== "approval" &&
           kind !== "secret" &&
-          kind !== "publish")
+          kind !== "publish" &&
+          kind !== "deliver_to_thread")
       )
         return null;
       if (kind === "publish") {
@@ -883,6 +906,13 @@ export function parseAskInputsResponsePayload(
         const publicationId = cleanAskInputResponseId(current.publication_id);
         if (skipped || !publicationId) return { id, kind, skipped: true };
         return { id, kind, publication_id: publicationId };
+      }
+      if (kind === "deliver_to_thread") {
+        const deliveryId = cleanAskInputResponseId(current.delivery_id);
+        if (skipped || current.decision === "decline" || !deliveryId) {
+          return { id, kind, decision: "decline", skipped: true };
+        }
+        return { id, kind, decision: "allow", delivery_id: deliveryId };
       }
       if (kind === "secret") {
         const name = typeof current.secret_name === "string" ? current.secret_name.trim() : "";
@@ -1114,6 +1144,25 @@ function canonicalAskInputsResponses(
       continue;
     }
     if (answer.kind === "publish" || item.kind === "publish") return null;
+    if (item.kind === "deliver_to_thread" && answer.kind === "deliver_to_thread") {
+      canonical.push(
+        !answer.skipped && answer.decision !== "decline" && answer.delivery_id
+          ? {
+              id: item.id,
+              kind: "deliver_to_thread",
+              decision: "allow",
+              delivery_id: answer.delivery_id,
+            }
+          : {
+              id: item.id,
+              kind: "deliver_to_thread",
+              decision: "decline",
+              skipped: true,
+            },
+      );
+      continue;
+    }
+    if (answer.kind === "deliver_to_thread" || item.kind === "deliver_to_thread") return null;
     if (answer.skipped) {
       canonical.push(
         item.kind === "documents"

@@ -5,6 +5,7 @@ import {
     createMatrixSession,
     createSafetyBlock,
     deleteSafetyBlock,
+    deliverToAgentThread,
     getChatTermsStatus,
     getMatrixAccount,
     INTERNAL_ERROR_MESSAGE,
@@ -125,6 +126,37 @@ describe("chat bridge API", () => {
             signal: controller.signal,
         });
         expect(calls()[0].url).toMatch(/\/api\/matrix\/contacts\/resolve$/);
+    });
+
+    it("delivers an owner-approved embed with POST /agent-threads/grants/:grantId/deliver", async () => {
+        const delivery = {
+            deliveryId: "del-1",
+            state: "queued",
+            eventId: null,
+            refusalCode: null,
+            duplicate: false,
+        };
+        fetchMock.mockResolvedValueOnce(json(delivery, 202));
+        const controller = new AbortController();
+        const payload = {
+            txnId: "txn-1",
+            kind: "external" as const,
+            url: "https://example.org/brief.pdf",
+            title: "Brief",
+        };
+        await expect(deliverToAgentThread("grant/1", payload, controller.signal)).resolves.toEqual(delivery);
+        expect(calls()[0]).toMatchObject({
+            method: "POST",
+            body: JSON.stringify(payload),
+            signal: controller.signal,
+        });
+        expect(calls()[0].url).toMatch(/\/api\/agent-threads\/grants\/grant%2F1\/deliver$/);
+
+        fetchMock.mockResolvedValueOnce(json({ detail: "Grant revoked", code: "grant_revoked" }, 403));
+        await expect(deliverToAgentThread("grant-1", payload)).rejects.toMatchObject({
+            status: 403,
+            code: "grant_revoked",
+        });
     });
 });
 

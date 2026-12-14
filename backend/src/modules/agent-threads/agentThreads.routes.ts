@@ -4,6 +4,7 @@
 //   POST   /agent-threads/grants                                      mint a pending write-only thread grant
 //   DELETE /agent-threads/grants/:grantId                             revoke caller's own grant (reason: owner)
 //   GET    /agent-threads/grants/:grantId/deliveries                  list content-free delivery statuses
+//   POST   /agent-threads/grants/:grantId/deliver                     owner-approved typed DeliverEmbed
 //   POST   /agent-threads/principals/:principalId/credentials         mint one external-runtime bearer token
 //   GET    /agent-threads/principals/:principalId/credentials         list credential metadata (never secret)
 //   DELETE /agent-threads/principals/:principalId/credentials/:id     revoke a delivery credential
@@ -34,9 +35,10 @@ import {
 
 export const agentThreadsRouter = Router();
 
-const DELIVER_ALLOWED_KEYS = new Set<string>([
-  "grantId",
-  "grant_id",
+import type { DeliverEmbedResult } from "./agentThreads.types";
+import type { ServiceResult } from "../../lib/serviceResult";
+
+const OWNER_DELIVER_ALLOWED_KEYS = new Set<string>([
   "txnId",
   "txn_id",
   "kind",
@@ -46,6 +48,12 @@ const DELIVER_ALLOWED_KEYS = new Set<string>([
   "mime_type",
   "sizeBytes",
   "size_bytes",
+]);
+
+const DELIVER_ALLOWED_KEYS = new Set<string>([
+  "grantId",
+  "grant_id",
+  ...OWNER_DELIVER_ALLOWED_KEYS,
 ]);
 
 const CREDENTIAL_ALLOWED_KEYS = new Set<string>(["label"]);
@@ -275,6 +283,93 @@ agentThreadsRouter.delete(
   }),
 );
 
+function parseDeliverPayload(
+  rawBody: unknown,
+  allowedKeys: ReadonlySet<string>,
+  requireGrantId: boolean,
+):
+  | {
+      ok: true;
+      grantId: unknown;
+      txnId: unknown;
+      kind: unknown;
+      url: unknown;
+      title: unknown;
+      mimeType: unknown;
+      sizeBytes: unknown;
+    }
+  | { ok: false; detail: string } {
+  if (!isPlainJsonObject(rawBody)) {
+    return { ok: false, detail: "Request body must be a typed DeliverEmbed JSON object." };
+  }
+  for (const key of Object.keys(rawBody)) {
+    if (!allowedKeys.has(key)) {
+      return { ok: false, detail: "Request body contains unsupported fields." };
+    }
+  }
+  const grantIdPick = requireGrantId
+    ? pickAlias(rawBody, "grantId", "grant_id")
+    : ({ ok: true, value: undefined } as const);
+  const txnIdPick = pickAlias(rawBody, "txnId", "txn_id");
+  const mimeTypePick = pickAlias(rawBody, "mimeType", "mime_type");
+  const sizeBytesPick = pickAlias(rawBody, "sizeBytes", "size_bytes");
+  if (!grantIdPick.ok || !txnIdPick.ok || !mimeTypePick.ok || !sizeBytesPick.ok) {
+    return { ok: false, detail: "Request body contains conflicting duplicate fields." };
+  }
+  return {
+    ok: true,
+    grantId: grantIdPick.value,
+    txnId: txnIdPick.value,
+    kind: rawBody.kind,
+    url: rawBody.url,
+    title: rawBody.title,
+    mimeType: mimeTypePick.value,
+    sizeBytes: sizeBytesPick.value,
+  };
+}
+
+function sendDeliverOutcome(res: Response, result: ServiceResult<DeliverEmbedResult>): void {
+  if (!result.ok) {
+    if (result.kind !== "error" && result.code && DELIVERY_RATE_LIMIT_CODES.has(result.code)) {
+      res.status(429).json({ code: result.code, detail: result.detail });
+      return;
+    }
+    sendServiceFailure(res, result);
+    return;
+  }
+  res.status(result.data.duplicate ? 200 : 202).json(result.data);
+}
+
+agentThreadsRouter.post(
+  "/grants/:grantId/deliver",
+  noStore,
+  requireAuth,
+  requireEnabled,
+  grantsWriteLimiter,
+  requireMfaIfEnrolled,
+  asyncRoute(async (req, res) => {
+    const parsed = parseDeliverPayload(req.body, OWNER_DELIVER_ALLOWED_KEYS, false);
+    if (!parsed.ok) {
+      return void res.status(400).json({
+        code: "invalid_deliver_embed",
+        detail: parsed.detail,
+      });
+    }
+
+    const result = await deliverEmbed(createDb(), {
+      grantId: req.params.grantId,
+      txnId: parsed.txnId,
+      kind: parsed.kind,
+      url: parsed.url,
+      title: parsed.title,
+      mimeType: parsed.mimeType,
+      sizeBytes: parsed.sizeBytes,
+      callerOwnerUserId: res.locals.userId as string,
+    });
+    sendDeliverOutcome(res, result);
+  }),
+);
+
 agentThreadsRouter.post(
   "/deliver",
   noStore,
@@ -301,51 +396,25 @@ agentThreadsRouter.post(
       });
     }
 
-    const rawBody = req.body as unknown;
-    if (!isPlainJsonObject(rawBody)) {
+    const parsed = parseDeliverPayload(req.body, DELIVER_ALLOWED_KEYS, true);
+    if (!parsed.ok) {
       return void res.status(400).json({
         code: "invalid_deliver_embed",
-        detail: "Request body must be a typed DeliverEmbed JSON object.",
-      });
-    }
-    for (const key of Object.keys(rawBody)) {
-      if (!DELIVER_ALLOWED_KEYS.has(key)) {
-        return void res.status(400).json({
-          code: "invalid_deliver_embed",
-          detail: "Request body contains unsupported fields.",
-        });
-      }
-    }
-
-    const grantIdPick = pickAlias(rawBody, "grantId", "grant_id");
-    const txnIdPick = pickAlias(rawBody, "txnId", "txn_id");
-    const mimeTypePick = pickAlias(rawBody, "mimeType", "mime_type");
-    const sizeBytesPick = pickAlias(rawBody, "sizeBytes", "size_bytes");
-    if (!grantIdPick.ok || !txnIdPick.ok || !mimeTypePick.ok || !sizeBytesPick.ok) {
-      return void res.status(400).json({
-        code: "invalid_deliver_embed",
-        detail: "Request body contains conflicting duplicate fields.",
+        detail: parsed.detail,
       });
     }
 
     const result = await deliverEmbed(db, {
-      grantId: grantIdPick.value,
-      txnId: txnIdPick.value,
-      kind: rawBody.kind,
-      url: rawBody.url,
-      title: rawBody.title,
-      mimeType: mimeTypePick.value,
-      sizeBytes: sizeBytesPick.value,
+      grantId: parsed.grantId,
+      txnId: parsed.txnId,
+      kind: parsed.kind,
+      url: parsed.url,
+      title: parsed.title,
+      mimeType: parsed.mimeType,
+      sizeBytes: parsed.sizeBytes,
       callerPrincipalId: authRes.data.principalId,
     });
-    if (!result.ok) {
-      if (result.kind !== "error" && result.code && DELIVERY_RATE_LIMIT_CODES.has(result.code)) {
-        return void res.status(429).json({ code: result.code, detail: result.detail });
-      }
-      return void sendServiceFailure(res, result);
-    }
-
-    res.status(result.data.duplicate ? 200 : 202).json(result.data);
+    sendDeliverOutcome(res, result);
   }),
 );
 
