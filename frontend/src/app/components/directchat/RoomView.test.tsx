@@ -931,4 +931,82 @@ describe("RoomView safety moderation, blocking, mute, and context sharing (S8b)"
         await user.click(screen.getByRole("button", { name: "Submit report" }));
         await waitFor(() => expect(submitReport).toHaveBeenCalledTimes(1));
     });
+
+    it("forwards embedOriginConfig to ArtifactEmbedCard so subdomain interactive_code mounts a sandboxed iframe on click", async () => {
+        const user = userEvent.setup();
+        const agentState = deriveRoomAgentState(
+            { [ALICE]: [AGENT_ID] },
+            { [AGENT_ID]: { owner: ALICE, runtime: "private-agent" } },
+            { [ALICE]: { m: "join", n: "Alice" } },
+        );
+        const interactiveEntry: TimelineEntry = {
+            key: "ev-interactive",
+            eventId: "$ev-interactive",
+            txnId: null,
+            sender: AGENT_ID,
+            ts: 1_700_000_000_000,
+            state: {
+                s: "decrypted",
+                content: {
+                    kind: "embed",
+                    embed: {
+                        v: 1,
+                        kind: "interactive_code",
+                        url: "https://tok1.pub.example.com/",
+                        title: "Interactive Brief",
+                        mime_type: "text/html",
+                        version: { n: 2, living: true },
+                        access: "open",
+                        size_bytes: 1024,
+                        agent_attribution: {
+                            principal: AGENT_ID,
+                            on_behalf_of: ALICE,
+                            runtime: "private-agent",
+                        },
+                    },
+                    ownerConfirmed: true,
+                },
+                senderKind: "agent",
+                trust: "unverified",
+                shield: { color: "red", code: "unverified", message: null },
+                caution: null,
+            },
+        };
+
+        const { container } = render(
+            <RoomView
+                room={makeRoom({
+                    roomId: ROOM,
+                    name: "Working Group",
+                    directWith: null,
+                    agents: agentState,
+                })}
+                ownUserId={ALICE}
+                members={[
+                    { userId: ALICE, membership: "join", displayName: "Alice", powerLevel: 100 },
+                    { userId: AGENT_ID, membership: "join", displayName: "Agent", powerLevel: 0 },
+                ]}
+                timeline={{ roomId: ROOM, entries: [interactiveEntry], hasOlder: false }}
+                status={DEFAULT_SYNC_STATUS}
+                draft=""
+                onDraftChange={vi.fn()}
+                onSend={vi.fn(() => ({ ok: true as const, key: "k1" }))}
+                onRetrySend={vi.fn()}
+                onDiscardSend={vi.fn()}
+                onLoadOlder={vi.fn(async () => ({ ok: true }))}
+                onAcknowledgeContentLoss={vi.fn()}
+                embedOriginConfig={{
+                    contentBaseUrl: "https://pub.example.com",
+                    contentUrlStyle: "subdomain",
+                }}
+            />,
+        );
+
+        expect(container.querySelector("iframe")).toBeNull();
+        await user.click(screen.getByRole("button", { name: "Load interactive content" }));
+        const iframe = container.querySelector("iframe");
+        expect(iframe).not.toBeNull();
+        expect(iframe?.getAttribute("sandbox")).toBe("allow-scripts");
+        expect(iframe?.getAttribute("referrerpolicy")).toBe("no-referrer");
+    });
 });

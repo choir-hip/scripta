@@ -58,6 +58,8 @@ const AGENT_THREAD_GRANT_COLUMNS = [
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MATRIX_ROOM_ID_PATTERN =
   /^![A-Za-z0-9._~+-]+:(?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?$/;
+// Matrix room v12+ (MSC4291) room IDs are `!` followed by the unpadded base64url digest (no `:server_name`).
+const MATRIX_V12_ROOM_ID_PATTERN = /^![A-Za-z0-9._~+-]{32,254}$/;
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHARS_PATTERN = /[\u0000-\u001f\u007f]/;
 
@@ -88,7 +90,11 @@ function isValidUuid(value: unknown): value is string {
 }
 
 function isValidRoomId(value: unknown): value is string {
-  return typeof value === "string" && value.length <= 255 && MATRIX_ROOM_ID_PATTERN.test(value);
+  return (
+    typeof value === "string" &&
+    value.length <= 255 &&
+    (MATRIX_ROOM_ID_PATTERN.test(value) || MATRIX_V12_ROOM_ID_PATTERN.test(value))
+  );
 }
 
 function validateLabel(raw: unknown): ServiceResult<string> {

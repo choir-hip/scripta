@@ -3,6 +3,7 @@
 import { notFound } from "next/navigation";
 import { connection } from "next/server";
 import { chatClientEnabled } from "@/app/lib/chat/clientFlag";
+import { readEmbedOriginConfig } from "@/app/lib/chat/embedOriginConfig";
 import { ChatRouteEntry } from "../ChatRouteEntry";
 
 function safeDecode(value: string): string {
@@ -23,5 +24,10 @@ export default async function ChatRoomPage({
         notFound();
     }
     const { roomId } = await params;
-    return <ChatRouteEntry initialRoomId={safeDecode(roomId)} />;
+    return (
+        <ChatRouteEntry
+            initialRoomId={safeDecode(roomId)}
+            embedOriginConfig={readEmbedOriginConfig()}
+        />
+    );
 }

@@ -410,6 +410,10 @@ describe("createAgentThreadGrant", () => {
       checkRoomMembership: async () => ({ ok: true as const, joined: true }),
     };
 
+    const v12RoomId = `!${"A0_b-1".repeat(7)}x`;
+    const v12Res = await createAgentThreadGrant(db, { ownerUserId: OWNER_A, principalId: PRINCIPAL_A1, roomId: v12RoomId, label: "Room v12" }, deps);
+    expect(v12Res).toMatchObject({ ok: true, data: { room_id: v12RoomId } });
+
     const badRoomIds = ["", "room1:home-a.test", "!room1", "!:home-a.test", "!room 1:home-a.test", "@user:home-a.test"];
     for (const roomId of badRoomIds) {
       const res = await createAgentThreadGrant(db, { ownerUserId: OWNER_A, principalId: PRINCIPAL_A1, roomId, label: "Room" }, deps);

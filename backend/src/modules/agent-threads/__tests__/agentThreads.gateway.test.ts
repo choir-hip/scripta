@@ -1635,4 +1635,203 @@ describe("agentThreads.gateway & sync", () => {
     expect(res).toEqual({ ok: false, reason: "invalid-target-user" });
     expect(connectSpy).not.toHaveBeenCalled();
   });
+
+  it("retries activating a still-pending joined room on later sync passes after a retryable state publish failure", async () => {
+    const { db, tables } = makeFakeDb({
+      principals: [makePrincipal()],
+      grants: [makeGrant({ state: "pending", activated_at: null })],
+    });
+    const { port } = makeMockPort();
+    const { client, sendAgentPrincipalState } = makeMockClient([
+      {
+        nextBatch: "s1",
+        toDevice: [],
+        toDeviceDroppedCount: 0,
+        deviceLists: { changed: [], left: [] },
+        oneTimeKeyCounts: {},
+        unusedFallbackKeyTypes: [],
+        rooms: {
+          invite: {},
+          join: {
+            [ROOM_ID]: {
+              stateEvents: [
+                {
+                  type: "m.room.encryption",
+                  state_key: "",
+                  sender: OWNER_MATRIX_ID,
+                  content: { algorithm: HYBRID_ROOM_ALGORITHM },
+                },
+                {
+                  type: "m.room.member",
+                  state_key: OWNER_MATRIX_ID,
+                  sender: OWNER_MATRIX_ID,
+                  content: { membership: "join" },
+                },
+                {
+                  type: "m.room.member",
+                  state_key: AGENT_USER_ID,
+                  sender: AGENT_USER_ID,
+                  content: { membership: "join" },
+                },
+                {
+                  type: "x.agent.grant",
+                  state_key: OWNER_MATRIX_ID,
+                  sender: OWNER_MATRIX_ID,
+                  content: { v: 1, agents: [AGENT_USER_ID] },
+                },
+              ],
+            },
+          },
+          leave: {},
+        },
+      },
+      {
+        nextBatch: "s2",
+        toDevice: [],
+        toDeviceDroppedCount: 0,
+        deviceLists: { changed: [], left: [] },
+        oneTimeKeyCounts: {},
+        unusedFallbackKeyTypes: [],
+        rooms: { invite: {}, join: {}, leave: {} },
+      },
+    ]);
+
+    sendAgentPrincipalState.mockResolvedValueOnce({
+      ok: false,
+      code: "rate-limited",
+      status: 429,
+      retryable: true,
+      retryAfterMs: 1_500,
+    } as never);
+
+    const roomStates = createAgentRoomStateStore();
+    const first = await runAgentSyncPass(
+      db,
+      {
+        principalId: PRINCIPAL_ID,
+        agentUserId: AGENT_USER_ID,
+        ownerUserId: OWNER_USER_ID,
+        ownerMatrixUserId: OWNER_MATRIX_ID,
+        runtime: "private-agent",
+        since: null,
+        roomStates,
+      },
+      { client, port },
+    );
+    expect(first.ok).toBe(true);
+    if (first.ok) {
+      expect(first.summary.activatedRoomIds).toEqual([]);
+    }
+    expect(tables.agent_thread_grants[0]?.state).toBe("pending");
+
+    const second = await runAgentSyncPass(
+      db,
+      {
+        principalId: PRINCIPAL_ID,
+        agentUserId: AGENT_USER_ID,
+        ownerUserId: OWNER_USER_ID,
+        ownerMatrixUserId: OWNER_MATRIX_ID,
+        runtime: "private-agent",
+        since: "s1",
+        roomStates,
+      },
+      { client, port },
+    );
+    expect(second.ok).toBe(true);
+    if (second.ok) {
+      expect(second.summary.activatedRoomIds).toEqual([ROOM_ID]);
+    }
+    expect(tables.agent_thread_grants[0]?.state).toBe("active");
+    expect(sendAgentPrincipalState).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries joining a verified invite on later sync passes after a retryable join failure", async () => {
+    const { db } = makeFakeDb({
+      principals: [makePrincipal()],
+      grants: [makeGrant({ state: "pending", activated_at: null })],
+    });
+    const { port } = makeMockPort();
+    const { client, joinRoom } = makeMockClient([
+      {
+        nextBatch: "s1",
+        toDevice: [],
+        toDeviceDroppedCount: 0,
+        deviceLists: { changed: [], left: [] },
+        oneTimeKeyCounts: {},
+        unusedFallbackKeyTypes: [],
+        rooms: {
+          invite: {
+            [ROOM_ID]: {
+              inviteStateEvents: [
+                {
+                  type: "m.room.member",
+                  state_key: AGENT_USER_ID,
+                  sender: OWNER_MATRIX_ID,
+                  content: { membership: "invite" },
+                },
+              ],
+            },
+          },
+          join: {},
+          leave: {},
+        },
+      },
+      {
+        nextBatch: "s2",
+        toDevice: [],
+        toDeviceDroppedCount: 0,
+        deviceLists: { changed: [], left: [] },
+        oneTimeKeyCounts: {},
+        unusedFallbackKeyTypes: [],
+        rooms: { invite: {}, join: {}, leave: {} },
+      },
+    ]);
+
+    joinRoom.mockResolvedValueOnce({
+      ok: false,
+      code: "rate-limited",
+      status: 429,
+      retryable: true,
+      retryAfterMs: 1_500,
+    } as never);
+
+    const roomStates = createAgentRoomStateStore();
+    const first = await runAgentSyncPass(
+      db,
+      {
+        principalId: PRINCIPAL_ID,
+        agentUserId: AGENT_USER_ID,
+        ownerUserId: OWNER_USER_ID,
+        ownerMatrixUserId: OWNER_MATRIX_ID,
+        runtime: "private-agent",
+        since: null,
+        roomStates,
+      },
+      { client, port },
+    );
+    expect(first.ok).toBe(true);
+    if (first.ok) {
+      expect(first.summary.joinedRoomIds).toEqual([]);
+      expect(first.summary.declinedInvites).toEqual([]);
+    }
+
+    const second = await runAgentSyncPass(
+      db,
+      {
+        principalId: PRINCIPAL_ID,
+        agentUserId: AGENT_USER_ID,
+        ownerUserId: OWNER_USER_ID,
+        ownerMatrixUserId: OWNER_MATRIX_ID,
+        runtime: "private-agent",
+        since: "s1",
+        roomStates,
+      },
+      { client, port },
+    );
+    expect(second.ok).toBe(true);
+    if (second.ok) {
+      expect(second.summary.joinedRoomIds).toEqual([ROOM_ID]);
+    }
+    expect(joinRoom).toHaveBeenCalledTimes(2);
+  });
 });

@@ -103,6 +103,7 @@ export function ChatShell({
         onShowDevices,
         onShowHelp,
         resolveArtifactEmbed,
+        embedOriginConfig,
         roomsLoading = false,
         timelineLoading = false,
     } = session;
@@ -481,6 +482,7 @@ export function ChatShell({
                                 }))
                             }
                             resolveArtifactEmbed={resolveArtifactEmbed}
+                            embedOriginConfig={embedOriginConfig}
                             timelineLoading={timelineLoading}
                         />
                     ) : selectedInviteRoom ? (
