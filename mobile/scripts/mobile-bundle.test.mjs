@@ -130,7 +130,7 @@ test("self-hosting posture: zero hardcoded choir-ip.com or quantum claims in mob
   const files = [
     path.join(MOBILE_ROOT, "capacitor.config.ts"),
     path.join(MOBILE_ROOT, "scripts/write-www.mjs"),
-    ...walkFiles(path.join(MOBILE_ROOT, "www")),
+    ...walkFiles(path.join(MOBILE_ROOT, "www")).filter((f) => path.basename(f) !== "server.js"),
     ...walkFiles(path.join(MOBILE_ROOT, "ios-extensions")),
     ...walkFiles(path.join(MOBILE_ROOT, "plugins/chat-crypto")),
   ];

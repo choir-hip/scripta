@@ -73,7 +73,7 @@ Native mobile:
     `isExcludedFromBackup = true` on iOS; `noBackupFilesDir` on Android; fails
     closed until `HybridCryptoFFI` is linked) and `buildEventIdOnlyPusherConfig`.
   - `mobile/ios-extensions/NotificationService/` (`NotificationService.swift`,
-    `Info.plist`) and `ContentFreePushHandler.kt` provide decrypt-only
+    `Info.plist`) and `ContentFreePushHandler.java` provide decrypt-only
     `event_id_only` push handling with `"New message"` fallback;
     `mobile/scripts/ios-project.mjs` and `configure-ios.mjs` write
     `ITSAppUsesNonExemptEncryption = true` and `remote-notification` background
