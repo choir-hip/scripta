@@ -329,18 +329,20 @@ export async function createAgentWasmCryptoPort(client: AgentMatrixClientLike): 
 
 export async function listAgentInboundSessions(machine: CapturedOlmMachine): Promise<CapturedInboundSession[]> {
     const sessions: CapturedInboundSession[] = [];
-    try {
-        await machine.exportRoomKeys((session) => {
-            sessions.push({
-                roomId: session.roomId.toString(),
-                senderKey: session.senderKey.toBase64(),
-                sessionId: session.sessionId,
-            });
-            // Never actually export key material.
-            return false;
+    // Under x-hybrid-olm (packages/matrix-crypto/patches/sdk/0019-*), Store::export_room_keys
+    // and Store::export_room_keys_stream clear sessions before running the predicate and resolve
+    // to "[]". Do not swallow unexpected errors from exportRoomKeys.
+    const exported = await machine.exportRoomKeys((session) => {
+        sessions.push({
+            roomId: session.roomId.toString(),
+            senderKey: session.senderKey.toBase64(),
+            sessionId: session.sessionId,
         });
-    } catch {
-        // Fallback if exportRoomKeys throws after/without exporting; roomKeyCounts() is still asserted.
+        // Never actually export key material.
+        return false;
+    });
+    if (exported !== "[]") {
+        throw new Error(`Unexpected exportRoomKeys output in listAgentInboundSessions: ${exported}`);
     }
     return sessions;
 }
