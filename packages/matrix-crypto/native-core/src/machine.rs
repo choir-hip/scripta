@@ -65,7 +65,11 @@ use zeroize::Zeroizing;
 
 use crate::{
     error::{NativeError, NativeErrorCode},
-    kv::{CRYPTO_DB_FILENAME, NativeKvStore, StoreLock, enforce_sqlite_file_permissions},
+    kv::{
+        CRYPTO_DB_FILENAME, NativeKvStore, STORE_READY_KEY, StoreLock, crypto_store_exists,
+        enforce_sqlite_file_permissions, kv_store_exists, open_sqlite_read_only,
+    },
+    read_only_store::{ReadOnlySqliteCryptoStore, ReadOnlyStoreError},
     types::{
         CoreBootstrapDto, CoreCrossSigningDto, CoreDecryptedDto, CoreDeviceDto, CoreIdentityDto,
         CorePrekeyHealthDto, CoreToDeviceDto, CoreVerificationDto, IdentityKeysDto, KvWriteEntry,
@@ -86,6 +90,7 @@ pub struct NativeMachine {
     encrypt_gate: AsyncMutex<()>,
     unsaved_sessions: StdMutex<HashSet<String>>,
     _lock: Option<Arc<StoreLock>>,
+    decrypt_only: bool,
 }
 
 impl NativeMachine {
@@ -166,6 +171,67 @@ impl NativeMachine {
             encrypt_gate: AsyncMutex::new(()),
             unsaved_sessions: StdMutex::new(HashSet::new()),
             _lock: Some(lock),
+            decrypt_only: false,
+        })
+    }
+
+    /// Opens an existing, initialized SQLite-backed `NativeMachine` in decrypt-only
+    /// mode (e.g. for a notification service extension running alongside the main writer).
+    /// Does not acquire `StoreLock`, fails closed with `StoreIncomplete` if the store
+    /// is uninitialized or missing the `"hybrid.store_ready"` sentinel, and refuses all
+    /// mutating/encrypt/sync/share operations.
+    pub async fn open_decrypt_only(
+        store_dir: &Path,
+        user_id: &str,
+        device_id: &str,
+        passphrase: Option<&str>,
+    ) -> Result<Self, NativeError> {
+        let parsed_user = parse_user_id(user_id)?;
+        let parsed_device = parse_device_id(device_id)?;
+
+        if !store_dir.is_dir() {
+            return Err(NativeError::store_incomplete("store directory does not exist"));
+        }
+
+        if !kv_store_exists(store_dir) {
+            return Err(NativeError::store_incomplete("driver KV database does not exist"));
+        }
+
+        let kv = NativeKvStore::open_read_only(store_dir)?;
+        let ready = kv.get(STORE_READY_KEY)?;
+        if ready.as_deref() != Some(b"1") {
+            return Err(NativeError::store_incomplete(
+                "store is not ready for decrypt-only access",
+            ));
+        }
+
+        if !crypto_store_exists(store_dir) {
+            return Err(NativeError::store_incomplete(
+                "crypto store database does not exist",
+            ));
+        }
+
+        verify_decrypt_only_crypto_db(store_dir, passphrase)?;
+
+        let derived_key = passphrase.map(derive_sqlite_key).transpose()?;
+        let read_only_store = ReadOnlySqliteCryptoStore::open(
+            store_dir,
+            derived_key.as_ref().map(|k| k.as_slice()),
+        )?;
+
+        let machine = OlmMachineBuilder::new(&parsed_user, &parsed_device)
+            .with_crypto_store(read_only_store)
+            .build()
+            .await
+            .map_err(map_crypto_store_error)?;
+
+        Ok(Self {
+            machine,
+            kv: None,
+            encrypt_gate: AsyncMutex::new(()),
+            unsaved_sessions: StdMutex::new(HashSet::new()),
+            _lock: None,
+            decrypt_only: true,
         })
     }
 
@@ -185,7 +251,21 @@ impl NativeMachine {
             encrypt_gate: AsyncMutex::new(()),
             unsaved_sessions: StdMutex::new(HashSet::new()),
             _lock: None,
+            decrypt_only: false,
         })
+    }
+
+    pub fn is_decrypt_only(&self) -> bool {
+        self.decrypt_only
+    }
+
+    fn ensure_read_write(&self, op: &str) -> Result<(), NativeError> {
+        if self.decrypt_only {
+            return Err(NativeError::failed(format!(
+                "cannot {op} on a decrypt-only machine"
+            )));
+        }
+        Ok(())
     }
 
     pub fn user_id(&self) -> &str {
@@ -216,6 +296,7 @@ impl NativeMachine {
         &self,
         input: SyncInputDto,
     ) -> Result<Vec<CoreToDeviceDto>, NativeError> {
+        self.ensure_read_write("receive sync changes")?;
         let to_device_events: Vec<Raw<AnyToDeviceEvent>> = input
             .to_device
             .into_iter()
@@ -300,6 +381,7 @@ impl NativeMachine {
     }
 
     pub async fn outgoing_requests(&self) -> Result<Vec<OutgoingRequestDto>, NativeError> {
+        self.ensure_read_write("read outgoing requests")?;
         let requests = self
             .machine
             .outgoing_requests()
@@ -314,6 +396,7 @@ impl NativeMachine {
         kind: &str,
         response_body: &str,
     ) -> Result<(), NativeError> {
+        self.ensure_read_write("mark request as sent")?;
         if id.is_empty() {
             return Err(NativeError::invalid_argument("request id must not be empty"));
         }
@@ -377,6 +460,7 @@ impl NativeMachine {
     }
 
     pub async fn update_tracked_users(&self, users: &[String]) -> Result<(), NativeError> {
+        self.ensure_read_write("update tracked users")?;
         let parsed = parse_users(users)?;
         self.machine
             .update_tracked_users(parsed.iter().map(AsRef::as_ref))
@@ -388,6 +472,7 @@ impl NativeMachine {
         &self,
         users: &[String],
     ) -> Result<OutgoingRequestDto, NativeError> {
+        self.ensure_read_write("query keys for users")?;
         let parsed = parse_users(users)?;
         let (req_id, req) = self
             .machine
@@ -399,6 +484,7 @@ impl NativeMachine {
         &self,
         users: &[String],
     ) -> Result<Option<OutgoingRequestDto>, NativeError> {
+        self.ensure_read_write("get missing sessions")?;
         let parsed = parse_users(users)?;
         match self
             .machine
@@ -416,6 +502,7 @@ impl NativeMachine {
         room_id: &str,
         options: RoomEncryptionOptionsDto,
     ) -> Result<(), NativeError> {
+        self.ensure_read_write("set room encryption")?;
         let room = parse_room_id(room_id)?;
         let settings = RoomSettings {
             algorithm: EventEncryptionAlgorithm::from(ROOM_ALGORITHM),
@@ -467,6 +554,7 @@ impl NativeMachine {
         users: &[String],
         options: RoomEncryptionOptionsDto,
     ) -> Result<Vec<OutgoingRequestDto>, NativeError> {
+        self.ensure_read_write("share room key")?;
         let room = parse_room_id(room_id)?;
         let parsed_users = parse_users(users)?;
         let mut settings = EncryptionSettings::default();
@@ -557,6 +645,7 @@ impl NativeMachine {
         event_type: &str,
         content_json: &str,
     ) -> Result<String, NativeError> {
+        self.ensure_read_write("encrypt room event")?;
         let room = parse_room_id(room_id)?;
         if event_type.is_empty() {
             return Err(NativeError::invalid_argument("event type must not be empty"));
@@ -588,6 +677,7 @@ impl NativeMachine {
         state_key: &str,
         content_json: &str,
     ) -> Result<String, NativeError> {
+        self.ensure_read_write("encrypt state event")?;
         let room = parse_room_id(room_id)?;
         if event_type.is_empty() {
             return Err(NativeError::invalid_argument("event type must not be empty"));
@@ -613,6 +703,7 @@ impl NativeMachine {
     }
 
     pub async fn discard_room_key(&self, room_id: &str) -> Result<bool, NativeError> {
+        self.ensure_read_write("discard room key")?;
         let room = parse_room_id(room_id)?;
         self.machine
             .discard_room_key(&room)
@@ -763,6 +854,7 @@ impl NativeMachine {
     }
 
     pub async fn pin_identity(&self, user_id: &str) -> Result<(), NativeError> {
+        self.ensure_read_write("pin identity")?;
         let user = parse_user_id(user_id)?;
         let id = self
             .machine
@@ -779,6 +871,7 @@ impl NativeMachine {
     }
 
     pub async fn withdraw_verification(&self, user_id: &str) -> Result<(), NativeError> {
+        self.ensure_read_write("withdraw verification")?;
         let user = parse_user_id(user_id)?;
         let id = self
             .machine
@@ -830,6 +923,7 @@ impl NativeMachine {
     }
 
     pub async fn bootstrap_cross_signing(&self) -> Result<CoreBootstrapDto, NativeError> {
+        self.ensure_read_write("bootstrap cross-signing")?;
         // Never reset: keys this device already holds are reused.
         let CrossSigningBootstrapRequests {
             upload_keys_req,
@@ -848,6 +942,7 @@ impl NativeMachine {
     }
 
     pub async fn request_missing_secrets(&self) -> Result<bool, NativeError> {
+        self.ensure_read_write("request missing secrets")?;
         self.machine
             .query_missing_secrets_from_other_sessions()
             .await
@@ -859,6 +954,7 @@ impl NativeMachine {
         user_id: &str,
         device_id: &str,
     ) -> Result<RequestVerificationResultDto, NativeError> {
+        self.ensure_read_write("request verification")?;
         let user = parse_user_id(user_id)?;
         let methods = supported_verification_methods();
         let (req, out) = if device_id.is_empty() {
@@ -978,6 +1074,7 @@ impl NativeMachine {
         user_id: &str,
         flow_id: &str,
     ) -> Result<Option<OutgoingRequestDto>, NativeError> {
+        self.ensure_read_write("accept verification")?;
         let user = parse_user_id(user_id)?;
         let req = self
             .machine
@@ -998,6 +1095,7 @@ impl NativeMachine {
         user_id: &str,
         flow_id: &str,
     ) -> Result<Option<OutgoingRequestDto>, NativeError> {
+        self.ensure_read_write("start SAS verification")?;
         let user = parse_user_id(user_id)?;
         let req = self
             .machine
@@ -1019,6 +1117,7 @@ impl NativeMachine {
         user_id: &str,
         flow_id: &str,
     ) -> Result<Option<OutgoingRequestDto>, NativeError> {
+        self.ensure_read_write("accept SAS verification")?;
         let user = parse_user_id(user_id)?;
         let sas = self.lookup_sas(&user, flow_id).ok_or_else(|| {
             NativeError::new(
@@ -1036,6 +1135,7 @@ impl NativeMachine {
         user_id: &str,
         flow_id: &str,
     ) -> Result<Vec<OutgoingRequestDto>, NativeError> {
+        self.ensure_read_write("confirm SAS verification")?;
         let user = parse_user_id(user_id)?;
         let sas = self.lookup_sas(&user, flow_id).ok_or_else(|| {
             NativeError::new(
@@ -1060,6 +1160,7 @@ impl NativeMachine {
         flow_id: &str,
         code: Option<&str>,
     ) -> Result<Option<OutgoingRequestDto>, NativeError> {
+        self.ensure_read_write("cancel verification")?;
         let user = parse_user_id(user_id)?;
         let req = self.machine.get_verification_request(&user, flow_id);
         let from_req = req.as_ref().and_then(|r| match r.state() {
@@ -1099,6 +1200,7 @@ impl NativeMachine {
     }
 
     pub async fn show_qr_code(&self, user_id: &str, flow_id: &str) -> Result<bool, NativeError> {
+        self.ensure_read_write("show QR code")?;
         let user = parse_user_id(user_id)?;
         let req = self
             .machine
@@ -1122,6 +1224,7 @@ impl NativeMachine {
         flow_id: &str,
         data: &[u8],
     ) -> Result<Option<OutgoingRequestDto>, NativeError> {
+        self.ensure_read_write("scan QR code")?;
         let user = parse_user_id(user_id)?;
         if data.is_empty() || data.len() > MAX_QR_BYTES {
             return Err(NativeError::invalid_argument("not a QR code's bytes"));
@@ -1155,6 +1258,7 @@ impl NativeMachine {
         user_id: &str,
         flow_id: &str,
     ) -> Result<Vec<OutgoingRequestDto>, NativeError> {
+        self.ensure_read_write("confirm QR scanned")?;
         let user = parse_user_id(user_id)?;
         let req = self.machine.get_verification_request(&user, flow_id);
         let from_req = req.as_ref().and_then(|r| match r.state() {
@@ -1190,6 +1294,7 @@ impl NativeMachine {
     }
 
     pub async fn retire_after_restore(&self, force: bool) -> Result<(), NativeError> {
+        self.ensure_read_write("retire prekeys after restore")?;
         if !force {
             let health = self
                 .machine
@@ -1300,6 +1405,8 @@ fn verify_passphrase_mode(store_dir: &Path, passphrase: Option<&str>) -> Result<
     }
     let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| NativeError::store_unavailable(format!("failed to inspect crypto db: {e}")))?;
+    conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")
+        .map_err(|e| NativeError::store_unavailable(format!("failed to configure crypto db inspection: {e}")))?;
 
     let kv_exists: bool = conn
         .query_row(
@@ -1307,7 +1414,7 @@ fn verify_passphrase_mode(store_dir: &Path, passphrase: Option<&str>) -> Result<
             [],
             |row| row.get(0),
         )
-        .unwrap_or(false);
+        .map_err(|e| NativeError::store_unavailable(format!("failed to inspect crypto db schema: {e}")))?;
     if !kv_exists {
         return Ok(());
     }
@@ -1318,14 +1425,14 @@ fn verify_passphrase_mode(store_dir: &Path, passphrase: Option<&str>) -> Result<
             [],
             |row| row.get(0),
         )
-        .unwrap_or(false);
+        .map_err(|e| NativeError::store_unavailable(format!("failed to inspect crypto db cipher: {e}")))?;
     let has_account: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM kv WHERE key = 'account')",
             [],
             |row| row.get(0),
         )
-        .unwrap_or(false);
+        .map_err(|e| NativeError::store_unavailable(format!("failed to inspect crypto db account: {e}")))?;
 
     if has_cipher && passphrase.is_none() {
         return Err(NativeError::wrong_passphrase(
@@ -1333,6 +1440,61 @@ fn verify_passphrase_mode(store_dir: &Path, passphrase: Option<&str>) -> Result<
         ));
     }
     if !has_cipher && has_account && passphrase.is_some() {
+        return Err(NativeError::wrong_passphrase(
+            "store was created without a passphrase",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_decrypt_only_crypto_db(
+    store_dir: &Path,
+    passphrase: Option<&str>,
+) -> Result<(), NativeError> {
+    let db_path = store_dir.join(CRYPTO_DB_FILENAME);
+    let conn = open_sqlite_read_only(&db_path)
+        .map_err(|e| NativeError::store_unavailable(format!("failed to inspect crypto db: {e}")))?;
+
+    let kv_exists: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='kv')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| NativeError::store_unavailable(format!("failed to inspect crypto db schema: {e}")))?;
+    if !kv_exists {
+        return Err(NativeError::store_incomplete(
+            "crypto store schema is not initialized",
+        ));
+    }
+
+    let has_account: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM kv WHERE key = 'account')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| NativeError::store_unavailable(format!("failed to inspect crypto db account: {e}")))?;
+    if !has_account {
+        return Err(NativeError::store_incomplete(
+            "crypto store account has not been initialized",
+        ));
+    }
+
+    let has_cipher: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM kv WHERE key = 'cipher')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| NativeError::store_unavailable(format!("failed to inspect crypto db cipher: {e}")))?;
+
+    if has_cipher && passphrase.is_none() {
+        return Err(NativeError::wrong_passphrase(
+            "store is encrypted and requires a passphrase",
+        ));
+    }
+    if !has_cipher && passphrase.is_some() {
         return Err(NativeError::wrong_passphrase(
             "store was created without a passphrase",
         ));
@@ -1656,6 +1818,14 @@ fn map_open_store_error(e: OpenStoreError) -> NativeError {
 fn map_crypto_store_error(e: CryptoStoreError) -> NativeError {
     match e {
         CryptoStoreError::MismatchedAccount { .. } => NativeError::invalid_argument(e.to_string()),
+        CryptoStoreError::Backend(ref err)
+            if matches!(
+                err.downcast_ref::<ReadOnlyStoreError>(),
+                Some(ReadOnlyStoreError::Sqlite(_))
+            ) =>
+        {
+            NativeError::store_unavailable(e.to_string())
+        }
         other => NativeError::failed(other.to_string()),
     }
 }
