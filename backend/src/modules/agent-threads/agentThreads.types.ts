@@ -131,6 +131,7 @@ export interface RevokeGrantsForOwnerInput {
   ownerUserId: string;
   orgId?: string;
   reason?: AgentGrantRevokeReason;
+  actorUserId?: string;
 }
 
 export interface RevokeGrantsForOwnerResult {

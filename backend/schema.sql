@@ -8772,6 +8772,28 @@ grant select, insert, update, delete on public.safety_blocks to service_role;
 grant select, insert, update, delete on public.user_terms_acceptances to service_role;
 
 -- ---------------------------------------------------------------------------
+-- Organization chat onboarding (backend/migrations/20261213_04_org_chat_onboarding.sql)
+-- ---------------------------------------------------------------------------
+
+create table if not exists public.org_chat_settings (
+  org_id uuid primary key references public.organizations(id) on delete cascade,
+  default_room_id text,
+  updated_by uuid references auth.users(id) on delete set null,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  constraint org_chat_settings_default_room_id_check
+    check (
+      default_room_id is null
+      or (char_length(default_room_id) between 1 and 255 and default_room_id ~ '^!\S+$')
+    )
+);
+
+alter table public.org_chat_settings enable row level security;
+
+revoke all on table public.org_chat_settings from public, anon, authenticated;
+grant select, insert, update, delete on public.org_chat_settings to service_role;
+
+-- ---------------------------------------------------------------------------
 -- Migration ledger (backend/migrations/20261010_06_schema_migrations.sql)
 -- ---------------------------------------------------------------------------
 -- One row per file in backend/migrations/ that this database has applied;
@@ -8940,5 +8962,6 @@ insert into public.schema_migrations (filename) values
   ('20261211_02_matrix_account_lifecycle.sql'),
   ('20261213_01_agent_threads.sql'),
   ('20261213_02_agent_principals_unique_private.sql'),
-  ('20261213_03_safety_moderation.sql')
+  ('20261213_03_safety_moderation.sql'),
+  ('20261213_04_org_chat_onboarding.sql')
 on conflict (filename) do nothing;

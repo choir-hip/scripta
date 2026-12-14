@@ -1364,3 +1364,46 @@ export interface TermsAcceptanceStatusResponse {
 export interface AcceptTermsRequest {
   termsVersion: string;
 }
+
+// ── Organization chat onboarding & single-act offboarding (S9) ──
+
+/** GET/PUT /orgs/:orgId/chat-onboarding. Organizations never provision a shared org agent. */
+export interface OrgChatOnboardingResponse {
+  orgId: string;
+  defaultRoomId: string | null;
+  hasOrgAgent: false;
+  inviteAcceptRequired: true;
+  privateAgentThreadReady: true;
+}
+
+/** PUT /orgs/:orgId/chat-onboarding. Null clears the default room. */
+export interface SetOrgChatRoomRequest {
+  defaultRoomId: string | null;
+}
+
+export type OrgGrantsRevocationStatus = "revoked" | "failed";
+
+export type OrgAgentDeactivationStatus =
+  | "deactivated"
+  | "skipped_unconfigured"
+  | "failed";
+
+export type OrgRoomRemovalStatus =
+  | "removed"
+  | "skipped_unconfigured"
+  | "skipped_no_account"
+  | "failed";
+
+/** Structured result of single-act organization member offboarding. */
+export interface OrgMemberOffboardingSummary {
+  orgId: string;
+  targetUserId: string;
+  membershipRemoved: boolean;
+  revokedGrants: number;
+  grantsRevocationStatus: OrgGrantsRevocationStatus;
+  deactivatedPrincipals: number;
+  closedAgentAccounts: number;
+  agentDeactivationStatus: OrgAgentDeactivationStatus;
+  defaultRoomId: string | null;
+  roomRemovalStatus: OrgRoomRemovalStatus;
+}

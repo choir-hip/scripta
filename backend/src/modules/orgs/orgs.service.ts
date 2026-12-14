@@ -34,3 +34,16 @@ export {
 } from "../../lib/orgs";
 
 export type { InvitationStatus, OrgResult } from "../../lib/orgs";
+export {
+  buildOrgInviteOnboardingLink,
+  getOrgChatOnboarding,
+  getOrgInviteAcceptOnboarding,
+  setOrgDefaultChatRoom,
+} from "./orgs.onboarding";
+export type { OrgOnboardingDeps } from "./orgs.onboarding";
+export { offboardOrgMember } from "./orgs.offboarding";
+export type {
+  OrgOffboardingDeps,
+  RoomRemovalInput,
+  RoomRemovalResult,
+} from "./orgs.offboarding";
