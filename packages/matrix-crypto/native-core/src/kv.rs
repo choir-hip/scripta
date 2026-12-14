@@ -8,7 +8,7 @@ use std::{
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 use crate::error::NativeError;
 
@@ -212,12 +212,9 @@ impl NativeKvStore {
                 "driver KV database has not been created yet",
             ));
         }
-        let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| {
-                NativeError::store_unavailable(format!("failed to open driver KV db read-only: {e}"))
-            })?;
-        conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")
-            .map_err(|e| NativeError::failed(format!("failed to configure read-only KV db: {e}")))?;
+        let conn = open_sqlite_read_only(&db_path).map_err(|e| {
+            NativeError::store_unavailable(format!("failed to open driver KV db read-only: {e}"))
+        })?;
         Ok(Self { conn: Arc::new(Mutex::new(conn)), read_only: true, _lock: None })
     }
 
@@ -330,6 +327,69 @@ impl NativeKvStore {
         conn.execute("DELETE FROM driver_kv", [])
             .map_err(|e| NativeError::failed(format!("KV clear failed: {e}")))?;
         Ok(())
+    }
+}
+
+/// Checks whether the `driver_kv` SQLite database exists in `store_dir`.
+pub fn kv_store_exists(store_dir: &Path) -> bool {
+    store_dir.join(KV_DB_FILENAME).exists()
+}
+
+fn encode_sqlite_uri_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '?' => out.push_str("%3F"),
+            '#' => out.push_str("%23"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn sqlite_sidecar_exists(db_path: &Path, suffix: &str) -> bool {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os).exists()
+}
+
+fn is_readonly_or_cantopen(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(e, _)
+            if matches!(e.code, ErrorCode::ReadOnly | ErrorCode::CannotOpen)
+    )
+}
+
+/// Opens an existing SQLite database strictly read-only with `query_only = ON`
+/// and `busy_timeout = 5000`. When a checkpointed WAL database resides on a
+/// read-only directory/file with no `-wal`/`-shm` sidecars, SQLite cannot
+/// create `-shm`; in that case only, falls back to `immutable=1` URI mode.
+pub(crate) fn open_sqlite_read_only(db_path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")?;
+    match conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |row| row.get::<_, i64>(0))
+        .optional()
+    {
+        Ok(_) => Ok(conn),
+        Err(err)
+            if is_readonly_or_cantopen(&err)
+                && !sqlite_sidecar_exists(db_path, "-wal")
+                && !sqlite_sidecar_exists(db_path, "-shm") =>
+        {
+            drop(conn);
+            let abs = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+            let uri = format!("file:{}?immutable=1", encode_sqlite_uri_path(&abs));
+            let imm_conn = Connection::open_with_flags(
+                uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+            )?;
+            imm_conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")?;
+            Ok(imm_conn)
+        }
+        Err(err) => Err(err),
     }
 }
 

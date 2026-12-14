@@ -67,8 +67,9 @@ use crate::{
     error::{NativeError, NativeErrorCode},
     kv::{
         CRYPTO_DB_FILENAME, NativeKvStore, STORE_READY_KEY, StoreLock, crypto_store_exists,
-        enforce_sqlite_file_permissions,
+        enforce_sqlite_file_permissions, kv_store_exists, open_sqlite_read_only,
     },
+    read_only_store::{ReadOnlySqliteCryptoStore, ReadOnlyStoreError},
     types::{
         CoreBootstrapDto, CoreCrossSigningDto, CoreDecryptedDto, CoreDeviceDto, CoreIdentityDto,
         CorePrekeyHealthDto, CoreToDeviceDto, CoreVerificationDto, IdentityKeysDto, KvWriteEntry,
@@ -192,8 +193,11 @@ impl NativeMachine {
             return Err(NativeError::store_incomplete("store directory does not exist"));
         }
 
-        let kv = NativeKvStore::open_read_only(store_dir)
-            .map_err(|e| NativeError::store_incomplete(format!("store is not ready: {e}")))?;
+        if !kv_store_exists(store_dir) {
+            return Err(NativeError::store_incomplete("driver KV database does not exist"));
+        }
+
+        let kv = NativeKvStore::open_read_only(store_dir)?;
         let ready = kv.get(STORE_READY_KEY)?;
         if ready.as_deref() != Some(b"1") {
             return Err(NativeError::store_incomplete(
@@ -210,19 +214,13 @@ impl NativeMachine {
         verify_decrypt_only_crypto_db(store_dir, passphrase)?;
 
         let derived_key = passphrase.map(derive_sqlite_key).transpose()?;
-        let config = match derived_key.as_ref() {
-            Some(k) => SqliteStoreConfig::new(store_dir)
-                .optimize(false)
-                .key(Some(k.as_slice())),
-            None => SqliteStoreConfig::new(store_dir).optimize(false),
-        };
-
-        let sqlite_store = SqliteCryptoStore::open_with_config(&config)
-            .await
-            .map_err(map_open_store_error)?;
+        let read_only_store = ReadOnlySqliteCryptoStore::open(
+            store_dir,
+            derived_key.as_ref().map(|k| k.as_slice()),
+        )?;
 
         let machine = OlmMachineBuilder::new(&parsed_user, &parsed_device)
-            .with_crypto_store(sqlite_store)
+            .with_crypto_store(read_only_store)
             .build()
             .await
             .map_err(map_crypto_store_error)?;
@@ -474,6 +472,7 @@ impl NativeMachine {
         &self,
         users: &[String],
     ) -> Result<OutgoingRequestDto, NativeError> {
+        self.ensure_read_write("query keys for users")?;
         let parsed = parse_users(users)?;
         let (req_id, req) = self
             .machine
@@ -485,6 +484,7 @@ impl NativeMachine {
         &self,
         users: &[String],
     ) -> Result<Option<OutgoingRequestDto>, NativeError> {
+        self.ensure_read_write("get missing sessions")?;
         let parsed = parse_users(users)?;
         match self
             .machine
@@ -942,6 +942,7 @@ impl NativeMachine {
     }
 
     pub async fn request_missing_secrets(&self) -> Result<bool, NativeError> {
+        self.ensure_read_write("request missing secrets")?;
         self.machine
             .query_missing_secrets_from_other_sessions()
             .await
@@ -953,6 +954,7 @@ impl NativeMachine {
         user_id: &str,
         device_id: &str,
     ) -> Result<RequestVerificationResultDto, NativeError> {
+        self.ensure_read_write("request verification")?;
         let user = parse_user_id(user_id)?;
         let methods = supported_verification_methods();
         let (req, out) = if device_id.is_empty() {
@@ -1072,6 +1074,7 @@ impl NativeMachine {
         user_id: &str,
         flow_id: &str,
     ) -> Result<Option<OutgoingRequestDto>, NativeError> {
+        self.ensure_read_write("accept verification")?;
         let user = parse_user_id(user_id)?;
         let req = self
             .machine
@@ -1092,6 +1095,7 @@ impl NativeMachine {
         user_id: &str,
         flow_id: &str,
     ) -> Result<Option<OutgoingRequestDto>, NativeError> {
+        self.ensure_read_write("start SAS verification")?;
         let user = parse_user_id(user_id)?;
         let req = self
             .machine
@@ -1113,6 +1117,7 @@ impl NativeMachine {
         user_id: &str,
         flow_id: &str,
     ) -> Result<Option<OutgoingRequestDto>, NativeError> {
+        self.ensure_read_write("accept SAS verification")?;
         let user = parse_user_id(user_id)?;
         let sas = self.lookup_sas(&user, flow_id).ok_or_else(|| {
             NativeError::new(
@@ -1130,6 +1135,7 @@ impl NativeMachine {
         user_id: &str,
         flow_id: &str,
     ) -> Result<Vec<OutgoingRequestDto>, NativeError> {
+        self.ensure_read_write("confirm SAS verification")?;
         let user = parse_user_id(user_id)?;
         let sas = self.lookup_sas(&user, flow_id).ok_or_else(|| {
             NativeError::new(
@@ -1154,6 +1160,7 @@ impl NativeMachine {
         flow_id: &str,
         code: Option<&str>,
     ) -> Result<Option<OutgoingRequestDto>, NativeError> {
+        self.ensure_read_write("cancel verification")?;
         let user = parse_user_id(user_id)?;
         let req = self.machine.get_verification_request(&user, flow_id);
         let from_req = req.as_ref().and_then(|r| match r.state() {
@@ -1193,6 +1200,7 @@ impl NativeMachine {
     }
 
     pub async fn show_qr_code(&self, user_id: &str, flow_id: &str) -> Result<bool, NativeError> {
+        self.ensure_read_write("show QR code")?;
         let user = parse_user_id(user_id)?;
         let req = self
             .machine
@@ -1216,6 +1224,7 @@ impl NativeMachine {
         flow_id: &str,
         data: &[u8],
     ) -> Result<Option<OutgoingRequestDto>, NativeError> {
+        self.ensure_read_write("scan QR code")?;
         let user = parse_user_id(user_id)?;
         if data.is_empty() || data.len() > MAX_QR_BYTES {
             return Err(NativeError::invalid_argument("not a QR code's bytes"));
@@ -1249,6 +1258,7 @@ impl NativeMachine {
         user_id: &str,
         flow_id: &str,
     ) -> Result<Vec<OutgoingRequestDto>, NativeError> {
+        self.ensure_read_write("confirm QR scanned")?;
         let user = parse_user_id(user_id)?;
         let req = self.machine.get_verification_request(&user, flow_id);
         let from_req = req.as_ref().and_then(|r| match r.state() {
@@ -1395,6 +1405,8 @@ fn verify_passphrase_mode(store_dir: &Path, passphrase: Option<&str>) -> Result<
     }
     let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| NativeError::store_unavailable(format!("failed to inspect crypto db: {e}")))?;
+    conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")
+        .map_err(|e| NativeError::store_unavailable(format!("failed to configure crypto db inspection: {e}")))?;
 
     let kv_exists: bool = conn
         .query_row(
@@ -1402,7 +1414,7 @@ fn verify_passphrase_mode(store_dir: &Path, passphrase: Option<&str>) -> Result<
             [],
             |row| row.get(0),
         )
-        .unwrap_or(false);
+        .map_err(|e| NativeError::store_unavailable(format!("failed to inspect crypto db schema: {e}")))?;
     if !kv_exists {
         return Ok(());
     }
@@ -1413,14 +1425,14 @@ fn verify_passphrase_mode(store_dir: &Path, passphrase: Option<&str>) -> Result<
             [],
             |row| row.get(0),
         )
-        .unwrap_or(false);
+        .map_err(|e| NativeError::store_unavailable(format!("failed to inspect crypto db cipher: {e}")))?;
     let has_account: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM kv WHERE key = 'account')",
             [],
             |row| row.get(0),
         )
-        .unwrap_or(false);
+        .map_err(|e| NativeError::store_unavailable(format!("failed to inspect crypto db account: {e}")))?;
 
     if has_cipher && passphrase.is_none() {
         return Err(NativeError::wrong_passphrase(
@@ -1440,7 +1452,7 @@ fn verify_decrypt_only_crypto_db(
     passphrase: Option<&str>,
 ) -> Result<(), NativeError> {
     let db_path = store_dir.join(CRYPTO_DB_FILENAME);
-    let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    let conn = open_sqlite_read_only(&db_path)
         .map_err(|e| NativeError::store_unavailable(format!("failed to inspect crypto db: {e}")))?;
 
     let kv_exists: bool = conn
@@ -1449,7 +1461,7 @@ fn verify_decrypt_only_crypto_db(
             [],
             |row| row.get(0),
         )
-        .unwrap_or(false);
+        .map_err(|e| NativeError::store_unavailable(format!("failed to inspect crypto db schema: {e}")))?;
     if !kv_exists {
         return Err(NativeError::store_incomplete(
             "crypto store schema is not initialized",
@@ -1462,7 +1474,7 @@ fn verify_decrypt_only_crypto_db(
             [],
             |row| row.get(0),
         )
-        .unwrap_or(false);
+        .map_err(|e| NativeError::store_unavailable(format!("failed to inspect crypto db account: {e}")))?;
     if !has_account {
         return Err(NativeError::store_incomplete(
             "crypto store account has not been initialized",
@@ -1475,7 +1487,7 @@ fn verify_decrypt_only_crypto_db(
             [],
             |row| row.get(0),
         )
-        .unwrap_or(false);
+        .map_err(|e| NativeError::store_unavailable(format!("failed to inspect crypto db cipher: {e}")))?;
 
     if has_cipher && passphrase.is_none() {
         return Err(NativeError::wrong_passphrase(
@@ -1806,6 +1818,14 @@ fn map_open_store_error(e: OpenStoreError) -> NativeError {
 fn map_crypto_store_error(e: CryptoStoreError) -> NativeError {
     match e {
         CryptoStoreError::MismatchedAccount { .. } => NativeError::invalid_argument(e.to_string()),
+        CryptoStoreError::Backend(ref err)
+            if matches!(
+                err.downcast_ref::<ReadOnlyStoreError>(),
+                Some(ReadOnlyStoreError::Sqlite(_))
+            ) =>
+        {
+            NativeError::store_unavailable(e.to_string())
+        }
         other => NativeError::failed(other.to_string()),
     }
 }

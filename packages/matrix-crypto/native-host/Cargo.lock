@@ -734,6 +734,7 @@ dependencies = [
 name = "hybrid-crypto-core"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "base64",
  "hkdf",
  "http",
@@ -742,6 +743,8 @@ dependencies = [
  "matrix-sdk-crypto",
  "matrix-sdk-qrcode",
  "matrix-sdk-sqlite",
+ "matrix-sdk-store-encryption",
+ "rmp-serde",
  "ruma",
  "rusqlite",
  "serde",

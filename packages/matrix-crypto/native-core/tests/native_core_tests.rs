@@ -717,13 +717,257 @@ async fn open_decrypt_only_requires_store_ready_and_forbids_mutations() {
 
     // Mutating operations are refused on decrypt-only machine
     assert!(ro.outgoing_requests().await.is_err());
+    assert!(ro.receive_sync_changes(SyncInputDto {
+        to_device: vec![],
+        changed: vec![],
+        left: vec![],
+        counts: BTreeMap::new(),
+        unused_fallback: None,
+    }).await.is_err());
+    assert!(ro.mark_request_as_sent("req1", "keys-upload", "{}").await.is_err());
+    assert!(ro.update_tracked_users(&["@bob:home.test".to_owned()]).await.is_err());
+    assert!(ro.query_keys_for_users(&["@bob:home.test".to_owned()]).await.is_err());
+    assert!(ro.get_missing_sessions(&["@bob:home.test".to_owned()]).await.is_err());
     assert!(ro.set_room_encryption("!r:home.test", RoomEncryptionOptionsDto {
         only_allow_trusted_devices: false,
         encrypt_state_events: false,
         rotation_period_ms: None,
         rotation_period_messages: None,
     }).await.is_err());
+    assert!(ro.share_room_key("!r:home.test", &["@bob:home.test".to_owned()], RoomEncryptionOptionsDto {
+        only_allow_trusted_devices: false,
+        encrypt_state_events: false,
+        rotation_period_ms: None,
+        rotation_period_messages: None,
+    }).await.is_err());
     assert!(ro.encrypt_room_event("!r:home.test", "m.room.message", r#"{"body":"x"}"#).await.is_err());
+    assert!(ro.encrypt_state_event("!r:home.test", "m.room.name", "", r#"{"name":"x"}"#).await.is_err());
+    assert!(ro.discard_room_key("!r:home.test").await.is_err());
+    assert!(ro.pin_identity("@bob:home.test").await.is_err());
+    assert!(ro.withdraw_verification("@bob:home.test").await.is_err());
     assert!(ro.bootstrap_cross_signing().await.is_err());
+    assert!(ro.request_missing_secrets().await.is_err());
+    assert!(ro.request_verification("@bob:home.test", "DEV2").await.is_err());
+    assert!(ro.accept_verification("@bob:home.test", "flow1").is_err());
+    assert!(ro.start_sas("@bob:home.test", "flow1").await.is_err());
+    assert!(ro.accept_sas("@bob:home.test", "flow1").is_err());
+    assert!(ro.confirm_sas("@bob:home.test", "flow1").await.is_err());
+    assert!(ro.cancel_verification("@bob:home.test", "flow1", None).is_err());
+    assert!(ro.show_qr_code("@bob:home.test", "flow1").await.is_err());
+    assert!(ro.scan_qr_code("@bob:home.test", "flow1", &[1, 2, 3]).await.is_err());
+    assert!(ro.confirm_qr_scanned("@bob:home.test", "flow1").is_err());
+    assert!(ro.retire_after_restore(false).await.is_err());
     assert!(ro.kv_set("k", b"v").is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn open_decrypt_only_succeeds_on_kernel_read_only_store_and_dir() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePermissionsGuard {
+        dir: std::path::PathBuf,
+        files: Vec<std::path::PathBuf>,
+    }
+
+    impl Drop for RestorePermissionsGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
+            for f in &self.files {
+                if f.exists() {
+                    let _ = std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+    }
+
+    let dir = TempDir::new().expect("tempdir");
+    let store_a = dir.path().join("sender");
+    let store_b = dir.path().join("reader");
+    let room_id = "!ro-kernel-room:home.test";
+    let mut hs = MiniHomeserver::default();
+
+    let a = NativeMachine::open(&store_a, "@sender:home.test", "SND1", Some("pass-a"))
+        .await
+        .expect("open sender");
+    let b = NativeMachine::open(&store_b, "@reader:home.test", "RDR1", Some("pass-b"))
+        .await
+        .expect("open reader");
+
+    sync_machine(&mut hs, &a, vec![]).await;
+    sync_machine(&mut hs, &b, vec![]).await;
+    bootstrap_and_flush(&mut hs, &a).await;
+    bootstrap_and_flush(&mut hs, &b).await;
+
+    a.update_tracked_users(&["@reader:home.test".to_owned()])
+        .await
+        .expect("track reader");
+    flush(&mut hs, &a).await;
+    while let Some(claim) = a
+        .get_missing_sessions(&["@reader:home.test".to_owned()])
+        .await
+        .expect("get_missing_sessions")
+    {
+        let resp = hs.handle(a.user_id(), a.device_id(), &claim);
+        a.mark_request_as_sent(claim.id.as_deref().unwrap(), &claim.kind, &resp)
+            .await
+            .expect("mark claim");
+    }
+
+    let settings = RoomEncryptionOptionsDto {
+        only_allow_trusted_devices: false,
+        encrypt_state_events: false,
+        rotation_period_ms: None,
+        rotation_period_messages: None,
+    };
+    a.set_room_encryption(room_id, settings.clone())
+        .await
+        .expect("set room encryption");
+    let share_reqs = a
+        .share_room_key(room_id, &["@reader:home.test".to_owned()], settings)
+        .await
+        .expect("share room key");
+    for req in share_reqs {
+        let resp = hs.handle(a.user_id(), a.device_id(), &req);
+        a.mark_request_as_sent(req.id.as_deref().unwrap(), &req.kind, &resp)
+            .await
+            .expect("mark share");
+    }
+
+    let cipher = a
+        .encrypt_room_event(room_id, "m.room.message", r#"{"msgtype":"m.text","body":"zero-write-ok"}"#)
+        .await
+        .expect("encrypt event");
+    let event_json = json!({
+        "event_id": "$ro_evt_1",
+        "sender": "@sender:home.test",
+        "origin_server_ts": 1_700_000_000_000u64,
+        "type": "m.room.encrypted",
+        "content": serde_json::from_str::<Value>(&cipher).unwrap(),
+    })
+    .to_string();
+
+    // Deliver room key and sender keys to reader, mark store ready, then close reader cleanly.
+    sync_machine(&mut hs, &b, vec![]).await;
+    sync_machine(&mut hs, &b, vec![]).await;
+    b.kv_set(STORE_READY_KEY, b"1").expect("set store ready");
+    drop(b);
+
+    // Ensure background connection drops complete and checkpoint both SQLite DBs cleanly.
+    for db_name in [CRYPTO_DB_FILENAME, "driver-kv.sqlite3"] {
+        let db_path = store_b.join(db_name);
+        let wal_path = store_b.join(format!("{db_name}-wal"));
+        let shm_path = store_b.join(format!("{db_name}-shm"));
+        for _ in 0..50 {
+            if !wal_path.exists() && !shm_path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let conn = rusqlite::Connection::open(&db_path).expect("open db for checkpoint");
+        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA wal_checkpoint(TRUNCATE);")
+            .expect("wal_checkpoint(TRUNCATE)");
+        drop(conn);
+        assert!(!wal_path.exists(), "{db_name}-wal must be gone after checkpoint/close");
+        assert!(!shm_path.exists(), "{db_name}-shm must be gone after checkpoint/close");
+    }
+
+    let crypto_db = store_b.join(CRYPTO_DB_FILENAME);
+    let kv_db = store_b.join("driver-kv.sqlite3");
+    let lock_file = store_b.join(".writer.lock");
+    let _guard = RestorePermissionsGuard {
+        dir: store_b.clone(),
+        files: vec![crypto_db.clone(), kv_db.clone(), lock_file.clone()],
+    };
+
+    std::fs::set_permissions(&crypto_db, std::fs::Permissions::from_mode(0o444))
+        .expect("chmod 0444 crypto db");
+    std::fs::set_permissions(&kv_db, std::fs::Permissions::from_mode(0o444))
+        .expect("chmod 0444 kv db");
+    std::fs::set_permissions(&lock_file, std::fs::Permissions::from_mode(0o444))
+        .expect("chmod 0444 lock file");
+    std::fs::set_permissions(&store_b, std::fs::Permissions::from_mode(0o500))
+        .expect("chmod 0500 store_dir");
+
+    let ro = NativeMachine::open_decrypt_only(
+        &store_b,
+        "@reader:home.test",
+        "RDR1",
+        Some("pass-b"),
+    )
+    .await
+    .expect("open_decrypt_only must succeed with 0444 DBs and 0500 dir");
+
+    let decrypted = ro
+        .decrypt_room_event(room_id, &event_json)
+        .await
+        .expect("decrypt_room_event must succeed on kernel read-only store");
+    assert_eq!(decrypted.algorithm, ROOM_ALGORITHM);
+    assert_eq!(decrypted.sender, "@sender:home.test");
+    assert_eq!(decrypted.message_index, 0);
+    assert_eq!(decrypted.event["content"]["body"], "zero-write-ok");
+
+    // Verify read-only inspection methods also succeed without disk writes.
+    assert!(ro.identity("@sender:home.test").await.is_ok());
+    assert!(!ro.devices("@sender:home.test").await.expect("devices").is_empty());
+    assert_eq!(ro.room_key_counts().await.expect("room_key_counts").total, 1);
+    let _ = ro.prekey_health().await.expect("prekey_health");
+    let _ = ro.cross_signing_status().await;
+    assert!(ro.get_room_encryption(room_id).await.expect("get_room_encryption").is_none());
+
+    // Verify zero -wal/-shm files were created.
+    assert!(!store_b.join(format!("{CRYPTO_DB_FILENAME}-wal")).exists());
+    assert!(!store_b.join(format!("{CRYPTO_DB_FILENAME}-shm")).exists());
+    assert!(!store_b.join("driver-kv.sqlite3-wal").exists());
+    assert!(!store_b.join("driver-kv.sqlite3-shm").exists());
+}
+
+#[tokio::test]
+async fn open_decrypt_only_enforces_busy_timeout_and_propagates_sqlite_errors() {
+    let dir = TempDir::new().expect("tempdir");
+    let store_path = dir.path().join("busy-and-error-store");
+
+    let rw = NativeMachine::open(&store_path, "@alice:home.test", "DEV1", Some("pass"))
+        .await
+        .expect("open rw");
+    rw.kv_set(STORE_READY_KEY, b"1").expect("set ready");
+    drop(rw);
+
+    // 1. Brief EXCLUSIVE transaction held by another connection is waited out via busy_timeout = 5000.
+    let db_path = store_path.join(CRYPTO_DB_FILENAME);
+    let handle = std::thread::spawn(move || {
+        let conn = rusqlite::Connection::open(&db_path).expect("open exclusive");
+        conn.execute_batch("BEGIN EXCLUSIVE;").expect("begin exclusive");
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        conn.execute_batch("COMMIT;").expect("commit");
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    let ro = NativeMachine::open_decrypt_only(&store_path, "@alice:home.test", "DEV1", Some("pass"))
+        .await
+        .expect("open_decrypt_only should wait out brief lock via busy_timeout");
+    drop(ro);
+    handle.join().expect("lock thread");
+
+    // 2. Corrupt SQLite file propagates StoreUnavailable instead of being masked as StoreIncomplete/WrongPassphrase.
+    let corrupt_dir = dir.path().join("corrupt-store");
+    let rw2 = NativeMachine::open(&corrupt_dir, "@alice:home.test", "DEV1", Some("pass"))
+        .await
+        .expect("open rw2");
+    rw2.kv_set(STORE_READY_KEY, b"1").expect("set ready 2");
+    drop(rw2);
+    std::fs::write(corrupt_dir.join(CRYPTO_DB_FILENAME), b"not a sqlite database")
+        .expect("overwrite with corrupt bytes");
+
+    let res = NativeMachine::open_decrypt_only(&corrupt_dir, "@alice:home.test", "DEV1", Some("pass")).await;
+    assert!(
+        matches!(res, Err(NativeError { code: NativeErrorCode::StoreUnavailable, .. })),
+        "expected StoreUnavailable for corrupt sqlite file, got: {:?}",
+        res.err()
+    );
+    let rw_res = NativeMachine::open(&corrupt_dir, "@alice:home.test", "DEV1", Some("pass")).await;
+    assert!(
+        matches!(rw_res, Err(NativeError { code: NativeErrorCode::StoreUnavailable, .. })),
+        "expected StoreUnavailable for corrupt sqlite file on rw open, got: {:?}",
+        rw_res.err()
+    );
 }

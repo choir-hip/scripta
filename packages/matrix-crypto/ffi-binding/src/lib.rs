@@ -7,7 +7,7 @@ use std::{
 
 use hybrid_crypto_core::{
     NativeError, NativeErrorCode, NativeKvStore, NativeMachine, RoomEncryptionOptionsDto,
-    STORE_READY_KEY, SyncInputDto, destroy_store,
+    STORE_READY_KEY, SyncInputDto, destroy_store, kv_store_exists,
 };
 use hybrid_olm_glue::ROOM_ALGORITHM;
 use serde_json::Value;
@@ -193,9 +193,12 @@ pub fn hybrid_nse_decrypt_room_event(
         });
     }
 
-    let kv = NativeKvStore::open_read_only(dir).map_err(|_| FfiCryptoError::StoreNotReady {
-        message: "driver KV store is not initialized".to_owned(),
-    })?;
+    if !kv_store_exists(dir) {
+        return Err(FfiCryptoError::StoreNotReady {
+            message: "driver KV store is not initialized".to_owned(),
+        });
+    }
+    let kv = NativeKvStore::open_read_only(dir).map_err(map_native_error)?;
     let ready = kv.get(STORE_READY_KEY).map_err(map_native_error)?;
     if ready.as_deref() != Some(b"1") {
         return Err(FfiCryptoError::StoreNotReady {
