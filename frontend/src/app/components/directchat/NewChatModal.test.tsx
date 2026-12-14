@@ -272,6 +272,99 @@ describe("NewChatModal", () => {
         ).toBeInTheDocument();
     });
 
+    it("only shows 'Add anyway' on federation-unreachable, never on other failures or rejections", async () => {
+        const user = userEvent.setup();
+        const nonFallbackCases = [
+            {
+                code: "not-found" as const,
+                message: "No chat account was found for that address.",
+            },
+            {
+                code: "session-ended" as const,
+                message:
+                    "Your chat session is not active. Sign in again to continue.",
+            },
+            {
+                code: "forbidden" as const,
+                message: "You don't have permission to look up that address.",
+            },
+            {
+                code: "invalid-input" as const,
+                message: "Check what you entered and try again.",
+            },
+            {
+                code: "rate-limited" as const,
+                message: "Too many requests. Wait a moment and try again.",
+            },
+            {
+                code: "network" as const,
+                message:
+                    "Couldn't reach your chat server. Check your connection and try again.",
+            },
+            {
+                code: "failed" as const,
+                message: "Something went wrong. Please try again.",
+            },
+        ];
+
+        const lookupProfile = vi.fn();
+        for (const failure of nonFallbackCases) {
+            lookupProfile.mockResolvedValueOnce({
+                ok: false as const,
+                ...failure,
+            });
+        }
+        lookupProfile
+            .mockRejectedValueOnce(new Error("unexpected lookup rejection"))
+            .mockResolvedValueOnce({
+                ok: false as const,
+                code: "federation-unreachable" as const,
+                message: FEDERATION_UNREACHABLE_MESSAGE,
+            });
+
+        render(<NewChatModal {...makeProps({ lookupProfile })} />);
+
+        const addressInput = screen.getByPlaceholderText("@name:their-server");
+        const lookupButton = screen.getByRole("button", { name: "Look up" });
+
+        for (const failure of nonFallbackCases) {
+            await user.clear(addressInput);
+            await user.type(addressInput, "@dave:other.example");
+            await user.click(lookupButton);
+            expect(await screen.findByRole("alert")).toHaveTextContent(
+                failure.message,
+            );
+            expect(
+                screen.queryByRole("button", { name: "Add anyway" }),
+            ).toBeNull();
+        }
+
+        // Rejected promise -> generic error without Add anyway
+        await user.clear(addressInput);
+        await user.type(addressInput, "@dave:other.example");
+        await user.click(lookupButton);
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+            "Could not look up that address. Please try again.",
+        );
+        expect(
+            screen.queryByRole("button", { name: "Add anyway" }),
+        ).toBeNull();
+
+        // federation-unreachable -> Add anyway renders and adds the valid MXID
+        await user.clear(addressInput);
+        await user.type(addressInput, "@dave:blocked.example");
+        await user.click(lookupButton);
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+            FEDERATION_UNREACHABLE_MESSAGE,
+        );
+        await user.click(screen.getByRole("button", { name: "Add anyway" }));
+        expect(
+            screen.getByRole("button", {
+                name: "Remove @dave:blocked.example",
+            }),
+        ).toBeInTheDocument();
+    });
+
     it("aborts and ignores stale handleLoadMore responses when switching organisations", async () => {
         const user = userEvent.setup();
         let resolveOrgAMore!: (value: {

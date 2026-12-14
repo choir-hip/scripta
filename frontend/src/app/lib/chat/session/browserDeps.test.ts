@@ -45,6 +45,12 @@ describe("isLoopbackPageOrigin", () => {
         vi.stubGlobal("window", { location: { protocol: "http:", hostname: "example.com" } });
         expect(isLoopbackPageOrigin()).toBe(false);
 
+        vi.stubGlobal("window", { location: { protocol: "http:", hostname: "localhost.evil.com" } });
+        expect(isLoopbackPageOrigin()).toBe(false);
+
+        vi.stubGlobal("window", { location: { protocol: "http:", hostname: "127.0.0.1.evil.com" } });
+        expect(isLoopbackPageOrigin()).toBe(false);
+
         vi.stubGlobal("window", { location: { protocol: "http:", hostname: "localhost" } });
         expect(isLoopbackPageOrigin()).toBe(true);
 

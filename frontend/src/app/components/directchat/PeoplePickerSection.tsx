@@ -349,7 +349,9 @@ export function PeoplePickerSection({
             }
             if (!res.ok) {
                 setExactIdError(res.message);
-                setFailedLookupId(trimmed);
+                setFailedLookupId(
+                    res.code === "federation-unreachable" ? trimmed : null,
+                );
                 return;
             }
             onLookupSelect({
@@ -369,7 +371,7 @@ export function PeoplePickerSection({
                     "Could not look up that address. Please try again.",
                 ),
             );
-            setFailedLookupId(trimmed);
+            setFailedLookupId(null);
         } finally {
             if (mountedRef.current && lookupEpochRef.current === epoch) {
                 setLookingUp(false);
