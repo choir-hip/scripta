@@ -14,6 +14,13 @@ import { browserAuthSignals } from "./authSignals";
 import { indexedDbDeviceRecords } from "./deviceRecord";
 import type { ChatSessionDeps, MissingFeature, OwnershipApi } from "./types";
 
+export function isLoopbackPageOrigin(): boolean {
+    if (typeof window === "undefined" || !window.location) return false;
+    if (window.location.protocol !== "http:") return false;
+    const host = window.location.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    return host === "localhost" || host === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+}
+
 export function browserMissingFeatures(): MissingFeature[] {
     const missing: MissingFeature[] = [];
     if (typeof indexedDB === "undefined") missing.push("indexeddb");
@@ -29,7 +36,12 @@ export function browserSessionDeps(platform: { readonly ownership: OwnershipApi;
         records: indexedDbDeviceRecords(indexedDB),
         authSignals: browserAuthSignals(),
         features: browserMissingFeatures,
-        createMatrixSession: ({ deviceId }) => new MatrixSession({ bridge: { session: bridgeSession }, deviceId }),
+        createMatrixSession: ({ deviceId }) =>
+            new MatrixSession({
+                bridge: { session: bridgeSession },
+                deviceId,
+                baseUrlPolicy: { allowLoopbackHttp: isLoopbackPageOrigin() },
+            }),
         transportFor: (session) => createCryptoTransport(session as MatrixSession),
         createClient: ({ session, crypto: port, userId }) => {
             const store = new IndexedDbClientStore(userId, indexedDB);

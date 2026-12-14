@@ -7,11 +7,12 @@
         "brand:check": "node packages/brand/scripts/sync.mjs --check",
         "brand:rename": "node packages/brand/scripts/rename.mjs",
         "brand:test": "node --test packages/brand/test/*.test.mjs",
-        "typecheck:e2e": "tsc --ignoreConfig --noEmit --module nodenext --moduleResolution nodenext --target es2022 --skipLibCheck --esModuleInterop --types node e2e/*.ts playwright.config.ts",
+        "typecheck:e2e": "tsc --ignoreConfig --noEmit --module nodenext --moduleResolution nodenext --target es2022 --skipLibCheck --esModuleInterop --types node e2e/*.ts e2e/chat/*.ts playwright.config.ts playwright.chat.config.ts",
         "test:e2e": "playwright test",
         "test:e2e:local": "bash scripts/e2e-local-stack.sh",
         "test:e2e:headed": "playwright test --headed",
-        "test:e2e:ui": "playwright test --ui"
+        "test:e2e:ui": "playwright test --ui",
+        "test:chat-e2e": "bash scripts/chat-e2e.sh"
     },
     "devDependencies": {
         "@axe-core/playwright": "^4.13.0",

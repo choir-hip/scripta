@@ -31,8 +31,36 @@ vi.mock("../store", () => ({
     }),
 }));
 
-import { browserMissingFeatures, browserSessionDeps } from "./browserDeps";
+import { browserMissingFeatures, browserSessionDeps, isLoopbackPageOrigin } from "./browserDeps";
 import { MatrixSession } from "../matrix/session";
+
+describe("isLoopbackPageOrigin", () => {
+    it("allows loopback http only, never https or non-loopback hosts", () => {
+        vi.stubGlobal("window", undefined);
+        expect(isLoopbackPageOrigin()).toBe(false);
+
+        vi.stubGlobal("window", { location: { protocol: "https:", hostname: "localhost" } });
+        expect(isLoopbackPageOrigin()).toBe(false);
+
+        vi.stubGlobal("window", { location: { protocol: "http:", hostname: "example.com" } });
+        expect(isLoopbackPageOrigin()).toBe(false);
+
+        vi.stubGlobal("window", { location: { protocol: "http:", hostname: "localhost.evil.com" } });
+        expect(isLoopbackPageOrigin()).toBe(false);
+
+        vi.stubGlobal("window", { location: { protocol: "http:", hostname: "127.0.0.1.evil.com" } });
+        expect(isLoopbackPageOrigin()).toBe(false);
+
+        vi.stubGlobal("window", { location: { protocol: "http:", hostname: "localhost" } });
+        expect(isLoopbackPageOrigin()).toBe(true);
+
+        vi.stubGlobal("window", { location: { protocol: "http:", hostname: "127.0.0.1" } });
+        expect(isLoopbackPageOrigin()).toBe(true);
+
+        vi.stubGlobal("window", { location: { protocol: "http:", hostname: "[::1]" } });
+        expect(isLoopbackPageOrigin()).toBe(true);
+    });
+});
 
 describe("browserMissingFeatures", () => {
     it("reports missing browser primitives and passes when present", () => {

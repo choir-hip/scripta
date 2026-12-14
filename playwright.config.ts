@@ -93,7 +93,7 @@ export default defineConfig({
         {
             name: "chromium",
             use: { ...devices["Desktop Chrome"] },
-            testIgnore: SYNTHETIC_SPECS,
+            testIgnore: [...SYNTHETIC_SPECS, /[/\\]chat[/\\]/],
             dependencies: ["setup"],
         },
 

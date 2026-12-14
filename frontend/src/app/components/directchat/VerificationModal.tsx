@@ -337,7 +337,7 @@ function VerificationModalContent({
                                     </div>
                                 )}
                             </>
-                        ) : (
+                        ) : view.weStarted ? (
                             <>
                                 <p className="text-sm text-gray-700">
                                     Both devices are ready. Start emoji comparison to check that seven emoji match in order.
@@ -363,6 +363,27 @@ function VerificationModalContent({
                                         </PillButtonUI>
                                     )}
                                 </div>
+                            </>
+                        ) : (
+                            <>
+                                <div className="flex items-center gap-2 text-sm text-gray-700">
+                                    <Loader2
+                                        aria-hidden="true"
+                                        className="h-4 w-4 shrink-0 animate-spin text-gray-500"
+                                    />
+                                    <span>Waiting for the other device to start the emoji comparison…</span>
+                                </div>
+                                {onCancel && (
+                                    <div className="flex justify-end">
+                                        <TextButtonUI
+                                            size="sm"
+                                            disabled={isBusy}
+                                            onClick={() => runAction(() => onCancel(flowId))}
+                                        >
+                                            Cancel
+                                        </TextButtonUI>
+                                    </div>
+                                )}
                             </>
                         )}
                     </div>

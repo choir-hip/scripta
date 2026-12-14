@@ -95,6 +95,7 @@ export function PeoplePickerSection({
     const [exactId, setExactId] = useState("");
     const [lookingUp, setLookingUp] = useState(false);
     const [exactIdError, setExactIdError] = useState<string | null>(null);
+    const [failedLookupId, setFailedLookupId] = useState<string | null>(null);
 
     const mountedRef = useRef(true);
     const contactsEpochRef = useRef(0);
@@ -119,6 +120,7 @@ export function PeoplePickerSection({
         lookupEpochRef.current += 1;
         setLookingUp(false);
         setExactIdError(null);
+        setFailedLookupId(null);
     }, [lookupContextKey]);
 
     const selectedIds = useMemo(
@@ -323,18 +325,22 @@ export function PeoplePickerSection({
             setExactIdError(
                 "Enter a full chat address, like @name:their-server.",
             );
+            setFailedLookupId(null);
             return;
         }
         if (trimmed === ownUserId) {
             setExactIdError("That is your own chat address.");
+            setFailedLookupId(null);
             return;
         }
         if (excludedUserIds?.has(trimmed)) {
             setExactIdError("That person is already in this room.");
+            setFailedLookupId(null);
             return;
         }
         const epoch = lookupEpochRef.current;
         setExactIdError(null);
+        setFailedLookupId(null);
         setLookingUp(true);
         try {
             const res = await lookupProfile(trimmed);
@@ -343,6 +349,9 @@ export function PeoplePickerSection({
             }
             if (!res.ok) {
                 setExactIdError(res.message);
+                setFailedLookupId(
+                    res.code === "federation-unreachable" ? trimmed : null,
+                );
                 return;
             }
             onLookupSelect({
@@ -351,6 +360,7 @@ export function PeoplePickerSection({
             });
             setExactId("");
             setExactIdError(null);
+            setFailedLookupId(null);
         } catch (err: unknown) {
             if (!mountedRef.current || lookupEpochRef.current !== epoch) {
                 return;
@@ -361,11 +371,33 @@ export function PeoplePickerSection({
                     "Could not look up that address. Please try again.",
                 ),
             );
+            setFailedLookupId(null);
         } finally {
             if (mountedRef.current && lookupEpochRef.current === epoch) {
                 setLookingUp(false);
             }
         }
+    }
+
+    function handleAddWithoutProfile() {
+        if (disabled || lookingUp) return;
+        const trimmed = exactId.trim();
+        if (
+            !failedLookupId ||
+            trimmed !== failedLookupId ||
+            !isUserId(trimmed) ||
+            trimmed === ownUserId ||
+            excludedUserIds?.has(trimmed)
+        ) {
+            return;
+        }
+        onLookupSelect({
+            user_id: trimmed,
+            display_name: null,
+        });
+        setExactId("");
+        setExactIdError(null);
+        setFailedLookupId(null);
     }
 
     function handleExactIdKeyDown(event: KeyboardEvent<HTMLInputElement>) {
@@ -622,6 +654,7 @@ export function PeoplePickerSection({
                             onChange={(event) => {
                                 setExactId(event.target.value);
                                 setExactIdError(null);
+                                setFailedLookupId(null);
                             }}
                             onKeyDown={handleExactIdKeyDown}
                             placeholder="@name:their-server"
@@ -641,12 +674,24 @@ export function PeoplePickerSection({
                     </PillButtonUI>
                 </div>
                 {exactIdError && (
-                    <p
-                        role="alert"
-                        className="mt-2 text-xs text-red-700 [overflow-wrap:anywhere]"
-                    >
-                        {exactIdError}
-                    </p>
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                        <p
+                            role="alert"
+                            className="min-w-0 flex-1 text-xs text-red-700 [overflow-wrap:anywhere]"
+                        >
+                            {exactIdError}
+                        </p>
+                        {failedLookupId !== null &&
+                            exactId.trim() === failedLookupId && (
+                                <TextButtonUI
+                                    size="xs"
+                                    disabled={disabled || lookingUp}
+                                    onClick={handleAddWithoutProfile}
+                                >
+                                    Add anyway
+                                </TextButtonUI>
+                            )}
+                    </div>
                 )}
             </section>
         </div>

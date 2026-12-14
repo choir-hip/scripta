@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
+import { storeName as validateCryptoStoreName } from "../../../../../../packages/chat-crypto/src/validate";
 import { chatStoreName, DEVICE_DB, indexedDbDeviceRecords } from "./deviceRecord";
 import { FakeIndexedDb } from "@/__tests__/support/fakeIndexedDb";
 
@@ -7,14 +8,38 @@ const ALICE = "@alice:hs.test";
 const BOB = "@bob:hs.test";
 
 describe("deviceRecord", () => {
-    it("derives name-free, unambiguous store names bound to userId and deviceId", () => {
+    it("derives name-free, unambiguous store names accepted by chat-crypto", () => {
         const a = chatStoreName(ALICE, "DEV1");
         const b = chatStoreName(BOB, "DEV1");
         const a2 = chatStoreName(ALICE, "DEV2");
-        expect(a).toBe("chat:%40alice%3Ahs.test:DEV1");
+        expect(a).toBe("chat:@alice_3ahs.test:DEV1");
+        expect(validateCryptoStoreName(a)).toBe(a);
+        expect(validateCryptoStoreName(b)).toBe(b);
+        expect(validateCryptoStoreName(a2)).toBe(a2);
         expect(a).not.toBe(b);
         expect(a).not.toBe(a2);
         expect(a).not.toMatch(/mike|scripta/i);
+
+        const longUser = `@${"a".repeat(200)}:hs.test`;
+        const bounded = chatStoreName(longUser, "DEVICE12345");
+        expect(bounded.length).toBeLessThanOrEqual(128);
+        expect(validateCryptoStoreName(bounded)).toBe(bounded);
+
+        // Escaping "_" as "_5f" and UTF-8 bytes as "_xx" prevents collisions across _, _5f, and non-ASCII UTF-8 bytes.
+        const variantInputs: Array<[string, string]> = [
+            ["@a_b:hs.test", "DEV_1"],
+            ["@a_5fb:hs.test", "DEV_1"],
+            ["@a_b:hs.test", "DEV_5f1"],
+            ["@alíce:hs.test", "DEV_é"],
+            ["@al_c3_adce:hs.test", "DEV_é"],
+            ["@alíce:hs.test", "DEV_c3_a9"],
+        ];
+        const variantNames = variantInputs.map(([userId, deviceId]) => {
+            const name = chatStoreName(userId, deviceId);
+            expect(validateCryptoStoreName(name)).toBe(name);
+            return name;
+        });
+        expect(new Set(variantNames).size).toBe(variantInputs.length);
     });
 
     it("reads null when empty or malformed, and claims atomically (first writer wins)", async () => {

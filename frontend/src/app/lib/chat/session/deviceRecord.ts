@@ -40,9 +40,44 @@ export interface DeviceRecords {
     removePending(userId: string, deviceIds: readonly string[]): Promise<RecordResult<null>>;
 }
 
-/** The crypto store's name for one account's one device. No product name; every part percent-encoded, so no two pairs read the same. */
+function encodeStorePart(value: string): string {
+    const bytes = new TextEncoder().encode(value);
+    let out = "";
+    for (const byte of bytes) {
+        const ch = String.fromCharCode(byte);
+        // Only [A-Za-z0-9.@!-] pass unescaped; ":" is reserved as the segment
+        // separator and "_" is the escape prefix (matching chat-crypto's storeName
+        // character allowlist /^[A-Za-z0-9._:@!-]+$/).
+        if (/^[A-Za-z0-9.@!-]$/.test(ch)) {
+            out += ch;
+        } else {
+            out += `_${byte.toString(16).padStart(2, "0")}`;
+        }
+    }
+    return out;
+}
+
+function fnv64Hex(value: string): string {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x811c9dc5 ^ 0x9e3779b9;
+    for (let i = 0; i < value.length; i += 1) {
+        const c = value.charCodeAt(i);
+        h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+        h2 = Math.imul(h2 ^ (c + i), 0x01000193) >>> 0;
+    }
+    return `${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
+}
+
+/**
+ * The crypto store's name for one account's one device.
+ * Name-free, injective, bounded to chat-crypto's 128-char limit, and restricted
+ * to `[A-Za-z0-9._:@!-]`.
+ */
 export function chatStoreName(userId: string, deviceId: string): string {
-    return `chat:${encodeURIComponent(userId)}:${encodeURIComponent(deviceId)}`;
+    const full = `chat:${encodeStorePart(userId)}:${encodeStorePart(deviceId)}`;
+    if (full.length <= 128) return full;
+    const digest = fnv64Hex(`${userId}\0${deviceId}`);
+    return `chat:${encodeStorePart(userId).slice(0, 64)}:${encodeStorePart(deviceId).slice(0, 36)}:${digest}`;
 }
 
 function parseRecord(raw: unknown): DeviceRecord | null {

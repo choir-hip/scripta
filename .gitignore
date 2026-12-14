@@ -30,6 +30,7 @@ frontend/public/licences/chat-crypto/
 # Playwright artifacts and the bootstrapped e2e session (contains auth tokens)
 test-results/
 playwright-report/
+playwright-report-chat/
 e2e/.auth/
 
 

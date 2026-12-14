@@ -1,0 +1,84 @@
+# Non-gating two-home, real-crypto encrypted chat acceptance suite (Mission 21 S5 C7b).
+#
+# Boots the real `infra/matrix-local` two-home Synapse stack, Postgres + GoTrue,
+# two identity-bridge backends, and production `next start` with the checked-in
+# real `WasmCrypto` worker (`CHAT_CLIENT_ENABLED=true`). Never gates CI or Deploy staging.
+name: chat-e2e
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "frontend/src/app/lib/chat/**"
+      - "frontend/src/app/components/directchat/**"
+      - "frontend/src/app/(pages)/chat/**"
+      - "backend/src/modules/matrix-identity/**"
+      - "packages/chat-crypto/release/**"
+      - "infra/matrix-local/**"
+      - "e2e/chat/**"
+      - "playwright.chat.config.ts"
+      - "scripts/chat-e2e.sh"
+      - ".github/workflows/chat-e2e.yml"
+  pull_request:
+    paths:
+      - "frontend/src/app/lib/chat/**"
+      - "frontend/src/app/components/directchat/**"
+      - "frontend/src/app/(pages)/chat/**"
+      - "backend/src/modules/matrix-identity/**"
+      - "packages/chat-crypto/release/**"
+      - "infra/matrix-local/**"
+      - "e2e/chat/**"
+      - "playwright.chat.config.ts"
+      - "scripts/chat-e2e.sh"
+      - ".github/workflows/chat-e2e.yml"
+
+concurrency:
+  group: chat-e2e-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+permissions:
+  contents: read
+
+jobs:
+  chat-e2e:
+    name: Chat two-home acceptance (Chromium)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            backend/package-lock.json
+            frontend/package-lock.json
+
+      - name: Install root, backend, and frontend deps
+        run: |
+          npm ci
+          npm ci --prefix backend
+          npm ci --prefix frontend
+          npm install --no-save lightningcss --prefix frontend
+
+      - name: Typecheck E2E specs
+        run: npm run typecheck:e2e
+
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Run two-home chat acceptance suite
+        run: npm run test:chat-e2e
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: chat-e2e-report
+          path: |
+            playwright-report-chat/
+            test-results/
+          retention-days: 14
+          if-no-files-found: ignore
