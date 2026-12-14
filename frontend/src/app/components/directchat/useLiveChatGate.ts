@@ -12,6 +12,7 @@ import {
     removeOwnAgentFromRoom,
 } from "@/app/lib/chat/agentActions";
 import { isAgentUser } from "@/app/lib/chat/eventKinds";
+import type { EmbedOriginConfig } from "@/app/lib/chat/embeds/originPolicy";
 import {
     devices as fetchMatrixDevices,
     invite as inviteMatrixUser,
@@ -74,6 +75,7 @@ export interface UseLiveChatGateOptions {
     readonly onNavigateLogin: () => void;
     readonly onChatOff?: () => void;
     readonly ownPrincipal?: OwnAgentPrincipal | null;
+    readonly embedOriginConfig?: EmbedOriginConfig;
 }
 
 export interface LiveChatGateResult {
@@ -341,6 +343,7 @@ export function useLiveChatGate({
     onNavigateLogin,
     onChatOff,
     ownPrincipal = null,
+    embedOriginConfig,
 }: UseLiveChatGateOptions): LiveChatGateResult {
     const { snapshot, actions, session } = useChatSession({
         enabled,
@@ -2270,6 +2273,7 @@ export function useLiveChatGate({
                     roomActions,
                     agentActions,
                     safetyActions,
+                    embedOriginConfig,
                     onShowDevices: openDevicesModal,
                     onShowHelp: sessionScope
                         ? () =>
@@ -2307,6 +2311,7 @@ export function useLiveChatGate({
         roomActions,
         agentActions,
         safetyActions,
+        embedOriginConfig,
         activeClient,
     ]);
 

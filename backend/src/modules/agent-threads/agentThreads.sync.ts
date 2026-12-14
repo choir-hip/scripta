@@ -80,10 +80,14 @@ export interface AgentRoomStateStore {
   applyStateEvents(roomId: string, events: readonly MatrixStateEvent[]): void;
   clearRoom(roomId: string): void;
   listJoinedHumanMembers(roomId: string, ownAgentUserId: string): string[];
+  recordApprovedInvite(roomId: string): void;
+  clearApprovedInvite(roomId: string): void;
+  listApprovedInvites(): readonly string[];
 }
 
 export function createAgentRoomStateStore(): AgentRoomStateStore {
   const rooms = new Map<string, AgentTrackedRoomState>();
+  const approvedInvites = new Set<string>();
 
   function getOrCreate(roomId: string): AgentTrackedRoomState {
     let state = rooms.get(roomId);
@@ -106,6 +110,19 @@ export function createAgentRoomStateStore(): AgentRoomStateStore {
 
     clearRoom(roomId) {
       rooms.delete(roomId);
+      approvedInvites.delete(roomId);
+    },
+
+    recordApprovedInvite(roomId) {
+      approvedInvites.add(roomId);
+    },
+
+    clearApprovedInvite(roomId) {
+      approvedInvites.delete(roomId);
+    },
+
+    listApprovedInvites() {
+      return [...approvedInvites];
     },
 
     applyStateEvents(roomId, events) {
@@ -253,6 +270,16 @@ async function findLiveGrant(
   return data as AgentThreadGrantRow;
 }
 
+async function listPendingGrants(db: Db, principalId: string): Promise<AgentThreadGrantRow[]> {
+  const { data, error } = await db
+    .from(AGENT_THREAD_GRANTS_TABLE)
+    .select(AGENT_THREAD_GRANT_COLUMNS)
+    .eq("principal_id", principalId)
+    .eq("state", "pending");
+  if (error || !Array.isArray(data)) return [];
+  return data as AgentThreadGrantRow[];
+}
+
 async function resolveOwnerMatrixId(
   db: Db,
   ownerUserId: string,
@@ -390,14 +417,69 @@ export async function runAgentSyncPass(
       continue;
     }
 
+    input.roomStates.recordApprovedInvite(roomId);
     const joinRes = await deps.client.joinRoom(roomId);
     if (joinRes.ok) {
+      input.roomStates.clearApprovedInvite(roomId);
       joinedRoomIds.push(roomId);
+    } else if (!joinRes.retryable) {
+      input.roomStates.clearApprovedInvite(roomId);
+    }
+  }
+
+  // 2b. Retry previously approved invites whose join failed with a retryable error (e.g. 429).
+  for (const roomId of input.roomStates.listApprovedInvites()) {
+    if (
+      Object.hasOwn(sync.rooms.invite, roomId) ||
+      Object.hasOwn(sync.rooms.leave, roomId) ||
+      Object.hasOwn(sync.rooms.join, roomId)
+    ) {
+      continue;
+    }
+    const grant = await findLiveGrant(db, input.principalId, roomId);
+    if (!grant || grant.state !== "pending") {
+      input.roomStates.clearApprovedInvite(roomId);
+      continue;
+    }
+    if (isGrantExpired(grant.expires_at, now.getTime())) {
+      await revokeAgentThreadGrant(
+        db,
+        { grantId: grant.id, reason: "expired" },
+        { audit: auditFn, now: nowFn },
+      );
+      input.roomStates.clearApprovedInvite(roomId);
+      revokedRooms.push({ roomId, reason: "expired" });
+      continue;
+    }
+    const joinRes = await deps.client.joinRoom(roomId);
+    if (joinRes.ok) {
+      input.roomStates.clearApprovedInvite(roomId);
+      joinedRoomIds.push(roomId);
+    } else if (!joinRes.retryable) {
+      input.roomStates.clearApprovedInvite(roomId);
     }
   }
 
   // 3. Handle joined rooms: verify encryption, owner presence, x.agent.grant, and live revocations.
-  for (const [roomId, joinData] of Object.entries(sync.rooms.join)) {
+  // Also re-check any still-pending grant whose joined state was cached in an earlier sync pass
+  // (e.g., when publishing x.agent.principal hit a transient 429 rate limit).
+  const joinedEntries: Array<[string, { readonly stateEvents: readonly MatrixStateEvent[] }]> = [
+    ...Object.entries(sync.rooms.join),
+  ];
+  const seenJoinedRooms = new Set(joinedEntries.map(([id]) => id));
+  const pendingGrants = await listPendingGrants(db, input.principalId);
+  for (const pendingGrant of pendingGrants) {
+    const pendingRoomId = pendingGrant.room_id;
+    if (seenJoinedRooms.has(pendingRoomId) || Object.hasOwn(sync.rooms.leave, pendingRoomId)) {
+      continue;
+    }
+    if (input.roomStates.get(pendingRoomId)) {
+      seenJoinedRooms.add(pendingRoomId);
+      joinedEntries.push([pendingRoomId, { stateEvents: [] }]);
+    }
+  }
+
+  for (const [roomId, joinData] of joinedEntries) {
     input.roomStates.applyStateEvents(roomId, joinData.stateEvents);
     const roomState = input.roomStates.get(roomId);
     const grant = await findLiveGrant(db, input.principalId, roomId);

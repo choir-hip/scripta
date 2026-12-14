@@ -1,8 +1,9 @@
-# Non-gating two-home, real-crypto encrypted chat acceptance suite (Mission 21 S5 C7b).
+# Non-gating two-home, real-crypto encrypted chat acceptance suite (Mission 21 S5 C7b & S6 E1).
 #
 # Boots the real `infra/matrix-local` two-home Synapse stack, Postgres + GoTrue,
-# two identity-bridge backends, and production `next start` with the checked-in
-# real `WasmCrypto` worker (`CHAT_CLIENT_ENABLED=true`). Never gates CI or Deploy staging.
+# two identity-bridge + agent-threads backends, and production `next start` with
+# the checked-in real `WasmCrypto` worker (`CHAT_CLIENT_ENABLED=true`). Never
+# gates CI or Deploy staging.
 name: chat-e2e
 
 on:
@@ -14,6 +15,8 @@ on:
       - "frontend/src/app/components/directchat/**"
       - "frontend/src/app/(pages)/chat/**"
       - "backend/src/modules/matrix-identity/**"
+      - "backend/src/modules/agent-threads/**"
+      - "backend/src/modules/publications/**"
       - "packages/chat-crypto/release/**"
       - "infra/matrix-local/**"
       - "e2e/chat/**"
@@ -26,6 +29,8 @@ on:
       - "frontend/src/app/components/directchat/**"
       - "frontend/src/app/(pages)/chat/**"
       - "backend/src/modules/matrix-identity/**"
+      - "backend/src/modules/agent-threads/**"
+      - "backend/src/modules/publications/**"
       - "packages/chat-crypto/release/**"
       - "infra/matrix-local/**"
       - "e2e/chat/**"

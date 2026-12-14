@@ -5,6 +5,7 @@ import { notFound, useRouter } from "next/navigation";
 import { Modal } from "@/app/components/modals/Modal";
 import { loginPathFor } from "@/app/lib/authRedirects";
 import { createBrowserChatSession } from "@/app/lib/chat/browserPlatform";
+import type { EmbedOriginConfig } from "@/app/lib/chat/embeds/originPolicy";
 import { ChatGate } from "./ChatGate";
 import { ChatHelpNotice } from "./ChatHelpNotice";
 import { DevicesModal } from "./DevicesModal";
@@ -16,6 +17,7 @@ import { VerificationModal } from "./VerificationModal";
 export interface LiveChatGateProps {
     readonly initialRoomId?: string | null;
     readonly appUserId: string | null;
+    readonly embedOriginConfig?: EmbedOriginConfig;
     readonly onSelectRoomRoute?: (roomId: string | null) => void;
 }
 
@@ -27,6 +29,7 @@ export interface LiveChatGateProps {
 export function LiveChatGate({
     initialRoomId = null,
     appUserId,
+    embedOriginConfig,
     onSelectRoomRoute,
 }: LiveChatGateProps) {
     const router = useRouter();
@@ -40,6 +43,7 @@ export function LiveChatGate({
     const live = useLiveChatGate({
         enabled: true,
         appUserId,
+        embedOriginConfig,
         createSession: createBrowserChatSession,
         onNavigateLogin,
     });

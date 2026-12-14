@@ -107,6 +107,9 @@ node "$ROOT/e2e/chat/provision-admins.mjs" "$WORK_DIR"
 DB_URL="postgres://postgres:postgres@127.0.0.1:$DB_PORT/postgres"
 AUTH_URL="http://127.0.0.1:$AUTH_PORT"
 SERVICE_KEY="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJtaWtlLWxvY2FsIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImV4cCI6MTk4MzgxMjk5Nn0.uD8koYAMq_1hAlVmm1t5PYasyb98YME7G_UYVa5ME1Y"
+AGENT_SEAL_SECRET="${CHAT_E2E_AGENT_SEAL_SECRET:-chat-e2e-agent-seal-secret-0123456789abcdef}"
+PUBLICATION_BASE_URL="${CHAT_E2E_PUBLICATION_BASE_URL:-https://pub.chat-e2e.test}"
+PUBLICATION_SECRET="${CHAT_E2E_PUBLICATION_SECRET:-chat-e2e-publication-secret-0123456789abcdef}"
 
 start_backend() {
     local home_key="$1"
@@ -146,6 +149,12 @@ const env = {
   MATRIX_LOGIN_JWT_PRIVATE_KEY: home.loginKey,
   MATRIX_LOGIN_JWT_ISSUER: home.issuer,
   MATRIX_REAUTH_ENCRYPTION_SECRET: cfg.reauthSecret,
+  CHAT_AGENTS_ENABLED: "true",
+  AGENT_DEVICE_SEAL_SECRET: process.argv[10],
+  PUBLISHING: "open",
+  PUBLICATION_BASE_URL: process.argv[11],
+  PUBLICATION_URL_STYLE: "subdomain",
+  PUBLICATION_SECRET: process.argv[12],
 };
 const child = spawn("node", ["--enable-source-maps", "dist/index.js"], {
   cwd: process.argv[9],
@@ -155,7 +164,7 @@ const child = spawn("node", ["--enable-source-maps", "dist/index.js"], {
 process.on("SIGTERM", () => child.kill("SIGTERM"));
 process.on("SIGINT", () => child.kill("SIGINT"));
 child.on("exit", (code) => process.exit(code ?? 0));
-' "$WORK_DIR/matrix-admins.json" "$home_key" "$port" "$web_port" "$AUTH_URL" "$AUTH_PUBLIC_URL" "$SERVICE_KEY" "$DB_URL" "$BACKEND_DIR" >"$log_file" 2>&1 &
+' "$WORK_DIR/matrix-admins.json" "$home_key" "$port" "$web_port" "$AUTH_URL" "$AUTH_PUBLIC_URL" "$SERVICE_KEY" "$DB_URL" "$BACKEND_DIR" "$AGENT_SEAL_SECRET" "$PUBLICATION_BASE_URL" "$PUBLICATION_SECRET" >"$log_file" 2>&1 &
     PIDS+=("$!")
 }
 
@@ -172,6 +181,9 @@ start_frontend() {
         export SENTRY_DISABLED=true
         export NEXT_PUBLIC_SENTRY_DISABLED=true
         export CHAT_CLIENT_ENABLED=true
+        export FRONTEND_URL="http://localhost:$port"
+        export PUBLICATION_BASE_URL="$PUBLICATION_BASE_URL"
+        export PUBLICATION_URL_STYLE="subdomain"
         export API_BASE_URL="http://127.0.0.1:$api_port"
         exec "$FRONTEND_DIR/node_modules/.bin/next" start -p "$port"
     ) >"$log_file" 2>&1 &
@@ -225,6 +237,9 @@ export CHAT_E2E_AUTH_URL="$AUTH_URL"
 export CHAT_E2E_AUTH_SERVICE_KEY="$SERVICE_KEY"
 export CHAT_E2E_WORK_DIR="$WORK_DIR"
 export CHAT_E2E_FRONTEND_NEXT_DIR="$FRONTEND_DIR/.next"
+export CHAT_E2E_AGENT_SEAL_SECRET="$AGENT_SEAL_SECRET"
+export CHAT_E2E_PUBLICATION_BASE_URL="$PUBLICATION_BASE_URL"
+export CHAT_E2E_PUBLICATION_SECRET="$PUBLICATION_SECRET"
 
 echo "• Running Playwright chat E2E suite (browser: ${CHAT_E2E_BROWSER:-chromium})…"
 cd "$ROOT"

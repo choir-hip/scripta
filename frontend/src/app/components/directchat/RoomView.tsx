@@ -26,6 +26,7 @@ import {
     buildEmbedLabelIndex,
     type ReplyTargetInfo,
 } from "@/app/lib/chat/embeds/replyLabel";
+import type { EmbedOriginConfig } from "@/app/lib/chat/embeds/originPolicy";
 import { isAgentUser } from "@/app/lib/chat/eventKinds";
 import { isFederatedId, type RoomActionResult } from "@/app/lib/chat/roomActions";
 import {
@@ -127,6 +128,7 @@ interface RoomViewProps {
     hideAgents?: boolean;
     onToggleHideAgents?: (hide: boolean) => void;
     resolveArtifactEmbed?: ArtifactEmbedResolver;
+    embedOriginConfig?: EmbedOriginConfig;
     timelineLoading?: boolean;
 }
 
@@ -209,6 +211,7 @@ export function RoomView({
     hideAgents: hideAgentsProp,
     onToggleHideAgents,
     resolveArtifactEmbed,
+    embedOriginConfig,
     timelineLoading = false,
 }: RoomViewProps) {
     const [membersOpen, setMembersOpen] = useState(false);
@@ -931,6 +934,9 @@ export function RoomView({
                                                     roomAgents={room.agents}
                                                     resolveArtifactEmbed={
                                                         resolveArtifactEmbed
+                                                    }
+                                                    embedOriginConfig={
+                                                        embedOriginConfig
                                                     }
                                                     replyTargetLabel={
                                                         replyTargetLabel

@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { Browser, BrowserContext, Page } from "@playwright/test";
+import { expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
 
 export function requiredEnv(name: string): string {
     const value = process.env[name]?.trim();
@@ -43,6 +43,21 @@ export async function ensureConfirmedUser(email: string, password: string): Prom
     return id;
 }
 
+/** Accepts S8b chat terms gate when shown, while leaving already-accepted or secondary-device gates untouched. */
+export async function acceptChatTermsIfPrompted(page: Page): Promise<void> {
+    const newChatBtn = page
+        .getByRole("complementary", { name: "Conversations" })
+        .getByRole("button", { name: "New chat" });
+    const approveHeading = page.getByRole("heading", { name: "Approve this browser from another device of yours" });
+    const termsHeading = page.getByRole("heading", { name: "Accept chat terms to continue" });
+
+    await expect(newChatBtn.or(approveHeading).or(termsHeading)).toBeVisible({ timeout: 45_000 });
+    if (await termsHeading.isVisible()) {
+        await page.getByRole("checkbox").check();
+        await page.getByRole("button", { name: "Accept and continue" }).click();
+    }
+}
+
 export async function signInAndOpenChat(
     browser: Browser,
     baseURL: string,
@@ -57,6 +72,7 @@ export async function signInAndOpenChat(
     await page.click('button[type="submit"]');
     await page.waitForURL(/\/assistant/, { timeout: 30_000 });
     await page.goto("/chat");
+    await acceptChatTermsIfPrompted(page);
     return { context, page };
 }
 

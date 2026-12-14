@@ -3,6 +3,7 @@ import type {
     RemoveOwnAgentResult,
 } from "@/app/lib/chat/agentActions";
 import type { SendRefusal, SendTextOptions } from "@/app/lib/chat/client";
+import type { EmbedOriginConfig } from "@/app/lib/chat/embeds/originPolicy";
 import type {
     AgentThreadGrant,
     ListAgentThreadGrantsParams,
@@ -244,6 +245,8 @@ export interface ChatReadySession {
     readonly onShowHelp?: () => void;
     /** S6 structured artifact embed resolver seam. */
     readonly resolveArtifactEmbed?: ArtifactEmbedResolver;
+    /** S6 publication content origin & app own-origin configuration for URL embeds. */
+    readonly embedOriginConfig?: EmbedOriginConfig;
     /** Loading state for the initial room list before first sync completes. */
     readonly roomsLoading?: boolean;
     /** Loading state for a room timeline while loading on demand. */

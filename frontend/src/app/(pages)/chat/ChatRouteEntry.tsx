@@ -7,6 +7,7 @@ import type { ChatSessionGateState } from "@/app/components/directchat/types";
 import { FullScreenLoader } from "@/app/components/shared/FullScreenLoader";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useChatAvailability } from "@/app/hooks/useChatAvailability";
+import type { EmbedOriginConfig } from "@/app/lib/chat/embeds/originPolicy";
 import { MikeApiError } from "@/app/lib/mikeApi";
 
 const DynamicLiveChatGate = dynamic(
@@ -22,6 +23,7 @@ const DynamicLiveChatGate = dynamic(
 
 interface ChatRouteEntryProps {
     initialRoomId?: string | null;
+    embedOriginConfig?: EmbedOriginConfig;
     /** Test injection seam for the session gate state. */
     gateOverride?: ChatSessionGateState;
 }
@@ -34,6 +36,7 @@ interface ChatRouteEntryProps {
  */
 export function ChatRouteEntry({
     initialRoomId = null,
+    embedOriginConfig,
     gateOverride,
 }: ChatRouteEntryProps) {
     const router = useRouter();
@@ -92,6 +95,7 @@ export function ChatRouteEntry({
         <DynamicLiveChatGate
             initialRoomId={initialRoomId}
             appUserId={user.id}
+            embedOriginConfig={embedOriginConfig}
             onSelectRoomRoute={handleSelectRoomRoute}
         />
     );

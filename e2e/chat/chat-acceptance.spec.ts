@@ -464,12 +464,14 @@ test.describe("Mission 21 S5 C7b two-home real-crypto acceptance", () => {
 
             // Open Details modal, inspect safety codes, and acknowledge the change
             await alice1.getByRole("button", { name: "Details" }).click();
-            await expect(alice1.getByText("Security key changed")).toBeVisible({ timeout: 10_000 });
+            await expect(alice1.getByRole("dialog").getByText("Security key changed", { exact: true })).toBeVisible({
+                timeout: 10_000,
+            });
             await expect(alice1.getByText("Previous safety code")).toBeVisible();
             await expect(alice1.getByText("New safety code")).toBeVisible();
             await alice1.getByRole("dialog").getByRole("button", { name: "Accept" }).click();
 
-            await expect(alice1.getByText("Security key changed")).toHaveCount(0, { timeout: 20_000 });
+            await expect(alice1.getByRole("dialog")).toHaveCount(0, { timeout: 20_000 });
             await expect(alice1.getByRole("textbox", { name: "Message" })).toBeEnabled({
                 timeout: 20_000,
             });
