@@ -47,13 +47,16 @@ export type CreateNativeAgentCryptoPortResult =
 interface NativeCryptoModule {
   NativeCrypto: new (options: {
     transport: {
-      send(request: {
-        readonly kind: string;
-        readonly id: string | null;
-        readonly body: string;
-        readonly eventType?: string;
-        readonly txnId?: string;
-      }): Promise<
+      send(
+        request: {
+          readonly kind: string;
+          readonly id: string | null;
+          readonly body: string;
+          readonly eventType?: string;
+          readonly txnId?: string;
+        },
+        options?: { readonly signal?: AbortSignal },
+      ): Promise<
         | { readonly ok: true; readonly body: string }
         | { readonly ok: false; readonly retryable: boolean; readonly message: string }
       >;
@@ -163,7 +166,7 @@ export async function createNativeAgentCryptoPort(input: {
   const localpartRegex = new RegExp(refuseLocalpartPattern);
   const driver = new mod.NativeCrypto({
     transport: {
-      send: (req) => transport.send(req),
+      send: (req, options) => transport.send(req, options),
     },
     storeRoot: cfg.storeRoot,
     hostBinaryPath: cfg.hostBinaryPath,

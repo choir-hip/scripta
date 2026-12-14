@@ -1,7 +1,7 @@
 // Durable SQLite-backed DriverStorage over `hybrid-crypto-host`'s `driver_kv` table.
 // Paired with `CryptoDriver`'s `SealedDriverStorage` when a store passphrase is used.
 
-import { existsSync, unlinkSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { CoreError } from "../core.ts";
 import { StorageFailure, StorageUnavailable, type DriverStorage, type DriverStorageFactory } from "../storage.ts";
@@ -32,6 +32,7 @@ export function resolveStoreDir(storeRoot: string, storeName: string): string {
 export interface HostCoordinator {
     acquireForStorage(storeDir: string): HostSession;
     takeOrSpawnForCore(storeDir: string | null): HostSession;
+    spawnSession(): HostSession;
     releaseSession(session: HostSession): void;
 }
 
@@ -52,6 +53,9 @@ export function createHostCoordinator(binaryPath: string): HostCoordinator {
                 }
                 activeByDir.delete(storeDir);
             }
+            return HostSession.spawn(binaryPath);
+        },
+        spawnSession(): HostSession {
             return HostSession.spawn(binaryPath);
         },
         releaseSession(session: HostSession): void {
@@ -117,6 +121,9 @@ export class NativeDriverStorage implements DriverStorage {
             const json = Buffer.from(res.valueBase64, "base64").toString("utf8");
             return JSON.parse(json) as unknown;
         } catch (e) {
+            if (e instanceof CoreError && e.code === "module-stopped") {
+                throw e;
+            }
             if (e instanceof CoreError && e.code === "store-unavailable") {
                 throw new StorageUnavailable(e.message);
             }
@@ -133,6 +140,9 @@ export class NativeDriverStorage implements DriverStorage {
         try {
             await this.session.call("kv_write_batch", { entries: encoded }, this.timeouts.callTimeoutMs);
         } catch (e) {
+            if (e instanceof CoreError && e.code === "module-stopped") {
+                throw e;
+            }
             if (e instanceof CoreError && e.code === "store-unavailable") {
                 throw new StorageUnavailable(e.message);
             }
@@ -172,9 +182,16 @@ export function nativeStorageFactory(options: NativeStorageFactoryOptions): Driv
                 return;
             }
             const storeDir = resolveStoreDir(options.storeRoot, storeName);
-            for (const suffix of ["", "-wal", "-shm"]) {
-                const filePath = join(storeDir, `${KV_DB_FILENAME}${suffix}`);
-                if (existsSync(filePath)) unlinkSync(filePath);
+            const session = options.coordinator.spawnSession();
+            try {
+                await session.call("kv_destroy", { storeDir }, timeouts.openTimeoutMs);
+            } catch (e) {
+                if (e instanceof CoreError && e.code === "store-unavailable") {
+                    throw new StorageUnavailable(e.message);
+                }
+                throw new StorageFailure(e instanceof Error ? e.message : "kv_destroy failed");
+            } finally {
+                await session.shutdown().catch(() => undefined);
             }
         },
     };

@@ -13,14 +13,15 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::FutureExt;
 use hybrid_crypto_core::{
     KvWriteEntry, NativeError, NativeErrorCode, NativeKvStore, NativeMachine,
-    RoomEncryptionOptionsDto, SyncInputDto,
+    RoomEncryptionOptionsDto, SyncInputDto, destroy_kv_store, destroy_store,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter, Stdout},
     sync::{Mutex, RwLock},
 };
+use zeroize::{Zeroize, Zeroizing};
 
 /// Maximum NDJSON request line size (80 MiB, comfortably above Matrix's 64 MiB response cap).
 const MAX_LINE_BYTES: usize = 80 * 1024 * 1024;
@@ -115,11 +116,25 @@ struct KvBatchParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct StoreDirParams {
+    store_dir: String,
+}
+
+fn deserialize_zeroizing_opt<'de, D>(deserializer: D) -> Result<Option<Zeroizing<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(|opt| opt.map(Zeroizing::new))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct OpenParams {
     store_dir: Option<String>,
     user_id: String,
     device_id: String,
-    passphrase: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_zeroizing_opt")]
+    passphrase: Option<Zeroizing<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -242,6 +257,7 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
         if let Some(pos) = available.iter().position(|&b| b == b'\n') {
             let take = pos + 1;
             if line.len() + take > max_bytes {
+                line.zeroize();
                 reader.consume(take);
                 return Ok(LineRead::TooLarge);
             }
@@ -254,6 +270,7 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
         }
         let len = available.len();
         if line.len() + len > max_bytes {
+            line.zeroize();
             return Ok(LineRead::TooLarge);
         }
         line.extend_from_slice(available);
@@ -319,7 +336,7 @@ async fn dispatch(
             let canonical = kv
                 .lock()
                 .map(|l| l.canonical_dir().to_path_buf())
-                .unwrap_or(dir);
+                .unwrap_or_else(|| std::fs::canonicalize(&dir).unwrap_or(dir));
             let mut guard = state.write().await;
             guard.kv = Some((canonical, kv));
             Ok((Value::Null, false))
@@ -327,6 +344,16 @@ async fn dispatch(
         "kv_close" => {
             let mut guard = state.write().await;
             guard.kv = None;
+            Ok((Value::Null, false))
+        }
+        "kv_destroy" => {
+            let p: StoreDirParams = parse_params(params)?;
+            destroy_kv_store(Path::new(&p.store_dir))?;
+            Ok((Value::Null, false))
+        }
+        "destroy_store" => {
+            let p: StoreDirParams = parse_params(params)?;
+            destroy_store(Path::new(&p.store_dir))?;
             Ok((Value::Null, false))
         }
         "kv_get" => {
@@ -388,6 +415,9 @@ async fn dispatch(
             let machine = match p.store_dir.as_deref() {
                 Some(dir_str) => {
                     let existing_kv = guard.kv.as_ref().and_then(|(canon, kv)| {
+                        if kv.is_read_only() || kv.lock().is_none() {
+                            return None;
+                        }
                         let req_canon = std::fs::canonicalize(dir_str).ok()?;
                         if *canon == req_canon {
                             Some(kv.clone())
@@ -399,7 +429,7 @@ async fn dispatch(
                         Path::new(dir_str),
                         &p.user_id,
                         &p.device_id,
-                        p.passphrase.as_deref(),
+                        p.passphrase.as_deref().map(String::as_str),
                         existing_kv,
                     )
                     .await?
@@ -635,11 +665,13 @@ async fn main() {
                 .await;
                 break;
             }
-            Ok(LineRead::Line(bytes)) => {
+            Ok(LineRead::Line(mut bytes)) => {
                 if bytes.is_empty() {
                     continue;
                 }
-                let req: RpcRequest = match serde_json::from_slice(&bytes) {
+                let parsed = serde_json::from_slice::<RpcRequest>(&bytes);
+                bytes.zeroize();
+                let req = match parsed {
                     Ok(r) => r,
                     Err(e) => {
                         let _ = write_response(

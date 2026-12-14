@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     ops::Deref,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
@@ -65,7 +65,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     error::{NativeError, NativeErrorCode},
-    kv::{CRYPTO_DB_FILENAME, NativeKvStore, StoreLock},
+    kv::{CRYPTO_DB_FILENAME, NativeKvStore, StoreLock, enforce_sqlite_file_permissions},
     types::{
         CoreBootstrapDto, CoreCrossSigningDto, CoreDecryptedDto, CoreDeviceDto, CoreIdentityDto,
         CorePrekeyHealthDto, CoreToDeviceDto, CoreVerificationDto, IdentityKeysDto, KvWriteEntry,
@@ -115,26 +115,30 @@ impl NativeMachine {
 
         let kv = match existing_kv {
             Some(kv) => {
-                if let Some(lock) = kv.lock() {
-                    let canonical = std::fs::canonicalize(store_dir).map_err(|e| {
-                        NativeError::store_unavailable(format!("failed to resolve store dir: {e}"))
-                    })?;
-                    if lock.canonical_dir() != canonical {
-                        return Err(NativeError::store_unavailable(
-                            "existing KV store does not match store directory",
-                        ));
-                    }
+                if kv.is_read_only() {
+                    return Err(NativeError::store_unavailable(
+                        "cannot open read-write machine with a read-only KV store",
+                    ));
+                }
+                let lock = kv.lock().ok_or_else(|| {
+                    NativeError::store_unavailable("existing KV store does not hold a writer lock")
+                })?;
+                let canonical = std::fs::canonicalize(store_dir).map_err(|e| {
+                    NativeError::store_unavailable(format!("failed to resolve store dir: {e}"))
+                })?;
+                if lock.canonical_dir() != canonical {
+                    return Err(NativeError::store_unavailable(
+                        "existing KV store does not match store directory",
+                    ));
                 }
                 kv
             }
             None => NativeKvStore::open(store_dir, None)?,
         };
-        let lock = kv.lock();
-
-        let dir_for_db = lock
-            .as_ref()
-            .map(|l| l.canonical_dir().to_path_buf())
-            .unwrap_or_else(|| PathBuf::from(store_dir));
+        let lock = kv.lock().ok_or_else(|| {
+            NativeError::store_unavailable("KV store does not hold a writer lock")
+        })?;
+        let dir_for_db = lock.canonical_dir().to_path_buf();
 
         verify_passphrase_mode(&dir_for_db, passphrase)?;
 
@@ -154,12 +158,14 @@ impl NativeMachine {
             .await
             .map_err(map_crypto_store_error)?;
 
+        enforce_sqlite_file_permissions(&dir_for_db, CRYPTO_DB_FILENAME)?;
+
         Ok(Self {
             machine,
             kv: Some(kv),
             encrypt_gate: AsyncMutex::new(()),
             unsaved_sessions: StdMutex::new(HashSet::new()),
-            _lock: lock,
+            _lock: Some(lock),
         })
     }
 
@@ -1547,7 +1553,7 @@ fn sender_trust(state: &VerificationState) -> Option<&'static str> {
     Some(match state {
         VerificationState::Verified => "verified",
         VerificationState::Unverified(level) => match level {
-            VerificationLevel::UnverifiedIdentity => "unverified",
+            VerificationLevel::UnverifiedIdentity => "unverified-identity",
             VerificationLevel::VerificationViolation => "identity-changed",
             VerificationLevel::UnsignedDevice => "unsigned-device",
             VerificationLevel::None(DeviceLinkProblem::MissingDevice) => "unknown-device",

@@ -31,7 +31,8 @@
     "dist"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json && tsc -p tsconfig.build.native.json",
+    "build": "tsc -p tsconfig.build.json",
+    "build:native": "tsc -p tsconfig.build.native.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test --test-timeout=3600000 --test-reporter=spec \"test/*.test.ts\"",
     "test:chrome": "npm run build && node test/chrome/run.mjs"

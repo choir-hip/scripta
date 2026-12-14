@@ -1,9 +1,12 @@
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions, TryLockError},
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex},
 };
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
@@ -15,6 +18,65 @@ pub const CRYPTO_DB_FILENAME: &str = "matrix-sdk-crypto.sqlite3";
 
 static LOCKED_DIRS: LazyLock<Mutex<HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+
+#[cfg(unix)]
+pub(crate) fn set_dir_permissions_0700(path: &Path) -> Result<(), NativeError> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| {
+        NativeError::store_unavailable(format!("failed to set store directory permissions: {e}"))
+    })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn set_dir_permissions_0700(_path: &Path) -> Result<(), NativeError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn set_file_permissions_0600(path: &Path) -> Result<(), NativeError> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+        NativeError::store_unavailable(format!("failed to set store file permissions: {e}"))
+    })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn set_file_permissions_0600(_path: &Path) -> Result<(), NativeError> {
+    Ok(())
+}
+
+pub(crate) fn enforce_sqlite_file_permissions(
+    store_dir: &Path,
+    db_filename: &str,
+) -> Result<(), NativeError> {
+    for suffix in ["", "-wal", "-shm"] {
+        let p = store_dir.join(format!("{db_filename}{suffix}"));
+        if p.exists() {
+            set_file_permissions_0600(&p)?;
+        }
+    }
+    Ok(())
+}
+
+fn create_store_dir(store_dir: &Path) -> Result<(), NativeError> {
+    if let Some(parent) = store_dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            NativeError::store_unavailable(format!("failed to create store parent directory: {e}"))
+        })?;
+    }
+    #[cfg(unix)]
+    let res = fs::DirBuilder::new().mode(0o700).create(store_dir);
+    #[cfg(not(unix))]
+    let res = fs::create_dir(store_dir);
+
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists && store_dir.is_dir() => Ok(()),
+        Err(e) => Err(NativeError::store_unavailable(format!(
+            "failed to create store directory: {e}"
+        ))),
+    }
+}
 
 /// Exclusive single-writer lock on a store directory, enforced both in-process
 /// and across OS processes via an advisory file lock on `.writer.lock`.
@@ -28,12 +90,11 @@ impl StoreLock {
     /// Acquires an exclusive non-blocking writer lock on `store_dir`.
     /// Creates `store_dir` if it does not exist yet.
     pub fn acquire(store_dir: &Path) -> Result<Arc<Self>, NativeError> {
-        fs::create_dir_all(store_dir).map_err(|e| {
-            NativeError::store_unavailable(format!("failed to create store directory: {e}"))
-        })?;
+        create_store_dir(store_dir)?;
         let canonical = fs::canonicalize(store_dir).map_err(|e| {
             NativeError::store_unavailable(format!("failed to resolve store directory: {e}"))
         })?;
+        set_dir_permissions_0700(&canonical)?;
 
         {
             let mut set = LOCKED_DIRS
@@ -48,7 +109,12 @@ impl StoreLock {
         }
 
         let lock_path = canonical.join(WRITER_LOCK_FILENAME);
-        let file = match OpenOptions::new().create(true).read(true).write(true).open(&lock_path) {
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+
+        let file = match opts.open(&lock_path) {
             Ok(f) => f,
             Err(e) => {
                 if let Ok(mut set) = LOCKED_DIRS.lock() {
@@ -71,6 +137,13 @@ impl StoreLock {
                 TryLockError::Error(io_err) => format!("failed to lock store directory: {io_err}"),
             };
             return Err(NativeError::store_unavailable(message));
+        }
+
+        if let Err(e) = set_file_permissions_0600(&lock_path) {
+            if let Ok(mut set) = LOCKED_DIRS.lock() {
+                set.remove(&canonical);
+            }
+            return Err(e);
         }
 
         Ok(Arc::new(Self { canonical_dir: canonical, _file: file }))
@@ -124,6 +197,8 @@ impl NativeKvStore {
         )
         .map_err(|e| NativeError::failed(format!("failed to initialize driver KV schema: {e}")))?;
 
+        enforce_sqlite_file_permissions(lock.canonical_dir(), KV_DB_FILENAME)?;
+
         Ok(Self { conn: Arc::new(Mutex::new(conn)), read_only: false, _lock: Some(lock) })
     }
 
@@ -149,6 +224,10 @@ impl NativeKvStore {
         self._lock.clone()
     }
 
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
     pub fn get(&self, key: &str) -> Result<Option<Vec<u8>>, NativeError> {
         let conn = self.conn.lock().map_err(|_| NativeError::failed("KV mutex poisoned"))?;
         conn.query_row("SELECT v FROM driver_kv WHERE k = ?1", params![key], |row| {
@@ -169,6 +248,9 @@ impl NativeKvStore {
             params![key, value],
         )
         .map_err(|e| NativeError::failed(format!("KV set failed: {e}")))?;
+        if let Some(lock) = &self._lock {
+            enforce_sqlite_file_permissions(lock.canonical_dir(), KV_DB_FILENAME)?;
+        }
         Ok(())
     }
 
@@ -233,6 +315,9 @@ impl NativeKvStore {
             }
         }
         tx.commit().map_err(|e| NativeError::failed(format!("KV batch commit failed: {e}")))?;
+        if let Some(lock) = &self._lock {
+            enforce_sqlite_file_permissions(lock.canonical_dir(), KV_DB_FILENAME)?;
+        }
         Ok(())
     }
 
@@ -252,18 +337,25 @@ pub fn crypto_store_exists(store_dir: &Path) -> bool {
     store_dir.join(CRYPTO_DB_FILENAME).exists()
 }
 
-/// Deletes the `driver_kv` SQLite files from `store_dir` (idempotent).
-pub fn destroy_kv_store(store_dir: &Path) -> Result<(), NativeError> {
-    let _lock = StoreLock::acquire(store_dir)?;
+fn remove_sqlite_files(dir: &Path, db_filename: &str, label: &str) -> Result<(), NativeError> {
     for suffix in ["", "-wal", "-shm"] {
-        let p = store_dir.join(format!("{KV_DB_FILENAME}{suffix}"));
+        let p = dir.join(format!("{db_filename}{suffix}"));
         if p.exists() {
             fs::remove_file(&p).map_err(|e| {
-                NativeError::store_unavailable(format!("failed to delete driver KV file: {e}"))
+                NativeError::store_unavailable(format!("failed to delete {label} file: {e}"))
             })?;
         }
     }
     Ok(())
+}
+
+/// Deletes the `driver_kv` SQLite files from `store_dir` (idempotent).
+pub fn destroy_kv_store(store_dir: &Path) -> Result<(), NativeError> {
+    if !store_dir.exists() {
+        return Ok(());
+    }
+    let lock = StoreLock::acquire(store_dir)?;
+    remove_sqlite_files(lock.canonical_dir(), KV_DB_FILENAME, "driver KV")
 }
 
 /// Deletes the upstream SQLite crypto database files from `store_dir` (idempotent).
@@ -271,14 +363,40 @@ pub fn destroy_crypto_store(store_dir: &Path) -> Result<(), NativeError> {
     if !store_dir.exists() {
         return Ok(());
     }
-    let _lock = StoreLock::acquire(store_dir)?;
-    for suffix in ["", "-wal", "-shm"] {
-        let p = store_dir.join(format!("{CRYPTO_DB_FILENAME}{suffix}"));
-        if p.exists() {
-            fs::remove_file(&p).map_err(|e| {
-                NativeError::store_unavailable(format!("failed to delete crypto store file: {e}"))
+    let lock = StoreLock::acquire(store_dir)?;
+    remove_sqlite_files(lock.canonical_dir(), CRYPTO_DB_FILENAME, "crypto store")
+}
+
+/// Acquires `StoreLock`, removes both KV and crypto SQLite files while holding
+/// the lock, and removes `.writer.lock` and the empty store directory.
+pub fn destroy_store(store_dir: &Path) -> Result<(), NativeError> {
+    if !store_dir.exists() {
+        return Ok(());
+    }
+    let lock = StoreLock::acquire(store_dir)?;
+    let canonical = lock.canonical_dir().to_path_buf();
+    remove_sqlite_files(&canonical, KV_DB_FILENAME, "driver KV")?;
+    remove_sqlite_files(&canonical, CRYPTO_DB_FILENAME, "crypto store")?;
+
+    #[cfg(unix)]
+    {
+        let lock_file = canonical.join(WRITER_LOCK_FILENAME);
+        if lock_file.exists() {
+            fs::remove_file(&lock_file).map_err(|e| {
+                NativeError::store_unavailable(format!("failed to delete store writer lock: {e}"))
             })?;
         }
+        let _ = fs::remove_dir(&canonical);
+        drop(lock);
+    }
+    #[cfg(not(unix))]
+    {
+        drop(lock);
+        let lock_file = canonical.join(WRITER_LOCK_FILENAME);
+        if lock_file.exists() {
+            let _ = fs::remove_file(&lock_file);
+        }
+        let _ = fs::remove_dir(&canonical);
     }
     Ok(())
 }

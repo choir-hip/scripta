@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hybrid_crypto_core::{
-    NativeErrorCode, NativeMachine, RoomEncryptionOptionsDto, SyncInputDto,
+    CRYPTO_DB_FILENAME, NativeErrorCode, NativeMachine, RoomEncryptionOptionsDto, SyncInputDto,
+    destroy_kv_store, destroy_store,
     error::NativeError,
     kv::{NativeKvStore, crypto_store_exists},
     types::{KvWriteEntry, OutgoingRequestDto},
@@ -510,7 +511,7 @@ async fn crash_restart_preserves_outbound_index_and_hybrid_decrypt() {
     assert_eq!(dec1.message_index, 1);
     assert_eq!(dec0.session_id, dec1.session_id);
     assert_eq!(dec0.algorithm, ROOM_ALGORITHM);
-    assert_eq!(dec0.trust, "unverified");
+    assert_eq!(dec0.trust, "unverified-identity");
     assert_eq!(dec0.event["content"]["msg"], "first");
     assert_eq!(dec1.event["content"]["msg"], "second");
 
@@ -564,4 +565,123 @@ async fn crash_restart_preserves_outbound_index_and_hybrid_decrypt() {
     let counts_a = a_restarted.room_key_counts().await.expect("room_key_counts");
     assert_eq!(counts_a.total, 2);
     assert_eq!(counts_a.backed_up, 0);
+}
+
+#[tokio::test]
+async fn read_only_kv_cannot_bypass_store_lock() {
+    let dir = TempDir::new().expect("tempdir");
+    let store_path = dir.path().join("ro-bypass-store");
+
+    let first = NativeMachine::open(&store_path, "@alice:home.test", "DEV1", Some("pass"))
+        .await
+        .expect("first open");
+
+    let ro_kv = NativeKvStore::open_read_only(&store_path).expect("open read-only kv");
+    assert!(ro_kv.is_read_only());
+    assert!(ro_kv.lock().is_none());
+
+    // Even with a read-only NativeKvStore in hand, open_with_existing_kv must reject it
+    let while_open = NativeMachine::open_with_existing_kv(
+        &store_path,
+        "@alice:home.test",
+        "DEV1",
+        Some("pass"),
+        Some(ro_kv.clone()),
+    )
+    .await;
+    match while_open {
+        Err(NativeError { code: NativeErrorCode::StoreUnavailable, .. }) => {}
+        other => panic!("expected StoreUnavailable while locked, got: {:?}", other.err()),
+    }
+
+    drop(first);
+
+    // Even after the writer closes, a read-only/lockless NativeKvStore is still refused
+    let after_drop = NativeMachine::open_with_existing_kv(
+        &store_path,
+        "@alice:home.test",
+        "DEV1",
+        Some("pass"),
+        Some(ro_kv),
+    )
+    .await;
+    match after_drop {
+        Err(NativeError { code: NativeErrorCode::StoreUnavailable, .. }) => {}
+        other => panic!("expected StoreUnavailable for read-only kv, got: {:?}", other.err()),
+    }
+}
+
+#[tokio::test]
+async fn destroy_respects_store_lock_and_nonexistent_dirs() {
+    let dir = TempDir::new().expect("tempdir");
+    let nonexistent = dir.path().join("never-created");
+
+    destroy_kv_store(&nonexistent).expect("destroy_kv_store on missing dir");
+    destroy_store(&nonexistent).expect("destroy_store on missing dir");
+    assert!(!nonexistent.exists(), "destroy on missing dir must not create it");
+
+    let store_path = dir.path().join("active-store");
+    let machine = NativeMachine::open(&store_path, "@alice:home.test", "DEV1", Some("pass"))
+        .await
+        .expect("open machine");
+
+    match destroy_kv_store(&store_path) {
+        Err(NativeError { code: NativeErrorCode::StoreUnavailable, .. }) => {}
+        other => panic!("expected StoreUnavailable from destroy_kv_store, got: {:?}", other),
+    }
+    match destroy_store(&store_path) {
+        Err(NativeError { code: NativeErrorCode::StoreUnavailable, .. }) => {}
+        other => panic!("expected StoreUnavailable from destroy_store, got: {:?}", other),
+    }
+    assert!(store_path.join(".writer.lock").exists());
+    assert!(store_path.join("driver-kv.sqlite3").exists());
+    assert!(store_path.join(CRYPTO_DB_FILENAME).exists());
+
+    drop(machine);
+    destroy_store(&store_path).expect("destroy_store after drop");
+    assert!(!store_path.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_store_permissions_are_0700_and_0600() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().expect("tempdir");
+    let store_path = dir.path().join("perm-store");
+
+    let machine = NativeMachine::open(&store_path, "@alice:home.test", "DEV1", Some("pass"))
+        .await
+        .expect("open machine");
+    machine.kv_set("k", b"v").expect("kv_set");
+
+    let dir_mode = std::fs::metadata(&store_path)
+        .expect("store dir metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(dir_mode, 0o700, "store_dir must be 0700");
+
+    let lock_mode = std::fs::metadata(store_path.join(".writer.lock"))
+        .expect("lock file metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(lock_mode, 0o600, ".writer.lock must be 0600");
+
+    for base in ["driver-kv.sqlite3", CRYPTO_DB_FILENAME] {
+        let main_path = store_path.join(base);
+        assert!(main_path.exists(), "{base} should exist");
+        for suffix in ["", "-wal", "-shm"] {
+            let p = store_path.join(format!("{base}{suffix}"));
+            if p.exists() {
+                let mode = std::fs::metadata(&p)
+                    .expect("db metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "{base}{suffix} must be 0600");
+            }
+        }
+    }
 }

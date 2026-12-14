@@ -22,7 +22,7 @@
     "sources": {
       "packages/matrix-crypto": {
         "files": 53,
-        "sha256": "637356c10d7ccbb3f6fe859512808808164f49a2e70d72d41d21ce2d1b0bc607"
+        "sha256": "0948da8b1bc2f18a40897735267cdd83860907944a498ccc952a276808fc230e"
       },
       "packages/pqolm": {
         "files": 14,
@@ -30,7 +30,7 @@
       },
       "packages/chat-crypto": {
         "files": 24,
-        "sha256": "7264219a182c96bfae67fa08c85cb8439de0cf9d45d51b5d7c7b1386b4ea98bd"
+        "sha256": "2505d399e0bb64d9ccd3c665dcb30563a226ba46552fc78d6b4edaefafbcbafd"
       },
       "LICENSE": {
         "files": 1,

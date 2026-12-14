@@ -3,7 +3,7 @@
 // protection, and recipient refusals as `WasmCrypto`, backed by `NativeCore`
 // and durable SQLite `NativeDriverStorage` via the `hybrid-crypto-host` sidecar.
 
-import { existsSync, rmSync, unlinkSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { CryptoDriver, type DriverLimits } from "../driver.ts";
 import { memoryStorageFactory, type DriverStorageFactory } from "../storage.ts";
@@ -17,7 +17,6 @@ export { DEFAULT_NATIVE_TIMEOUTS, HostSession, resolveHostBinaryPath, type HostT
 export { NativeDriverStorage, nativeStorageFactory, resolveStoreDir } from "./storage.ts";
 
 const CRYPTO_DB_FILENAME = "matrix-sdk-crypto.sqlite3";
-const WRITER_LOCK_FILENAME = ".writer.lock";
 
 export interface NativeCryptoOptions {
     readonly transport: CryptoTransport;
@@ -62,14 +61,11 @@ export class NativeCrypto extends CryptoDriver {
             destroyCoreStore: options.storeRoot
                 ? async (name) => {
                       const storeDir = resolveStoreDir(options.storeRoot as string, name);
-                      for (const suffix of ["", "-wal", "-shm"]) {
-                          const dbFile = join(storeDir, `${CRYPTO_DB_FILENAME}${suffix}`);
-                          if (existsSync(dbFile)) unlinkSync(dbFile);
-                      }
-                      const lockFile = join(storeDir, WRITER_LOCK_FILENAME);
-                      if (existsSync(lockFile)) unlinkSync(lockFile);
-                      if (existsSync(storeDir)) {
-                          rmSync(storeDir, { recursive: true });
+                      const session = coordinator.spawnSession();
+                      try {
+                          await session.call("destroy_store", { storeDir }, timeouts.openTimeoutMs);
+                      } finally {
+                          await session.shutdown().catch(() => undefined);
                       }
                   }
                 : undefined,

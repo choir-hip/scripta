@@ -11,7 +11,8 @@ import { join } from "node:path";
 import { afterEach, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { HYBRID_ROOM_ALGORITHM } from "../src/driver.ts";
-import { HostSession, NativeCore, NativeCrypto } from "../src/native/index.ts";
+import { CoreError } from "../src/core.ts";
+import { HostSession, NativeCore, NativeCrypto, NativeDriverStorage, resolveStoreDir } from "../src/native/index.ts";
 import { Net } from "./support/net.ts";
 import { must, Party, settle } from "./support/parties.ts";
 
@@ -423,6 +424,143 @@ describe("NativeCrypto over real hybrid-crypto-host and SQLite", () => {
             assert.equal(existsSync(join(root, realStoreDirName)), false);
         } finally {
             await p1.close();
+        }
+    });
+
+    test("kv_open(readOnly: true) followed by open cannot bypass StoreLock", async () => {
+        const net = new Net();
+        const root = makeTempDir("chat-crypto-ro-bypass-");
+        const storeName = "ro-bypass-principal";
+        const storeDir = resolveStoreDir(root, storeName);
+
+        const p1 = new NativeCrypto({
+            transport: net.transport(ALICE, "ALICE1"),
+            storeRoot: root,
+            hostBinaryPath: hostBinary,
+        });
+        const rogue = HostSession.spawn(hostBinary);
+
+        try {
+            must(
+                await p1.open({
+                    userId: ALICE,
+                    deviceId: "ALICE1",
+                    storeName,
+                    passphrase: "correct-passphrase-1",
+                }),
+            );
+
+            // Second host opens KV read-only (no StoreLock acquired)
+            await rogue.call("kv_open", { storeDir, readOnly: true }, 10_000);
+
+            // Attempting to upgrade/open a read-write machine on the same host MUST NOT bypass StoreLock
+            await assert.rejects(
+                () =>
+                    rogue.call(
+                        "open",
+                        {
+                            storeDir,
+                            userId: ALICE,
+                            deviceId: "ALICE1",
+                            passphrase: "correct-passphrase-1",
+                        },
+                        10_000,
+                    ),
+                (err: unknown) => err instanceof CoreError && err.code === "store-unavailable",
+            );
+        } finally {
+            await rogue.shutdown().catch(() => undefined);
+            await p1.close();
+        }
+    });
+
+    test("cross-process destroy fails with store-unavailable while store is open and leaves files intact", async () => {
+        const net = new Net();
+        const root = makeTempDir("chat-crypto-destroy-lock-");
+        const storeName = "destroy-locked-principal";
+        const storeDir = resolveStoreDir(root, storeName);
+
+        const p1 = new NativeCrypto({
+            transport: net.transport(ALICE, "ALICE1"),
+            storeRoot: root,
+            hostBinaryPath: hostBinary,
+        });
+
+        try {
+            must(
+                await p1.open({
+                    userId: ALICE,
+                    deviceId: "ALICE1",
+                    storeName,
+                    passphrase: "correct-passphrase-1",
+                }),
+            );
+            must(await p1.bootstrapCrossSigning());
+
+            assert.equal(existsSync(join(storeDir, ".writer.lock")), true);
+            assert.equal(existsSync(join(storeDir, "driver-kv.sqlite3")), true);
+            assert.equal(existsSync(join(storeDir, "matrix-sdk-crypto.sqlite3")), true);
+
+            const nativeEntryUrl = new URL("../src/native/index.ts", import.meta.url).href;
+            const childDestroy = await new Promise<{ ok: boolean; error?: { code?: string } }>((resolve, reject) => {
+                const script = `
+                    import { NativeCrypto } from ${JSON.stringify(nativeEntryUrl)};
+                    const c = new NativeCrypto({
+                        transport: { send: async () => ({ ok: true, body: "{}" }) },
+                        storeRoot: ${JSON.stringify(root)},
+                        hostBinaryPath: ${JSON.stringify(hostBinary)},
+                    });
+                    const res = await c.destroy(${JSON.stringify(storeName)});
+                    console.log(JSON.stringify(res));
+                    await c.close();
+                `;
+                execFile(
+                    process.execPath,
+                    ["--experimental-strip-types", "--input-type=module", "-e", script],
+                    { encoding: "utf8" },
+                    (err, stdout, stderr) => {
+                        if (err) {
+                            reject(new Error(`child failed: ${err.message}\n${stderr}`));
+                            return;
+                        }
+                        resolve(JSON.parse(stdout.trim()) as { ok: boolean; error?: { code?: string } });
+                    },
+                );
+            });
+
+            assert.equal(childDestroy.ok, false);
+            assert.equal(childDestroy.error?.code, "store-unavailable");
+
+            // Process A's files and lock must remain intact and functional
+            assert.equal(existsSync(join(storeDir, ".writer.lock")), true);
+            assert.equal(existsSync(join(storeDir, "driver-kv.sqlite3")), true);
+            assert.equal(existsSync(join(storeDir, "matrix-sdk-crypto.sqlite3")), true);
+            const cs = must(await p1.crossSigningStatus());
+            assert.equal(cs.status, "ready");
+        } finally {
+            await p1.close();
+        }
+    });
+
+    test("NativeDriverStorage propagates CoreError(module-stopped) directly on get and write", async () => {
+        const root = makeTempDir("chat-crypto-kv-stopped-");
+        const storeDir = resolveStoreDir(root, "kv-stopped-test");
+        const session = HostSession.spawn(hostBinary);
+        const storage = await NativeDriverStorage.open(storeDir, session);
+        try {
+            const childProc = (session as unknown as { child: { kill(sig: string): void } }).child;
+            childProc.kill("SIGKILL");
+
+            await assert.rejects(
+                () => storage.get("k"),
+                (err: unknown) => err instanceof CoreError && err.code === "module-stopped",
+            );
+            await assert.rejects(
+                () => storage.write([["k", "v"]]),
+                (err: unknown) => err instanceof CoreError && err.code === "module-stopped",
+            );
+        } finally {
+            await storage.close().catch(() => undefined);
         }
     });
 });

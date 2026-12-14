@@ -75,6 +75,7 @@ const SETS = {
         "packages/chat-crypto/tsconfig.json",
         "packages/chat-crypto/tsconfig.build.json",
         "packages/chat-crypto/src/",
+        "!packages/chat-crypto/src/native/",
     ],
     // This repository's licence, reproduced in THIRD-PARTY-NOTICES.txt.
     LICENSE: ["LICENSE"],
@@ -140,9 +141,12 @@ function seriesHash(name, pin) {
 /** The inputs a release was built from, from this source tree alone. */
 export function inputs() {
     const files = visibleFiles();
+    const matches = (f, p) => (p.endsWith("/") ? f.startsWith(p) : f === p);
     const sources = {};
     for (const [name, patterns] of Object.entries(SETS)) {
-        const set = files.filter((f) => patterns.some((p) => (p.endsWith("/") ? f.startsWith(p) : f === p)));
+        const include = patterns.filter((p) => !p.startsWith("!"));
+        const exclude = patterns.filter((p) => p.startsWith("!")).map((p) => p.slice(1));
+        const set = files.filter((f) => include.some((p) => matches(f, p)) && !exclude.some((p) => matches(f, p)));
         if (set.length === 0) throw new Error(`no files for the input set ${name}`);
         sources[name] = treeHash(set);
     }
