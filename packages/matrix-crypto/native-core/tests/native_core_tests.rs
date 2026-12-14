@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hybrid_crypto_core::{
-    CRYPTO_DB_FILENAME, NativeErrorCode, NativeMachine, RoomEncryptionOptionsDto, SyncInputDto,
-    destroy_kv_store, destroy_store,
+    CRYPTO_DB_FILENAME, NativeErrorCode, NativeMachine, RoomEncryptionOptionsDto,
+    STORE_READY_KEY, SyncInputDto, destroy_kv_store, destroy_store,
     error::NativeError,
     kv::{NativeKvStore, crypto_store_exists},
     types::{KvWriteEntry, OutgoingRequestDto},
@@ -684,4 +684,46 @@ async fn unix_store_permissions_are_0700_and_0600() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn open_decrypt_only_requires_store_ready_and_forbids_mutations() {
+    let dir = TempDir::new().expect("tempdir");
+    let store_path = dir.path().join("decrypt-only-store");
+
+    // 1. Missing store fails with StoreIncomplete and writes nothing
+    let missing = NativeMachine::open_decrypt_only(&store_path, "@alice:home.test", "DEV1", Some("pass")).await;
+    assert!(matches!(missing, Err(NativeError { code: NativeErrorCode::StoreIncomplete, .. })));
+    assert!(!store_path.exists());
+
+    // 2. Store initialized without STORE_READY_KEY also fails with StoreIncomplete
+    let rw = NativeMachine::open(&store_path, "@alice:home.test", "DEV1", Some("pass"))
+        .await
+        .expect("open rw");
+    let without_sentinel = NativeMachine::open_decrypt_only(&store_path, "@alice:home.test", "DEV1", Some("pass")).await;
+    assert!(matches!(without_sentinel, Err(NativeError { code: NativeErrorCode::StoreIncomplete, .. })));
+
+    // 3. Setting STORE_READY_KEY allows concurrent open_decrypt_only even while rw holds StoreLock
+    rw.kv_set(STORE_READY_KEY, b"1").expect("set store ready");
+
+    let wrong_pass = NativeMachine::open_decrypt_only(&store_path, "@alice:home.test", "DEV1", Some("wrong")).await;
+    assert!(matches!(wrong_pass, Err(NativeError { code: NativeErrorCode::WrongPassphrase, .. })));
+
+    let ro = NativeMachine::open_decrypt_only(&store_path, "@alice:home.test", "DEV1", Some("pass"))
+        .await
+        .expect("open decrypt only");
+    assert!(ro.is_decrypt_only());
+    assert_eq!(ro.identity_keys(), rw.identity_keys());
+
+    // Mutating operations are refused on decrypt-only machine
+    assert!(ro.outgoing_requests().await.is_err());
+    assert!(ro.set_room_encryption("!r:home.test", RoomEncryptionOptionsDto {
+        only_allow_trusted_devices: false,
+        encrypt_state_events: false,
+        rotation_period_ms: None,
+        rotation_period_messages: None,
+    }).await.is_err());
+    assert!(ro.encrypt_room_event("!r:home.test", "m.room.message", r#"{"body":"x"}"#).await.is_err());
+    assert!(ro.bootstrap_cross_signing().await.is_err());
+    assert!(ro.kv_set("k", b"v").is_err());
 }

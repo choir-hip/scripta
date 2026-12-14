@@ -15,6 +15,7 @@ use crate::error::NativeError;
 const KV_DB_FILENAME: &str = "driver-kv.sqlite3";
 const WRITER_LOCK_FILENAME: &str = ".writer.lock";
 pub const CRYPTO_DB_FILENAME: &str = "matrix-sdk-crypto.sqlite3";
+pub const STORE_READY_KEY: &str = "hybrid.store_ready";
 
 static LOCKED_DIRS: LazyLock<Mutex<HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
@@ -340,10 +341,14 @@ pub fn crypto_store_exists(store_dir: &Path) -> bool {
 fn remove_sqlite_files(dir: &Path, db_filename: &str, label: &str) -> Result<(), NativeError> {
     for suffix in ["", "-wal", "-shm"] {
         let p = dir.join(format!("{db_filename}{suffix}"));
-        if p.exists() {
-            fs::remove_file(&p).map_err(|e| {
-                NativeError::store_unavailable(format!("failed to delete {label} file: {e}"))
-            })?;
+        match fs::remove_file(&p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(NativeError::store_unavailable(format!(
+                    "failed to delete {label} file: {e}"
+                )));
+            }
         }
     }
     Ok(())
