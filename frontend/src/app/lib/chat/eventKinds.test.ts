@@ -119,11 +119,40 @@ describe("classify", () => {
         ["m.room.message", { msgtype: "m.image", body: "a.png" }, { kind: "unsupported", type: "m.room.message" }],
         ["m.room.message", { msgtype: "m.text", body: 7 }, { kind: "unsupported", type: "m.room.message" }],
         ["m.room.message", { msgtype: "m.text", body: "* x", "m.relates_to": { rel_type: "m.replace" } }, { kind: "unsupported", type: "m.replace" }],
+        ["m.room.message", { msgtype: "m.text", body: "* x", "m.relates_to": { rel_type: "m.replace", "m.in_reply_to": { event_id: "$e1:hs" }, "x.artifact.pin": { n: 7 } } }, { kind: "unsupported", type: "m.replace" }],
         ["m.room.message", { msgtype: "m.text", body: "reply", "m.relates_to": { "m.in_reply_to": {} } }, { kind: "text", body: "reply" }],
+        ["m.room.message", { msgtype: "m.text", body: "reply", "m.relates_to": { "m.in_reply_to": { event_id: "bad-id" }, "x.artifact.pin": { n: 7 } } }, { kind: "text", body: "reply" }],
+        ["m.room.message", { msgtype: "m.text", body: "reply", "m.relates_to": { "x.artifact.pin": { n: 7 } } }, { kind: "text", body: "reply" }],
+        ["m.room.message", { msgtype: "m.text", body: "pinned", "m.relates_to": { "m.in_reply_to": { event_id: "$embed1:hs" }, "x.artifact.pin": { n: 7 } } }, { kind: "text", body: "pinned", replyTo: { eventId: "$embed1:hs", pinnedVersion: 7 } }],
+        ["m.room.message", { msgtype: "m.text", body: "pinned-min", "m.relates_to": { "m.in_reply_to": { event_id: "$embed1:hs" }, "x.artifact.pin": { n: 1 } } }, { kind: "text", body: "pinned-min", replyTo: { eventId: "$embed1:hs", pinnedVersion: 1 } }],
+        ["m.room.message", { msgtype: "m.text", body: "pinned-max", "m.relates_to": { "m.in_reply_to": { event_id: "$embed1:hs" }, "x.artifact.pin": { n: 0x7fffffff } } }, { kind: "text", body: "pinned-max", replyTo: { eventId: "$embed1:hs", pinnedVersion: 0x7fffffff } }],
+        ["m.room.message", { msgtype: "m.text", body: "unpinned", "m.relates_to": { "m.in_reply_to": { event_id: "$embed1:hs" } } }, { kind: "text", body: "unpinned", replyTo: { eventId: "$embed1:hs", pinnedVersion: null } }],
+        ["m.room.message", { msgtype: "m.text", body: "bad-pin-0", "m.relates_to": { "m.in_reply_to": { event_id: "$embed1:hs" }, "x.artifact.pin": { n: 0 } } }, { kind: "text", body: "bad-pin-0", replyTo: { eventId: "$embed1:hs", pinnedVersion: null } }],
+        ["m.room.message", { msgtype: "m.text", body: "bad-pin-neg", "m.relates_to": { "m.in_reply_to": { event_id: "$embed1:hs" }, "x.artifact.pin": { n: -3 } } }, { kind: "text", body: "bad-pin-neg", replyTo: { eventId: "$embed1:hs", pinnedVersion: null } }],
+        ["m.room.message", { msgtype: "m.text", body: "bad-pin-over", "m.relates_to": { "m.in_reply_to": { event_id: "$embed1:hs" }, "x.artifact.pin": { n: 0x80000000 } } }, { kind: "text", body: "bad-pin-over", replyTo: { eventId: "$embed1:hs", pinnedVersion: null } }],
+        ["m.room.message", { msgtype: "m.text", body: "bad-pin-float", "m.relates_to": { "m.in_reply_to": { event_id: "$embed1:hs" }, "x.artifact.pin": { n: 1.5 } } }, { kind: "text", body: "bad-pin-float", replyTo: { eventId: "$embed1:hs", pinnedVersion: null } }],
+        ["m.room.message", { msgtype: "m.text", body: "bad-pin-str", "m.relates_to": { "m.in_reply_to": { event_id: "$embed1:hs" }, "x.artifact.pin": { n: "7" } } }, { kind: "text", body: "bad-pin-str", replyTo: { eventId: "$embed1:hs", pinnedVersion: null } }],
+        ["m.room.message", { msgtype: "m.text", body: "bad-pin-type", "m.relates_to": { "m.in_reply_to": { event_id: "$embed1:hs" }, "x.artifact.pin": "bad" } }, { kind: "text", body: "bad-pin-type", replyTo: { eventId: "$embed1:hs", pinnedVersion: null } }],
         ["m.room.message", { msgtype: "m.text", body: "x", "m.relates_to": "nonsense" }, { kind: "text", body: "x" }],
         ["m.reaction", {}, { kind: "unsupported", type: "m.reaction" }],
     ])("human sender %s %j", (type, content, expected) => {
         expect(classify(type, content, "human")).toEqual(expected);
+    });
+
+    it("ignores prototype-polluted m.in_reply_to and x.artifact.pin", () => {
+        const pollutedReply = JSON.parse(
+            '{"msgtype":"m.text","body":"hi","m.relates_to":{"__proto__":{"m.in_reply_to":{"event_id":"$e:hs"}}}}',
+        );
+        expect(classify("m.room.message", pollutedReply, "human")).toEqual({ kind: "text", body: "hi" });
+
+        const pollutedPin = JSON.parse(
+            '{"msgtype":"m.text","body":"hi","m.relates_to":{"m.in_reply_to":{"event_id":"$e:hs"},"x.artifact.pin":{"__proto__":{"n":7}}}}',
+        );
+        expect(classify("m.room.message", pollutedPin, "human")).toEqual({
+            kind: "text",
+            body: "hi",
+            replyTo: { eventId: "$e:hs", pinnedVersion: null },
+        });
     });
 
     it.each([
@@ -133,7 +162,7 @@ describe("classify", () => {
         ["m.reaction", { "m.relates_to": { event_id: "$x", key: "👍", rel_type: "m.annotation" } }],
         ["m.room.redaction", { redacts: "$x" }],
         ["m.room.message", { msgtype: "m.text", body: "* edit", "m.relates_to": { rel_type: "m.replace", event_id: "$x" } }],
-        ["m.room.message", { msgtype: "m.text", body: "rel", "m.relates_to": { "m.in_reply_to": { event_id: "$x" } } }],
+        ["m.room.message", { msgtype: "m.text", body: "rel", "m.relates_to": { "m.in_reply_to": { event_id: "$x" }, "x.artifact.pin": { n: 7 } } }],
         ["m.room.message", { msgtype: "m.text", body: "hi", "m.mentions": { user_ids: [HUMAN] } }],
         ["x.custom.event", { secret: "SECRET_CUSTOM" }],
     ])("refuses every non-embed agent event type (%s) with zero leaked strings", (type, content) => {

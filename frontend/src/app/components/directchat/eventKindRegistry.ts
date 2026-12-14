@@ -1,5 +1,5 @@
 import type { ArtifactEmbedContent } from "@mike/contracts";
-import type { AgentRefusalReason, ContentKind, SenderKind, TimelineEntry } from "@/app/lib/chat/model";
+import type { AgentRefusalReason, ContentKind, EmbedReplyRef, SenderKind, TimelineEntry } from "@/app/lib/chat/model";
 import {
     ARTIFACT_KINDS,
     type ArtifactEmbedPayload,
@@ -75,6 +75,7 @@ export type ResolvedDecryptedRender =
           readonly kind: "human-text";
           readonly body: string;
           readonly segments: readonly TextSegment[];
+          readonly replyTo?: EmbedReplyRef;
       }
     | {
           readonly kind: "embed";
@@ -135,11 +136,18 @@ function renderTextKind(
             reason: UNKNOWN_SENDER_REFUSAL_TEXT,
         };
     }
-    return {
-        kind: "human-text",
-        body: content.body,
-        segments: splitTextWithLinks(content.body),
-    };
+    return content.replyTo !== undefined
+        ? {
+              kind: "human-text",
+              body: content.body,
+              segments: splitTextWithLinks(content.body),
+              replyTo: content.replyTo,
+          }
+        : {
+              kind: "human-text",
+              body: content.body,
+              segments: splitTextWithLinks(content.body),
+          };
 }
 
 function renderAgentContentKind(

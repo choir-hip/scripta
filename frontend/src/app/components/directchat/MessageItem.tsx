@@ -17,6 +17,11 @@ import {
     Video,
 } from "lucide-react";
 import type { EmbedOriginConfig } from "@/app/lib/chat/embeds/originPolicy";
+import {
+    embedDisplayLabel,
+    formatReplyLabel,
+    type ReplyTargetInfo,
+} from "@/app/lib/chat/embeds/replyLabel";
 import { agentMemberEventMessage } from "@/app/lib/chat/agentActions";
 import { isAgentUser } from "@/app/lib/chat/eventKinds";
 import type { MemberState, RoomAgentState, TimelineEntry } from "@/app/lib/chat/model";
@@ -49,6 +54,8 @@ interface MessageItemProps {
     roomAgents?: RoomAgentState;
     resolveArtifactEmbed?: ArtifactEmbedResolver;
     embedOriginConfig?: EmbedOriginConfig;
+    replyTargetLabel?: string | null;
+    onReplyToEmbed?: (target: ReplyTargetInfo) => void;
     onRetrySend?: (key: string) => void;
     onDiscardSend?: (key: string) => void;
     onReviewIdentityChange?: (users: readonly string[]) => void;
@@ -207,6 +214,8 @@ export function MessageItem({
     roomAgents,
     resolveArtifactEmbed,
     embedOriginConfig,
+    replyTargetLabel = null,
+    onReplyToEmbed,
     onRetrySend,
     onDiscardSend,
     onReviewIdentityChange,
@@ -227,6 +236,7 @@ export function MessageItem({
             );
 
             if (rendered.kind === "embed") {
+                const embedEventId = entry.eventId;
                 return (
                     <ArtifactEmbedCard
                         embed={rendered.embed}
@@ -236,6 +246,18 @@ export function MessageItem({
                         ts={entry.ts}
                         caution={caution}
                         originConfig={embedOriginConfig}
+                        onReply={
+                            onReplyToEmbed && embedEventId
+                                ? () =>
+                                      onReplyToEmbed({
+                                          eventId: embedEventId,
+                                          label: embedDisplayLabel(
+                                              rendered.embed,
+                                          ),
+                                          versionN: rendered.embed.version.n,
+                                      })
+                                : undefined
+                        }
                     />
                 );
             }
@@ -305,6 +327,9 @@ export function MessageItem({
 
             const trustInfo = senderTrustDisplay(state.trust, state.shield);
             const timeLabel = formatRoomTimestamp(entry.ts);
+            const replyLabel = rendered.replyTo
+                ? formatReplyLabel(rendered.replyTo, replyTargetLabel)
+                : null;
 
             return (
                 <article
@@ -332,6 +357,12 @@ export function MessageItem({
                             </span>
                         )}
                     </header>
+
+                    {replyLabel && (
+                        <p className="text-xs break-words text-gray-500 [overflow-wrap:anywhere]">
+                            {replyLabel}
+                        </p>
+                    )}
 
                     <p className="text-sm whitespace-pre-wrap text-gray-900 [overflow-wrap:anywhere]">
                         {rendered.segments.map((segment, index) =>
@@ -395,6 +426,9 @@ export function MessageItem({
         }
 
         case "pending": {
+            const replyLabel = state.replyTo
+                ? formatReplyLabel(state.replyTo, replyTargetLabel)
+                : null;
             const phaseLabel =
                 state.phase === "queued"
                     ? "Queued"
@@ -411,6 +445,11 @@ export function MessageItem({
                         LIQUID_GLASS_FLAT_CLASS,
                     )}
                 >
+                    {replyLabel && (
+                        <p className="text-xs break-words text-gray-500 [overflow-wrap:anywhere]">
+                            {replyLabel}
+                        </p>
+                    )}
                     <p className="text-sm whitespace-pre-wrap text-gray-900 [overflow-wrap:anywhere]">
                         {state.text ?? "Sending message…"}
                     </p>
@@ -425,7 +464,10 @@ export function MessageItem({
             );
         }
 
-        case "sent":
+        case "sent": {
+            const replyLabel = state.replyTo
+                ? formatReplyLabel(state.replyTo, replyTargetLabel)
+                : null;
             return (
                 <article
                     aria-label="Sent message"
@@ -434,14 +476,23 @@ export function MessageItem({
                         LIQUID_GLASS_FLAT_CLASS,
                     )}
                 >
+                    {replyLabel && (
+                        <p className="text-xs break-words text-gray-500 [overflow-wrap:anywhere]">
+                            {replyLabel}
+                        </p>
+                    )}
                     <p className="text-sm whitespace-pre-wrap text-gray-900 [overflow-wrap:anywhere]">
                         {state.text ?? "Message sent"}
                     </p>
                     <span className="text-xs text-gray-500">Sent</span>
                 </article>
             );
+        }
 
         case "failed": {
+            const replyLabel = state.replyTo
+                ? formatReplyLabel(state.replyTo, replyTargetLabel)
+                : null;
             const reason = sendFailureMessage(state.failure);
             const blockedUsers =
                 state.failure.code === "identity-needs-acknowledgement"
@@ -455,6 +506,11 @@ export function MessageItem({
                         LIQUID_GLASS_FLAT_CLASS,
                     )}
                 >
+                    {replyLabel && (
+                        <p className="text-xs break-words text-gray-500 [overflow-wrap:anywhere]">
+                            {replyLabel}
+                        </p>
+                    )}
                     <p className="text-sm whitespace-pre-wrap text-gray-900 [overflow-wrap:anywhere]">
                         {state.text ?? "Unsent message"}
                     </p>

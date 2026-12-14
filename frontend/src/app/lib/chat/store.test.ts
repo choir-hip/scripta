@@ -79,6 +79,16 @@ describe.each(implementations)("%s store", (_name, make) => {
         expect(loaded.ok && loaded.value.outbox).toEqual([outbox("t2", 2)]);
     });
 
+    it("outbox preserves replyTo across put and load", async () => {
+        const { store } = make();
+        const pinned: OutboxRecord = { ...outbox("t-pin", 1), replyTo: { eventId: "$e1:hs", pinnedVersion: 7 } };
+        const unpinned: OutboxRecord = { ...outbox("t-unpin", 2), replyTo: { eventId: "$e2:hs", pinnedVersion: null } };
+        await store.putOutbox(pinned);
+        await store.putOutbox(unpinned);
+        const loaded = await store.load();
+        expect(loaded.ok && [...loaded.value.outbox].sort((a, b) => a.seq - b.seq)).toEqual([pinned, unpinned]);
+    });
+
     it("values are copied: a change after writing does not reach the store", async () => {
         const { store } = make();
         const r = room(R1) as { name: string | null };
@@ -222,7 +232,23 @@ describe("what is read back is checked", () => {
 
     it("outbox records", () => {
         expect(checkOutbox(outbox("t", 1))).toEqual(outbox("t", 1));
-        for (const bad of ["x", { ...outbox("t", 1), txnId: "" }, { ...outbox("t", 1), roomId: "x" }, { ...outbox("t", 1), seq: -1 }, { ...outbox("t", 1), content: "c" }]) expect(checkOutbox(bad)).toBeNull();
+        const pinnedOutbox = { ...outbox("t", 1), replyTo: { eventId: "$e1:hs", pinnedVersion: 7 } };
+        const unpinnedOutbox = { ...outbox("t", 2), replyTo: { eventId: "$e2:hs", pinnedVersion: null } };
+        expect(checkOutbox(pinnedOutbox)).toEqual(pinnedOutbox);
+        expect(checkOutbox(unpinnedOutbox)).toEqual(unpinnedOutbox);
+        for (const bad of [
+            "x",
+            { ...outbox("t", 1), txnId: "" },
+            { ...outbox("t", 1), roomId: "x" },
+            { ...outbox("t", 1), seq: -1 },
+            { ...outbox("t", 1), content: "c" },
+            { ...outbox("t", 1), replyTo: "bad" },
+            { ...outbox("t", 1), replyTo: { eventId: "bad", pinnedVersion: 7 } },
+            { ...outbox("t", 1), replyTo: { eventId: "$e1:hs", pinnedVersion: 0 } },
+            { ...outbox("t", 1), replyTo: { eventId: "$e1:hs", pinnedVersion: 1.5 } },
+        ]) {
+            expect(checkOutbox(bad)).toBeNull();
+        }
     });
 });
 

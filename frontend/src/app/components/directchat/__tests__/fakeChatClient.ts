@@ -1,4 +1,4 @@
-import type { SendRefusal } from "@/app/lib/chat/client";
+import type { SendRefusal, SendTextOptions } from "@/app/lib/chat/client";
 import type {
     ChatEvent,
     ChatListener,
@@ -52,7 +52,7 @@ export class FakeChatWorkspaceClient implements ChatWorkspaceClient {
     #listeners = new Set<ChatListener>();
 
     focusedRoom: string | null = null;
-    sentTexts: Array<{ roomId: string; text: string }> = [];
+    sentTexts: Array<{ roomId: string; text: string; options?: SendTextOptions }> = [];
     retriedSends: Array<{ roomId: string; key: string }> = [];
     discardedSends: Array<{ roomId: string; key: string }> = [];
     olderLoaded: string[] = [];
@@ -124,8 +124,8 @@ export class FakeChatWorkspaceClient implements ChatWorkspaceClient {
         return { ok: true as const, added: 0 };
     }
 
-    sendText(roomId: string, text: string) {
-        this.sentTexts.push({ roomId, text });
+    sendText(roomId: string, text: string, options?: SendTextOptions) {
+        this.sentTexts.push(options ? { roomId, text, options } : { roomId, text });
         if (this.nextSendResult) return this.nextSendResult;
         const key = `local:txn-${this.sentTexts.length}`;
         const existing = this.#timelines.get(roomId) ?? {
@@ -143,7 +143,14 @@ export class FakeChatWorkspaceClient implements ChatWorkspaceClient {
                     txnId: `txn-${this.sentTexts.length}`,
                     sender: "@alice:home.example",
                     ts: null,
-                    state: { s: "pending", phase: "sending", text },
+                    state: {
+                        s: "pending",
+                        phase: "sending",
+                        text,
+                        ...(options?.replyTo !== undefined
+                            ? { replyTo: options.replyTo }
+                            : {}),
+                    },
                 },
             ],
             existing.hasOlder,

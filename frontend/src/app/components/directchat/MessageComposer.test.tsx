@@ -116,4 +116,56 @@ describe("MessageComposer", () => {
             ),
         ).toBeInTheDocument();
     });
+
+    it("shows plain-text reply banner, sends pinned replyTo, clears on success, and supports Cancel", async () => {
+        const user = userEvent.setup();
+        const onSend = vi.fn(() => ({ ok: true as const, key: "local:1" }));
+        const onCancelReply = vi.fn();
+        const { rerender } = render(
+            <MessageComposer
+                room={makeRoom()}
+                status={DEFAULT_SYNC_STATUS}
+                draft="Looks good"
+                onDraftChange={vi.fn()}
+                onSend={onSend}
+                replyTarget={{
+                    eventId: "$embed1:home.example",
+                    label: "Quarterly Brief",
+                    versionN: 7,
+                }}
+                onCancelReply={onCancelReply}
+            />,
+        );
+
+        expect(
+            screen.getByText("Replying to Quarterly Brief, version 7"),
+        ).toBeInTheDocument();
+        const cancelBtn = screen.getByRole("button", { name: "Cancel reply" });
+        expect(cancelBtn).toHaveAttribute("type", "button");
+
+        await user.click(screen.getByRole("button", { name: "Send message" }));
+        expect(onSend).toHaveBeenCalledWith("Looks good", {
+            replyTo: { eventId: "$embed1:home.example", pinnedVersion: 7 },
+        });
+        expect(onCancelReply).toHaveBeenCalledTimes(1);
+
+        rerender(
+            <MessageComposer
+                room={makeRoom()}
+                status={DEFAULT_SYNC_STATUS}
+                draft=""
+                onDraftChange={vi.fn()}
+                onSend={onSend}
+                replyTarget={{
+                    eventId: "$ext1:home.example",
+                    label: "example.com",
+                    versionN: null,
+                }}
+                onCancelReply={onCancelReply}
+            />,
+        );
+        expect(screen.getByText("Replying to example.com")).toBeInTheDocument();
+        await user.click(screen.getByRole("button", { name: "Cancel reply" }));
+        expect(onCancelReply).toHaveBeenCalledTimes(2);
+    });
 });

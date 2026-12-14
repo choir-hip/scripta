@@ -371,8 +371,12 @@ export function ChatShell({
                                     [selectedJoinedRoom.roomId]: value,
                                 }))
                             }
-                            onSend={(text) =>
-                                client.sendText(selectedJoinedRoom.roomId, text)
+                            onSend={(text, options) =>
+                                client.sendText(
+                                    selectedJoinedRoom.roomId,
+                                    text,
+                                    options,
+                                )
                             }
                             onRetrySend={(key) =>
                                 client.retrySend(selectedJoinedRoom.roomId, key)

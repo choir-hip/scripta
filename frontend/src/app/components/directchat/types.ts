@@ -2,7 +2,7 @@ import type {
     AddOwnAgentResult,
     RemoveOwnAgentResult,
 } from "@/app/lib/chat/agentActions";
-import type { SendRefusal } from "@/app/lib/chat/client";
+import type { SendRefusal, SendTextOptions } from "@/app/lib/chat/client";
 import type {
     AgentThreadGrant,
     ListAgentThreadGrantsParams,
@@ -114,6 +114,7 @@ export interface ChatWorkspaceClient {
     sendText(
         roomId: string,
         text: string,
+        options?: SendTextOptions,
     ):
         | { readonly ok: true; readonly key: string }
         | { readonly ok: false; readonly code: SendRefusal };

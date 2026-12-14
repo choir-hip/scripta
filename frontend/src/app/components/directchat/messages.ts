@@ -23,6 +23,8 @@ export function sendRefusalMessage(code: SendRefusal): string {
             return "This message is too long to send.";
         case "invalid-text":
             return "This message contains unsupported characters.";
+        case "invalid-reply":
+            return "This reply reference is invalid.";
         case "room-not-encrypted":
             return "This room isn't encrypted, so messages can't be sent from this app.";
         case "room-encryption-pending":

@@ -526,3 +526,181 @@ describe("RoomView agent presence, hide-agents, identity notice, and system line
         });
     });
 });
+
+describe("RoomView version-pinned replies to artifact embeds (S6 F4)", () => {
+    function makeVersionedEmbedEntry(
+        key: string,
+        title: string | null,
+        versionN: number | null,
+        url = "https://pub.example.com/brief.pdf",
+    ): TimelineEntry {
+        return {
+            key,
+            eventId: `$${key}`,
+            txnId: null,
+            sender: AGENT_ID,
+            ts: 1_700_000_000_000,
+            state: {
+                s: "decrypted",
+                content: {
+                    kind: "embed",
+                    embed: {
+                        v: 1,
+                        kind: versionN === null ? "external" : "document",
+                        url,
+                        title,
+                        mime_type: versionN === null ? null : "application/pdf",
+                        version: { n: versionN, living: versionN !== null },
+                        access: versionN === null ? null : "open",
+                        size_bytes: null,
+                        agent_attribution: {
+                            principal: AGENT_ID,
+                            on_behalf_of: ALICE,
+                            runtime: "private-agent",
+                        },
+                    },
+                    ownerConfirmed: true,
+                },
+                senderKind: "agent",
+                trust: "verified",
+                shield: { color: "none", code: null, message: null },
+                caution: null,
+            },
+        };
+    }
+
+    it("sets replyTarget from embed Reply button, sends copied version.n (and null for external), clears on send/cancel/room switch", async () => {
+        const user = userEvent.setup();
+        const onSend = vi.fn(() => ({ ok: true as const, key: "local:1" }));
+        const onDraftChange = vi.fn();
+        const agentState = deriveRoomAgentState(
+            { [ALICE]: [AGENT_ID] },
+            { [AGENT_ID]: { owner: ALICE, runtime: "private-agent" } },
+            { [ALICE]: { m: "join", n: "Alice" } },
+        );
+        const entries: TimelineEntry[] = [
+            makeVersionedEmbedEntry("embed-v7", "Quarterly Brief", 7),
+            makeVersionedEmbedEntry("embed-ext", null, null, "https://docs.example.org/spec"),
+        ];
+
+        const baseProps = (roomId: string, draft = "") => ({
+            room: makeRoom({ roomId, name: "Working Group", directWith: null, agents: agentState }),
+            ownUserId: ALICE,
+            members: [{ userId: ALICE, membership: "join" as const, displayName: "Alice", powerLevel: 100 }],
+            timeline: { roomId, entries, hasOlder: false },
+            status: DEFAULT_SYNC_STATUS,
+            draft,
+            onDraftChange,
+            onSend,
+            onRetrySend: vi.fn(),
+            onDiscardSend: vi.fn(),
+            onLoadOlder: vi.fn(async () => ({ ok: true })),
+            onAcknowledgeContentLoss: vi.fn(),
+        });
+
+        const { rerender } = render(<RoomView {...baseProps(ROOM, "Check section 2")} />);
+
+        const replyButtons = screen.getAllByRole("button", { name: "Reply" });
+        await user.click(replyButtons[0]!);
+
+        expect(screen.getByText("Replying to Quarterly Brief, version 7")).toBeInTheDocument();
+        await user.click(screen.getByRole("button", { name: "Send message" }));
+        expect(onSend).toHaveBeenCalledWith("Check section 2", {
+            replyTo: { eventId: "$embed-v7", pinnedVersion: 7 },
+        });
+        expect(screen.queryByText(/Replying to/)).toBeNull();
+
+        // External URL embed copies pinnedVersion: null and falls back to host
+        await user.click(screen.getAllByRole("button", { name: "Reply" })[1]!);
+        expect(screen.getByText("Replying to docs.example.org")).toBeInTheDocument();
+        rerender(<RoomView {...baseProps(ROOM, "External note")} />);
+        await user.click(screen.getByRole("button", { name: "Send message" }));
+        expect(onSend).toHaveBeenLastCalledWith("External note", {
+            replyTo: { eventId: "$embed-ext", pinnedVersion: null },
+        });
+
+        // Cancel clears banner
+        await user.click(screen.getAllByRole("button", { name: "Reply" })[0]!);
+        expect(screen.getByText("Replying to Quarterly Brief, version 7")).toBeInTheDocument();
+        await user.click(screen.getByRole("button", { name: "Cancel reply" }));
+        expect(screen.queryByText(/Replying to/)).toBeNull();
+
+        // Switching rooms clears banner (and stays cleared if switching back)
+        await user.click(screen.getAllByRole("button", { name: "Reply" })[0]!);
+        expect(screen.getByText("Replying to Quarterly Brief, version 7")).toBeInTheDocument();
+        rerender(<RoomView {...baseProps("!room2:home.example", "")} />);
+        expect(screen.queryByText(/Replying to/)).toBeNull();
+        rerender(<RoomView {...baseProps(ROOM, "")} />);
+        expect(screen.queryByText(/Replying to/)).toBeNull();
+    });
+
+    it("renders Re: labels for in-window embeds and out-of-window fallbacks without using reply body text", () => {
+        const agentState = deriveRoomAgentState(
+            { [ALICE]: [AGENT_ID] },
+            { [AGENT_ID]: { owner: ALICE, runtime: "private-agent" } },
+            { [ALICE]: { m: "join", n: "Alice" } },
+        );
+        const entries: TimelineEntry[] = [
+            makeVersionedEmbedEntry("embed-v7", "Quarterly Brief", 7),
+            {
+                key: "reply-in-window",
+                eventId: "$reply1",
+                txnId: null,
+                sender: ALICE,
+                ts: 1_700_000_001_000,
+                state: {
+                    s: "decrypted",
+                    content: {
+                        kind: "text",
+                        body: "BODY_SHOULD_NEVER_BE_IN_LABEL",
+                        replyTo: { eventId: "$embed-v7", pinnedVersion: 7 },
+                    },
+                    senderKind: "human",
+                    trust: "verified",
+                    shield: { color: "none", code: null, message: null },
+                    caution: null,
+                },
+            },
+            {
+                key: "reply-out-of-window",
+                eventId: "$reply2",
+                txnId: null,
+                sender: ALICE,
+                ts: 1_700_000_002_000,
+                state: {
+                    s: "decrypted",
+                    content: {
+                        kind: "text",
+                        body: "Another comment",
+                        replyTo: { eventId: "$older-embed", pinnedVersion: 7 },
+                    },
+                    senderKind: "human",
+                    trust: "verified",
+                    shield: { color: "none", code: null, message: null },
+                    caution: null,
+                },
+            },
+        ];
+
+        render(
+            <RoomView
+                room={makeRoom({ roomId: ROOM, name: "Working Group", directWith: null, agents: agentState })}
+                ownUserId={ALICE}
+                members={[{ userId: ALICE, membership: "join", displayName: "Alice", powerLevel: 100 }]}
+                timeline={{ roomId: ROOM, entries, hasOlder: false }}
+                status={DEFAULT_SYNC_STATUS}
+                draft=""
+                onDraftChange={vi.fn()}
+                onSend={vi.fn(() => ({ ok: true as const, key: "k1" }))}
+                onRetrySend={vi.fn()}
+                onDiscardSend={vi.fn()}
+                onLoadOlder={vi.fn(async () => ({ ok: true }))}
+                onAcknowledgeContentLoss={vi.fn()}
+            />,
+        );
+
+        const inWindowLabel = screen.getByText("Re: Quarterly Brief, version 7");
+        expect(inWindowLabel.textContent).not.toContain("BODY_SHOULD_NEVER_BE_IN_LABEL");
+        expect(screen.getByText("Re: an artifact, version 7")).toBeInTheDocument();
+    });
+});
