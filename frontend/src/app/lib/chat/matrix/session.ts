@@ -180,6 +180,7 @@ export class MatrixSession {
                 const base = this.#base;
                 if (base === null || (auth && this.#access === null)) return this.#notSignedIn();
                 if (e.name === "agent-grant-state" && e.stateKey !== this.#userId) return invalid("stateKey");
+                if (e.name === "account-data-put" && e.userId !== this.#userId) return invalid("userId");
                 const generation = this.#generation;
                 const r = await this.#limited(base, e, body, auth ? this.#access : null, s); // await:request-exchange
                 if (r.ok) return ok({ status: r.status, text: r.text, json: r.json });

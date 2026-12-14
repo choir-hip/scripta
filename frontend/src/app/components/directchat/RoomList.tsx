@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import type { SafetyBlockEntry } from "@mike/contracts";
 import {
     Lock,
     MessageSquare,
@@ -9,6 +10,7 @@ import {
     Users,
 } from "lucide-react";
 import type { MemberState, RoomSummary, SyncStatus } from "@/app/lib/chat/model";
+import { isInviteBlocked } from "@/app/lib/chat/safetyActions";
 import { SearchBar } from "@/app/components/ui/search-bar";
 import { EmptyState } from "@/app/components/ui/empty-state";
 import {
@@ -47,7 +49,10 @@ interface RoomListProps {
     inviteErrors?: Readonly<Record<string, string>>;
     onShowDevices?: () => void;
     onShowAgentGrants?: () => void;
+    onShowBlockedUsers?: () => void;
     onShowHelp?: () => void;
+    blockedEntries?: readonly SafetyBlockEntry[];
+    mutedRoomIds?: ReadonlySet<string>;
 }
 
 export function RoomList({
@@ -64,7 +69,10 @@ export function RoomList({
     inviteErrors,
     onShowDevices,
     onShowAgentGrants,
+    onShowBlockedUsers,
     onShowHelp,
+    blockedEntries = [],
+    mutedRoomIds,
 }: RoomListProps) {
     const [query, setQuery] = useState("");
     const normalizedQuery = query.trim().toLowerCase();
@@ -74,6 +82,7 @@ export function RoomList({
         const joinedList: RoomSummary[] = [];
         for (const room of rooms) {
             if (room.membership === "invite") {
+                if (isInviteBlocked(room, blockedEntries)) continue;
                 if (normalizedQuery) {
                     const hay = `${room.invite?.inviter ?? ""} ${room.invite?.inviterDisplayName ?? ""}`.toLowerCase();
                     if (!hay.includes(normalizedQuery)) continue;
@@ -91,7 +100,7 @@ export function RoomList({
             }
         }
         return { invites: inviteList, joined: joinedList };
-    }, [rooms, membersByRoom, normalizedQuery]);
+    }, [rooms, membersByRoom, normalizedQuery, blockedEntries]);
 
     return (
         <aside
@@ -136,6 +145,11 @@ export function RoomList({
                             {onShowAgentGrants && (
                                 <LiquidDropdownItem onSelect={onShowAgentGrants}>
                                     Agent grants
+                                </LiquidDropdownItem>
+                            )}
+                            {onShowBlockedUsers && (
+                                <LiquidDropdownItem onSelect={onShowBlockedUsers}>
+                                    Blocked users &amp; servers
                                 </LiquidDropdownItem>
                             )}
                             {onShowHelp && (
@@ -246,6 +260,9 @@ export function RoomList({
                                     const hasHint =
                                         unreadCount === 0 &&
                                         (room.unread.serverHint ?? 0) > 0;
+                                    const isMuted = Boolean(
+                                        mutedRoomIds?.has(room.roomId),
+                                    );
 
                                     return (
                                         <button
@@ -292,11 +309,12 @@ export function RoomList({
                                                         {room.directWith}
                                                     </p>
                                                 )}
-                                                <div className="flex items-center justify-between gap-2 text-[11px] text-gray-500">
+                                                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-gray-500">
                                                     <span>
                                                         {isDirect
                                                             ? "Direct message"
                                                             : `${room.joinedCount ?? members.length} members`}
+                                                        {isMuted ? " · Muted" : ""}
                                                     </span>
                                                     {unreadCount > 0 ? (
                                                         <span

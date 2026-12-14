@@ -5,12 +5,18 @@
 // this list cannot be requested (it does not type-check, and an unknown name
 // throws before any request). Deliberately absent: media, key backup
 // (`room_keys`), dehydrated devices, the room and user directories, account
-// data other than `m.direct`, registration, password and 3pid changes,
-// presence, typing, public receipts, `keys/changes`, and anything that
-// completes interactive auth.
+// data other than `m.direct` and `m.ignored_user_list`, registration, password
+// and 3pid changes, presence, typing, public receipts, `keys/changes`, and
+// anything that completes interactive auth.
 
 import type { HomeserverBase } from "./baseUrl";
 import { isUserId } from "./validate";
+
+export type AllowedAccountDataType = "m.direct" | "m.ignored_user_list";
+export const ALLOWED_ACCOUNT_DATA_TYPES: ReadonlySet<string> = new Set<AllowedAccountDataType>([
+    "m.direct",
+    "m.ignored_user_list",
+]);
 
 export type Endpoint =
     | { readonly name: "versions" }
@@ -39,7 +45,8 @@ export type Endpoint =
     /** State send, strictly pinned to `x.agent.grant` and the sender's own user id. */
     | { readonly name: "agent-grant-state"; readonly roomId: string; readonly stateKey: string }
     | { readonly name: "read-markers"; readonly roomId: string }
-    | { readonly name: "direct-rooms"; readonly userId: string }
+    /** Account data write, strictly pinned to `ALLOWED_ACCOUNT_DATA_TYPES` and the sender's own user id. */
+    | { readonly name: "account-data-put"; readonly userId: string; readonly dataType: AllowedAccountDataType }
     | { readonly name: "profile"; readonly userId: string }
     | { readonly name: "devices" };
 
@@ -92,12 +99,12 @@ export const ENDPOINTS: { readonly [N in EndpointName]: Spec } = {
     "room-encryption-state": { method: "GET", auth: true, maxResponse: MiB },
     "agent-grant-state": { method: "PUT", auth: true, maxResponse: MiB },
     "read-markers": { method: "POST", auth: true, maxResponse: MiB },
-    "direct-rooms": { method: "PUT", auth: true, maxResponse: MiB },
+    "account-data-put": { method: "PUT", auth: true, maxResponse: MiB },
     profile: { method: "GET", auth: true, maxResponse: MiB },
     devices: { method: "GET", auth: true, maxResponse: 4 * MiB },
 };
 
-type Field = "roomId" | "eventType" | "txnId" | "userId" | "stateKey" | "query";
+type Field = "roomId" | "eventType" | "txnId" | "userId" | "stateKey" | "dataType" | "query";
 
 /** The fields each endpoint carries besides its name: what `snapshotEndpoint` copies. */
 const FIELDS: { readonly [N in EndpointName]: readonly Field[] } = {
@@ -125,7 +132,7 @@ const FIELDS: { readonly [N in EndpointName]: readonly Field[] } = {
     "room-encryption-state": ["roomId"],
     "agent-grant-state": ["roomId", "stateKey"],
     "read-markers": ["roomId"],
-    "direct-rooms": ["userId"],
+    "account-data-put": ["userId", "dataType"],
     profile: ["userId"],
     devices: [],
 };
@@ -149,6 +156,7 @@ export function snapshotEndpoint(raw: unknown): Endpoint | null {
             const value = source[field];
             if (field !== "query") {
                 if (typeof value !== "string") return null;
+                if (field === "dataType" && !ALLOWED_ACCOUNT_DATA_TYPES.has(value)) return null;
                 out[field] = value;
                 continue;
             }
@@ -223,8 +231,12 @@ function segments(e: Endpoint): readonly string[] {
         }
         case "read-markers":
             return ["v3", "rooms", e.roomId, "read_markers"];
-        case "direct-rooms":
-            return ["v3", "user", e.userId, "account_data", "m.direct"];
+        case "account-data-put": {
+            if (!ALLOWED_ACCOUNT_DATA_TYPES.has(e.dataType)) {
+                throw new TypeError("not an allowed account data type");
+            }
+            return ["v3", "user", e.userId, "account_data", e.dataType];
+        }
         case "profile":
             return ["v3", "profile", e.userId];
         case "devices":
@@ -252,6 +264,9 @@ export function endpointUrl(base: HomeserverBase, e: Endpoint, senderUserId?: st
     const segs = segments(e);
     if (e.name === "agent-grant-state" && senderUserId !== undefined && segs[5] !== senderUserId) {
         throw new TypeError("agent grant state key must match sender user id");
+    }
+    if (e.name === "account-data-put" && senderUserId !== undefined && segs[2] !== senderUserId) {
+        throw new TypeError("account data user id must match sender user id");
     }
     const path = segs.map(encodeSegment).join("/");
     const query = "query" in e ? new URLSearchParams(Object.entries(e.query)).toString() : "";

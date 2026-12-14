@@ -704,3 +704,231 @@ describe("RoomView version-pinned replies to artifact embeds (S6 F4)", () => {
         expect(screen.getByText("Re: an artifact, version 7")).toBeInTheDocument();
     });
 });
+
+describe("RoomView safety moderation, blocking, mute, and context sharing (S8b)", () => {
+    const REMOTE_BOB = "@bob:remote.example";
+
+    function makeHumanMessage(key: string, sender: string, body: string): TimelineEntry {
+        return {
+            key,
+            eventId: `$${key}`,
+            txnId: null,
+            sender,
+            ts: 1_700_000_000_000,
+            state: {
+                s: "decrypted",
+                content: { kind: "text", body },
+                senderKind: "human",
+                trust: "verified",
+                shield: { color: "none", code: null, message: null },
+                caution: null,
+            },
+        };
+    }
+
+    it("immediately hides messages/embeds from blocked users or servers and restores when unblocked", () => {
+        const blocks: Array<{
+            id: string;
+            blockKind: "user" | "server";
+            target: string;
+            createdAt: string;
+        }> = [];
+
+        const safetyActions = {
+            blocks,
+            submitReport: vi.fn(),
+            createBlock: vi.fn(),
+            deleteBlock: vi.fn(),
+        };
+
+        const entries: TimelineEntry[] = [
+            makeHumanMessage("m1", ALICE, "Alice stays visible"),
+            makeHumanMessage("m2", REMOTE_BOB, "Bob blocked text"),
+            makeEmbedEntry("e1"),
+        ];
+
+        const { rerender } = render(
+            <RoomView
+                room={makeRoom({ roomId: ROOM, name: "Group", directWith: null })}
+                ownUserId={ALICE}
+                members={[
+                    { userId: ALICE, membership: "join", displayName: "Alice", powerLevel: 100 },
+                    { userId: REMOTE_BOB, membership: "join", displayName: "Bob", powerLevel: 0 },
+                ]}
+                timeline={{ roomId: ROOM, entries, hasOlder: false }}
+                status={DEFAULT_SYNC_STATUS}
+                draft=""
+                onDraftChange={vi.fn()}
+                onSend={vi.fn(() => ({ ok: true as const, key: "k1" }))}
+                onRetrySend={vi.fn()}
+                onDiscardSend={vi.fn()}
+                onLoadOlder={vi.fn(async () => ({ ok: true }))}
+                onAcknowledgeContentLoss={vi.fn()}
+                safetyActions={safetyActions}
+            />,
+        );
+
+        expect(screen.getByText("Alice stays visible")).toBeInTheDocument();
+        expect(screen.getByText("Bob blocked text")).toBeInTheDocument();
+
+        // Block remote server -> Bob's message hides immediately
+        rerender(
+            <RoomView
+                room={makeRoom({ roomId: ROOM, name: "Group", directWith: null })}
+                ownUserId={ALICE}
+                members={[
+                    { userId: ALICE, membership: "join", displayName: "Alice", powerLevel: 100 },
+                    { userId: REMOTE_BOB, membership: "join", displayName: "Bob", powerLevel: 0 },
+                ]}
+                timeline={{ roomId: ROOM, entries, hasOlder: false }}
+                status={DEFAULT_SYNC_STATUS}
+                draft=""
+                onDraftChange={vi.fn()}
+                onSend={vi.fn(() => ({ ok: true as const, key: "k1" }))}
+                onRetrySend={vi.fn()}
+                onDiscardSend={vi.fn()}
+                onLoadOlder={vi.fn(async () => ({ ok: true }))}
+                onAcknowledgeContentLoss={vi.fn()}
+                safetyActions={{
+                    ...safetyActions,
+                    blocks: [
+                        {
+                            id: "blk-server",
+                            blockKind: "server",
+                            target: "remote.example",
+                            createdAt: "2026-12-13T00:00:00.000Z",
+                        },
+                    ],
+                }}
+            />,
+        );
+
+        expect(screen.getByText("Alice stays visible")).toBeInTheDocument();
+        expect(screen.queryByText("Bob blocked text")).toBeNull();
+        expect(
+            screen.getByText("Messages from blocked users or servers are hidden."),
+        ).toBeInTheDocument();
+
+        // Unblock -> Bob's message restores
+        rerender(
+            <RoomView
+                room={makeRoom({ roomId: ROOM, name: "Group", directWith: null })}
+                ownUserId={ALICE}
+                members={[
+                    { userId: ALICE, membership: "join", displayName: "Alice", powerLevel: 100 },
+                    { userId: REMOTE_BOB, membership: "join", displayName: "Bob", powerLevel: 0 },
+                ]}
+                timeline={{ roomId: ROOM, entries, hasOlder: false }}
+                status={DEFAULT_SYNC_STATUS}
+                draft=""
+                onDraftChange={vi.fn()}
+                onSend={vi.fn(() => ({ ok: true as const, key: "k1" }))}
+                onRetrySend={vi.fn()}
+                onDiscardSend={vi.fn()}
+                onLoadOlder={vi.fn(async () => ({ ok: true }))}
+                onAcknowledgeContentLoss={vi.fn()}
+                safetyActions={safetyActions}
+            />,
+        );
+        expect(screen.getByText("Bob blocked text")).toBeInTheDocument();
+    });
+
+    it("gates Block user and Block server behind ConfirmPopup, supports member Report, Mute aria-pressed, and Share to private assistant", async () => {
+        const user = userEvent.setup();
+        const clipboardWrite = vi.fn(async () => undefined);
+        Object.defineProperty(navigator, "clipboard", {
+            value: { writeText: clipboardWrite },
+            configurable: true,
+        });
+
+        const createBlock = vi.fn(async (req) => ({
+            id: "blk-1",
+            ...req,
+            createdAt: "2026-12-13T00:00:00.000Z",
+        }));
+        const submitReport = vi.fn(async () => ({
+            id: "rep-1",
+            targetKind: "user" as const,
+            reason: "harassment" as const,
+            status: "open" as const,
+            reviewQueue: "operator-safety",
+            createdAt: "2026-12-13T00:00:00.000Z",
+        }));
+        const onSend = vi.fn(() => ({ ok: true as const, key: "k-notice" }));
+
+        render(
+            <RoomView
+                room={makeRoom({ roomId: ROOM, name: "Group", directWith: null })}
+                ownUserId={ALICE}
+                members={[
+                    { userId: ALICE, membership: "join", displayName: "Alice", powerLevel: 100 },
+                    { userId: REMOTE_BOB, membership: "join", displayName: "Bob", powerLevel: 0 },
+                ]}
+                timeline={{
+                    roomId: ROOM,
+                    entries: [makeHumanMessage("m1", REMOTE_BOB, "Shareable room text")],
+                    hasOlder: false,
+                }}
+                status={DEFAULT_SYNC_STATUS}
+                draft=""
+                onDraftChange={vi.fn()}
+                onSend={onSend}
+                onRetrySend={vi.fn()}
+                onDiscardSend={vi.fn()}
+                onLoadOlder={vi.fn(async () => ({ ok: true }))}
+                onAcknowledgeContentLoss={vi.fn()}
+                safetyActions={{
+                    blocks: [],
+                    submitReport,
+                    createBlock,
+                    deleteBlock: vi.fn(),
+                }}
+            />,
+        );
+
+        // Mute toggle uses aria-pressed and persists
+        const muteBtn = screen.getByRole("button", { name: "Mute room" });
+        expect(muteBtn).toHaveAttribute("aria-pressed", "false");
+        await user.click(muteBtn);
+        expect(
+            screen.getByRole("button", { name: "Unmute room" }),
+        ).toHaveAttribute("aria-pressed", "true");
+
+        // Share to private assistant requires explicit consent & posts visible room notice
+        await user.click(
+            screen.getByRole("button", { name: "Share to private assistant" }),
+        );
+        expect(
+            screen.getByText(/will also post a visible notice in this room/i),
+        ).toBeInTheDocument();
+        await user.click(
+            screen.getByRole("button", { name: "Copy & post room notice" }),
+        );
+        await waitFor(() =>
+            expect(clipboardWrite).toHaveBeenCalledWith("Shareable room text"),
+        );
+        expect(onSend).toHaveBeenCalledWith(
+            "Shared a message from this room to their private assistant.",
+        );
+
+        // Members drawer -> Report user, Block user, Block server (gated behind ConfirmPopup)
+        await user.click(screen.getByRole("button", { name: "Members" }));
+        await user.click(screen.getByRole("button", { name: "Block server" }));
+        expect(screen.getByText("Block server?")).toBeInTheDocument();
+        await user.click(
+            screen.getAllByRole("button", { name: "Block server" }).at(-1)!,
+        );
+        await waitFor(() =>
+            expect(createBlock).toHaveBeenCalledWith({
+                blockKind: "server",
+                target: "remote.example",
+            }),
+        );
+
+        // Member Report opens ReportModal for user target
+        await user.click(screen.getAllByRole("button", { name: "Report" }).at(-1)!);
+        expect(screen.getByText("Report user")).toBeInTheDocument();
+        await user.click(screen.getByRole("button", { name: "Submit report" }));
+        await waitFor(() => expect(submitReport).toHaveBeenCalledTimes(1));
+    });
+});

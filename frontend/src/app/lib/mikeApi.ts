@@ -65,8 +65,11 @@ import type {
 } from "@/app/components/shared/types";
 import type { VoicePrice } from "@/app/lib/voice/pricing";
 import type {
+    AcceptTermsRequest,
     ArtifactEmbedKind,
     ComputerDevice,
+    CreateSafetyBlockRequest,
+    CreateSafetyReportRequest,
     CreatedComputerDevice,
     MatrixAccountResponse,
     MatrixContact,
@@ -77,6 +80,9 @@ import type {
     MatrixDevicesResponse,
     MatrixSessionResponse,
     MessageOrigin,
+    SafetyBlockEntry,
+    SafetyReportResponse,
+    TermsAcceptanceStatusResponse,
 } from "@mike/contracts";
 
 export { UploadBatchError };
@@ -768,6 +774,88 @@ export async function revokeAgentThreadGrant(
         },
     );
     return grant;
+}
+
+// ---------------------------------------------------------------------------
+// Safety moderation & Terms of Use (S8b)
+// ---------------------------------------------------------------------------
+
+/** Submits an in-app safety report (`POST /safety/reports`). */
+export async function submitSafetyReport(
+    request: CreateSafetyReportRequest,
+    signal?: AbortSignal,
+): Promise<SafetyReportResponse> {
+    const { report } = await apiRequest<{ report: SafetyReportResponse }>(
+        "/safety/reports",
+        {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(request),
+            signal,
+        },
+    );
+    return report;
+}
+
+/** Lists the caller's blocked Matrix users and servers (`GET /safety/blocks`). */
+export async function listSafetyBlocks(
+    signal?: AbortSignal,
+): Promise<SafetyBlockEntry[]> {
+    const { blocks } = await apiRequest<{ blocks: SafetyBlockEntry[] }>(
+        "/safety/blocks",
+        { signal },
+    );
+    return blocks;
+}
+
+/** Creates a user or federated server block record (`POST /safety/blocks`). */
+export async function createSafetyBlock(
+    request: CreateSafetyBlockRequest,
+    signal?: AbortSignal,
+): Promise<SafetyBlockEntry> {
+    const { block } = await apiRequest<{ block: SafetyBlockEntry }>(
+        "/safety/blocks",
+        {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(request),
+            signal,
+        },
+    );
+    return block;
+}
+
+/** Removes one of the caller's safety block records (`DELETE /safety/blocks/:blockId`). */
+export async function deleteSafetyBlock(
+    blockId: string,
+    signal?: AbortSignal,
+): Promise<void> {
+    return apiRequest<void>(`/safety/blocks/${encodeURIComponent(blockId)}`, {
+        method: "DELETE",
+        signal,
+    });
+}
+
+/** Reads the caller's active Terms of Use acceptance status (`GET /safety/terms`). */
+export async function getChatTermsStatus(
+    signal?: AbortSignal,
+): Promise<TermsAcceptanceStatusResponse> {
+    return apiRequest<TermsAcceptanceStatusResponse>("/safety/terms", {
+        signal,
+    });
+}
+
+/** Records the caller's acceptance of the active Terms of Use (`POST /safety/terms/accept`). */
+export async function acceptChatTerms(
+    request: AcceptTermsRequest,
+    signal?: AbortSignal,
+): Promise<TermsAcceptanceStatusResponse> {
+    return apiRequest<TermsAcceptanceStatusResponse>("/safety/terms/accept", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(request),
+        signal,
+    });
 }
 
 export async function deleteAccount(): Promise<void> {

@@ -975,4 +975,101 @@ describe("ChatShell", () => {
         // Best-effort rejection did not surface any alert inside AgentGrantsModal
         expect(screen.queryByRole("alert")).toBeNull();
     });
+
+    it("hides invites from blocked users/servers, manages Blocked users & servers modal, and shows plain-text Muted state in RoomList", async () => {
+        const user = userEvent.setup();
+        window.localStorage.clear();
+        const ownUser = "@alice:home.example";
+        const client = new FakeChatWorkspaceClient();
+        client.setRooms([
+            makeRoom({
+                roomId: "!joined:home.example",
+                name: "Team Room",
+                directWith: null,
+            }),
+            makeRoom({
+                roomId: "!inv-blocked:evil.example",
+                membership: "invite",
+                directWith: null,
+                invite: {
+                    inviter: "@spammer:evil.example",
+                    inviterDisplayName: "Blocked Inviter",
+                    isDirect: true,
+                },
+            }),
+            makeRoom({
+                roomId: "!inv-ok:partner.example",
+                membership: "invite",
+                directWith: null,
+                invite: {
+                    inviter: "@friend:partner.example",
+                    inviterDisplayName: "Allowed Inviter",
+                    isDirect: true,
+                },
+            }),
+        ]);
+        client.setTimeline("!joined:home.example", []);
+
+        let blocks = [
+            {
+                id: "blk-evil",
+                blockKind: "server" as const,
+                target: "evil.example",
+                createdAt: "2026-12-13T00:00:00.000Z",
+            },
+        ];
+        const deleteBlock = vi.fn(async (id: string) => {
+            blocks = blocks.filter((b) => b.id !== id);
+        });
+
+        const { rerender } = render(
+            <ChatShell
+                session={{
+                    status: "ready",
+                    ownUserId: ownUser,
+                    client,
+                    safetyActions: {
+                        blocks,
+                        submitReport: vi.fn(),
+                        createBlock: vi.fn(),
+                        deleteBlock,
+                    },
+                }}
+                initialRoomId="!joined:home.example"
+            />,
+        );
+
+        // Blocked invite is hidden immediately; allowed invite stays visible
+        expect(screen.queryByText("Blocked Inviter")).toBeNull();
+        expect(screen.getByText("Allowed Inviter")).toBeInTheDocument();
+
+        // Mute room -> plain-text Muted label appears in RoomList
+        await user.click(screen.getByRole("button", { name: "Mute room" }));
+        expect(screen.getByText(/· Muted$/)).toBeInTheDocument();
+
+        // Open Blocked users & servers modal and unblock
+        await user.click(screen.getByRole("button", { name: "Chat options" }));
+        await user.click(await screen.findByText("Blocked users & servers"));
+        expect(await screen.findByText("evil.example")).toBeInTheDocument();
+        await user.click(screen.getByRole("button", { name: "Unblock" }));
+        await waitFor(() => expect(deleteBlock).toHaveBeenCalledWith("blk-evil"));
+
+        rerender(
+            <ChatShell
+                session={{
+                    status: "ready",
+                    ownUserId: ownUser,
+                    client,
+                    safetyActions: {
+                        blocks,
+                        submitReport: vi.fn(),
+                        createBlock: vi.fn(),
+                        deleteBlock,
+                    },
+                }}
+                initialRoomId="!joined:home.example"
+            />,
+        );
+        expect(screen.getByText("Blocked Inviter")).toBeInTheDocument();
+    });
 });

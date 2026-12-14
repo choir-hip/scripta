@@ -10,20 +10,27 @@ import {
     devices as fetchMatrixDevices,
     invite as inviteMatrixUser,
     setAgentGrant as setMatrixAgentGrant,
+    setIgnoredUsers as setMatrixIgnoredUsers,
 } from "@/app/lib/chat/matrix/api";
 import { ok as matrixOk } from "@/app/lib/chat/matrix/result";
 import type { ChatSession } from "@/app/lib/chat/session/session";
 import type { ChatSessionSnapshot } from "@/app/lib/chat/session/types";
 import {
+    acceptChatTerms,
     createAgentThreadGrant,
+    createSafetyBlock,
+    deleteSafetyBlock,
+    getChatTermsStatus,
     listAgentThreadGrants,
     listMatrixDevices,
     listOrgs,
+    listSafetyBlocks,
     MikeApiError,
     removeAllMatrixDevices,
     removeMatrixDevice,
     resolveMatrixContacts,
     revokeAgentThreadGrant,
+    submitSafetyReport,
     type AgentThreadGrant,
 } from "@/app/lib/mikeApi";
 import { Modal } from "@/app/components/modals/Modal";
@@ -31,6 +38,7 @@ import { ChatGate } from "./ChatGate";
 import { ChatHelpNotice } from "./ChatHelpNotice";
 import { DevicesModal } from "./DevicesModal";
 import { IdentityChangeModal } from "./IdentityChangeModal";
+import { TermsAcceptanceGate } from "./safety/TermsAcceptanceGate";
 import { VerificationModal } from "./VerificationModal";
 import { deriveRoomAgentState } from "@/app/lib/chat/roomState";
 import { FakeChatWorkspaceClient, makeRoom } from "./__tests__/fakeChatClient";
@@ -44,6 +52,7 @@ vi.mock("@/app/lib/chat/matrix/api", async (importOriginal) => {
         devices: vi.fn(),
         invite: vi.fn(),
         setAgentGrant: vi.fn(),
+        setIgnoredUsers: vi.fn(),
     };
 });
 
@@ -59,6 +68,12 @@ vi.mock("@/app/lib/mikeApi", async (importOriginal) => {
         listAgentThreadGrants: vi.fn(),
         createAgentThreadGrant: vi.fn(),
         revokeAgentThreadGrant: vi.fn(),
+        getChatTermsStatus: vi.fn(),
+        acceptChatTerms: vi.fn(),
+        listSafetyBlocks: vi.fn(),
+        createSafetyBlock: vi.fn(),
+        deleteSafetyBlock: vi.fn(),
+        submitSafetyReport: vi.fn(),
     };
 });
 
@@ -209,6 +224,10 @@ function LiveHarness({
         onReadyGate(live.gate);
     }
 
+    if (live.gate.status === "ready" && !live.termsGate.accepted) {
+        return <TermsAcceptanceGate {...live.termsGate} />;
+    }
+
     return (
         <>
             <ChatGate gate={live.gate} initialRoomId={initialRoomId} />
@@ -255,6 +274,18 @@ describe("useLiveChatGate", () => {
             matrixOk({ eventId: "$agent-grant-1" }),
         );
         vi.mocked(inviteMatrixUser).mockResolvedValue(matrixOk(null));
+        vi.mocked(setMatrixIgnoredUsers).mockResolvedValue(matrixOk(null));
+        vi.mocked(getChatTermsStatus).mockResolvedValue({
+            currentVersion: "2026-12-13",
+            accepted: true,
+            acceptedAt: "2026-12-13T00:00:00.000Z",
+        });
+        vi.mocked(acceptChatTerms).mockResolvedValue({
+            currentVersion: "2026-12-13",
+            accepted: true,
+            acceptedAt: "2026-12-13T00:01:00.000Z",
+        });
+        vi.mocked(listSafetyBlocks).mockResolvedValue([]);
     });
 
     it("maps all session lifecycle gate phases cleanly (loading, unsupported, elsewhere, other-account, expired, ended, failed, signed-out, chat-off)", async () => {
@@ -674,7 +705,7 @@ describe("useLiveChatGate", () => {
         });
 
         // 1) Start removeAllDevices, expire session, start new session, then resolve stale removeAllDevices.
-        await user.click(screen.getByRole("button", { name: "Chat options" }));
+        await user.click(await screen.findByRole("button", { name: "Chat options" }));
         await user.click(await screen.findByText("Devices"));
         await user.click(await screen.findByRole("button", { name: "Sign out of chat everywhere" }));
         await user.click(screen.getByRole("button", { name: "Sign out everywhere" }));
@@ -988,7 +1019,7 @@ describe("useLiveChatGate", () => {
             });
         });
 
-        await user.click(screen.getByRole("button", { name: "Members" }));
+        await user.click(await screen.findByRole("button", { name: "Members" }));
         const verifyBtns = await screen.findAllByRole("button", { name: "Verify" });
         await user.click(verifyBtns[0]);
         expect(await screen.findByText("Waiting for the other device to accept…")).toBeInTheDocument();
@@ -1246,7 +1277,7 @@ describe("useLiveChatGate", () => {
         });
 
         // Probe completes -> Agent grants menu item appears in Chat options
-        await user.click(screen.getByRole("button", { name: "Chat options" }));
+        await user.click(await screen.findByRole("button", { name: "Chat options" }));
         await user.click(await screen.findByText("Agent grants"));
         expect(
             await screen.findByText("Quarterly Working Group Grant"),
@@ -1268,7 +1299,7 @@ describe("useLiveChatGate", () => {
         await user.click(screen.getAllByRole("button", { name: "Close" }).at(-1)!);
 
         // With ownPrincipal: null, Add my agent stays disabled with clear copy, while Remove works live
-        await user.click(screen.getByRole("button", { name: "Members" }));
+        await user.click(await screen.findByRole("button", { name: "Members" }));
         expect(screen.getByText("No agent is set up on this account yet.")).toBeInTheDocument();
         expect(screen.getByRole("button", { name: "Add my agent" })).toBeDisabled();
 
@@ -1479,5 +1510,128 @@ describe("useLiveChatGate", () => {
         expect(listAgentThreadGrants).not.toHaveBeenCalled();
         expect(revokeAgentThreadGrant).not.toHaveBeenCalled();
         expect(setMatrixAgentGrant).not.toHaveBeenCalled();
+    });
+
+    it("gates interactive chat rooms behind TermsAcceptanceGate when accepted === false and syncs blocks + m.ignored_user_list", async () => {
+        const user = userEvent.setup();
+        vi.mocked(getChatTermsStatus).mockResolvedValueOnce({
+            currentVersion: "2026-12-13",
+            accepted: false,
+            acceptedAt: null,
+        });
+        vi.mocked(acceptChatTerms).mockResolvedValueOnce({
+            currentVersion: "2026-12-13",
+            accepted: true,
+            acceptedAt: "2026-12-13T02:00:00.000Z",
+        });
+        const createdBlock = {
+            id: "blk-1",
+            blockKind: "user" as const,
+            target: "@bob:other.example",
+            createdAt: "2026-12-13T02:01:00.000Z",
+        };
+        vi.mocked(createSafetyBlock).mockResolvedValueOnce(createdBlock);
+        vi.mocked(deleteSafetyBlock).mockResolvedValueOnce(undefined);
+        vi.mocked(submitSafetyReport).mockResolvedValueOnce({
+            id: "rep-1",
+            targetKind: "user",
+            reason: "harassment",
+            status: "open",
+            reviewQueue: "operator-safety",
+            createdAt: "2026-12-13T02:02:00.000Z",
+        });
+
+        const port = createMockCryptoPort();
+        const session = createFakeChatSession(port);
+        const client = new FakeChatWorkspaceClient();
+        client.setRooms([
+            makeRoom({
+                roomId: "!r1:home.example",
+                name: "Secret Room",
+                directWith: null,
+            }),
+        ]);
+        client.setTimeline("!r1:home.example", []);
+
+        let latestGate: ChatReadySession | null = null;
+        render(
+            <LiveHarness
+                session={session}
+                initialRoomId="!r1:home.example"
+                onReadyGate={(g) => {
+                    latestGate = g;
+                }}
+            />,
+        );
+
+        await act(async () => {
+            session.emit({
+                state: { phase: "ready", client: client as never, newDevice: false },
+                notice: null,
+                cleanup: "none",
+            });
+            await Promise.resolve();
+        });
+
+        // TermsAcceptanceGate blocks chat rooms before accepted === true
+        expect(
+            screen.getByText("Accept chat terms to continue"),
+        ).toBeInTheDocument();
+        expect(screen.queryByText("Secret Room")).toBeNull();
+        expect(listSafetyBlocks).not.toHaveBeenCalled();
+
+        const checkbox = screen.getByRole("checkbox");
+        const acceptBtn = screen.getByRole("button", {
+            name: "Accept and continue",
+        });
+        expect(acceptBtn).toBeDisabled();
+
+        await user.click(checkbox);
+        expect(acceptBtn).toBeEnabled();
+        await user.click(acceptBtn);
+
+        await waitFor(() =>
+            expect(
+                screen.getByRole("heading", { name: "Secret Room" }),
+            ).toBeInTheDocument(),
+        );
+        expect(acceptChatTerms).toHaveBeenCalledWith({
+            termsVersion: "2026-12-13",
+        });
+        await waitFor(() =>
+            expect(listSafetyBlocks).toHaveBeenCalledTimes(1),
+        );
+
+        // Safety actions create/delete blocks and sync m.ignored_user_list best-effort
+        await act(async () => {
+            await latestGate!.safetyActions!.createBlock({
+                blockKind: "user",
+                target: "@bob:other.example",
+            });
+        });
+        expect(setMatrixIgnoredUsers).toHaveBeenCalledWith(
+            expect.anything(),
+            ["@bob:other.example"],
+            { signal: undefined },
+        );
+
+        await act(async () => {
+            await latestGate!.safetyActions!.deleteBlock("blk-1");
+        });
+        expect(setMatrixIgnoredUsers).toHaveBeenLastCalledWith(
+            expect.anything(),
+            [],
+            { signal: undefined },
+        );
+
+        await act(async () => {
+            await latestGate!.safetyActions!.submitReport({
+                targetKind: "user",
+                roomId: "!r1:home.example",
+                reportedMatrixUserId: "@bob:other.example",
+                reason: "harassment",
+            });
+        });
+        expect(submitSafetyReport).toHaveBeenCalledTimes(1);
     });
 });

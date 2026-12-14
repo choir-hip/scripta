@@ -2,11 +2,13 @@
 
 import { ShieldAlert } from "lucide-react";
 import type { AgentRefusalReason } from "@/app/lib/chat/model";
+import { TextButtonUI } from "@/shared/ui/TextButtonUI";
 import { formatRoomTimestamp } from "../messages";
 
 export interface AgentRefusedLineProps {
     readonly reason: AgentRefusalReason;
     readonly ts?: number | null;
+    readonly onReport?: () => void;
 }
 
 /**
@@ -51,7 +53,7 @@ function agentRefusalMessage(reason: AgentRefusalReason): string {
  * Quiet plain-text system/notice line for refused agent events.
  * Zero strings, URLs, titles, or content from the refused event ever enter here.
  */
-export function AgentRefusedLine({ reason, ts }: AgentRefusedLineProps) {
+export function AgentRefusedLine({ reason, ts, onReport }: AgentRefusedLineProps) {
     const timeLabel = ts !== undefined ? formatRoomTimestamp(ts) : "";
     const message = agentRefusalMessage(reason);
 
@@ -66,10 +68,19 @@ export function AgentRefusedLine({ reason, ts }: AgentRefusedLineProps) {
                     {message}
                 </span>
             </div>
-            {timeLabel && (
-                <span className="shrink-0 text-[11px] text-gray-400">
-                    {timeLabel}
-                </span>
+            {(timeLabel || onReport) && (
+                <div className="flex shrink-0 items-center gap-2">
+                    {onReport && (
+                        <TextButtonUI size="xs" onClick={onReport}>
+                            Report
+                        </TextButtonUI>
+                    )}
+                    {timeLabel && (
+                        <span className="text-[11px] text-gray-400">
+                            {timeLabel}
+                        </span>
+                    )}
+                </div>
             )}
         </div>
     );

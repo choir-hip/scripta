@@ -622,6 +622,29 @@ describe("read state and account data", () => {
         expect(await api.setDirectRooms(session, { [BOB]: Array(101).fill(ROOM) })).toMatchObject({ argument: "content" });
         expect(await api.setDirectRooms(notSignedIn(), {})).toMatchObject({ code: "not-signed-in" });
     });
+
+    it("writes m.ignored_user_list to the session's own account data and refuses invalid inputs", async () => {
+        const path = `${C}/v3/user/%40alice%3Ahs.example/account_data/m.ignored_user_list`;
+        const { session, hs, last } = await setup(["PUT", path, () => ({ json: {} })]);
+        expect(await api.setIgnoredUsers(session, [BOB])).toEqual({ ok: true, value: null });
+        expect(last()).toMatchObject({ method: "PUT", path, body: { ignored_users: { [BOB]: {} } } });
+
+        hs.on("PUT", path, () => ({ status: 500, json: {} }));
+        expect(await api.setIgnoredUsers(session, [])).toMatchObject({ code: "server-error" });
+
+        expect(await api.setIgnoredUsers(session, ["bob"])).toMatchObject({ argument: "userIds" });
+        expect(await api.setIgnoredUsers(session, "bad" as never)).toMatchObject({ argument: "userIds" });
+        expect(await api.setIgnoredUsers(session, Array(1001).fill(BOB))).toMatchObject({ argument: "userIds" });
+        expect(await api.setIgnoredUsers(notSignedIn(), [])).toMatchObject({ code: "not-signed-in" });
+
+        const throwingList = new Proxy([BOB], {
+            get(target, key, receiver) {
+                if (key === "0") throw new Error("boom");
+                return Reflect.get(target, key, receiver);
+            },
+        });
+        expect(await api.setIgnoredUsers(session, throwingList)).toMatchObject({ argument: "userIds" });
+    });
 });
 
 describe("people and devices", () => {

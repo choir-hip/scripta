@@ -31,7 +31,7 @@ const EXAMPLES: { readonly [N in EndpointName]: Extract<Endpoint, { name: N }> }
     "room-encryption-state": { name: "room-encryption-state", roomId: "!r:hs.example" },
     "agent-grant-state": { name: "agent-grant-state", roomId: "!r:hs.example", stateKey: "@a:hs.example" },
     "read-markers": { name: "read-markers", roomId: "!r:hs.example" },
-    "direct-rooms": { name: "direct-rooms", userId: "@a:hs.example" },
+    "account-data-put": { name: "account-data-put", userId: "@a:hs.example", dataType: "m.direct" },
     profile: { name: "profile", userId: "@a:hs.example" },
     devices: { name: "devices" },
 };
@@ -82,7 +82,7 @@ const FORBIDDEN = [
     /keys\/changes/,
     /preview_url/,
     /\/receipt\//,
-    /account_data\/(?!m\.direct$)/,
+    /account_data\/(?!(?:m\.direct|m\.ignored_user_list)$)/,
     /\/state\/(?!m\.room\.encryption$|x\.agent\.grant\/%40[^/]+$)/,
     /\/_synapse\//,
     /\/admin/,
@@ -137,6 +137,21 @@ describe("the endpoint allowlist", () => {
             expect(() => endpointUrl(base, { name: "agent-grant-state", roomId: "!r:hs.example", stateKey })).toThrow(TypeError);
         },
     );
+
+    it("enforces matching senderUserId and ALLOWED_ACCOUNT_DATA_TYPES on account-data-put", () => {
+        const direct: Endpoint = { name: "account-data-put", userId: "@a:hs.example", dataType: "m.direct" };
+        const ignored: Endpoint = { name: "account-data-put", userId: "@a:hs.example", dataType: "m.ignored_user_list" };
+        expect(new URL(endpointUrl(base, direct, "@a:hs.example")).pathname).toBe(
+            "/m/_matrix/client/v3/user/%40a%3Ahs.example/account_data/m.direct",
+        );
+        expect(new URL(endpointUrl(base, ignored, "@a:hs.example")).pathname).toBe(
+            "/m/_matrix/client/v3/user/%40a%3Ahs.example/account_data/m.ignored_user_list",
+        );
+        expect(() => endpointUrl(base, direct, "@bob:hs.example")).toThrow(TypeError);
+        expect(() => endpointUrl(base, { name: "account-data-put", userId: "@a:hs.example", dataType: "m.push_rules" as never })).toThrow(TypeError);
+        expect(snapshotEndpoint({ name: "account-data-put", userId: "@a:hs.example", dataType: "m.push_rules" })).toBeNull();
+        expect(snapshotEndpoint(ignored)).toEqual(ignored);
+    });
 
     it("enforces matching senderUserId when provided for agent-grant-state", () => {
         const endpoint: Endpoint = { name: "agent-grant-state", roomId: "!r:hs.example", stateKey: "@a:hs.example" };

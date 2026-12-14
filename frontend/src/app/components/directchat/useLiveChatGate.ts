@@ -1,5 +1,6 @@
 "use client";
 
+import type { SafetyBlockEntry } from "@mike/contracts";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useChatSession } from "@/app/hooks/useChatSession";
 import type {
@@ -20,6 +21,10 @@ import { failure } from "@/app/lib/chat/matrix/result";
 import type { MatrixSession } from "@/app/lib/chat/matrix/session";
 import type { ChatEvent } from "@/app/lib/chat/model";
 import { createRoomActions } from "@/app/lib/chat/roomActions";
+import {
+    mapSafetyError,
+    syncIgnoredUserList,
+} from "@/app/lib/chat/safetyActions";
 import type { ChatSession } from "@/app/lib/chat/session/session";
 import type { MissingFeature } from "@/app/lib/chat/session/types";
 import {
@@ -32,21 +37,29 @@ import {
     type VerificationView,
 } from "@/app/lib/chat/trustActions";
 import {
+    acceptChatTerms,
     createAgentThreadGrant,
+    createSafetyBlock,
+    deleteSafetyBlock,
+    getChatTermsStatus,
     listAgentThreadGrants,
     listMatrixDevices,
     listOrgs,
+    listSafetyBlocks,
     MikeApiError,
     removeAllMatrixDevices,
     removeMatrixDevice,
     resolveMatrixContacts,
     revokeAgentThreadGrant,
+    submitSafetyReport,
 } from "@/app/lib/mikeApi";
 import type { DevicesModalProps } from "./DevicesModal";
 import type { IdentityChangeModalItem } from "./IdentityChangeModal";
+import type { TermsAcceptanceGateProps } from "./safety/TermsAcceptanceGate";
 import type {
     ChatAgentActions,
     ChatRoomActions,
+    ChatSafetyActions,
     ChatSessionGateState,
     ChatWorkspaceClient,
     GateErrorCode,
@@ -97,6 +110,9 @@ export interface LiveChatGateResult {
     readonly helpModal: {
         readonly open: boolean;
         readonly onClose: () => void;
+    };
+    readonly termsGate: TermsAcceptanceGateProps & {
+        readonly accepted: boolean;
     };
 }
 
@@ -184,6 +200,40 @@ const EMPTY_AGENT_AVAILABILITY_STATE: ScopedAgentAvailabilityState = {
     scope: null,
     client: null,
     status: "unknown",
+};
+
+interface ScopedTermsState {
+    readonly appUserId: string | null;
+    readonly gen: number;
+    readonly status: "idle" | "loading" | "accepted" | "required" | "error";
+    readonly currentVersion: string | null;
+    readonly submitting: boolean;
+    readonly error: string | null;
+}
+
+const EMPTY_TERMS_STATE: ScopedTermsState = {
+    appUserId: null,
+    gen: -1,
+    status: "idle",
+    currentVersion: null,
+    submitting: false,
+    error: null,
+};
+
+interface ScopedBlocksState {
+    readonly scope: string | null;
+    readonly client: ChatWorkspaceClient | null;
+    readonly status: "idle" | "loading" | "loaded" | "error";
+    readonly blocks: readonly SafetyBlockEntry[];
+    readonly error: string | null;
+}
+
+const EMPTY_BLOCKS_STATE: ScopedBlocksState = {
+    scope: null,
+    client: null,
+    status: "idle",
+    blocks: [],
+    error: null,
 };
 
 function isAgentThreadsUnavailableError(err: unknown): boolean {
@@ -325,6 +375,10 @@ export function useLiveChatGate({
     );
     const [rawAgentAvailability, setRawAgentAvailability] =
         useState<ScopedAgentAvailabilityState>(EMPTY_AGENT_AVAILABILITY_STATE);
+    const [rawTerms, setRawTerms] =
+        useState<ScopedTermsState>(EMPTY_TERMS_STATE);
+    const [rawBlocks, setRawBlocks] =
+        useState<ScopedBlocksState>(EMPTY_BLOCKS_STATE);
     const [helpModalScope, setHelpModalScope] = useState<{
         readonly scope: string;
         readonly client: ChatWorkspaceClient | null;
@@ -354,6 +408,20 @@ export function useLiveChatGate({
         rawAgentAvailability.client === activeClient
             ? rawAgentAvailability.status
             : "unknown";
+    const termsActive = enabled && appUserId !== null && phase !== "chat-off";
+    const termsState =
+        termsActive &&
+        rawTerms.appUserId === appUserId &&
+        rawTerms.gen === sessionGen
+            ? rawTerms
+            : EMPTY_TERMS_STATE;
+    const termsAccepted = termsState.status === "accepted";
+    const blocksState =
+        sessionScope !== null &&
+        rawBlocks.scope === sessionScope &&
+        rawBlocks.client === activeClient
+            ? rawBlocks
+            : EMPTY_BLOCKS_STATE;
     const helpModalOpen =
         sessionScope !== null &&
         helpModalScope !== null &&
@@ -418,6 +486,7 @@ export function useLiveChatGate({
 
     const mountedRef = useRef(true);
     const sessionGenRef = useRef(0);
+    const appUserIdRef = useRef(appUserId);
     const prevSessionKeyRef = useRef({
         inSession,
         activeClient,
@@ -434,12 +503,27 @@ export function useLiveChatGate({
     const verificationRequestEpochRef = useRef(0);
     const devicesEpochRef = useRef(0);
     const identityModalEpochRef = useRef(0);
+    const termsEpochRef = useRef(0);
+    const termsAbortRef = useRef<AbortController | null>(null);
+    const acceptingTermsRef = useRef(false);
+    const blocksEpochRef = useRef(0);
+    const blocksAbortRef = useRef<AbortController | null>(null);
+    const blocksRef = useRef<readonly SafetyBlockEntry[]>([]);
     const acknowledgingUsersRef = useRef<Set<string>>(new Set());
+
+    useEffect(() => {
+        appUserIdRef.current = appUserId;
+        acceptingTermsRef.current = false;
+        termsAbortRef.current?.abort();
+        termsEpochRef.current += 1;
+    }, [appUserId]);
 
     useEffect(() => {
         mountedRef.current = true;
         return () => {
             mountedRef.current = false;
+            termsAbortRef.current?.abort();
+            blocksAbortRef.current?.abort();
         };
     }, []);
 
@@ -480,6 +564,8 @@ export function useLiveChatGate({
         setRawDevices(EMPTY_DEVICES_STATE);
         setRawIdentity(EMPTY_IDENTITY_STATE);
         setRawAgentAvailability(EMPTY_AGENT_AVAILABILITY_STATE);
+        setRawBlocks(EMPTY_BLOCKS_STATE);
+        blocksRef.current = [];
         setHelpModalScope(null);
 
         verificationViewRef.current = IDLE_VERIFICATION_VIEW;
@@ -490,6 +576,14 @@ export function useLiveChatGate({
         verificationRequestEpochRef.current += 1;
         devicesEpochRef.current += 1;
         identityModalEpochRef.current += 1;
+        blocksEpochRef.current += 1;
+        blocksAbortRef.current?.abort();
+        if (shouldBump) {
+            termsEpochRef.current += 1;
+            termsAbortRef.current?.abort();
+            acceptingTermsRef.current = false;
+            setRawTerms(EMPTY_TERMS_STATE);
+        }
         acknowledgingUsersRef.current.clear();
     }, [inSession, activeClient, ownUserId, ownDeviceId, session]);
 
@@ -530,6 +624,337 @@ export function useLiveChatGate({
             resolveContacts: (req, signal) => resolveMatrixContacts(req, signal),
         };
     }, [snapshot.state, session]);
+
+    const loadTermsStatus = useCallback(async () => {
+        if (!termsActive || !appUserId) return;
+        const gen = sessionGenRef.current;
+        if (sessionGen !== gen) return;
+        const targetUserId = appUserId;
+        termsAbortRef.current?.abort();
+        const controller = new AbortController();
+        termsAbortRef.current = controller;
+        const epoch = ++termsEpochRef.current;
+
+        setRawTerms({
+            appUserId: targetUserId,
+            gen,
+            status: "loading",
+            currentVersion: null,
+            submitting: false,
+            error: null,
+        });
+
+        try {
+            const res = await getChatTermsStatus(controller.signal);
+            if (
+                controller.signal.aborted ||
+                !mountedRef.current ||
+                sessionGenRef.current !== gen ||
+                appUserIdRef.current !== targetUserId ||
+                termsEpochRef.current !== epoch
+            ) {
+                return;
+            }
+            setRawTerms({
+                appUserId: targetUserId,
+                gen,
+                status: res.accepted ? "accepted" : "required",
+                currentVersion: res.currentVersion,
+                submitting: false,
+                error: null,
+            });
+        } catch (err: unknown) {
+            if (
+                controller.signal.aborted ||
+                !mountedRef.current ||
+                sessionGenRef.current !== gen ||
+                appUserIdRef.current !== targetUserId ||
+                termsEpochRef.current !== epoch
+            ) {
+                return;
+            }
+            setRawTerms({
+                appUserId: targetUserId,
+                gen,
+                status: "error",
+                currentVersion: null,
+                submitting: false,
+                error: mapSafetyError(
+                    err,
+                    "Could not verify Terms of Use acceptance. Please try again.",
+                ),
+            });
+        }
+    }, [termsActive, appUserId, sessionGen]);
+
+    useEffect(() => {
+        if (!termsActive || termsState.status !== "idle") return;
+        void loadTermsStatus();
+    }, [termsActive, termsState.status, loadTermsStatus]);
+
+    const handleAcceptTerms = useCallback(async () => {
+        const version = termsState.currentVersion;
+        if (!termsActive || !appUserId || !version || acceptingTermsRef.current) {
+            return;
+        }
+        const gen = sessionGenRef.current;
+        const targetUserId = appUserId;
+        acceptingTermsRef.current = true;
+        setRawTerms((prev) =>
+            prev.appUserId === targetUserId && prev.gen === gen
+                ? { ...prev, submitting: true, error: null }
+                : prev,
+        );
+        try {
+            const res = await acceptChatTerms({ termsVersion: version });
+            if (
+                !mountedRef.current ||
+                sessionGenRef.current !== gen ||
+                appUserIdRef.current !== targetUserId
+            ) {
+                return;
+            }
+            setRawTerms({
+                appUserId: targetUserId,
+                gen,
+                status: res.accepted ? "accepted" : "required",
+                currentVersion: res.currentVersion,
+                submitting: false,
+                error: null,
+            });
+        } catch (err: unknown) {
+            if (
+                !mountedRef.current ||
+                sessionGenRef.current !== gen ||
+                appUserIdRef.current !== targetUserId
+            ) {
+                return;
+            }
+            setRawTerms((prev) =>
+                prev.appUserId === targetUserId && prev.gen === gen
+                    ? {
+                          ...prev,
+                          submitting: false,
+                          error: mapSafetyError(
+                              err,
+                              "Could not record Terms of Use acceptance. Please try again.",
+                          ),
+                      }
+                    : prev,
+            );
+        } finally {
+            acceptingTermsRef.current = false;
+        }
+    }, [termsActive, appUserId, termsState.currentVersion]);
+
+    const loadSafetyBlocks = useCallback(
+        async (signal?: AbortSignal) => {
+            if (
+                phase !== "ready" ||
+                !termsAccepted ||
+                !sessionScope ||
+                !activeClient
+            ) {
+                return;
+            }
+            const gen = sessionGenRef.current;
+            if (sessionGen !== gen) return;
+            const scope = sessionScope;
+            const client = activeClient;
+            blocksAbortRef.current?.abort();
+            const controller = new AbortController();
+            blocksAbortRef.current = controller;
+            const onCallerAbort = () => controller.abort();
+            signal?.addEventListener("abort", onCallerAbort, { once: true });
+            const epoch = ++blocksEpochRef.current;
+
+            setRawBlocks((prev) => ({
+                scope,
+                client,
+                status: "loading",
+                blocks:
+                    prev.scope === scope && prev.client === client
+                        ? prev.blocks
+                        : [],
+                error: null,
+            }));
+
+            try {
+                const blocks = await listSafetyBlocks(controller.signal);
+                if (
+                    controller.signal.aborted ||
+                    !mountedRef.current ||
+                    sessionGenRef.current !== gen ||
+                    blocksEpochRef.current !== epoch
+                ) {
+                    return;
+                }
+                blocksRef.current = blocks;
+                setRawBlocks({
+                    scope,
+                    client,
+                    status: "loaded",
+                    blocks,
+                    error: null,
+                });
+            } catch (err: unknown) {
+                if (
+                    controller.signal.aborted ||
+                    !mountedRef.current ||
+                    sessionGenRef.current !== gen ||
+                    blocksEpochRef.current !== epoch
+                ) {
+                    return;
+                }
+                setRawBlocks((prev) => ({
+                    scope,
+                    client,
+                    status: "error",
+                    blocks:
+                        prev.scope === scope && prev.client === client
+                            ? prev.blocks
+                            : [],
+                    error: mapSafetyError(
+                        err,
+                        "Could not load blocked users and servers. Please try again.",
+                    ),
+                }));
+            } finally {
+                signal?.removeEventListener("abort", onCallerAbort);
+            }
+        },
+        [phase, termsAccepted, sessionScope, activeClient, sessionGen],
+    );
+
+    useEffect(() => {
+        if (
+            phase !== "ready" ||
+            !termsAccepted ||
+            !sessionScope ||
+            !activeClient ||
+            blocksState.status !== "idle"
+        ) {
+            return;
+        }
+        void loadSafetyBlocks();
+    }, [
+        phase,
+        termsAccepted,
+        sessionScope,
+        activeClient,
+        blocksState.status,
+        loadSafetyBlocks,
+    ]);
+
+    const safetyActions = useMemo<ChatSafetyActions | undefined>(() => {
+        if (
+            snapshot.state.phase !== "ready" ||
+            !session ||
+            !sessionScope ||
+            !termsAccepted
+        ) {
+            return undefined;
+        }
+        const ms = session.matrixSession();
+        if (!ms) return undefined;
+        const gen = sessionGenRef.current;
+        if (sessionGen !== gen) return undefined;
+        const scope = sessionScope;
+        const client = snapshot.state.client;
+
+        const isCurrentSession = () =>
+            mountedRef.current &&
+            sessionGenRef.current === gen &&
+            session.matrixSession() === ms &&
+            ms.userId !== null;
+
+        const sessionEndedError = () =>
+            new MikeApiError({
+                status: 401,
+                code: null,
+                message: "Sign in again to continue.",
+            });
+
+        return {
+            blocks: blocksState.blocks,
+            blocksLoading:
+                blocksState.status === "idle" ||
+                blocksState.status === "loading",
+            blocksError: blocksState.error,
+            refreshBlocks: async (signal) => {
+                if (!isCurrentSession()) return;
+                await loadSafetyBlocks(signal);
+            },
+            submitReport: async (request, signal) => {
+                if (!isCurrentSession()) throw sessionEndedError();
+                const report = await submitSafetyReport(request, signal);
+                if (!isCurrentSession()) throw sessionEndedError();
+                return report;
+            },
+            createBlock: async (request, signal) => {
+                if (!isCurrentSession()) throw sessionEndedError();
+                const created = await createSafetyBlock(request, signal);
+                if (!isCurrentSession()) throw sessionEndedError();
+                const nextBlocks = [
+                    created,
+                    ...blocksRef.current.filter((entry) => entry.id !== created.id),
+                ];
+                blocksRef.current = nextBlocks;
+                setRawBlocks({
+                    scope,
+                    client,
+                    status: "loaded",
+                    blocks: nextBlocks,
+                    error: null,
+                });
+                if (created.blockKind === "user") {
+                    const nextBlockedUserIds = nextBlocks
+                        .filter((entry) => entry.blockKind === "user")
+                        .map((entry) => entry.target);
+                    void syncIgnoredUserList(
+                        ms as MatrixSession,
+                        nextBlockedUserIds,
+                        signal,
+                    );
+                }
+                return created;
+            },
+            deleteBlock: async (blockId, signal) => {
+                if (!isCurrentSession()) throw sessionEndedError();
+                await deleteSafetyBlock(blockId, signal);
+                if (!isCurrentSession()) throw sessionEndedError();
+                const remaining = blocksRef.current.filter(
+                    (entry) => entry.id !== blockId,
+                );
+                blocksRef.current = remaining;
+                setRawBlocks({
+                    scope,
+                    client,
+                    status: "loaded",
+                    blocks: remaining,
+                    error: null,
+                });
+                const remainingUserIds = remaining
+                    .filter((entry) => entry.blockKind === "user")
+                    .map((entry) => entry.target);
+                void syncIgnoredUserList(
+                    ms as MatrixSession,
+                    remainingUserIds,
+                    signal,
+                );
+            },
+        };
+    }, [
+        snapshot.state,
+        session,
+        sessionScope,
+        termsAccepted,
+        sessionGen,
+        blocksState.blocks,
+        blocksState.status,
+        blocksState.error,
+        loadSafetyBlocks,
+    ]);
 
     useEffect(() => {
         if (
@@ -1844,6 +2269,7 @@ export function useLiveChatGate({
                     },
                     roomActions,
                     agentActions,
+                    safetyActions,
                     onShowDevices: openDevicesModal,
                     onShowHelp: sessionScope
                         ? () =>
@@ -1880,6 +2306,7 @@ export function useLiveChatGate({
         lookupMemberDisplayName,
         roomActions,
         agentActions,
+        safetyActions,
         activeClient,
     ]);
 
@@ -1981,6 +2408,18 @@ export function useLiveChatGate({
         helpModal: {
             open: inSession && helpModalOpen,
             onClose: () => setHelpModalScope(null),
+        },
+        termsGate: {
+            accepted: termsAccepted,
+            loading:
+                termsState.status === "idle" || termsState.status === "loading",
+            termsVersion: termsState.currentVersion,
+            error: termsState.error,
+            submitting: termsState.submitting,
+            onAccept: handleAcceptTerms,
+            onRetry: () => {
+                void loadTermsStatus();
+            },
         },
     };
 }

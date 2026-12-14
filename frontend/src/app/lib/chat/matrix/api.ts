@@ -20,6 +20,7 @@ const MAX_FILTER = 16_384;
 const MAX_INVITES = 100;
 const MAX_DIRECT_USERS = 1_000;
 const MAX_DIRECT_ROOMS = 100;
+const MAX_IGNORED_USERS = 1_000;
 export const MAX_AGENT_GRANT_AGENTS = 8;
 
 const badResponse = (answer: Answer): Failure => failure("bad-response", false, { status: answer.status });
@@ -450,7 +451,7 @@ export function setReadMarkers(
     return roomOnly(session, { name: "read-markers", roomId: a.roomId }, body, options);
 }
 
-/** `PUT /v3/user/{own id}/account_data/m.direct`: which rooms are DMs with whom. The only account data written. */
+/** `PUT /v3/user/{own id}/account_data/m.direct`: which rooms are DMs with whom. */
 export function setDirectRooms(
     session: MatrixSession,
     content: Readonly<Record<string, readonly string[]>>,
@@ -473,7 +474,34 @@ export function setDirectRooms(
     }
     const body: Record<string, string[]> = {};
     for (const [userId, rooms] of entries) body[userId] = rooms as string[];
-    return call(session, { name: "direct-rooms", userId: user }, body, options, () => true).then((r) => (r.ok ? ok(null) : r));
+    return call(session, { name: "account-data-put", userId: user, dataType: "m.direct" }, body, options, () => true).then((r) => (r.ok ? ok(null) : r));
+}
+
+/** `PUT /v3/user/{own id}/account_data/m.ignored_user_list`: Matrix ignored-user list for the caller. */
+export function setIgnoredUsers(
+    session: MatrixSession,
+    userIds: readonly string[],
+    options?: CallOptions,
+): Promise<Result<null>> {
+    const user = ownUser(session);
+    if (typeof user !== "string") return Promise.resolve(user);
+    let copied: unknown[];
+    try {
+        if (!Array.isArray(userIds) || userIds.length > MAX_IGNORED_USERS) return Promise.resolve(invalid("userIds"));
+        copied = [...userIds];
+    } catch {
+        return Promise.resolve(invalid("userIds"));
+    }
+    if (!copied.every(isUserId)) return Promise.resolve(invalid("userIds"));
+    const ignoredUsers: Record<string, Record<string, never>> = {};
+    for (const target of copied) ignoredUsers[target] = {};
+    return call(
+        session,
+        { name: "account-data-put", userId: user, dataType: "m.ignored_user_list" },
+        { ignored_users: ignoredUsers },
+        options,
+        () => true,
+    ).then((r) => (r.ok ? ok(null) : r));
 }
 
 // ── People and devices ──────────────────────────────────────────────────

@@ -25,8 +25,12 @@ import type {
 import type {
     ArtifactEmbedKind,
     ArtifactEmbedRuntime,
+    CreateSafetyBlockRequest,
+    CreateSafetyReportRequest,
     MatrixContactsResolveRequest,
     MatrixContactsResolveResponse,
+    SafetyBlockEntry,
+    SafetyReportResponse,
 } from "@mike/contracts";
 
 export interface ChatOrganization {
@@ -71,6 +75,25 @@ export interface ChatAgentActions {
         grantId: string,
         signal?: AbortSignal,
     ) => Promise<AgentThreadGrant>;
+}
+
+export interface ChatSafetyActions {
+    readonly blocks: readonly SafetyBlockEntry[];
+    readonly blocksLoading?: boolean;
+    readonly blocksError?: string | null;
+    readonly refreshBlocks?: (signal?: AbortSignal) => Promise<void>;
+    readonly submitReport: (
+        request: CreateSafetyReportRequest,
+        signal?: AbortSignal,
+    ) => Promise<SafetyReportResponse>;
+    readonly createBlock: (
+        request: CreateSafetyBlockRequest,
+        signal?: AbortSignal,
+    ) => Promise<SafetyBlockEntry>;
+    readonly deleteBlock: (
+        blockId: string,
+        signal?: AbortSignal,
+    ) => Promise<void>;
 }
 
 export interface ChatRoomActions {
@@ -201,6 +224,8 @@ export interface ChatReadySession {
     ) => void | Promise<unknown>;
     /** S6 agent presence, thread-address, and grant actions seam. */
     readonly agentActions?: ChatAgentActions;
+    /** S8b in-app safety reporting and blocking actions seam. */
+    readonly safetyActions?: ChatSafetyActions;
     /** C5 room/invite action seams. */
     readonly roomActions?: ChatRoomActions;
     readonly onAcceptInvite?: (

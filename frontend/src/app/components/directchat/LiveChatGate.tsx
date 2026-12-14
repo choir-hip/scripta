@@ -9,6 +9,7 @@ import { ChatGate } from "./ChatGate";
 import { ChatHelpNotice } from "./ChatHelpNotice";
 import { DevicesModal } from "./DevicesModal";
 import { IdentityChangeModal } from "./IdentityChangeModal";
+import { TermsAcceptanceGate } from "./safety/TermsAcceptanceGate";
 import { useLiveChatGate } from "./useLiveChatGate";
 import { VerificationModal } from "./VerificationModal";
 
@@ -45,6 +46,19 @@ export function LiveChatGate({
 
     if (live.chatOff) {
         notFound();
+    }
+
+    if (live.gate.status === "ready" && !live.termsGate.accepted) {
+        return (
+            <TermsAcceptanceGate
+                loading={live.termsGate.loading}
+                termsVersion={live.termsGate.termsVersion}
+                error={live.termsGate.error}
+                submitting={live.termsGate.submitting}
+                onAccept={live.termsGate.onAccept}
+                onRetry={live.termsGate.onRetry}
+            />
+        );
     }
 
     return (
