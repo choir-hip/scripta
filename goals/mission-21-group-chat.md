@@ -203,56 +203,56 @@ stations:
     class: red
     review: two seats
     depends_on: [S2]
-    carrier: "work packages S3.0-S3.9 (docs/reports/mission-21-s3-sizing-2026-12-11.md), each on its own branch; patch set lives in packages/matrix-crypto/ against pinned upstream matrix-rust-sdk 615b381 and matrix-sdk-crypto-wasm d1d03af"
-    status: working
+    carrier: "S3.0-S3.7f (WASM + checked-in reproducible release), S3.8 (441018b6: packages/matrix-crypto/ffi-binding/ UniFFI over shared native-core, ReadOnlySqliteCryptoStore zero-write NSE decrypt-only, iOS xcframework + Android arm64-v8a .so + Swift/Kotlin), and S3.9 (bc06400d: rebase rehearsal CONTAINED PASS at 1,693/2,000 upstream lines, 0 lines added by S3.8/N1/D1). S3.7g staged identity reset remains deferred behind D-EMAIL-SENDER owner gate."
+    status: landed
   - id: S4
     name: federated Matrix homeserver harness and identity bridge
     scope: "Build reproducible local two-homeserver federation harness (Docker Compose, two stock homeservers federating over TLS) plus staging deployment blueprint (unapplied until owner approves). Implement Mike-to-Matrix account/identity bridge (name@home over immutable IDs, cross-signing bootstrap, multi-device verification, key-change warning blocking sends until acknowledged) decoupled from today's workstation VM and free of product-name protocol labels."
     class: red
     review: two seats
     depends_on: [S3]
-    carrier: "S4a local harness on main a598934e (infra/matrix-local/); the identity bridge backend on main (backend/src/modules/matrix-identity/, off by default; docs/matrix-identity.md); staging blueprint not applied (owner gate)"
-    status: working
+    carrier: "S4a local harness on main a598934e (infra/matrix-local/); S4b identity bridge backend on main (backend/src/modules/matrix-identity/, off by default; docs/matrix-identity.md); staging blueprint not applied (owner gate D-DEPLOY)"
+    status: landed
   - id: S5
     name: web E2EE DM and group chat client
     scope: "Build human-only 1:1 DM and group chat UI in frontend/ using the S3 WASM crypto build (following docs/design-system.md): create/invite/accept encrypted rooms (x.megolm.v1.aes-sha2.olm-mlkem768), real-time sync, unread counts, device trust & key-change blocking UI, truthful no-prior-history notice for new members/devices, and explicit absence of @tag bot summoning in human rooms."
     class: red
     review: two seats
     depends_on: [S4]
-    carrier: none yet
-    status: pending
+    carrier: "main fbeba943 (C1-C7a wired real WasmCrypto session & lazy crypto worker; C7b 584cb2a3 real two-home Docker Synapse Playwright acceptance proving all 6 §F invariants; 2-seat Class Red approved)"
+    status: proved
   - id: S6
     name: addressable threads, artifact-only agent delivery, and uniform URL embeds
     scope: "Give every room a routable thread address and scoped write-only capability for authorized agents (Mike private agents and future Choir computers). Implement write-only agent principals that encrypt outbound x.artifact.embed events (kind: document|image|video|audio|interactive_code|external, url, title, version, mime_type, agent_attribution — zero chat prose) via x.olm-mlkem768.v3 while human devices strictly exclude agent devices from human Megolm key sharing (cryptographically preventing agents from reading human chat). Reject any non-artifact chat message from an agent principal at protocol and client layers. Build a single client-side URL embed renderer treating Mike publications (backend/src/modules/publications/ separate-origin docs, media, interactive HTML), Choir artifacts, and external HTTPS URLs identically (living version sign without notification spam, version-pinned replies, no homeserver preview_url leaks, private agent thread never opened without explicit grant)."
     class: orange
     review: one seat
     depends_on: [S5]
-    carrier: none yet
-    status: pending
+    carrier: "main d819e885 (all 16 packages A0/P1/V1/B1/B2/B3/D1/N1/F1/F2/F3/F4/G1/G2/T1/E1 landed; red key-isolation packages D1/N1/G1/F1/E1 2-seat approved; E1 51050e62 proved all 7 §G.1 two-home Playwright + rogue-agent checks)"
+    status: proved
   - id: S7
     name: bundled signed mobile chat client and content-free push
     scope: "Bundle the chat client UI and S3 Rust crypto (native FFI plugin / local signed bundle) inside mobile/ so E2EE code and keys never arrive from server.url at launch; wire event_id_only push gateway + APNs/FCM + iOS Notification Service Extension (local decryption with harmless 'New message' fallback); update mobile/README.md and goals/station-10-mobile-client-and-ocr.md to remove the obsolete no-store exclusion while keeping placeholder bundle/app IDs untouched until rename. Owner ruling 2026-12-11: the sign-in screen lets a person point the app at their organisation's server; nothing presents our own server as a public service."
     class: red
     review: two seats
     depends_on: [S3, S5, S6]
-    carrier: none yet
-    status: pending
+    carrier: "main 74530d1f (S7a 46aaab51 backend content-free event_id_only push gateway + O16 agent suppression; S7b e1253583 local signed mobile bundle, org server selection without choir-ip.com default, @mike/chat-crypto native plugin, iOS NSE & Android Java ContentFreePushHandler, ITSAppUsesNonExemptEncryption=true; both 2-seat Class Red approved; signing & APNs/FCM credentials gated on S10 owner acts)"
+    status: landed
   - id: S8
     name: safety minimum, moderation, and store policy compliance
     scope: "Implement consent-before-contact (invite acceptance required), in-app report on human messages, users, and agent/external embeds (with optional decrypted franked payload to a named human review queue), user and home block (m.ignored_user_list + homeserver ACLs), mute/leave/remove, in-app Terms of Use acceptance, Privacy Policy & published support contact, explicit consent + room notice whenever a human manually copies/shares room context into their private agent, truthful account deletion wording (reconciling docs/deletion-policy.md) + public web deletion request page, and auth parity verification for App Store 4.8. Owner ruling 2026-12-11 (self-hosting posture): also build the public, non-gated web surface that replaces the password-gated site root for visitors: a landing page stating the posture (an organisation hosts its own server; no public consumer chat service), Privacy Policy, Terms of Use, Support/Contact and Account Deletion pages; make sign-in and server-selection wording and federation defaults reflect that posture. Every item is tracked in docs/app-store-readiness.md."
     class: orange
     review: one seat
     depends_on: [S5, S6]
-    carrier: none yet
-    status: pending
+    carrier: "main fbeba943 (S8a public web surface + policy/deletion/permission-prompt truth; S8b backend safety module d95b6076 + frontend safety UI 5adb5764 covering report/block/terms gate/mute/context-share consent + App Store 4.8 audit)"
+    status: landed
   - id: S9
     name: two-home staging federation proof and organisation onboarding flow
     scope: "After owner deploy authorization: run two independent staging Matrix homeservers and prove cross-home E2EE DM/group chat, addressable artifact embeds, report forwarding, block, and hub/home failover drill on drill accounts. Ship org onboarding (invite by link + explicit accept, default org room + private agent thread, no org agent) and single-act offboarding revoking org room membership and active agent thread-address grants."
     class: red
     review: two seats
     depends_on: [S7, S8]
-    carrier: none yet
-    status: pending
+    carrier: "main 42f304998 (org chat onboarding migration 20261213_04_org_chat_onboarding.sql + single-act offboarding d3dc45fa landed and reviewed; staging two-home Matrix homeserver deploy & drill PAUSED on D-DEPLOY owner gate)"
+    status: blocked_on_owner
   - id: S11
     name: repeatable rename and the Scripta name (owner ruling 2026-12-11)
     scope: "Make renaming the product a repeatable, verified operation: extend packages/brand with idempotent, tested rename/sync scripts covering the surfaces its README lists as not yet centralised (mobile display name and identifiers' configuration, desktop packaging names, Word add-in manifest, auth email sender name, storage-key migration notes), add brand-leak guards, and write the runbook docs/renaming.md separating safe automated renames from irreversible or costly external bindings. Then apply the name Scripta / scripta with those scripts. Not in scope without the owner's sign-off: renaming live infrastructure units, data paths or buckets; any store record, registered bundle or application id, domain, OAuth registration. Protocol labels stay name-neutral; MIKE_* environment variables keep working."
@@ -267,8 +267,8 @@ stations:
     class: green (records; red cutover gated on owner acts)
     review: two seats
     depends_on: [S9]
-    carrier: none yet
-    status: pending
+    carrier: "main 8fedcd053 (docs/security/mission-21-crypto-audit-dossier.md + docs/store-submission-dossier.md assembled; external audit engagement, permanent store records/bundle IDs/APNs/FCM credentials, counsel review, and submission PAUSED on owner gates)"
+    status: blocked_on_owner
 
 decisions_for_the_owner:
   - id: D-AGENT-WIRE
@@ -443,10 +443,10 @@ owner_rulings:
     read_as: "Supersedes the earlier 2026-12-13 Claude Sonnet + Gemini Hydrogen routing after Antigravity's 5-hour third-party Claude quota was reached. Orchestration runs on Antigravity (Gemini 4 Neon); every worker and independent review seat runs on Antigravity (Gemini 4 Hydrogen), with red stations using two independent Gemini 4 Hydrogen review seats with distinct focus angles. Nothing else in the mission's gates changes. Relayed by the launching thread."
 
 now:
-  status: working
-  slice: "On origin/main and staging (63092ed0): S6 design report (75ee9fcf), S8 policy/deletion/permission-prompt truth (49265678), S5 C2 sync-loop round 4 (8fc0b1f3), S6 P1 createRoom power levels & pinned x.agent.grant endpoint (84739436), S6 A0 empirical agent-principal probe report (6bbd9280 — all 5 probes pass; 0 upstream lines for N1/D1, 10 for S3.8 -> 1,703/2,000), S6 B3 publications SITE_CSP frame-ancestors & own-URL resolver (ec692ce8), and S5 C4 web chat UI shell with true HTTP 404 gating when off (80af9f06). Merged and locally verified (13/13 checks green, 8e3cc2ad): S5 C3 session lifecycle & per-device secret inside worker (0d079caf, 2-seat reviewed) plus exact-value .gitleaks.toml entry for A0 probe public masterKey. In motion on Antigravity Gemini 4 Hydrogen: S5 C5 round-2 review fixes (feat/chat-rooms-and-people-r2), S5 C6 trust/verification/devices UI (feat/chat-trust-and-verification), and S6 V1 embed schema & dual validators. Next: finish S5 C5-C7 (closing S5 with two-home Playwright acceptance), S6 V1/B1/B2/D1/F1-F4, S3.7g staged identity reset, S3.8 + S6 N1 shared Rust+SQLite native crypto core, S3.9 rebase rehearsal, S7 mobile, rest of S8, S9, S10."
-  source_ref: "origin/main at the commit carrying this card, on top of merge 8e3cc2ad (pushed 2026-12-13)"
-  deploy_identity: "staging: commit 63092ed0 (CI run 49165611620 success; Stack tests run 49165611468 success; Deploy staging run 49166287093 success, 2026-12-13). The public pages setting is off there; staging's configuration disables Sentry reporting; the chat bridge, the chat client flag and the crypto feature are off; no Matrix homeserver is deployed."
+  status: paused_on_owner_gate
+  slice: "All local Mission 21 engineering, crypto, web, addressable-agent-threads, mobile, safety, org onboarding/offboarding, rebase rehearsal, and audit/store dossiers are landed on main through 441018b6 (S0, S1, S2, S3.0-S3.7f/S3.8/S3.9, S4, S5 C1-C7b, S6 A0-E1, S7a-S7b, S8a-S8b, S9 local code, S10 dossiers, S11). S5 C7b (584cb2a3) and S6 E1 (51050e62) proved all §F and §G.1 two-home federated E2EE + rogue-agent invariants in Chromium against real Docker Synapses and WasmCrypto. S3.8 (41ed8aeb) delivered UniFFI native mobile FFI over shared native-core with kernel-verified zero-write NSE decrypt-only SQLite, iOS xcframework, and Android arm64-v8a .so with 0 upstream patch lines. S3.9 (e15f0d05) proved upstream containment PASS at 1,693/2,000 lines (20/20 clean on Target A e80ca8e8; 19/20 clean + 1 mechanical hunk on Target B 2eebe29c). Mission is now cleanly paused at the S9/S10 owner gate."
+  source_ref: "origin/main at the commit carrying this card, on top of merge 441018b6 (2026-12-13)"
+  deploy_identity: "staging: commit eba0d3e7 was the last GitHub Actions deploy (CI run 49181508475 success, Deploy staging run 49182149989 success, 2026-12-13). Subsequent pushes (fbeba943, 42f304998, 74530d1f, and this push) passed full local npm run verify (13/13 checks) + gitleaks (0 leaks), while GitHub Actions returned HTTP 422 (Actions disabled on repository since ~00:55Z 2026-12-14). No staging Matrix homeserver is deployed."
   candidate:
     id: none
     state: none
@@ -462,15 +462,19 @@ now:
     edge: resource
     delta_o: "S3 patch of matrix-sdk-crypto (~72k-line crate) establishing whether the hybrid handshake remains contained and cleanly rebaseable, or forces fallback to a custom MLS hub."
     scope_if_supported: "Technical viability and containment of Matrix + hybrid handshake + write-only artifact embeds across web and mobile; does not replace independent crypto audit or App Review verdict."
-    status: active
+    status: supported
     evidence_refs:
       - docs/reports/group-chat-handoff-2026-12-10.md
       - docs/reports/mission-21-s3-sizing-2026-12-11.md
       - docs/reports/mission-21-s4b-identity-bridge-design-2026-12-11.md
       - docs/reports/mission-21-s3-bindings-design-2026-12-11.md
+      - docs/reports/mission-21-s39-rebase-rehearsal-2026-12-13.md
+      - docs/reports/mission-21-s5-c7b-acceptance-2026-12-13.md
       - docs/reports/mission-21-s6-artifact-threads-design-2026-12-13.md
       - docs/reports/mission-21-s6-a0-probe-2026-12-13.md
-      - "~/Documents/choir-design-notes-2026-12-09/chat-research/exp-pqolm/browser-result.txt"
+      - docs/reports/mission-21-s6-e1-acceptance-2026-12-13.md
+      - docs/security/mission-21-crypto-audit-dossier.md
+      - docs/store-submission-dossier.md
   decision:
     what: "Stock Matrix homeservers + x.olm-mlkem768.v3 hybrid handshake (no classical fallback, key backup off, MLS exit) + human-only rooms with addressable thread endpoints accepting structured URL artifact embeds only (no @tag, no agent chat prose, write-only agent isolation)"
     kind: architecture
@@ -478,11 +482,11 @@ now:
     evidence_ref: docs/reports/group-chat-handoff-2026-12-10.md
     owner_ratification_ref: "owner_rulings 2026-12-09 and 2026-12-10"
   belief:
-    believed_state: "S1, S2, S3.0-S3.7f, S4, S5 C1-C4, S6 design/A0/P1/B3, S8a + S8 policy/deletion/permission-prompt truth, and S11 are landed on main behind off-by-default flags. S5 C3 session lifecycle and per-device worker secret passed 2-seat review and full verify locally. S6 A0 empirically confirmed unlisted agent key acceptance with zero human inbound Megolm keys on the agent, headless cross-signing bootstrap, zero upstream lines for N1 and D1 (1,703/2,000 total including S3.8), and native matrix-sdk-crypto + SqliteCryptoStore + durable DriverStorage as the production Node crypto host."
-    main_uncertainty: "Whether the owner lock holds in real browser tabs when the old owner's tab is frozen and cannot stop its worker; Firefox and WebKit are untested for the lock and for IndexedDB compare-and-swap (C7 Playwright will probe). The staged identity reset (S3.7g) is undesigned beyond a note (1,693/2,000 upstream lines currently used). Every change to packages/chat-crypto/src requires regenerating the checked-in release (~9 min clean container build). The mobile apps on Capacitor 8.7.1 are unbuilt."
-    next_observation: "CI + Secret scan + Deploy staging green on S5 C3 push; completion of S5 C5 round-2 fixes, S5 C6, and S6 V1."
-  blocker_or_risk: "Owner gates still closed: staging Matrix homeserver provisioning and any spend (S9); store records, provisioning, push topics, associated domains and OAuth registrations (S10); the repository github.com/choir-hip/scripta does not exist yet, so the stated source address is dead; an email sender for identity resets; an independent cryptography audit before any 'post-quantum' wording; approval of the public pages' copy, the nine commitments they make on the operator's behalf, and legal review before PUBLIC_SITE_ENABLED is turned on anywhere. Owner decisions asked and unanswered: S6 O1-O17 (proceeding on conservative defaults); sign-up open by default; error reporting to maintainers' Sentry; D-UNSENT-TEXT; invited-member room keys. Disk: ~163 GiB free (stop under 60 GB)."
-  next_action: "Push S5 C3 + .gitleaks.toml + goal card update to origin/main and watch CI/Secret scan/Deploy staging; re-check & land S5 C5, review & land S6 V1 and S5 C6, then execute S5 C7 (two-home Playwright acceptance), S6 B1/B2/D1/F1-F4, S3.7g, S3.8 + S6 N1, S3.9, S7, rest of S8, and S9/S10 prep."
+    believed_state: "All local code, crypto, E2E proofs, mobile bundled shell + native FFI + content-free push, safety/moderation, org onboarding/offboarding, rebase rehearsal, and S10 audit/store dossiers are landed on main and verified. Upstream patch containment holds at 1,693/2,000 lines (0 lines added by S6 D1, S6 N1, or S3.8) and cleanly rebases across 95 upstream commits (~15 min observed). S3.7g staged identity reset remains intentionally deferred behind D-EMAIL-SENDER."
+    main_uncertainty: "Real-device iOS/Android signing and APNs/FCM delivery (pending Apple/Google developer credentials and HybridCryptoFFI xcframework/AAR linking inside generated Capacitor Xcode/Gradle projects); staging two-home federation drill across live servers (pending D-DEPLOY); independent cryptographic audit verdict and App Store / Google Play counsel & review outcomes."
+    next_observation: "Owner direction on S9/S10 gates: re-enabling GitHub Actions, staging two-home Matrix deployment authorization (D-DEPLOY), independent crypto audit engagement, Apple/Google accounts/certificates/push credentials, and permanent rename/store cutover."
+  blocker_or_risk: "Paused cleanly on owner gates only: (1) GitHub Actions disabled on yusefmosiah/mike (HTTP 422 since ~00:55Z 2026-12-14), blocking automated remote CI & staging deploys; (2) D-DEPLOY authorization to provision two staging Matrix homeservers and run the S9 staging drill; (3) S10 independent crypto audit engagement before any user-facing 'post-quantum' claims; (4) Apple/Google developer accounts, signing certificates, APNs/FCM credentials, bundle/app ID registration, github.com/choir-hip/scripta repo creation, and legal counsel review of D-LICENCE / App Store 3.1.3 & 4.8 / public-page commitments; (5) D-EMAIL-SENDER choice before building S3.7g staged identity reset. Disk: ~130 GiB free on /System/Volumes/Data."
+  next_action: "STOP at owner gate and deliver the final Mission 21 handoff report to the owner thread; await explicit owner authorization before any staging infra deploy, GitHub repo setting change, external account/store creation, or spend."
 
 receipts:
   - id: S1
