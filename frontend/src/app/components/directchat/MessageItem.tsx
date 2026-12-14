@@ -32,6 +32,8 @@ import { LIQUID_GLASS_FLAT_CLASS } from "@/app/components/ui/liquid-surface";
 import { cn } from "@/app/lib/utils";
 import { AgentRefusedLine } from "./embeds/AgentRefusedLine";
 import { ArtifactEmbedCard } from "./embeds/ArtifactEmbedCard";
+import type { ReportTarget } from "./safety/ReportModal";
+import type { ShareContextTarget } from "./safety/ShareContextModal";
 import {
     artifactKindLabel,
     resolveDecryptedRender,
@@ -59,6 +61,8 @@ interface MessageItemProps {
     onRetrySend?: (key: string) => void;
     onDiscardSend?: (key: string) => void;
     onReviewIdentityChange?: (users: readonly string[]) => void;
+    onReportTarget?: (target: Omit<ReportTarget, "roomId">) => void;
+    onShareContext?: (target: ShareContextTarget) => void;
 }
 
 function ArtifactKindIcon({ kind }: { kind: ArtifactKind }) {
@@ -84,10 +88,12 @@ function AgentArtifactCard({
     payload,
     ts,
     caution,
+    onReport,
 }: {
     payload: ArtifactEmbedPayload;
     ts: number | null;
     caution: string | null;
+    onReport?: () => void;
 }) {
     const href = payload.url ? safeExternalHref(payload.url) : null;
     const timeLabel = formatRoomTimestamp(ts);
@@ -165,6 +171,14 @@ function AgentArtifactCard({
                             <span>{caution}</span>
                         </div>
                     )}
+
+                    {onReport && (
+                        <div className="flex flex-wrap items-center gap-2">
+                            <TextButtonUI size="xs" onClick={onReport}>
+                                Report
+                            </TextButtonUI>
+                        </div>
+                    )}
                 </div>
             </GlassCardUI>
         </div>
@@ -219,6 +233,8 @@ export function MessageItem({
     onRetrySend,
     onDiscardSend,
     onReviewIdentityChange,
+    onReportTarget,
+    onShareContext,
 }: MessageItemProps) {
     const isOwn = entry.sender === ownUserId;
     const senderMember = members.find((m) => m.userId === entry.sender);
@@ -258,22 +274,71 @@ export function MessageItem({
                                       })
                                 : undefined
                         }
+                        onReport={
+                            onReportTarget && embedEventId
+                                ? () =>
+                                      onReportTarget({
+                                          targetKind: "embed",
+                                          eventId: embedEventId,
+                                          reportedMatrixUserId: entry.sender,
+                                          reportedDisplayName: null,
+                                          frankedContent: {
+                                              embedUrl: rendered.embed.url,
+                                              embedTitle: rendered.embed.title,
+                                              embedKind: rendered.embed.kind,
+                                          },
+                                      })
+                                : undefined
+                        }
                     />
                 );
             }
 
             if (rendered.kind === "agent-refused") {
+                const refusedEventId = entry.eventId;
                 return (
-                    <AgentRefusedLine reason={rendered.reason} ts={entry.ts} />
+                    <AgentRefusedLine
+                        reason={rendered.reason}
+                        ts={entry.ts}
+                        onReport={
+                            onReportTarget && refusedEventId
+                                ? () =>
+                                      onReportTarget({
+                                          targetKind: "embed",
+                                          eventId: refusedEventId,
+                                          reportedMatrixUserId: entry.sender,
+                                          reportedDisplayName: null,
+                                          frankedContent: null,
+                                      })
+                                : undefined
+                        }
+                    />
                 );
             }
 
             if (rendered.kind === "agent-artifact") {
+                const artifactEventId = entry.eventId;
                 return (
                     <AgentArtifactCard
                         payload={rendered.payload}
                         ts={entry.ts}
                         caution={caution}
+                        onReport={
+                            onReportTarget && artifactEventId
+                                ? () =>
+                                      onReportTarget({
+                                          targetKind: "embed",
+                                          eventId: artifactEventId,
+                                          reportedMatrixUserId: entry.sender,
+                                          reportedDisplayName: null,
+                                          frankedContent: {
+                                              embedUrl: rendered.payload.url || null,
+                                              embedTitle: rendered.payload.title,
+                                              embedKind: rendered.payload.artifactKind,
+                                          },
+                                      })
+                                : undefined
+                        }
                     />
                 );
             }
@@ -382,7 +447,10 @@ export function MessageItem({
                         )}
                     </p>
 
-                    {(trustInfo.label !== null || caution !== null) && (
+                    {(trustInfo.label !== null ||
+                        caution !== null ||
+                        Boolean(onShareContext) ||
+                        Boolean(onReportTarget && !isOwn && entry.eventId)) && (
                         <footer className="flex flex-col gap-1 pt-0.5 text-xs">
                             {trustInfo.label !== null && (
                                 <div
@@ -417,6 +485,46 @@ export function MessageItem({
                                         className="mt-0.5 h-3.5 w-3.5 shrink-0"
                                     />
                                     <span>{caution}</span>
+                                </div>
+                            )}
+
+                            {(onShareContext ||
+                                (onReportTarget && !isOwn && entry.eventId)) && (
+                                <div className="flex flex-wrap items-center gap-3 pt-0.5">
+                                    {onShareContext && (
+                                        <TextButtonUI
+                                            size="xs"
+                                            onClick={() =>
+                                                onShareContext({
+                                                    sender: entry.sender,
+                                                    senderDisplayName,
+                                                    body: rendered.body,
+                                                })
+                                            }
+                                        >
+                                            Share to private assistant
+                                        </TextButtonUI>
+                                    )}
+                                    {onReportTarget && !isOwn && entry.eventId && (
+                                        <TextButtonUI
+                                            size="xs"
+                                            onClick={() =>
+                                                onReportTarget({
+                                                    targetKind: "message",
+                                                    eventId: entry.eventId,
+                                                    reportedMatrixUserId:
+                                                        entry.sender,
+                                                    reportedDisplayName:
+                                                        senderDisplayName,
+                                                    frankedContent: {
+                                                        body: rendered.body,
+                                                    },
+                                                })
+                                            }
+                                        >
+                                            Report
+                                        </TextButtonUI>
+                                    )}
                                 </div>
                             )}
                         </footer>

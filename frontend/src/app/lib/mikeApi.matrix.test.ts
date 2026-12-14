@@ -1,16 +1,22 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+    acceptChatTerms,
     createAgentThreadGrant,
     createMatrixSession,
+    createSafetyBlock,
+    deleteSafetyBlock,
+    getChatTermsStatus,
     getMatrixAccount,
     INTERNAL_ERROR_MESSAGE,
     listAgentThreadGrants,
     listMatrixDevices,
+    listSafetyBlocks,
     MikeApiError,
     removeAllMatrixDevices,
     removeMatrixDevice,
     resolveMatrixContacts,
     revokeAgentThreadGrant,
+    submitSafetyReport,
     type AgentThreadGrant,
 } from "./mikeApi";
 
@@ -243,5 +249,153 @@ describe("agent-threads grants API", () => {
         expect((caught as MikeApiError).message).not.toContain(
             "INTERNAL_SECRET_POSTGRES_LEAK",
         );
+    });
+});
+
+describe("safety moderation and terms API (S8b)", () => {
+    it("submits safety reports via POST /safety/reports with optional frankedPayload and signal", async () => {
+        const controller = new AbortController();
+        const report = {
+            id: "rep-1",
+            targetKind: "message" as const,
+            reason: "harassment" as const,
+            status: "open" as const,
+            reviewQueue: "operator-safety",
+            createdAt: "2026-12-13T00:00:00.000Z",
+        };
+        fetchMock.mockResolvedValueOnce(json({ report }, 201));
+        const req = {
+            targetKind: "message" as const,
+            roomId: "!room1:home.example",
+            eventId: "$ev1",
+            reportedMatrixUserId: "@bob:other.example",
+            reason: "harassment" as const,
+            details: "Abusive message",
+            frankedPayload: { body: "Abusive text" },
+        };
+        await expect(submitSafetyReport(req, controller.signal)).resolves.toEqual(
+            report,
+        );
+        expect(calls()[0]).toMatchObject({
+            method: "POST",
+            body: JSON.stringify(req),
+            signal: controller.signal,
+        });
+        expect(calls()[0].url).toMatch(/\/api\/safety\/reports$/);
+    });
+
+    it("lists, creates, and deletes user/server safety blocks", async () => {
+        const block = {
+            id: "blk-1",
+            blockKind: "user" as const,
+            target: "@bob:other.example",
+            createdAt: "2026-12-13T00:00:00.000Z",
+        };
+        const controller = new AbortController();
+        fetchMock.mockResolvedValueOnce(json({ blocks: [block] }));
+        await expect(listSafetyBlocks(controller.signal)).resolves.toEqual([
+            block,
+        ]);
+        expect(calls()[0]).toMatchObject({
+            method: "GET",
+            signal: controller.signal,
+        });
+        expect(calls()[0].url).toMatch(/\/api\/safety\/blocks$/);
+
+        fetchMock.mockResolvedValueOnce(json({ block }, 201));
+        await expect(
+            createSafetyBlock(
+                { blockKind: "user", target: "@bob:other.example" },
+                controller.signal,
+            ),
+        ).resolves.toEqual(block);
+        expect(calls()[1]).toMatchObject({
+            method: "POST",
+            body: JSON.stringify({
+                blockKind: "user",
+                target: "@bob:other.example",
+            }),
+            signal: controller.signal,
+        });
+        expect(calls()[1].url).toMatch(/\/api\/safety\/blocks$/);
+
+        fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+        await expect(
+            deleteSafetyBlock("blk/1", controller.signal),
+        ).resolves.toBeUndefined();
+        expect(calls()[2]).toMatchObject({
+            method: "DELETE",
+            signal: controller.signal,
+        });
+        expect(calls()[2].url).toMatch(/\/api\/safety\/blocks\/blk%2F1$/);
+    });
+
+    it("reads and accepts active chat Terms of Use", async () => {
+        const controller = new AbortController();
+        const pending = {
+            currentVersion: "2026-12-13",
+            accepted: false,
+            acceptedAt: null,
+        };
+        fetchMock.mockResolvedValueOnce(json(pending));
+        await expect(getChatTermsStatus(controller.signal)).resolves.toEqual(
+            pending,
+        );
+        expect(calls()[0]).toMatchObject({
+            method: "GET",
+            signal: controller.signal,
+        });
+        expect(calls()[0].url).toMatch(/\/api\/safety\/terms$/);
+
+        const accepted = {
+            currentVersion: "2026-12-13",
+            accepted: true,
+            acceptedAt: "2026-12-13T01:00:00.000Z",
+        };
+        fetchMock.mockResolvedValueOnce(json(accepted));
+        await expect(
+            acceptChatTerms(
+                { termsVersion: "2026-12-13" },
+                controller.signal,
+            ),
+        ).resolves.toEqual(accepted);
+        expect(calls()[1]).toMatchObject({
+            method: "POST",
+            body: JSON.stringify({ termsVersion: "2026-12-13" }),
+            signal: controller.signal,
+        });
+        expect(calls()[1].url).toMatch(/\/api\/safety\/terms\/accept$/);
+    });
+
+    it("surfaces safety 4xx validation errors and redacts 5xx errors", async () => {
+        fetchMock.mockResolvedValueOnce(
+            json(
+                {
+                    detail: "termsVersion must match the current Terms of Use version.",
+                    code: "invalid_terms_version",
+                },
+                400,
+            ),
+        );
+        await expect(
+            acceptChatTerms({ termsVersion: "stale" }),
+        ).rejects.toMatchObject({
+            status: 400,
+            code: "invalid_terms_version",
+        });
+
+        fetchMock.mockResolvedValueOnce(
+            json(
+                {
+                    detail: "SECRET_DB_DIAGNOSTIC",
+                    code: "internal_error",
+                },
+                500,
+            ),
+        );
+        await expect(listSafetyBlocks()).rejects.toMatchObject({
+            status: 500,
+            message: INTERNAL_ERROR_MESSAGE,
+        });
     });
 });

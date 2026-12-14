@@ -9,12 +9,14 @@ import type {
     TimelineView,
 } from "@/app/lib/chat/model";
 import type { AgentThreadGrant } from "@/app/lib/mikeApi";
+import { readMutedRooms, toggleMutedRoom } from "@/app/lib/chat/safetyActions";
 import { EmptyState } from "@/app/components/ui/empty-state";
 import { LIQUID_GLASS_FLOAT_CLASS } from "@/app/components/ui/liquid-surface";
 import { GlassIconButtonUI } from "@/shared/ui/GlassIconButtonUI";
 import { PillButtonUI } from "@/shared/ui/PillButtonUI";
 import { cn } from "@/app/lib/utils";
 import { AgentGrantsModal } from "./agents/AgentGrantsModal";
+import { BlockedUsersModal } from "./safety/BlockedUsersModal";
 import { InviteCard } from "./InviteCard";
 import { InviteMemberModal } from "./InviteMemberModal";
 import { NewChatModal } from "./NewChatModal";
@@ -91,6 +93,7 @@ export function ChatShell({
         agentIdentityChangedUsers,
         onAcceptAgentIdentityChange,
         agentActions,
+        safetyActions,
         roomActions,
         onAcceptInvite,
         onDeclineInvite,
@@ -119,6 +122,10 @@ export function ChatShell({
     >({});
     const [newChatOpen, setNewChatOpen] = useState(false);
     const [grantsModalOpen, setGrantsModalOpen] = useState(false);
+    const [blockedUsersModalOpen, setBlockedUsersModalOpen] = useState(false);
+    const [mutedRoomIds, setMutedRoomIds] = useState<ReadonlySet<string>>(() =>
+        readMutedRooms(ownUserId),
+    );
     const [inviteModalRoomId, setInviteModalRoomId] = useState<string | null>(
         null,
     );
@@ -347,7 +354,14 @@ export function ChatShell({
                                 ? () => setGrantsModalOpen(true)
                                 : undefined
                         }
+                        onShowBlockedUsers={
+                            safetyActions
+                                ? () => setBlockedUsersModalOpen(true)
+                                : undefined
+                        }
                         onShowHelp={onShowHelp}
+                        blockedEntries={safetyActions?.blocks}
+                        mutedRoomIds={mutedRoomIds}
                     />
                 </div>
 
@@ -442,6 +456,21 @@ export function ChatShell({
                                     : undefined
                             }
                             agentActions={agentActions}
+                            safetyActions={safetyActions}
+                            onShowBlockedUsers={
+                                safetyActions
+                                    ? () => setBlockedUsersModalOpen(true)
+                                    : undefined
+                            }
+                            isMuted={mutedRoomIds.has(selectedJoinedRoom.roomId)}
+                            onToggleMute={() =>
+                                setMutedRoomIds(
+                                    toggleMutedRoom(
+                                        ownUserId,
+                                        selectedJoinedRoom.roomId,
+                                    ),
+                                )
+                            }
                             hideAgents={Boolean(
                                 hiddenAgentRooms[selectedJoinedRoom.roomId],
                             )}
@@ -643,6 +672,18 @@ export function ChatShell({
                             }),
                         ).catch(() => undefined);
                     }}
+                />
+            )}
+
+            {safetyActions && (
+                <BlockedUsersModal
+                    open={blockedUsersModalOpen}
+                    onClose={() => setBlockedUsersModalOpen(false)}
+                    blocks={safetyActions.blocks}
+                    loading={safetyActions.blocksLoading}
+                    error={safetyActions.blocksError}
+                    onRefresh={safetyActions.refreshBlocks}
+                    onUnblock={(blockId) => safetyActions.deleteBlock(blockId)}
                 />
             )}
         </div>

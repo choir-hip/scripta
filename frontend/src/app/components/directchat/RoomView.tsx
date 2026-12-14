@@ -5,6 +5,8 @@ import {
     AlertTriangle,
     ArrowDown,
     ArrowLeft,
+    Bell,
+    BellOff,
     Bot,
     CheckCircle2,
     Lock,
@@ -14,6 +16,7 @@ import {
     UserPlus,
     Users,
 } from "lucide-react";
+import type { SafetyBlockKind } from "@mike/contracts";
 import {
     buildAgentRoomSummary,
     buildAgentSystemNotices,
@@ -24,7 +27,15 @@ import {
     type ReplyTargetInfo,
 } from "@/app/lib/chat/embeds/replyLabel";
 import { isAgentUser } from "@/app/lib/chat/eventKinds";
-import type { RoomActionResult } from "@/app/lib/chat/roomActions";
+import { isFederatedId, type RoomActionResult } from "@/app/lib/chat/roomActions";
+import {
+    extractMatrixServer,
+    isEntryBlocked,
+    isSenderBlocked,
+    mapSafetyError,
+    readMutedRooms,
+    toggleMutedRoom,
+} from "@/app/lib/chat/safetyActions";
 import type {
     EmbedReplyRef,
     MemberState,
@@ -57,8 +68,10 @@ import { cn } from "@/app/lib/utils";
 import { AgentsSection } from "./agents/AgentsSection";
 import type { AgentIdentityChangedItem } from "./agents/AgentIdentityChangeBanner";
 import { resolveDecryptedRender } from "./eventKindRegistry";
-import { MessageComposer } from "./MessageComposer";
+import { composerBlockedReason, MessageComposer } from "./MessageComposer";
 import { MessageItem } from "./MessageItem";
+import { ReportModal, type ReportTarget } from "./safety/ReportModal";
+import { ShareContextModal, type ShareContextTarget } from "./safety/ShareContextModal";
 import { StatusBanners } from "./StatusBanners";
 import {
     encryptionStateMessage,
@@ -69,6 +82,7 @@ import {
 import type {
     ArtifactEmbedResolver,
     ChatAgentActions,
+    ChatSafetyActions,
     MemberIdentityStatus,
 } from "./types";
 
@@ -106,6 +120,10 @@ interface RoomViewProps {
         agentUserId: string,
     ) => void | Promise<unknown>;
     agentActions?: ChatAgentActions;
+    safetyActions?: ChatSafetyActions;
+    onShowBlockedUsers?: () => void;
+    isMuted?: boolean;
+    onToggleMute?: () => void;
     hideAgents?: boolean;
     onToggleHideAgents?: (hide: boolean) => void;
     resolveArtifactEmbed?: ArtifactEmbedResolver;
@@ -184,6 +202,10 @@ export function RoomView({
     agentIdentityChangedUsers = [],
     onAcceptAgentIdentityChange,
     agentActions,
+    safetyActions,
+    onShowBlockedUsers,
+    isMuted: isMutedProp,
+    onToggleMute,
     hideAgents: hideAgentsProp,
     onToggleHideAgents,
     resolveArtifactEmbed,
@@ -197,6 +219,20 @@ export function RoomView({
     const [localHideAgents, setLocalHideAgents] = useState<
         Readonly<Record<string, boolean>>
     >({});
+    const [localMutedRoomIds, setLocalMutedRoomIds] = useState<ReadonlySet<string>>(
+        () => (isMutedProp === undefined ? readMutedRooms(ownUserId) : new Set()),
+    );
+    const [reportTarget, setReportTarget] = useState<ReportTarget | null>(null);
+    const [pendingBlock, setPendingBlock] = useState<{
+        readonly blockKind: SafetyBlockKind;
+        readonly target: string;
+        readonly label: string;
+    } | null>(null);
+    const [blocking, setBlocking] = useState(false);
+    const [blockError, setBlockError] = useState<string | null>(null);
+    const [shareTarget, setShareTarget] = useState<ShareContextTarget | null>(
+        null,
+    );
     const [acceptingAgentId, setAcceptingAgentId] = useState<string | null>(null);
     const [agentIdentityError, setAgentIdentityError] = useState<string | null>(
         null,
@@ -240,21 +276,30 @@ export function RoomView({
     );
     const hideAgents =
         hideAgentsProp ?? Boolean(localHideAgents[room.roomId]);
+    const effectiveMuted = isMutedProp ?? localMutedRoomIds.has(room.roomId);
+    const blocks = useMemo(
+        () => safetyActions?.blocks ?? [],
+        [safetyActions?.blocks],
+    );
     const memberCount = room.joinedCount ?? humanMembers.length;
     const entries = useMemo(() => timeline?.entries ?? [], [timeline]);
     const embedLabels = useMemo(
         () => buildEmbedLabelIndex(entries),
         [entries],
     );
+    const hasBlockedHiddenEntries = useMemo(
+        () => entries.some((entry) => isEntryBlocked(entry, blocks)),
+        [entries, blocks],
+    );
     const visibleEntries = useMemo(
         () =>
-            hideAgents
-                ? entries.filter(
-                      (entry) =>
-                          !isHiddenAgentEntry(entry, resolveArtifactEmbed),
-                  )
-                : entries,
-        [entries, hideAgents, resolveArtifactEmbed],
+            entries.filter(
+                (entry) =>
+                    !isEntryBlocked(entry, blocks) &&
+                    (!hideAgents ||
+                        !isHiddenAgentEntry(entry, resolveArtifactEmbed)),
+            ),
+        [entries, blocks, hideAgents, resolveArtifactEmbed],
     );
 
     const mergedIdentityChanged = useMemo(() => {
@@ -322,6 +367,10 @@ export function RoomView({
         setAcceptingAgentId(null);
         setAgentIdentityError(null);
         setReplyState(null);
+        setReportTarget(null);
+        setPendingBlock(null);
+        setBlockError(null);
+        setShareTarget(null);
     }, [room.roomId]);
 
     const visibleAgentNotices = useMemo(() => {
@@ -341,6 +390,58 @@ export function RoomView({
                 ),
         );
     }, [agentNoticesByRoom, room.roomId, entries]);
+
+    function handleToggleMute() {
+        if (onToggleMute) {
+            onToggleMute();
+            return;
+        }
+        setLocalMutedRoomIds(toggleMutedRoom(ownUserId, room.roomId));
+    }
+
+    async function handleConfirmBlock() {
+        if (!pendingBlock || !safetyActions || blocking) return;
+        const targetRoomId = room.roomId;
+        setBlocking(true);
+        setBlockError(null);
+        try {
+            await safetyActions.createBlock({
+                blockKind: pendingBlock.blockKind,
+                target: pendingBlock.target,
+            });
+            if (!mountedRef.current || roomIdRef.current !== targetRoomId) {
+                return;
+            }
+            setPendingBlock(null);
+        } catch (err: unknown) {
+            if (!mountedRef.current || roomIdRef.current !== targetRoomId) {
+                return;
+            }
+            setBlockError(
+                mapSafetyError(
+                    err,
+                    "Could not block right now. Please try again.",
+                ),
+            );
+        } finally {
+            if (mountedRef.current) {
+                setBlocking(false);
+            }
+        }
+    }
+
+    const directRemoteServer =
+        isDirect &&
+        room.directWith &&
+        room.directWith !== ownUserId &&
+        isFederatedId(ownUserId, room.directWith)
+            ? extractMatrixServer(room.directWith)
+            : null;
+    const shareBlockedReason = composerBlockedReason(
+        room,
+        status,
+        mergedIdentityChanged.length > 0,
+    );
 
     function handleToggleHideAgents(nextHide: boolean) {
         if (onToggleHideAgents) {
@@ -518,6 +619,22 @@ export function RoomView({
 
                 <div className="flex shrink-0 items-center gap-1.5">
                     <GlassIconButtonUI
+                        aria-label={effectiveMuted ? "Unmute room" : "Mute room"}
+                        aria-pressed={effectiveMuted}
+                        title={effectiveMuted ? "Unmute room" : "Mute room"}
+                        onClick={handleToggleMute}
+                        className={
+                            effectiveMuted ? LIQUID_GLASS_SELECTED_CLASS : undefined
+                        }
+                    >
+                        {effectiveMuted ? (
+                            <BellOff aria-hidden="true" className="h-3.5 w-3.5" />
+                        ) : (
+                            <Bell aria-hidden="true" className="h-3.5 w-3.5" />
+                        )}
+                    </GlassIconButtonUI>
+
+                    <GlassIconButtonUI
                         aria-label="Members"
                         aria-pressed={membersOpen}
                         title="Members"
@@ -554,6 +671,60 @@ export function RoomView({
                                     Invite member
                                 </LiquidDropdownItem>
                             )}
+                            <LiquidDropdownItem onSelect={handleToggleMute}>
+                                {effectiveMuted ? "Unmute room" : "Mute room"}
+                            </LiquidDropdownItem>
+                            {isDirect &&
+                                room.directWith &&
+                                room.directWith !== ownUserId &&
+                                safetyActions && (
+                                    <>
+                                        <LiquidDropdownItem
+                                            onSelect={() =>
+                                                setReportTarget({
+                                                    targetKind: "user",
+                                                    roomId: room.roomId,
+                                                    reportedMatrixUserId:
+                                                        room.directWith,
+                                                    reportedDisplayName:
+                                                        otherDisplayName,
+                                                })
+                                            }
+                                        >
+                                            Report user
+                                        </LiquidDropdownItem>
+                                        <LiquidDropdownItem
+                                            onSelect={() => {
+                                                setBlockError(null);
+                                                setPendingBlock({
+                                                    blockKind: "user",
+                                                    target: room.directWith!,
+                                                    label:
+                                                        otherDisplayName ||
+                                                        room.directWith!,
+                                                });
+                                            }}
+                                            className="text-red-700 focus:text-red-700"
+                                        >
+                                            Block user
+                                        </LiquidDropdownItem>
+                                        {directRemoteServer && (
+                                            <LiquidDropdownItem
+                                                onSelect={() => {
+                                                    setBlockError(null);
+                                                    setPendingBlock({
+                                                        blockKind: "server",
+                                                        target: directRemoteServer,
+                                                        label: directRemoteServer,
+                                                    });
+                                                }}
+                                                className="text-red-700 focus:text-red-700"
+                                            >
+                                                Block server
+                                            </LiquidDropdownItem>
+                                        )}
+                                    </>
+                                )}
                             {onLeaveRoom && (
                                 <LiquidDropdownItem
                                     onSelect={() => {
@@ -651,6 +822,26 @@ export function RoomView({
                                     new devices cannot read messages sent before
                                     they joined or were approved.
                                 </p>
+                            )}
+
+                            {hasBlockedHiddenEntries && (
+                                <div
+                                    role="status"
+                                    className="flex flex-wrap items-center gap-1.5 rounded-xl bg-gray-100/70 px-3 py-1.5 text-xs text-gray-600"
+                                >
+                                    <span>
+                                        Messages from blocked users or servers
+                                        are hidden.
+                                    </span>
+                                    {onShowBlockedUsers && (
+                                        <TextButtonUI
+                                            size="xs"
+                                            onClick={onShowBlockedUsers}
+                                        >
+                                            Manage blocked
+                                        </TextButtonUI>
+                                    )}
+                                </div>
                             )}
 
                             {hideAgents && (
@@ -760,6 +951,26 @@ export function RoomView({
                                                     onDiscardSend={onDiscardSend}
                                                     onReviewIdentityChange={
                                                         onShowIdentityDetails
+                                                    }
+                                                    onReportTarget={
+                                                        safetyActions
+                                                            ? (target) =>
+                                                                  setReportTarget(
+                                                                      {
+                                                                          ...target,
+                                                                          roomId: room.roomId,
+                                                                      },
+                                                                  )
+                                                            : undefined
+                                                    }
+                                                    onShareContext={
+                                                        room.membership ===
+                                                        "join"
+                                                            ? (target) =>
+                                                                  setShareTarget(
+                                                                      target,
+                                                                  )
+                                                            : undefined
                                                     }
                                                 />
                                             </div>
@@ -902,6 +1113,84 @@ export function RoomView({
                                                     )
                                                 ) : null)}
                                         </div>
+                                        {member.userId !== ownUserId &&
+                                            safetyActions && (
+                                                <div className="flex flex-wrap items-center gap-2 pt-1">
+                                                    {isSenderBlocked(
+                                                        member.userId,
+                                                        blocks,
+                                                    ) && (
+                                                        <span className="text-[11px] text-gray-500">
+                                                            Blocked
+                                                        </span>
+                                                    )}
+                                                    <TextButtonUI
+                                                        size="xs"
+                                                        onClick={() =>
+                                                            setReportTarget({
+                                                                targetKind:
+                                                                    "user",
+                                                                roomId: room.roomId,
+                                                                reportedMatrixUserId:
+                                                                    member.userId,
+                                                                reportedDisplayName:
+                                                                    member.displayName,
+                                                            })
+                                                        }
+                                                    >
+                                                        Report
+                                                    </TextButtonUI>
+                                                    <TextButtonUI
+                                                        size="xs"
+                                                        onClick={() => {
+                                                            setBlockError(null);
+                                                            setPendingBlock({
+                                                                blockKind:
+                                                                    "user",
+                                                                target: member.userId,
+                                                                label:
+                                                                    member.displayName ||
+                                                                    member.userId,
+                                                            });
+                                                        }}
+                                                    >
+                                                        Block user
+                                                    </TextButtonUI>
+                                                    {isFederatedId(
+                                                        ownUserId,
+                                                        member.userId,
+                                                    ) &&
+                                                        (() => {
+                                                            const server =
+                                                                extractMatrixServer(
+                                                                    member.userId,
+                                                                );
+                                                            if (!server) {
+                                                                return null;
+                                                            }
+                                                            return (
+                                                                <TextButtonUI
+                                                                    size="xs"
+                                                                    onClick={() => {
+                                                                        setBlockError(
+                                                                            null,
+                                                                        );
+                                                                        setPendingBlock(
+                                                                            {
+                                                                                blockKind:
+                                                                                    "server",
+                                                                                target: server,
+                                                                                label: server,
+                                                                            },
+                                                                        );
+                                                                    }}
+                                                                >
+                                                                    Block server
+                                                                </TextButtonUI>
+                                                            );
+                                                        })()}
+                                                </div>
+                                            )}
                                     </li>
                                 );
                             })}
@@ -986,6 +1275,61 @@ export function RoomView({
                     setLeaveError(null);
                     setLeaveConfirmOpen(false);
                 }}
+            />
+
+            <ConfirmPopup
+                open={pendingBlock !== null}
+                title={
+                    pendingBlock?.blockKind === "server"
+                        ? "Block server?"
+                        : "Block user?"
+                }
+                message={
+                    blockError ? (
+                        <span
+                            role="alert"
+                            className="block rounded-lg bg-red-50 px-2.5 py-1.5 text-red-700 [overflow-wrap:anywhere]"
+                        >
+                            {blockError}
+                        </span>
+                    ) : pendingBlock?.blockKind === "server" ? (
+                        `Messages, embeds, and invites from anyone on ${pendingBlock.label} will be hidden immediately.`
+                    ) : pendingBlock ? (
+                        `Messages, embeds, and invites from ${pendingBlock.label} will be hidden immediately.`
+                    ) : undefined
+                }
+                confirmLabel={
+                    pendingBlock?.blockKind === "server"
+                        ? "Block server"
+                        : "Block user"
+                }
+                confirmVariant="danger"
+                confirmStatus={blocking ? "loading" : "idle"}
+                onConfirm={() => void handleConfirmBlock()}
+                onCancel={() => {
+                    if (blocking) return;
+                    setBlockError(null);
+                    setPendingBlock(null);
+                }}
+            />
+
+            {safetyActions && (
+                <ReportModal
+                    open={reportTarget !== null}
+                    target={reportTarget}
+                    onClose={() => setReportTarget(null)}
+                    onSubmitReport={(request, signal) =>
+                        safetyActions.submitReport(request, signal)
+                    }
+                />
+            )}
+
+            <ShareContextModal
+                open={shareTarget !== null}
+                target={shareTarget}
+                blockedReason={shareBlockedReason}
+                onClose={() => setShareTarget(null)}
+                onSendRoomNotice={(notice) => onSend(notice)}
             />
         </section>
     );

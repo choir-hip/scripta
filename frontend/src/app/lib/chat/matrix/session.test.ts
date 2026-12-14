@@ -1173,6 +1173,32 @@ describe("request() and the session's own endpoints", () => {
         });
         expect(s.hs.seen.at(-1)).toMatchObject({ method: "PUT", path });
     });
+
+    it("refuses account-data-put for another userId or unlisted account data type", async () => {
+        const s = await started();
+        const path = `/_matrix/client/v3/user/${encodeURIComponent(USER)}/account_data/m.ignored_user_list`;
+        s.hs.on("PUT", path, () => ({ json: {} }));
+        const before = s.hs.seen.length;
+        expect(
+            await s.session.request(
+                { name: "account-data-put", userId: "@bob:hs.example", dataType: "m.ignored_user_list" },
+                "{}",
+            ),
+        ).toMatchObject({ ok: false, code: "invalid-argument", argument: "userId" });
+        expect(
+            await s.session.request(
+                { name: "account-data-put", userId: USER, dataType: "m.push_rules" as never },
+                "{}",
+            ),
+        ).toMatchObject({ ok: false, code: "invalid-argument", argument: "endpoint" });
+        expect(s.hs.seen).toHaveLength(before);
+        expect(
+            await s.session.request(
+                { name: "account-data-put", userId: USER, dataType: "m.ignored_user_list" },
+                '{"ignored_users":{}}',
+            ),
+        ).toMatchObject({ ok: true });
+    });
 });
 
 describe("one deadline for the whole sign-in (the bridge call and /login together)", () => {

@@ -28,7 +28,7 @@ interface MessageComposerProps {
     identityChangePaused?: boolean;
 }
 
-function composerBlockedReason(
+export function composerBlockedReason(
     room: RoomSummary,
     status: SyncStatus,
     identityChangePaused: boolean,

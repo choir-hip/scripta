@@ -791,4 +791,106 @@ describe("MessageItem and event-kind registry", () => {
         );
         expect(screen.getByText("Re: an artifact, version 4")).toBeInTheDocument();
     });
+
+    it("wires Report and Share to private assistant actions cleanly across human messages, embeds, and refused lines", async () => {
+        const user = userEvent.setup();
+        const onReportTarget = vi.fn();
+        const onShareContext = vi.fn();
+
+        const { rerender } = render(
+            <MessageItem
+                entry={makeEntry({
+                    sender: "@bob:partner-very-long-domain.example.org",
+                    state: {
+                        s: "decrypted",
+                        content: { kind: "text", body: "Hello from Bob" },
+                        senderKind: "human",
+                        trust: "verified",
+                        shield: { color: "none", code: null, message: null },
+                        caution: null,
+                    },
+                })}
+                ownUserId="@alice:home.example"
+                members={MEMBERS}
+                onReportTarget={onReportTarget}
+                onShareContext={onShareContext}
+            />,
+        );
+
+        await user.click(
+            screen.getByRole("button", { name: "Share to private assistant" }),
+        );
+        expect(onShareContext).toHaveBeenCalledWith({
+            sender: "@bob:partner-very-long-domain.example.org",
+            senderDisplayName: "Bob",
+            body: "Hello from Bob",
+        });
+
+        await user.click(screen.getByRole("button", { name: "Report" }));
+        expect(onReportTarget).toHaveBeenCalledWith({
+            targetKind: "message",
+            eventId: "$ev1",
+            reportedMatrixUserId: "@bob:partner-very-long-domain.example.org",
+            reportedDisplayName: "Bob",
+            frankedContent: { body: "Hello from Bob" },
+        });
+
+        // Own message offers Share to private assistant, never Report
+        onReportTarget.mockClear();
+        rerender(
+            <MessageItem
+                entry={makeEntry({
+                    sender: "@alice:home.example",
+                    state: {
+                        s: "decrypted",
+                        content: { kind: "text", body: "My own note" },
+                        senderKind: "human",
+                        trust: "verified",
+                        shield: { color: "none", code: null, message: null },
+                        caution: null,
+                    },
+                })}
+                ownUserId="@alice:home.example"
+                members={MEMBERS}
+                onReportTarget={onReportTarget}
+                onShareContext={onShareContext}
+            />,
+        );
+        expect(screen.queryByRole("button", { name: "Report" })).toBeNull();
+        expect(
+            screen.getByRole("button", { name: "Share to private assistant" }),
+        ).toBeInTheDocument();
+
+        // Refused agent line supports Report
+        rerender(
+            <MessageItem
+                entry={makeEntry({
+                    eventId: "$refused1",
+                    sender: "@agent:home.example",
+                    state: {
+                        s: "decrypted",
+                        content: {
+                            kind: "agent-refused",
+                            reason: "own-origin-url",
+                        },
+                        senderKind: "agent",
+                        trust: "unverified",
+                        shield: { color: "red", code: "unverified", message: null },
+                        caution: null,
+                    },
+                })}
+                ownUserId="@alice:home.example"
+                members={MEMBERS}
+                onReportTarget={onReportTarget}
+            />,
+        );
+        await user.click(screen.getByRole("button", { name: "Report" }));
+        expect(onReportTarget).toHaveBeenCalledWith({
+            targetKind: "embed",
+            eventId: "$refused1",
+            reportedMatrixUserId: "@agent:home.example",
+            reportedDisplayName: null,
+            frankedContent: null,
+        });
+    });
 });

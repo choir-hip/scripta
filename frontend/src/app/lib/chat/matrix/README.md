@@ -50,6 +50,7 @@ The layer can request these and nothing else. Paths are below
 | `sendEncrypted` | PUT `v3/rooms/{roomId}/send/m.room.encrypted/{txnId}` | yes | 64 MiB |
 | `setReadMarkers` | POST `v3/rooms/{roomId}/read_markers` | yes | 1 MiB |
 | `setDirectRooms` | PUT `v3/user/{own id}/account_data/m.direct` | yes | 1 MiB |
+| `setIgnoredUsers` | PUT `v3/user/{own id}/account_data/m.ignored_user_list` | yes | 1 MiB |
 | `profile` | GET `v3/profile/{userId}` | yes | 1 MiB |
 | `devices` | GET `v3/devices` | yes | 4 MiB |
 
@@ -58,7 +59,7 @@ An error answer's body is read up to 64 KiB, for `errcode`, `soft_logout`,
 
 Never requested, by construction: media, key backup (`room_keys`),
 dehydrated devices, the room and user directories, account data other than
-`m.direct`, registration, password and third-party-id changes, presence,
+`m.direct` and `m.ignored_user_list`, registration, password and third-party-id changes, presence,
 typing, public read receipts, `keys/changes`, the admin API, and anything
 that completes interactive auth.
 

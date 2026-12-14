@@ -39,6 +39,7 @@ export interface ArtifactEmbedCardProps {
     readonly caution: string | null;
     readonly originConfig?: EmbedOriginConfig;
     readonly onReply?: () => void;
+    readonly onReport?: () => void;
 }
 
 type EmbedLoadState = "idle" | "loading" | "loaded" | "error";
@@ -132,6 +133,7 @@ export function ArtifactEmbedCard({
     caution,
     originConfig = {},
     onReply,
+    onReport,
 }: ArtifactEmbedCardProps) {
     const embedKey = `${embed.kind}:${embed.url}`;
     const [loadRecord, setLoadRecord] = useState<{
@@ -372,14 +374,26 @@ export function ArtifactEmbedCard({
                                     Reply
                                 </TextButtonUI>
                             )}
+                            {onReport && (
+                                <TextButtonUI size="xs" onClick={onReport}>
+                                    Report
+                                </TextButtonUI>
+                            )}
                         </div>
                     )}
 
-                    {(!href || loadState === "error") && onReply && (
+                    {(!href || loadState === "error") && (onReply || onReport) && (
                         <div className="flex flex-wrap items-center gap-2">
-                            <TextButtonUI size="xs" onClick={onReply}>
-                                Reply
-                            </TextButtonUI>
+                            {onReply && (
+                                <TextButtonUI size="xs" onClick={onReply}>
+                                    Reply
+                                </TextButtonUI>
+                            )}
+                            {onReport && (
+                                <TextButtonUI size="xs" onClick={onReport}>
+                                    Report
+                                </TextButtonUI>
+                            )}
                         </div>
                     )}
 
