@@ -243,6 +243,7 @@ export function reportNetworkFailure(
         }
     } catch {
         // Missing browser state or malformed URLs must not break reporting.
+        requestOrigin = "unknown";
     }
     if (networkState === "offline") return null;
     if (error instanceof TypeError) {
