@@ -27,6 +27,10 @@ import { audioRouter } from "./modules/audio/audio.routes";
 import { citationsRouter } from "./modules/citations/citations.routes";
 import { computersRouter } from "./modules/computers/computers.routes";
 import { matrixIdentityRouter } from "./modules/matrix-identity/matrixIdentity.routes";
+import {
+  createMatrixPushGatewayRouter,
+  createMatrixPushRouter,
+} from "./modules/matrix-push/matrixPush.routes";
 import { agentThreadsRouter } from "./modules/agent-threads/agentThreads.routes";
 import { safetyRouter } from "./modules/safety/safety.routes";
 import {
@@ -221,6 +225,8 @@ app.post(
 app.post(TOOL_RESULT_PATH, express.json({ limit: "2mb" }));
 // A computer helper's result carries at most one downscaled JPEG screenshot.
 app.post("/computers/device/results/:commandId", express.json({ limit: "8mb" }));
+// Sygnal push webhook carries only event/room identifiers and device pushkeys.
+app.post("/_matrix/push/v1/notify", express.json({ limit: "64kb" }));
 
 const legacyUploadRemoved = (_req: express.Request, res: express.Response) => {
   res.status(410).json({
@@ -273,6 +279,8 @@ app.use("/audio", audioRouter);
 app.use("/vault", vaultRouter);
 app.use("/publications", publicationsRouter);
 app.use("/computers", computersRouter);
+app.use("/matrix/push", createMatrixPushRouter());
+app.use("/_matrix/push", createMatrixPushGatewayRouter());
 app.use("/matrix", matrixIdentityRouter);
 app.use("/agent-threads", agentThreadsRouter);
 app.use("/safety", safetyRouter);

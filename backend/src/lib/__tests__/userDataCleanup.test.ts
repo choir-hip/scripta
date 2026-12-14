@@ -656,6 +656,10 @@ describe("deleteUserAccountData", () => {
                 { id: "a2", user_id: "u1" },
                 { id: "a-other", user_id: "u2" },
             ],
+            matrix_push_registrations: [
+                { id: "push-1", user_id: "u1" },
+                { id: "push-other", user_id: "u2" },
+            ],
             memory_files: [
                 {
                     id: "memory-u1",
@@ -705,6 +709,7 @@ describe("deleteUserAccountData", () => {
         // Audit rows carry PII (email, titles, prompt excerpts) and must be
         // purged on account deletion — only the other user's row survives.
         expect(ids(tables.audit_events)).toEqual(["a-other"]);
+        expect(ids(tables.matrix_push_registrations)).toEqual(["push-other"]);
 
         // Private app memory and personal-project memory are emptied under
         // their row locks before their owner rows cascade. A colleague's

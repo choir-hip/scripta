@@ -9,6 +9,7 @@ import { chunkArray } from "../../lib/arrays";
 import { deleteChatAgents } from "../../lib/llm";
 import { safeError } from "../../lib/safeError";
 import { ORG_CONTENT_TABLES } from "../../lib/orgs";
+import { deletePushRegistrationsForUser } from "../matrix-push/matrixPush.service";
 
 const DELETE_BATCH_SIZE = 500;
 
@@ -996,6 +997,10 @@ export async function deleteUserAccountData(
     const results = await Promise.all(deletions);
     for (const result of results) {
         await throwIfError(result.error, "Failed to delete account data");
+    }
+    const pushDeletion = await deletePushRegistrationsForUser(db, userId);
+    if (!pushDeletion.ok) {
+        throw new Error("Failed to delete push registrations");
     }
     await forgetChatAgents(chatIds);
 

@@ -38,5 +38,17 @@
   {
     "key": "route:/safety",
     "reason": "S8 safety moderation HTTP surface; mounted for S8 UI and store-compliance flows, allowlisted until S8 documentation lands."
+  },
+  {
+    "key": "module:matrix-push",
+    "reason": "S7a content-free event_id_only Matrix push gateway and mobile push registration store; off by default behind MATRIX_PUSH_ENABLED until S7 mobile builds ship."
+  },
+  {
+    "key": "route:/matrix/push",
+    "reason": "S7a mobile device push registration HTTP surface; returns 404 unless MATRIX_PUSH_ENABLED=true."
+  },
+  {
+    "key": "route:/_matrix/push",
+    "reason": "S7a Sygnal push gateway webhook (/v1/notify) called server-to-server by Matrix homeservers; returns 404 unless MATRIX_PUSH_ENABLED=true."
   }
 ]
