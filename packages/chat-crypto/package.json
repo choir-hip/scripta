@@ -14,6 +14,10 @@
       "types": "./dist/wasm/index.d.ts",
       "default": "./dist/wasm/index.js"
     },
+    "./native": {
+      "types": "./dist/native/index.d.ts",
+      "default": "./dist/native/index.js"
+    },
     "./testing": {
       "types": "./dist/testing/index.d.ts",
       "default": "./dist/testing/index.js"
@@ -28,6 +32,7 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "build:native": "tsc -p tsconfig.build.native.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test --test-timeout=3600000 --test-reporter=spec \"test/*.test.ts\"",
     "test:chrome": "npm run build && node test/chrome/run.mjs"

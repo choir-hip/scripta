@@ -101,7 +101,7 @@ if [ "${1:-}" = "--inside" ]; then
 	"$mc/wasm-binding/build.sh" --release --out "$pkg"
 
 	echo "• packages/chat-crypto: npm ci and the build (tsconfig.build.json)"
-	(cd "$src/packages/chat-crypto" && npm ci --ignore-scripts --no-audit --no-fund --loglevel=error && npm run --silent build)
+	(cd "$src/packages/chat-crypto" && npm ci --ignore-scripts --no-audit --no-fund --loglevel=error && rm -rf dist && npm run --silent build)
 
 	out=/build/out
 	rm -rf "$out"
@@ -116,7 +116,7 @@ if [ "${1:-}" = "--inside" ]; then
 		cp "$pkg/$f" "$out/binding/$f"
 	done </build/binding-files
 	cp -R "$src/packages/chat-crypto/dist/." "$out/js/"
-	rm -rf "$out/js/testing"
+	rm -rf "$out/js/testing" "$out/js/native"
 
 	node "$here/third-party-notices.mjs" >"$out/THIRD-PARTY-NOTICES.txt"
 

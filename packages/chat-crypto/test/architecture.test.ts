@@ -178,6 +178,15 @@ describe("only src/wasm/ touches the binding, and only its permitted calls", () 
         }
     });
 
+    test("browser entry points never import Node built-ins or the native layer", () => {
+        for (const f of all) {
+            const rel = relative(src, f);
+            if (rel.startsWith("native/")) continue;
+            assert.doesNotMatch(code(readFileSync(f, "utf8")), /from\s+["']node:/, `${rel} imports node:*`);
+            assert.doesNotMatch(code(readFileSync(f, "utf8")), /from\s+["'][^"']*\/native\//, `${rel} imports the native layer`);
+        }
+    });
+
     test("the control: the scanner finds each pattern in a sample, and ignores it in comments", () => {
         const sample = [
             "machine.m.encryptRoomEvent(room, type, content);",

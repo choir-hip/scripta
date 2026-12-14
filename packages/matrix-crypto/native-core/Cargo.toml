@@ -1,0 +1,46 @@
+# Shared pure-Rust native SQLite crypto core for hybrid Matrix E2EE.
+# Shared by the backend JSON-RPC host (native-host) and future mobile FFI wrappers.
+# Built directly over the patched matrix-sdk-crypto and matrix-sdk-sqlite crates
+# with zero upstream patch lines.
+[package]
+name = "hybrid-crypto-core"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "AGPL-3.0-only"
+
+[dependencies]
+base64 = "0.23.1"
+hkdf = "0.13.0"
+http = "1.5.0"
+hybrid-olm-glue = { path = "../glue" }
+matrix-sdk-common = { path = "../.upstream/matrix-rust-sdk/crates/matrix-sdk-common" }
+matrix-sdk-crypto = { path = "../.upstream/matrix-rust-sdk/crates/matrix-sdk-crypto", features = ["x-hybrid-olm", "experimental-encrypted-state-events", "qrcode"] }
+matrix-sdk-qrcode = { path = "../.upstream/matrix-rust-sdk/crates/matrix-sdk-qrcode" }
+matrix-sdk-sqlite = { path = "../.upstream/matrix-rust-sdk/crates/matrix-sdk-sqlite", default-features = false, features = ["crypto-store", "bundled", "x-hybrid-olm", "experimental-encrypted-state-events"] }
+ruma = "0.18.0"
+rusqlite = { version = "0.41.1", default-features = false }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync"] }
+zeroize = "1.9.2"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[workspace]
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.test.package."*"]
+debug = false
+
+[patch.crates-io]
+async-compat = { git = "https://github.com/element-hq/async-compat", rev = "5a27c8b290f1f1dcfc0c4ec22c464e38528aa591" }
+const_panic = { git = "https://github.com/jplatte/const_panic", rev = "e0b317a9a7bde2d48a7d15b6a60d70e4a41d3b5f" }
