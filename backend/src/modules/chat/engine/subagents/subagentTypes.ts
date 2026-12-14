@@ -62,6 +62,7 @@ function positiveInteger(fields: Record<string, string>, key: string): number {
 export const NEVER_CHILD_TOOLS: ReadonlySet<string> = new Set([
     "delegate",
     "ask_inputs",
+    "deliver_to_thread",
     // Memory is the person's: a subagent neither reads it fresh nor changes it.
     "read_memory",
     "edit_memory", "history_search", "history_read",

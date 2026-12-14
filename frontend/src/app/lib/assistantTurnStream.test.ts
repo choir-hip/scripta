@@ -1763,6 +1763,59 @@ describe("ask_inputs frames", () => {
     expect(await eventsOf([{ type: "ask_inputs", event_id: "ask-bad", items: [{ ...publish, document_id: "" }] }])).toEqual([]);
   });
 
+  it("keeps a live deliver_to_thread approval card and drops malformed ones", async () => {
+    const deliver = {
+      id: "del-1",
+      kind: "deliver_to_thread",
+      grant_id: "grant-1",
+      grant_label: "Deal Room",
+      embed_kind: "document",
+      url: "https://alpha.pub.example.test/",
+      host: "alpha.pub.example.test",
+      title: "Board Memo",
+      is_own_publication: true,
+      version_n: 3,
+      living: true,
+      access: "open",
+      purpose: "Share the memo.",
+    };
+    const deliverExternal = {
+      ...deliver,
+      id: "del-2",
+      embed_kind: "external",
+      title: null,
+      is_own_publication: false,
+      version_n: null,
+      living: false,
+      access: null,
+    };
+    const deliverGated = {
+      ...deliver,
+      id: "del-3",
+      access: "gated",
+    };
+    const event = {
+      type: "ask_inputs",
+      event_id: "ask-deliver",
+      items: [deliver, deliverExternal, deliverGated],
+    };
+    expect(await eventsOf([event])).toEqual([event]);
+    expect(
+      await eventsOf([
+        {
+          type: "ask_inputs",
+          event_id: "ask-bad-del",
+          items: [
+            { ...deliver, grant_label: "" },
+            { ...deliver, embed_kind: "unknown" },
+            { ...deliver, access: "public" },
+            { ...deliver, url: "" },
+          ],
+        },
+      ]),
+    ).toEqual([]);
+  });
+
   it("keeps live Google Drive approvals and their reviewed source", async () => {
     const approval: ConnectorApprovalItem = {
       id: "approve-drive", kind: "approval", connector_name: "Google Drive",

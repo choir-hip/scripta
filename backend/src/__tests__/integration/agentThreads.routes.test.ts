@@ -888,4 +888,103 @@ describe("/agent-threads HTTP routes", () => {
       });
     expect(afterRevoke.status).toBe(401);
   });
+
+  it("supports owner-approved delivery via POST /agent-threads/grants/:grantId/deliver with strict guards", async () => {
+    enableAll();
+    const grantRes = await request(app)
+      .post("/agent-threads/grants")
+      .set("x-test-user", OWNER_A)
+      .send({
+        principalId: PRINCIPAL_A,
+        roomId: ROOM_1,
+        label: "Owner Approval Room",
+      });
+    expect(grantRes.status).toBe(201);
+    const grantId = grantRes.body.grant.id as string;
+    store.agent_thread_grants[0]!.state = "active";
+
+    // Unauthenticated -> 401; MFA required -> 403.
+    expect(
+      (await request(app).post(`/agent-threads/grants/${grantId}/deliver`).send({})).status,
+    ).toBe(401);
+    expect(
+      (
+        await request(app)
+          .post(`/agent-threads/grants/${grantId}/deliver`)
+          .set("x-test-user", OWNER_A)
+          .set("x-test-mfa", "required")
+          .send({})
+      ).status,
+    ).toBe(403);
+
+    // Flag off -> 404.
+    vi.stubEnv("CHAT_AGENTS_ENABLED", "false");
+    expect(
+      (
+        await request(app)
+          .post(`/agent-threads/grants/${grantId}/deliver`)
+          .set("x-test-user", OWNER_A)
+          .send({ txnId: "owner-1", kind: "external", url: "https://example.org/doc.pdf" })
+      ).status,
+    ).toBe(404);
+    vi.stubEnv("CHAT_AGENTS_ENABLED", "true");
+
+    // Rejects extra fields (including grantId in body or generic event type).
+    const badExtra = await request(app)
+      .post(`/agent-threads/grants/${grantId}/deliver`)
+      .set("x-test-user", OWNER_A)
+      .send({
+        grantId,
+        txnId: "owner-bad-1",
+        kind: "external",
+        url: "https://example.org/doc.pdf",
+      });
+    expect(badExtra.status).toBe(400);
+    expect(badExtra.body.code).toBe("invalid_deliver_embed");
+
+    // Non-owner -> 404.
+    const foreign = await request(app)
+      .post(`/agent-threads/grants/${grantId}/deliver`)
+      .set("x-test-user", OWNER_B)
+      .send({
+        txnId: "owner-foreign-1",
+        kind: "external",
+        url: "https://example.org/doc.pdf",
+      });
+    expect(foreign.status).toBe(404);
+
+    // Valid owner delivery -> 202 queued + db_jobs row.
+    const okRes = await request(app)
+      .post(`/agent-threads/grants/${grantId}/deliver`)
+      .set("x-test-user", OWNER_A)
+      .send({
+        txnId: "owner-ok-1",
+        kind: "external",
+        url: "https://example.org/approved.pdf",
+        title: "Approved Brief",
+      });
+    expect(okRes.status).toBe(202);
+    expect(okRes.body).toEqual({
+      deliveryId: expect.any(String),
+      state: "queued",
+      eventId: null,
+      refusalCode: null,
+      duplicate: false,
+    });
+    expect(store.db_jobs).toHaveLength(1);
+
+    // Idempotent retry -> 200 duplicate: true.
+    const dupRes = await request(app)
+      .post(`/agent-threads/grants/${grantId}/deliver`)
+      .set("x-test-user", OWNER_A)
+      .send({
+        txnId: "owner-ok-1",
+        kind: "external",
+        url: "https://example.org/approved.pdf",
+        title: "Approved Brief",
+      });
+    expect(dupRes.status).toBe(200);
+    expect(dupRes.body.duplicate).toBe(true);
+    expect(store.db_jobs).toHaveLength(1);
+  });
 });

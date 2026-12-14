@@ -329,11 +329,12 @@ export function parseOptionalAskInputsResponse(
       response.kind !== "documents" &&
       response.kind !== "approval" &&
       response.kind !== "secret" &&
-      response.kind !== "publish"
+      response.kind !== "publish" &&
+      response.kind !== "deliver_to_thread"
     ) {
       return {
         ok: false,
-        detail: `${field}.kind must be "choice", "multi_choice", "text", "documents", "approval", "secret", or "publish"`,
+        detail: `${field}.kind must be "choice", "multi_choice", "text", "documents", "approval", "secret", "publish", or "deliver_to_thread"`,
       };
     }
     if (
@@ -349,6 +350,23 @@ export function parseOptionalAskInputsResponse(
         typeof response.publication_id !== "string"
       ) {
         return { ok: false, detail: `${field}.publication_id must be a string` };
+      }
+      continue;
+    }
+
+    if (response.kind === "deliver_to_thread") {
+      if (
+        response.decision !== undefined &&
+        response.decision !== "allow" &&
+        response.decision !== "decline"
+      ) {
+        return { ok: false, detail: `${field}.decision must be "allow" or "decline"` };
+      }
+      if (
+        response.delivery_id !== undefined &&
+        typeof response.delivery_id !== "string"
+      ) {
+        return { ok: false, detail: `${field}.delivery_id must be a string` };
       }
       continue;
     }

@@ -105,6 +105,7 @@ export const TOOL_SOURCES: Record<string, "sources" | "none" | "pending"> = {
   vault_secrets: "none",
   vault_request_secret: "none",
   publish_document: "none",
+  deliver_to_thread: "none",
   vault_lease: "none",
   // The person's computer: what is on their screen is not a source
   computer_observe: "none",

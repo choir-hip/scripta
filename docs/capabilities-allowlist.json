@@ -28,6 +28,10 @@
     "reason": "S6 grant management HTTP surface; returns 404 unless CHAT_AGENTS_ENABLED and MATRIX_IDENTITY_ENABLED are both on, so there is no shipped user-facing capability yet."
   },
   {
+    "key": "tool:deliver_to_thread",
+    "reason": "S6 thread-delivery assistant tool; gated behind CHAT_AGENTS_ENABLED and MATRIX_IDENTITY_ENABLED until the full S6 feature ships and is documented."
+  },
+  {
     "key": "module:safety",
     "reason": "S8 in-app safety reporting, user/server blocking, and Terms of Use acceptance backend; allowlisted until the full S8 UI wiring ships and is documented."
   },

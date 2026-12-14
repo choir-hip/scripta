@@ -336,7 +336,21 @@ describe("chat request validation", () => {
         ...ASK_RESPONSE_IDS,
         responses: [{ id: "choice-1", kind: "other" }],
       },
-      'ask_inputs_response.responses[0].kind must be "choice", "multi_choice", "text", "documents", "approval", "secret", or "publish"',
+      'ask_inputs_response.responses[0].kind must be "choice", "multi_choice", "text", "documents", "approval", "secret", "publish", or "deliver_to_thread"',
+    ],
+    [
+      {
+        ...ASK_RESPONSE_IDS,
+        responses: [{ id: "del-1", kind: "deliver_to_thread", decision: "maybe" }],
+      },
+      'ask_inputs_response.responses[0].decision must be "allow" or "decline"',
+    ],
+    [
+      {
+        ...ASK_RESPONSE_IDS,
+        responses: [{ id: "del-1", kind: "deliver_to_thread", decision: "allow", delivery_id: 123 }],
+      },
+      "ask_inputs_response.responses[0].delivery_id must be a string",
     ],
     [
       {

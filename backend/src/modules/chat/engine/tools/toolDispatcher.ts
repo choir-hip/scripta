@@ -54,6 +54,10 @@ import {
 } from "./connectorApprovals";
 import { runVaultTool, VAULT_TOOL_NAMES } from "./vaultTools";
 import { PUBLISH_TOOL_NAME, runPublishTool } from "./publishTools";
+import {
+  DELIVER_TO_THREAD_TOOL_NAME,
+  runDeliverToThreadTool,
+} from "./deliverThreadTools";
 import { COMPUTER_TOOL_NAMES, runComputerTool } from "../../../computers/computers.service";
 import type { MemoryEditTarget } from "../../../memory/memory.service";
 import { parseAskInputs } from "./askInputs";
@@ -298,6 +302,8 @@ export async function runToolCalls(
     allowAccountDocAccess?: boolean;
     /** Optional turn-scoped loader for account-wide documents. */
     ensureAccountDocs?: () => Promise<void>;
+    /** Disables standing-grant auto-delivery (e.g. non-interactive or fenced turns). */
+    deliverToThreadStandingDisabled?: boolean;
   } = {},
 ): Promise<{
   toolResults: unknown[];
@@ -573,6 +579,24 @@ export async function runToolCalls(
         userEmail: options.userEmail ?? null,
         document: indexed ?? null,
         canAsk: !!options.connectorApprovals,
+      });
+      if (outcome.item) approvalItems.push(outcome.item);
+      toolResults.push({ role: "tool", tool_call_id: tc.id, content: outcome.content });
+      continue;
+    }
+
+    if (tc.function.name === DELIVER_TO_THREAD_TOOL_NAME) {
+      const hasDocIdArg = typeof args.doc_id === "string" && args.doc_id.trim().length > 0;
+      const label = hasDocIdArg ? (args.doc_id as string).trim() : "";
+      const indexed = label ? docIndex?.[(await resolveTurnDocLabel(label)) ?? label] : undefined;
+      const outcome = await runDeliverToThreadTool({
+        db,
+        args,
+        userId,
+        document: indexed ?? null,
+        hasDocIdArg,
+        canAsk: !!options.connectorApprovals,
+        standingDisabled: !!options.deliverToThreadStandingDisabled,
       });
       if (outcome.item) approvalItems.push(outcome.item);
       toolResults.push({ role: "tool", tool_call_id: tc.id, content: outcome.content });

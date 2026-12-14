@@ -571,6 +571,12 @@ export function AskInputsBlock({
                                     : itemResponse.url
                                       ? `Published: ${itemResponse.url}`
                                       : "Published";
+                            if (itemResponse.kind === "deliver_to_thread")
+                                return itemResponse.skipped ||
+                                    itemResponse.decision === "decline" ||
+                                    !itemResponse.delivery_id
+                                    ? "Declined"
+                                    : "Sent to thread";
                             if (itemResponse.skipped) return "Skipped";
                             if (itemResponse.kind === "multi_choice") {
                                 return itemResponse.answers?.join(", ") ?? "";
@@ -595,7 +601,10 @@ export function AskInputsBlock({
                                             ? "Credential"
                                             : item.kind === "publish"
                                               ? "Publish link"
-                                              : "Question"}
+                                              : item.kind ===
+                                                  "deliver_to_thread"
+                                                ? "Send to thread"
+                                                : "Question"}
                                 </p>
                                 <p className="mt-0.5 [overflow-wrap:anywhere]">
                                     {item.kind === "documents"
@@ -607,7 +616,10 @@ export function AskInputsBlock({
                                             ? `${item.name}, for ${item.hosts.join(", ")}`
                                             : item.kind === "publish"
                                               ? item.filename
-                                              : item.question}
+                                              : item.kind ===
+                                                  "deliver_to_thread"
+                                                ? `${item.grant_label}: ${item.title || item.host}`
+                                                : item.question}
                                 </p>
                                 {responseText !== null && (
                                     <p className="mt-0.5 text-gray-600">
