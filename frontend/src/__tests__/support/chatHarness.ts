@@ -229,9 +229,9 @@ export async function harness(options: HarnessOptions = {}): Promise<Harness> {
     const logs: ChatLogEntry[] = [];
     const client = new ChatClient({ session, crypto: port, store, clock, random: () => 0.5, log: (e) => logs.push(e), tuning: options.tuning, ...options.client });
     const sendText = client.sendText.bind(client);
-    client.sendText = (roomId, text) => {
+    client.sendText = (roomId, text, sendOptions) => {
         if (typeof text === "string") typed.push(text);
-        return sendText(roomId, text);
+        return sendText(roomId, text, sendOptions);
     };
     const events: ChatEvent[] = [];
     client.subscribe((e) => events.push(e));

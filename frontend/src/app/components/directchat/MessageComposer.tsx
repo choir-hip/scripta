@@ -1,10 +1,15 @@
 "use client";
 
 import { useState, type FormEvent, type KeyboardEvent } from "react";
-import { ArrowUp } from "lucide-react";
+import { ArrowUp, X } from "lucide-react";
+import {
+    formatReplyingBanner,
+    type ReplyTargetInfo,
+} from "@/app/lib/chat/embeds/replyLabel";
 import type { RoomSummary, SyncStatus } from "@/app/lib/chat/model";
-import type { SendRefusal } from "@/app/lib/chat/client";
+import type { SendRefusal, SendTextOptions } from "@/app/lib/chat/client";
 import { PillButtonUI } from "@/shared/ui/PillButtonUI";
+import { TextButtonUI } from "@/shared/ui/TextButtonUI";
 import { LIQUID_GLASS_TRANSLUCENT_CLASS } from "@/app/components/ui/liquid-surface";
 import { cn } from "@/app/lib/utils";
 import { sendRefusalMessage } from "./messages";
@@ -16,7 +21,10 @@ interface MessageComposerProps {
     onDraftChange: (value: string) => void;
     onSend: (
         text: string,
+        options?: SendTextOptions,
     ) => { readonly ok: true; readonly key: string } | { readonly ok: false; readonly code: SendRefusal };
+    replyTarget?: ReplyTargetInfo | null;
+    onCancelReply?: () => void;
     identityChangePaused?: boolean;
 }
 
@@ -58,6 +66,8 @@ export function MessageComposer({
     draft,
     onDraftChange,
     onSend,
+    replyTarget = null,
+    onCancelReply,
     identityChangePaused = false,
 }: MessageComposerProps) {
     const [refusal, setRefusal] = useState<string | null>(null);
@@ -71,10 +81,20 @@ export function MessageComposer({
 
     function submit() {
         if (disabled) return;
-        const result = onSend(draft);
+        const result = replyTarget
+            ? onSend(draft, {
+                  replyTo: {
+                      eventId: replyTarget.eventId,
+                      pinnedVersion: replyTarget.versionN,
+                  },
+              })
+            : onSend(draft);
         if (result.ok) {
             onDraftChange("");
             setRefusal(null);
+            if (replyTarget) {
+                onCancelReply?.();
+            }
         } else {
             setRefusal(sendRefusalMessage(result.code));
         }
@@ -102,6 +122,21 @@ export function MessageComposer({
                 <p role="alert" className="mb-2 text-xs text-red-700">
                     {refusal}
                 </p>
+            )}
+            {replyTarget && (
+                <div className="mb-2 flex items-start justify-between gap-2 rounded-xl bg-gray-100/70 px-3 py-1.5 text-xs text-gray-700">
+                    <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">
+                        {formatReplyingBanner(replyTarget)}
+                    </span>
+                    <TextButtonUI
+                        size="icon-xs"
+                        type="button"
+                        aria-label="Cancel reply"
+                        onClick={onCancelReply}
+                    >
+                        <X aria-hidden="true" className="h-3.5 w-3.5" />
+                    </TextButtonUI>
+                </div>
             )}
             <form
                 onSubmit={handleSubmit}

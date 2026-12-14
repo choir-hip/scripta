@@ -680,4 +680,115 @@ describe("MessageItem and event-kind registry", () => {
         expect(iframe?.getAttribute("sandbox")).not.toContain("allow-same-origin");
         expect(iframe?.getAttribute("referrerpolicy")).toBe("no-referrer");
     });
+
+    it("renders plain muted wrapping Re: label for confirmed, pending, sent, and failed replies without echoing body text", () => {
+        const replyBody = "BODY_TEXT_NEVER_IN_RE_LABEL";
+        const { rerender } = render(
+            <MessageItem
+                entry={makeEntry({
+                    state: {
+                        s: "decrypted",
+                        content: {
+                            kind: "text",
+                            body: replyBody,
+                            replyTo: { eventId: "$embed1:home.example", pinnedVersion: 7 },
+                        },
+                        senderKind: "human",
+                        trust: "verified",
+                        shield: { color: "none", code: null, message: null },
+                        caution: null,
+                    },
+                })}
+                ownUserId="@alice:home.example"
+                members={MEMBERS}
+                replyTargetLabel="Quarterly Brief"
+            />,
+        );
+
+        const label = screen.getByText("Re: Quarterly Brief, version 7");
+        expect(label).toHaveClass("text-xs", "text-gray-500", "break-words", "[overflow-wrap:anywhere]");
+        expect(label.className).not.toContain("rounded-full");
+        expect(label.textContent).not.toContain(replyBody);
+        expect(screen.getByText(replyBody)).toBeInTheDocument();
+
+        // Out-of-window fallback
+        rerender(
+            <MessageItem
+                entry={makeEntry({
+                    state: {
+                        s: "decrypted",
+                        content: {
+                            kind: "text",
+                            body: replyBody,
+                            replyTo: { eventId: "$missing:home.example", pinnedVersion: 7 },
+                        },
+                        senderKind: "human",
+                        trust: "verified",
+                        shield: { color: "none", code: null, message: null },
+                        caution: null,
+                    },
+                })}
+                ownUserId="@alice:home.example"
+                members={MEMBERS}
+                replyTargetLabel={null}
+            />,
+        );
+        expect(screen.getByText("Re: an artifact, version 7")).toBeInTheDocument();
+
+        // Pending (restored from outbox with text: null)
+        rerender(
+            <MessageItem
+                entry={makeEntry({
+                    sender: "@alice:home.example",
+                    state: {
+                        s: "pending",
+                        phase: "queued",
+                        text: null,
+                        replyTo: { eventId: "$ext:home.example", pinnedVersion: null },
+                    },
+                })}
+                ownUserId="@alice:home.example"
+                members={MEMBERS}
+                replyTargetLabel="example.com"
+            />,
+        );
+        expect(screen.getByText("Re: example.com")).toBeInTheDocument();
+        expect(screen.getByText("Sending message…")).toBeInTheDocument();
+
+        // Sent and failed also show Re: label
+        rerender(
+            <MessageItem
+                entry={makeEntry({
+                    sender: "@alice:home.example",
+                    state: {
+                        s: "sent",
+                        text: "Sent reply",
+                        replyTo: { eventId: "$embed1:home.example", pinnedVersion: 4 },
+                    },
+                })}
+                ownUserId="@alice:home.example"
+                members={MEMBERS}
+                replyTargetLabel="Quarterly Brief"
+            />,
+        );
+        expect(screen.getByText("Re: Quarterly Brief, version 4")).toBeInTheDocument();
+
+        rerender(
+            <MessageItem
+                entry={makeEntry({
+                    sender: "@alice:home.example",
+                    state: {
+                        s: "failed",
+                        failure: { code: "not-sent", retryable: true },
+                        text: "Failed reply",
+                        replyTo: { eventId: "$embed1:home.example", pinnedVersion: 4 },
+                    },
+                })}
+                ownUserId="@alice:home.example"
+                members={MEMBERS}
+                replyTargetLabel={null}
+            />,
+        );
+        expect(screen.getByText("Re: an artifact, version 4")).toBeInTheDocument();
+    });
 });

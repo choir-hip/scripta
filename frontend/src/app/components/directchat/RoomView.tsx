@@ -19,9 +19,14 @@ import {
     buildAgentSystemNotices,
     type AgentSystemNotice,
 } from "@/app/lib/chat/agentActions";
+import {
+    buildEmbedLabelIndex,
+    type ReplyTargetInfo,
+} from "@/app/lib/chat/embeds/replyLabel";
 import { isAgentUser } from "@/app/lib/chat/eventKinds";
 import type { RoomActionResult } from "@/app/lib/chat/roomActions";
 import type {
+    EmbedReplyRef,
     MemberState,
     RoomAgentState,
     RoomSummary,
@@ -29,7 +34,7 @@ import type {
     TimelineEntry,
     TimelineView,
 } from "@/app/lib/chat/model";
-import type { SendRefusal } from "@/app/lib/chat/client";
+import type { SendRefusal, SendTextOptions } from "@/app/lib/chat/client";
 import { EmptyState } from "@/app/components/ui/empty-state";
 import {
     DropdownMenu,
@@ -77,6 +82,7 @@ interface RoomViewProps {
     onDraftChange: (value: string) => void;
     onSend: (
         text: string,
+        options?: SendTextOptions,
     ) => { readonly ok: true; readonly key: string } | { readonly ok: false; readonly code: SendRefusal };
     onRetrySend: (key: string) => void;
     onDiscardSend: (key: string) => void;
@@ -201,6 +207,12 @@ export function RoomView({
     const [scrollBottomRoomId, setScrollBottomRoomId] = useState<string | null>(
         null,
     );
+    const [replyState, setReplyState] = useState<{
+        readonly roomId: string;
+        readonly target: ReplyTargetInfo;
+    } | null>(null);
+    const replyTarget =
+        replyState?.roomId === room.roomId ? replyState.target : null;
     const scrollRef = useRef<HTMLDivElement | null>(null);
     const nearBottomRef = useRef(true);
     const mountedRef = useRef(true);
@@ -230,6 +242,10 @@ export function RoomView({
         hideAgentsProp ?? Boolean(localHideAgents[room.roomId]);
     const memberCount = room.joinedCount ?? humanMembers.length;
     const entries = useMemo(() => timeline?.entries ?? [], [timeline]);
+    const embedLabels = useMemo(
+        () => buildEmbedLabelIndex(entries),
+        [entries],
+    );
     const visibleEntries = useMemo(
         () =>
             hideAgents
@@ -305,6 +321,7 @@ export function RoomView({
         acceptAgentOpRef.current += 1;
         setAcceptingAgentId(null);
         setAgentIdentityError(null);
+        setReplyState(null);
     }, [room.roomId]);
 
     const visibleAgentNotices = useMemo(() => {
@@ -682,6 +699,22 @@ export function RoomView({
                                             currentDay !== null &&
                                             currentDay !== prevDay &&
                                             entry.ts !== null;
+                                        const entryReplyTo:
+                                            | EmbedReplyRef
+                                            | undefined =
+                                            entry.state.s === "decrypted" &&
+                                            entry.state.content.kind === "text"
+                                                ? entry.state.content.replyTo
+                                                : entry.state.s === "pending" ||
+                                                    entry.state.s === "sent" ||
+                                                    entry.state.s === "failed"
+                                                  ? entry.state.replyTo
+                                                  : undefined;
+                                        const replyTargetLabel = entryReplyTo
+                                            ? (embedLabels.get(
+                                                  entryReplyTo.eventId,
+                                              ) ?? null)
+                                            : null;
 
                                         return (
                                             <div
@@ -707,6 +740,21 @@ export function RoomView({
                                                     roomAgents={room.agents}
                                                     resolveArtifactEmbed={
                                                         resolveArtifactEmbed
+                                                    }
+                                                    replyTargetLabel={
+                                                        replyTargetLabel
+                                                    }
+                                                    onReplyToEmbed={
+                                                        room.membership ===
+                                                        "join"
+                                                            ? (target) =>
+                                                                  setReplyState(
+                                                                      {
+                                                                          roomId: room.roomId,
+                                                                          target,
+                                                                      },
+                                                                  )
+                                                            : undefined
                                                     }
                                                     onRetrySend={onRetrySend}
                                                     onDiscardSend={onDiscardSend}
@@ -888,6 +936,8 @@ export function RoomView({
                 draft={draft}
                 onDraftChange={onDraftChange}
                 onSend={onSend}
+                replyTarget={replyTarget}
+                onCancelReply={() => setReplyState(null)}
                 identityChangePaused={mergedIdentityChanged.length > 0}
             />
 

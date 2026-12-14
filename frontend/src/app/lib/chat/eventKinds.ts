@@ -9,10 +9,11 @@
 // refused event strings.
 
 import type { CryptoError, DecryptOutcome, SenderTrust, Shield } from "./cryptoPortTypes";
+import { isPinnedVersion } from "./embeds/replyLabel";
 import { ARTIFACT_EMBED_EVENT_TYPE, validateArtifactEmbed } from "./embeds/validateEmbed";
 import { own, type JsonObject } from "./matrix/http";
-import { isUserId } from "./matrix/validate";
-import type { ContentKind, EventState, RoomAgentState, SenderKind } from "./model";
+import { isEventId, isUserId } from "./matrix/validate";
+import type { ContentKind, EmbedReplyRef, EventState, RoomAgentState, SenderKind } from "./model";
 import { isConfirmedAgentOwner, isObject, type StoredAgentPrincipal } from "./roomState";
 
 export const AGENT_LOCALPART_RE = /^a[a-z2-7]{20}$/;
@@ -94,6 +95,23 @@ export interface ClassifyOptions {
     readonly trust?: SenderTrust;
 }
 
+function parseReplyTo(relates: unknown): EmbedReplyRef | undefined {
+    if (!isObject(relates)) return undefined;
+    const inReplyTo = own(relates, "m.in_reply_to");
+    if (!isObject(inReplyTo)) return undefined;
+    const eventId = own(inReplyTo, "event_id");
+    if (!isEventId(eventId)) return undefined;
+    const pin = own(relates, "x.artifact.pin");
+    let pinnedVersion: number | null = null;
+    if (isObject(pin)) {
+        const n = own(pin, "n");
+        if (isPinnedVersion(n)) {
+            pinnedVersion = n;
+        }
+    }
+    return { eventId, pinnedVersion };
+}
+
 /** The kind of a decrypted event. */
 export function classify(
     type: string,
@@ -138,7 +156,10 @@ export function classify(
     if (isObject(relates) && own(relates, "rel_type") === "m.replace") return { kind: "unsupported", type: "m.replace" };
     const body = own(content as JsonObject, "body");
     if (own(content as JsonObject, "msgtype") !== "m.text" || typeof body !== "string") return { kind: "unsupported", type };
-    return { kind: "text", body: displayable(body) };
+    const replyTo = parseReplyTo(relates);
+    return replyTo !== undefined
+        ? { kind: "text", body: displayable(body), replyTo }
+        : { kind: "text", body: displayable(body) };
 }
 
 export interface OutcomeStateOptions {

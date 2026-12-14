@@ -93,6 +93,11 @@ export type AgentRefusalReason =
     | TrustRefusalReason
     | "unknown-sender";
 
+export interface EmbedReplyRef {
+    readonly eventId: string;
+    readonly pinnedVersion: number | null;
+}
+
 /**
  * The kinds a decrypted event can be (the event-kind registry, design D.7,
  * extended by S6 D.5). Only `text` from a `human` sender renders as a human
@@ -102,7 +107,7 @@ export type AgentRefusalReason =
  * event text.
  */
 export type ContentKind =
-    | { readonly kind: "text"; readonly body: string }
+    | { readonly kind: "text"; readonly body: string; readonly replyTo?: EmbedReplyRef }
     | { readonly kind: "embed"; readonly embed: ArtifactEmbedContent; readonly ownerConfirmed: boolean }
     | { readonly kind: "agent-refused"; readonly reason: AgentRefusalReason }
     | { readonly kind: "agent-content"; readonly type: string }
@@ -146,10 +151,10 @@ export type SendFailure =
 
 export type EventState =
     /** Ours, not yet acknowledged by the server. `text` is null after a reload: the text is not kept on this device. */
-    | { readonly s: "pending"; readonly phase: "queued" | "encrypting" | "sending" | "waiting"; readonly text: string | null }
-    | { readonly s: "failed"; readonly failure: SendFailure; readonly text: string | null }
+    | { readonly s: "pending"; readonly phase: "queued" | "encrypting" | "sending" | "waiting"; readonly text: string | null; readonly replyTo?: EmbedReplyRef }
+    | { readonly s: "failed"; readonly failure: SendFailure; readonly text: string | null; readonly replyTo?: EmbedReplyRef }
     /** Sent; the server's copy has not come back in a sync yet. */
-    | { readonly s: "sent"; readonly text: string | null }
+    | { readonly s: "sent"; readonly text: string | null; readonly replyTo?: EmbedReplyRef }
     /** Encrypted, not decrypted yet. */
     | { readonly s: "encrypted" }
     | {

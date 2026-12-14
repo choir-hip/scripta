@@ -388,6 +388,40 @@ describe("ArtifactEmbedCard and embed hosts (S6 F2)", () => {
         expect(hostEl).toHaveClass("[overflow-wrap:anywhere]");
         expect(screen.queryByText(/hidden/)).toBeNull();
     });
+
+    it("renders a plain Reply TextButtonUI when onReply is provided and omits it otherwise", async () => {
+        const user = userEvent.setup();
+        const onReply = vi.fn();
+        const { rerender } = render(
+            <ArtifactEmbedCard
+                embed={makeEmbed()}
+                ownerConfirmed={true}
+                members={MEMBERS}
+                trust="verified"
+                ts={null}
+                caution={null}
+                originConfig={SUBDOMAIN_CONFIG}
+            />,
+        );
+        expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
+
+        rerender(
+            <ArtifactEmbedCard
+                embed={makeEmbed()}
+                ownerConfirmed={true}
+                members={MEMBERS}
+                trust="verified"
+                ts={null}
+                caution={null}
+                originConfig={SUBDOMAIN_CONFIG}
+                onReply={onReply}
+            />,
+        );
+        const replyBtn = screen.getByRole("button", { name: "Reply" });
+        expect(replyBtn).toHaveAttribute("type", "button");
+        await user.click(replyBtn);
+        expect(onReply).toHaveBeenCalledTimes(1);
+    });
 });
 
 describe("AgentRefusedLine", () => {

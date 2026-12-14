@@ -15,9 +15,10 @@
 // client starts over with an initial sync rather than resume with a room
 // missing.
 
+import { isValidEmbedReplyRef } from "./embeds/replyLabel";
 import { own, type JsonObject } from "./matrix/http";
 import { isCount, isEventId, isRoomId, isToken, isTxnId, isUserId } from "./matrix/validate";
-import type { StoreErrorCode } from "./model";
+import type { EmbedReplyRef, StoreErrorCode } from "./model";
 import { isMembership, isObject, LIMITS, MAX_AGENT_GRANT_AGENTS, type RoomRecord, type StoredEvent } from "./roomState";
 
 /** The record format. A store written in another version is read as empty (the client syncs from the start). */
@@ -43,6 +44,8 @@ export interface OutboxRecord {
     readonly seq: number;
     /** The `m.room.encrypted` content `encryptRoomEvent` returned: sent as it is, again, on every retry. */
     readonly content: JsonObject;
+    /** Optional reply target and pinned version preserved for pending/retry display across reload. */
+    readonly replyTo?: EmbedReplyRef;
 }
 
 export interface Snapshot {
@@ -145,7 +148,12 @@ export function checkRoom(raw: unknown): RoomRecord | null {
 export function checkOutbox(raw: unknown): OutboxRecord | null {
     if (!isObject(raw)) return null;
     const r = raw as Record<string, unknown>;
-    return isTxnId(r.txnId) && isRoomId(r.roomId) && isCount(r.seq, Number.MAX_SAFE_INTEGER) && isObject(r.content) ? (raw as unknown as OutboxRecord) : null;
+    if (!isTxnId(r.txnId) || !isRoomId(r.roomId) || !isCount(r.seq, Number.MAX_SAFE_INTEGER) || !isObject(r.content)) {
+        return null;
+    }
+    const replyTo = own(r, "replyTo");
+    if (replyTo !== undefined && !isValidEmbedReplyRef(replyTo)) return null;
+    return raw as unknown as OutboxRecord;
 }
 
 function checkMeta(raw: unknown): Meta | null {

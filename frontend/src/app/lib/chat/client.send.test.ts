@@ -617,3 +617,170 @@ describe("no plaintext leaves memory", () => {
         await h.client.stop();
     });
 });
+
+describe("version-pinned replies to artifact embeds (S6 F4)", () => {
+    it("refuses malformed replyTo references before queuing anything", async () => {
+        const h = await harness();
+        await started(h);
+        expect(
+            h.client.sendText(ROOM, "hi", { replyTo: { eventId: "not-an-event", pinnedVersion: 7 } }),
+        ).toEqual({ ok: false, code: "invalid-reply" });
+        expect(
+            h.client.sendText(ROOM, "hi", { replyTo: { eventId: "$embed1:hs.example", pinnedVersion: 0 } }),
+        ).toEqual({ ok: false, code: "invalid-reply" });
+        expect(
+            h.client.sendText(ROOM, "hi", { replyTo: { eventId: "$embed1:hs.example", pinnedVersion: 1.5 } }),
+        ).toEqual({ ok: false, code: "invalid-reply" });
+        expect(own(h)).toHaveLength(0);
+        await h.client.stop();
+    });
+
+    it("encrypts pinned reply with m.relates_to + x.artifact.pin, excludes agents, preserves replyTo on echo", async () => {
+        const AGENT = "@aaaaaaaaaaaaaaaaaaaaa:hs.example";
+        const h = await harness({
+            members: () => ({
+                json: {
+                    chunk: [
+                        memberEvent(USER, "join"),
+                        memberEvent(BOB, "join"),
+                        memberEvent(AGENT, "join"),
+                    ],
+                },
+            }),
+        });
+        await started(h, initialRoom("s1", [
+            memberEvent(USER, "join"),
+            memberEvent(BOB, "join"),
+            memberEvent(AGENT, "join"),
+        ]));
+
+        const body = secret("Looks solid on v7 SECRET-REPLY-PIN");
+        const sent = h.client.sendText(ROOM, body, {
+            replyTo: { eventId: "$embed1:hs.example", pinnedVersion: 7 },
+        });
+        expect(sent.ok).toBe(true);
+        expect(own(h)[0]).toEqual({
+            s: "pending",
+            phase: "encrypting",
+            text: body,
+            replyTo: { eventId: "$embed1:hs.example", pinnedVersion: 7 },
+        });
+
+        await h.until(() => own(h)[0]?.s === "sent", "sent");
+        expect(own(h)[0]).toEqual({
+            s: "sent",
+            text: body,
+            replyTo: { eventId: "$embed1:hs.example", pinnedVersion: 7 },
+        });
+
+        const input = h.port.callsOf("encryptRoomEvent")[0][0] as EncryptInput;
+        expect(input).toEqual({
+            roomId: ROOM,
+            members: [USER, BOB],
+            type: "m.room.message",
+            content: {
+                msgtype: "m.text",
+                body,
+                "m.mentions": {},
+                "m.relates_to": {
+                    "m.in_reply_to": { event_id: "$embed1:hs.example" },
+                    "x.artifact.pin": { n: 7 },
+                },
+            },
+        });
+        expect(h.port.callsOf("prepareRoom")[0]).toEqual([ROOM, [USER, BOB]]);
+
+        const put = sends(h)[0];
+        const txnId = txnOf(put.path);
+        h.syncs.push(syncBody("s2", {
+            join: {
+                [ROOM]: joined({
+                    timeline: [{
+                        type: "m.room.encrypted",
+                        event_id: "$reply1:hs.example",
+                        sender: USER,
+                        origin_server_ts: 12,
+                        content: JSON.parse(put.body as string),
+                        unsigned: { transaction_id: txnId },
+                    }],
+                }),
+            },
+        }));
+        await h.until(() => own(h).length === 0, "echo reconciled");
+        expect(h.client.timeline(ROOM)?.entries.at(-1)).toMatchObject({
+            eventId: "$reply1:hs.example",
+            state: {
+                s: "decrypted",
+                senderKind: "human",
+                content: {
+                    kind: "text",
+                    body,
+                    replyTo: { eventId: "$embed1:hs.example", pinnedVersion: 7 },
+                },
+            },
+        });
+        await h.client.stop();
+    });
+
+    it("omits x.artifact.pin completely when pinnedVersion is null (external URL embed)", async () => {
+        const h = await harness();
+        await started(h);
+        const body = "Checking the external link";
+        const sent = h.client.sendText(ROOM, body, {
+            replyTo: { eventId: "$ext1:hs.example", pinnedVersion: null },
+        });
+        expect(sent.ok).toBe(true);
+        await h.until(() => own(h)[0]?.s === "sent", "sent");
+
+        const input = h.port.callsOf("encryptRoomEvent")[0][0] as EncryptInput;
+        expect(input.content).toEqual({
+            msgtype: "m.text",
+            body,
+            "m.mentions": {},
+            "m.relates_to": {
+                "m.in_reply_to": { event_id: "$ext1:hs.example" },
+            },
+        });
+        expect("x.artifact.pin" in (input.content["m.relates_to"] as Record<string, unknown>)).toBe(false);
+        await h.client.stop();
+    });
+
+    it("preserves replyTo and pin across outbox persistence and restart", async () => {
+        const store = new InspectableIdbStore();
+        const h = await harness({ store });
+        await started(h);
+        h.sends.push(() => new Promise(() => undefined));
+        h.client.sendText(ROOM, "Will survive reload", {
+            replyTo: { eventId: "$embed7:hs.example", pinnedVersion: 7 },
+        });
+        await h.until(() => sends(h).length === 1, "PUT in flight");
+        const txnId = txnOf(sends(h)[0].path);
+        const rawBody = sends(h)[0].body as string;
+        await h.client.stop();
+
+        // Outbox holds replyTo metadata without any message text.
+        expect(store.dump()).not.toContain("Will survive reload");
+        const snap = await store.load();
+        expect(snap.ok && snap.value.outbox[0]?.replyTo).toEqual({
+            eventId: "$embed7:hs.example",
+            pinnedVersion: 7,
+        });
+
+        // Restart client from the same store; pending restored entry keeps replyTo and resends the same ciphertext.
+        const h2 = await harness({ store, port: h.port });
+        h2.sends.push(() => new Promise(() => undefined));
+        await started(h2, syncBody("s2", {}), [1000]);
+        expect(own(h2)).toEqual([
+            {
+                s: "pending",
+                phase: "sending",
+                text: null,
+                replyTo: { eventId: "$embed7:hs.example", pinnedVersion: 7 },
+            },
+        ]);
+        await h2.until(() => sends(h2).length === 1, "resent");
+        expect(txnOf(sends(h2)[0].path)).toBe(txnId);
+        expect(sends(h2)[0].body).toBe(rawBody);
+        await h2.client.stop();
+    });
+});

@@ -16,6 +16,7 @@
 // - No join, no mention, no media, presence or typing call exists here.
 
 import type { ChatCryptoPort, CryptoError, CryptoErrorCode, DecryptOutcome, SyncInput, SyncOutput } from "./cryptoPortTypes";
+import { isValidEmbedReplyRef } from "./embeds/replyLabel";
 import { classify, classifySender, decryptErrorAction, failClosed, filterAgentRecipients, isAgentUser, outcomeState, shieldFor, type SenderClassifier } from "./eventKinds";
 import { isCryptoStop, sendErrorAction, sendTransportAction, syncErrorAction, transportAction, type SyncErrorAction } from "./decisions";
 import * as api from "./matrix/api";
@@ -28,6 +29,7 @@ import type {
     ChatEvent,
     ChatListener,
     ChatLogger,
+    EmbedReplyRef,
     EventState,
     MemberState,
     RoomSummary,
@@ -198,6 +200,8 @@ interface Outgoing {
     stored: boolean;
     /** The recipients its ciphertext (`content`) was made for; null when unknown (restored from the outbox). */
     recipients: string[] | null;
+    /** Optional reply target and pinned artifact version. */
+    readonly replyTo?: EmbedReplyRef;
 }
 
 /** One message's budget of rounds while its recipients keep changing (`Tuning.recipientRounds`). */
@@ -208,7 +212,11 @@ interface Rounds {
     fetches: number;
 }
 
-export type SendRefusal = "not-running" | "unknown-room" | "not-joined" | "room-not-encrypted" | "room-encryption-pending" | "room-unsupported" | "empty" | "too-long" | "invalid-text" | "storage-full";
+export interface SendTextOptions {
+    readonly replyTo?: EmbedReplyRef;
+}
+
+export type SendRefusal = "not-running" | "unknown-room" | "not-joined" | "room-not-encrypted" | "room-encryption-pending" | "room-unsupported" | "empty" | "too-long" | "invalid-text" | "invalid-reply" | "storage-full";
 
 /** `cancelled`: a `stop()` came while the start waited for the previous run or read the store; nothing runs. */
 export type StartResult = { readonly ok: true } | { readonly ok: false; readonly code: "already-running" | "not-signed-in" | "client-store" | "cancelled" };
@@ -1221,7 +1229,7 @@ export class ChatClient {
      * well-formed. The text stays in memory only. The content sent is
      * `m.text` with an empty `m.mentions`: `@` is plain text.
      */
-    sendText(roomId: string, text: string): { ok: true; key: string } | { ok: false; code: SendRefusal } {
+    sendText(roomId: string, text: string, options?: SendTextOptions): { ok: true; key: string } | { ok: false; code: SendRefusal } {
         if (!this.#running) return { ok: false, code: "not-running" };
         const room = this.#rooms.get(roomId);
         if (room === undefined) return { ok: false, code: "unknown-room" };
@@ -1240,8 +1248,17 @@ export class ChatClient {
         if (typeof text !== "string" || text.trim().length === 0) return { ok: false, code: "empty" };
         if (!text.isWellFormed()) return { ok: false, code: "invalid-text" };
         if (new TextEncoder().encode(text).length > MAX_TEXT_BYTES) return { ok: false, code: "too-long" };
+        let replyTo: EmbedReplyRef | undefined;
+        if (options?.replyTo !== undefined) {
+            if (!isValidEmbedReplyRef(options.replyTo)) return { ok: false, code: "invalid-reply" };
+            replyTo = {
+                eventId: options.replyTo.eventId,
+                pinnedVersion: options.replyTo.pinnedVersion,
+            };
+        }
         const txnId = api.newTxnId();
-        const m: Outgoing = { key: `local:${txnId}`, roomId, txnId, seq: ++this.#seq, text, content: null, state: { s: "pending", phase: "queued", text }, attempts: 0, eventId: null, echoed: false, refed: false, stored: false, recipients: null };
+        const state: EventState = replyTo !== undefined ? { s: "pending", phase: "queued", text, replyTo } : { s: "pending", phase: "queued", text };
+        const m: Outgoing = { key: `local:${txnId}`, roomId, txnId, seq: ++this.#seq, text, content: null, state, attempts: 0, eventId: null, echoed: false, refed: false, stored: false, recipients: null, replyTo };
         this.#queue(roomId).push(m);
         this.#updateUnsent();
         this.#emit({ type: "send-state", roomId, key: m.key });
@@ -1299,14 +1316,16 @@ export class ChatClient {
             }
             this.#seq = Math.max(this.#seq, rec.seq);
             // The text was not kept: the entry says "sending", without it.
-            this.#queue(rec.roomId).unshift({ key: `local:${rec.txnId}`, roomId: rec.roomId, txnId: rec.txnId, seq: rec.seq, text: null, content: rec.content, state: { s: "pending", phase: "queued", text: null }, attempts: 0, eventId: null, echoed: false, refed: false, stored: true, recipients: null });
+            const replyTo = rec.replyTo !== undefined ? { eventId: rec.replyTo.eventId, pinnedVersion: rec.replyTo.pinnedVersion } : undefined;
+            const state: EventState = replyTo !== undefined ? { s: "pending", phase: "queued", text: null, replyTo } : { s: "pending", phase: "queued", text: null };
+            this.#queue(rec.roomId).unshift({ key: `local:${rec.txnId}`, roomId: rec.roomId, txnId: rec.txnId, seq: rec.seq, text: null, content: rec.content, state, attempts: 0, eventId: null, echoed: false, refed: false, stored: true, recipients: null, replyTo });
         }
         for (const q of this.#queues.values()) q.sort((a, b) => a.seq - b.seq);
         this.#updateUnsent();
     }
 
-    #setSendState(m: Outgoing, state: EventState): void {
-        m.state = state;
+    #setSendState(m: Outgoing, state: Extract<EventState, { s: "pending" | "sent" | "failed" }>): void {
+        m.state = m.replyTo !== undefined ? { ...state, replyTo: m.replyTo } : state;
         this.#emit({ type: "send-state", roomId: m.roomId, key: m.key });
         this.#emit({ type: "timeline", roomId: m.roomId });
     }
@@ -1444,7 +1463,19 @@ export class ChatClient {
             if (!prepared.ok) return this.#cryptoSendFailed(m, prepared.error, gen);
         }
         // Encrypted for exactly the list just checked (no await since).
-        const enc = await this.#crypto.encryptRoomEvent({ roomId: m.roomId, members, type: "m.room.message", content: { msgtype: "m.text", body: m.text as string, "m.mentions": {} } });
+        const payload: JsonObject =
+            m.replyTo !== undefined
+                ? {
+                      msgtype: "m.text",
+                      body: m.text as string,
+                      "m.mentions": {},
+                      "m.relates_to": {
+                          "m.in_reply_to": { event_id: m.replyTo.eventId },
+                          ...(m.replyTo.pinnedVersion !== null ? { "x.artifact.pin": { n: m.replyTo.pinnedVersion } } : {}),
+                      },
+                  }
+                : { msgtype: "m.text", body: m.text as string, "m.mentions": {} };
+        const enc = await this.#crypto.encryptRoomEvent({ roomId: m.roomId, members, type: "m.room.message", content: payload });
         // Kept whatever happened meanwhile: the only copy of this ciphertext. A stop now sends it after the restart (checked again first), never encrypting it again unless the members changed.
         if (enc.ok) {
             m.content = enc.value.content as JsonObject;
@@ -1540,7 +1571,11 @@ export class ChatClient {
             }
             if (m.stored) break;
             // Before the request: a reload after it resends the same ciphertext under the same id.
-            const kept = await this.#store.putOutbox({ txnId: m.txnId, roomId: m.roomId, seq: m.seq, content });
+            const outboxRecord: OutboxRecord =
+                m.replyTo !== undefined
+                    ? { txnId: m.txnId, roomId: m.roomId, seq: m.seq, content, replyTo: m.replyTo }
+                    : { txnId: m.txnId, roomId: m.roomId, seq: m.seq, content };
+            const kept = await this.#store.putOutbox(outboxRecord);
             if (gen !== this.#gen) return false;
             if (!kept.ok) {
                 this.#log({ event: "outbox-write-failed", code: kept.code, count: null });
