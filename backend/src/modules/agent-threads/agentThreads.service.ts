@@ -202,3 +202,12 @@ export type {
   DeliverEmbedJobRunner,
   GatewayDeliveryResult,
 } from "./agentThreads.jobs";
+export {
+  createNativeAgentCryptoPort,
+  deriveAgentPrincipalStorePassphrase,
+  readNativeCryptoConfig,
+} from "./agentThreads.nativeCrypto";
+export type {
+  CreateNativeAgentCryptoPortResult,
+  NativeAgentCryptoConfig,
+} from "./agentThreads.nativeCrypto";
