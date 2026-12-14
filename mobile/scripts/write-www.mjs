@@ -1,26 +1,39 @@
-// Writes www/server.js: the server URL the offline page retries, the same
-// one capacitor.config.ts loads (APP_SERVER_URL, or the older MIKE_SERVER_URL
-// that existing builds set; default staging).
+// Writes www/server.js: optional enterprise MDM single-server override
+// (APP_SERVER_URL, or the older MIKE_SERVER_URL that existing builds set).
+// When neither is set, writes `null` so the mobile binary boots from the
+// signed local bundle and lets the user choose their organisation's server.
 import { writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-export const DEFAULT_SERVER_URL = "https://choir-ip.com";
-
 /**
- * The server the app loads. APP_SERVER_URL is the name to use; MIKE_SERVER_URL
- * keeps working for the builds and scripts that already set it, and loses to
- * APP_SERVER_URL when both are set. capacitor.config.ts repeats this (it is
- * compiled on its own by the Capacitor CLI); server-url.test.mjs keeps the two
- * in step.
+ * Optional enterprise MDM server override from environment variables.
+ * Returns `null` when neither APP_SERVER_URL nor MIKE_SERVER_URL is set.
+ * APP_SERVER_URL wins when both are set. Refuses non-URLs, non-http(s)
+ * protocols, and embedded credentials (userinfo).
+ *
+ * capacitor.config.ts repeats this logic (it is compiled on its own by the
+ * Capacitor CLI); server-url.test.mjs keeps the two in step.
  */
 export function serverUrlFromEnv(env) {
-  const url = (env.APP_SERVER_URL || env.MIKE_SERVER_URL || DEFAULT_SERVER_URL).replace(/\/+$/, "");
-  new URL(url); // refuse anything that is not a URL
-  return url;
+  const raw = (env.APP_SERVER_URL?.trim() || env.MIKE_SERVER_URL?.trim() || "");
+  if (!raw) return null;
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(`invalid server URL: ${raw}`);
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error(`unsupported server URL protocol: ${parsed.protocol}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("server URL must not include credentials");
+  }
+  return raw.replace(/\/+$/, "");
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const url = serverUrlFromEnv(process.env);
   writeFileSync(new URL("../www/server.js", import.meta.url), `window.APP_SERVER_URL = ${JSON.stringify(url)};\n`);
-  console.log(`www/server.js -> ${url}`);
+  console.log(`www/server.js -> ${url ?? "local-bundle"}`);
 }

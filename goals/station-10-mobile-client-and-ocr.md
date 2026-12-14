@@ -20,12 +20,20 @@ readiness: intent
    and retrieved through hybrid search (trigram + keyword today; pgvector only
    when infrastructure supports it), with extraction provenance and no silent
    blank pages.
-2. **Native mobile** (original Phase 7): an enterprise iOS/Android client
-   (Capacitor) distributed only through firm MDM inside the WireGuard VPN —
-   biometric unlock, immediate background blur, OS-backup exclusion, and no
-   confidential matter text in push notifications. Public store distribution is
-   excluded. Phone-browser/Tailscale access is a separate, immediate usability
-   track, not deferred with native mobile.
+2. **Native mobile** (original Phase 7, superseded on store posture by
+   `goals/mission-21-group-chat.md` Station S7/S10 and `docs/app-store-readiness.md`):
+   a bundled signed iOS/Android Capacitor client for organisation-hosted
+   servers (with optional enterprise MDM single-server override via
+   `APP_SERVER_URL`). By default `mobile/capacitor.config.ts` omits `server.url`
+   so the app boots from its signed local `webDir: "www"` bundle, presents an
+   organisation server-selection screen (`mobile/www/server-select.mjs`), uses
+   one shared native SQLite crypto store via `@mike/chat-crypto`
+   (`D-MOBILE-STORE`, zero WASM in the mobile WebView), enforces
+   `event_id_only` push notifications with iOS NSE / Android data-only local
+   decryption and harmless `"New message"` fallback, declares
+   `ITSAppUsesNonExemptEncryption = true`, and keeps `news.choir.scripta` as a
+   placeholder identifier until S10 owner sign-off. Phone-browser/Tailscale
+   access remains a separate usability track.
 
 ## Constraints to preserve
 
@@ -54,11 +62,27 @@ Ingestion/OCR/retrieval:
 
 Native mobile:
 
-- `mobile/` is a scaffold only: `capacitor.config.ts`, `package.json`,
-  `.gitignore` and a README policy guide. No `ios/`/`android/` native projects;
-  no install, build, sync, simulator or device run has been performed.
-  Biometric unlock, blur, backup exclusion, push and deep links are documented
-  hook points, not code.
+- Mobile (`mobile/`):
+  - `mobile/capacitor.config.ts` omits `server.url` by default to boot the signed
+    local `www/` bundle (with optional `APP_SERVER_URL` / `MIKE_SERVER_URL` MDM
+    override); `mobile/www/index.html`, `mobile/www/server-select.mjs`, and
+    `mobile/www/offline.html` implement organisation server selection without
+    defaulting to `choir-ip.com`.
+  - `mobile/plugins/chat-crypto/` (`@mike/chat-crypto`) provides the native
+    SQLite hybrid crypto plugin interface (App Group shared store with
+    `isExcludedFromBackup = true` on iOS; `noBackupFilesDir` on Android; fails
+    closed until `HybridCryptoFFI` is linked) and `buildEventIdOnlyPusherConfig`.
+  - `mobile/ios-extensions/NotificationService/` (`NotificationService.swift`,
+    `Info.plist`) and `ContentFreePushHandler.kt` provide decrypt-only
+    `event_id_only` push handling with `"New message"` fallback;
+    `mobile/scripts/ios-project.mjs` and `configure-ios.mjs` write
+    `ITSAppUsesNonExemptEncryption = true` and `remote-notification` background
+    mode; `configure-android.mjs` adds `POST_NOTIFICATIONS`.
+  - Unit tests in `mobile/scripts/*.test.mjs` verify URL normalization,
+    bundle/no-WASM invariants, plugin fail-closed/reset-refusal guarantees,
+    and iOS/Android native project configuration. Biometric gate, real-device
+    signing, `HybridCryptoFFI` binary linking, and S10 store credentials remain
+    open until S10 owner sign-off.
 
 ## Observed limits (dated audit observations, not runtime claims)
 
@@ -70,11 +94,11 @@ Native mobile:
 - Unit tests exist (`lib/pdfText.test.ts`, `pdfText.integration.test.ts`,
   `modules/retrieval/__tests__/hybridRetrieval.test.ts`); they pin module
   behavior, not ingestion/retrieval acceptance.
-- The README records that the frontend is not statically exportable as-is
-  (static export forbids server-dependent Next features the frontend currently
-  uses) and that the alternative is a Capacitor `server.url` pointing at the
-  firm-hosted app inside the VPN. This is an open architecture decision — do
-  not enable the static export by default.
+- The export-vs-server-origin decision is settled for chat by `D-MOBILE-STORE`
+  and Mission 21 S7: `mobile/` boots from a signed local `www/` bundle with
+  native SQLite hybrid crypto (`@mike/chat-crypto`), never server-delivered
+  WebView crypto. Optional `APP_SERVER_URL` remains available only for
+  enterprise MDM single-server builds.
 
 ## Unresolved acceptance outcomes
 

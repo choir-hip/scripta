@@ -5,27 +5,42 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>Scripta</title>
     <style>
-      :root { color-scheme: light dark; --bg: #f9fafb; --fg: #111827; --muted: #6b7280; --accent: #0088ff; }
-      @media (prefers-color-scheme: dark) { :root { --bg: #111214; --fg: #f3f4f6; --muted: #9ca3af; } }
+      :root { color-scheme: light dark; --bg: #f9fafb; --fg: #111827; --muted: #6b7280; --accent: #0088ff; --border: rgba(17, 24, 39, 0.14); }
+      @media (prefers-color-scheme: dark) { :root { --bg: #111214; --fg: #f3f4f6; --muted: #9ca3af; --border: rgba(243, 244, 246, 0.16); } }
       body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--fg);
         font: 16px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; padding: env(safe-area-inset-top) 16px env(safe-area-inset-bottom); }
       main { max-width: 360px; text-align: center; }
       h1 { font-size: 22px; margin: 0 0 8px; }
       p { color: var(--muted); margin: 0 0 20px; }
-      button { font: inherit; color: #fff; background: var(--accent); border: 0; border-radius: 999px; padding: 10px 22px; }
+      .actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
+      button { font: inherit; color: #fff; background: var(--accent); border: 0; border-radius: 999px; padding: 10px 22px; cursor: pointer; }
+      button.secondary { color: var(--fg); background: transparent; border: 1px solid var(--border); }
       button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
     </style>
   </head>
   <body>
     <main>
-      <h1>Can't reach the server</h1>
-      <p>Check your connection (and the firm VPN, if you use one), then try again.</p>
-      <button type="button" id="retry">Try again</button>
+      <h1>Can't reach your organisation's server</h1>
+      <p>Check your connection (and your organisation VPN, if required), then try again or choose another server.</p>
+      <div class="actions">
+        <button type="button" id="retry">Try again</button>
+        <button type="button" id="choose-server" class="secondary">Choose server</button>
+      </div>
     </main>
     <script src="server.js"></script>
-    <script>
-      document.getElementById("retry").addEventListener("click", () => {
-        location.replace(window.APP_SERVER_URL || window.MIKE_SERVER_URL || "/");
+    <script type="module">
+      import { readSavedOrgServerUrl } from "./server-select.mjs";
+
+      document.getElementById("retry").addEventListener("click", async () => {
+        const mdm = typeof window.APP_SERVER_URL === "string" && window.APP_SERVER_URL.trim()
+          ? window.APP_SERVER_URL.trim()
+          : null;
+        const saved = mdm ?? (await readSavedOrgServerUrl({ allowLoopbackHttp: true }));
+        location.replace(saved || "./index.html");
+      });
+
+      document.getElementById("choose-server").addEventListener("click", () => {
+        location.replace("./index.html");
       });
     </script>
   </body>

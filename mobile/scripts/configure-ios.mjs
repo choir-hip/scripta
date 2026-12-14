@@ -45,7 +45,16 @@
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
-import { appBundleId, configureAppTarget, hasUiTestTarget, infoPlistBrand, UI_TEST_TARGET_ID } from "./ios-project.mjs";
+import {
+  appBundleId,
+  appEntitlementsPlist,
+  configureAppTarget,
+  hasUiTestTarget,
+  infoPlistBrand,
+  IOS_BACKGROUND_MODES,
+  IOS_ENCRYPTION_COMPLIANCE,
+  UI_TEST_TARGET_ID,
+} from "./ios-project.mjs";
 
 const app = new URL("../ios/App/App/", import.meta.url).pathname;
 const plist = `${app}Info.plist`;
@@ -73,10 +82,20 @@ for (const [key, value] of Object.entries(strings)) {
   if (has(key)) buddy(`Set :${key} ${value}`);
   else buddy(`Add :${key} string ${value}`);
 }
-// Read-aloud keeps playing when the app goes to the background or the phone
-// locks: one audio element in the web view, with lock-screen controls.
+// Export compliance: the app includes its own non-exempt end-to-end encryption.
+for (const [key, value] of Object.entries(IOS_ENCRYPTION_COMPLIANCE)) {
+  if (has(key)) buddy(`Set :${key} ${value}`);
+  else buddy(`Add :${key} bool ${value}`);
+}
+// Read-aloud keeps playing in the background and remote-notification wakes
+// the Notification Service Extension for content-free push decryption.
 if (!has("UIBackgroundModes")) buddy("Add :UIBackgroundModes array");
-if (!/^\s*audio$/m.test(buddy("Print :UIBackgroundModes", true))) buddy("Add :UIBackgroundModes: string audio");
+const existingBackgroundModes = buddy("Print :UIBackgroundModes", true);
+for (const mode of IOS_BACKGROUND_MODES) {
+  if (!new RegExp(`^\\s*${mode}$`, "m").test(existingBackgroundModes)) {
+    buddy(`Add :UIBackgroundModes: string ${mode}`);
+  }
+}
 // The URL scheme: the first URL type is this script's. A project configured
 // under an earlier scheme gets the new one in its place (no routing uses
 // either yet; once the app is in people's hands an old scheme is kept beside
@@ -507,6 +526,8 @@ const MIN_IOS = "18.0";
 // IPHONEOS_DEPLOYMENT_TARGET (iOS 18 is macOS 15 under Catalyst), which is
 // also what the speech plugin's models need.
 const catalystEntitlements = "App/App-MacCatalyst.entitlements";
+const bundleIdentifier = appBundleId(readFileSync(pbxPath, "utf8"));
+writeFileSync(`${app}App.entitlements`, appEntitlementsPlist(bundleIdentifier));
 writeFileSync(
   `${iosApp}${catalystEntitlements}`,
   `<?xml version="1.0" encoding="UTF-8"?>
