@@ -35,7 +35,7 @@ import { fileURLToPath } from "node:url";
 
 export const MIN_SDK = 29;
 export const TARGET_SDK = 36;
-export const PERMISSIONS = ["INTERNET", "RECORD_AUDIO", "MODIFY_AUDIO_SETTINGS", "CAMERA"];
+export const PERMISSIONS = ["INTERNET", "RECORD_AUDIO", "MODIFY_AUDIO_SETTINGS", "CAMERA", "POST_NOTIFICATIONS"];
 
 const xmlEscape = (value) =>
   value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, '\\"').replace(/'/g, "\\'");

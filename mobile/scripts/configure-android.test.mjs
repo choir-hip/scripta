@@ -3,12 +3,15 @@ import { test } from "node:test";
 
 import {
   abisFrom,
+  BACKUP_RULES,
   configureAppGradle,
   configureMainActivity,
   configureManifest,
   configureStrings,
   configureVariables,
+  DATA_EXTRACTION_RULES,
   networkSecurityConfig,
+  PERMISSIONS,
   readBrand,
 } from "./configure-android.mjs";
 
@@ -53,13 +56,17 @@ test("strings.xml takes the brand's name, escaped for Android resources", () => 
 });
 
 test("the manifest gets permissions, the URL scheme and no backups, once", () => {
+  assert.ok(PERMISSIONS.includes("POST_NOTIFICATIONS"));
   const out = configureManifest(MANIFEST, { cleartext: false, scheme: "mike" });
-  for (const permission of ["INTERNET", "RECORD_AUDIO", "MODIFY_AUDIO_SETTINGS", "CAMERA"]) {
+  for (const permission of ["INTERNET", "RECORD_AUDIO", "MODIFY_AUDIO_SETTINGS", "CAMERA", "POST_NOTIFICATIONS"]) {
     assert.equal(out.split(`android.permission.${permission}"`).length, 2, permission);
   }
   assert.match(out, /android:allowBackup="false"/);
   assert.doesNotMatch(out, /android:allowBackup="true"/);
+  assert.match(out, /android:fullBackupContent="@xml\/backup_rules"/);
   assert.match(out, /android:dataExtractionRules="@xml\/data_extraction_rules"/);
+  assert.match(BACKUP_RULES, /<exclude domain="database" path="\." \/>/);
+  assert.match(DATA_EXTRACTION_RULES, /<exclude domain="database" path="\." \/>/);
   assert.match(out, /<data android:scheme="mike" \/>/);
   assert.doesNotMatch(out, /networkSecurityConfig/);
   assert.equal(configureManifest(out, { cleartext: false, scheme: "mike" }), out);

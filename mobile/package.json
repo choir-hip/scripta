@@ -30,6 +30,7 @@
         "@capacitor/core": "^8.7.1",
         "@capacitor/ios": "^8.7.1",
         "@capacitor/preferences": "^8.0.1",
+        "@mike/chat-crypto": "file:plugins/chat-crypto",
         "@mike/files": "file:plugins/files",
         "@mike/speech": "file:plugins/speech"
     },

@@ -1,43 +1,49 @@
-# Scripta Mobile — enterprise iOS/Android shell
+# Scripta Mobile — bundled iOS/Android client
 
-Capacitor shell that packages the Scripta web app as a firm-owned mobile client.
-Distribution is enterprise-only: firm MDM, inside the firm WireGuard VPN. There
-is no public App Store / Google Play track, and none is planned (station-10
-boundary, `goals/station-10-mobile-client-and-ocr.md`).
+Capacitor application that packages the bundled Scripta client for self-hosted
+organisation servers. Distribution targets either firm MDM or public App Store /
+Google Play tracks once Station S10 owner sign-off and independent crypto audit
+are complete (`docs/app-store-readiness.md`).
 
 App identity, display name and deep-link scheme come from
-`packages/brand/brand.json` (`mobile.appId`, `name`, `urlScheme`; the app id
-is a placeholder until the app is published, see `docs/renaming.md`)
-· license AGPL-3.0-only. Progress: `goals/mission-19-ios-app.md`.
+`packages/brand/brand.json` (`mobile.appId`, `name`, `urlScheme`). Note that
+`news.choir.scripta` remains a placeholder (`identifierStatus: "placeholder"`)
+with zero external store records, bundle ID registrations, or push credentials
+until S10 owner sign-off (`docs/renaming.md`). License: AGPL-3.0-only.
+Progress: `goals/mission-19-ios-app.md` and `goals/mission-21-group-chat.md`.
 
-## Status: iOS and Android build and run in the simulator and emulator; not signed, not on a device
+## Status: local bundled shell, native crypto plugin boundary, and NSE/push handlers landed; native FFI binary linking and signing pending
 
-- `capacitor.config.ts` loads the deployed Scripta web app (`server.url`), by
-  default our staging deployment (`https://choir-ip.com`); a firm build sets
-  `APP_SERVER_URL` to its host inside the VPN (`MIKE_SERVER_URL`, the older
-  name, still works; `APP_SERVER_URL` wins when both are set). Only that host renders in the
-  app; other links open in Safari.
-- `www/` holds only the page shown when the server cannot be reached ("Can't
-  reach the server", with a retry).
-- `scripts/configure-ios.mjs` applies the native hardening to the generated
-  project: the app's name, permission prompts, the brand's URL scheme, the app-switcher privacy
-  cover and backup exclusion (below), and the keyboard: no form bar
-  (previous, next, Done) above it, and dragging the page closes it. A
-  tap on the page closes it too (frontend `hooks/useBlurOnOutsideTap.ts`).
-  The web view also bounces vertically (`MIKE_BOUNCE`): Capacitor turns
-  `UIScrollView.bounces` off, which would stop a chat thread, which scrolls
-  the page on a phone, from rubber-banding past its end like Safari does.
-  `ios/` is not committed: a project made before this change only bounces
-  after `npm run ios:configure` and a rebuild of the app (no web deploy can
-  turn it on).
-  On iOS 17 and later the app, not WebKit, makes room for the keyboard: the
-  web view ends just below the keyboard's top edge, so the page's viewport is
-  the space above it plus a 24pt band the keyboard slides over. That band is
-  the chat composer's empty bottom (below its buttons) and its rounded
-  corners, so the keyboard covers no control and nothing shows behind its own
-  rounded corners. WebKit's own handling shrank the page's viewport and,
-  on iOS 27, could leave it short after the keyboard closed, which floated
-  the chat composer above the bottom of the screen.
+- `capacitor.config.ts` omits `server.url` by default so the binary boots
+  directly from the signed local `webDir: "www"` bundle — end-to-end encryption
+  code and keys live inside the signed binary and are never fetched from a
+  remote `server.url` at launch. Enterprise MDM single-server builds may
+  optionally set `APP_SERVER_URL` (or the older `MIKE_SERVER_URL`, with
+  `APP_SERVER_URL` winning when both are set; `serverUrlFromEnv` returns `null`
+  when unset and refuses invalid URLs or embedded credentials).
+- `www/index.html` + `www/server-select.mjs` render the local organisation
+  server-selection sign-in screen (explaining that an organisation hosts its own
+  server with no public consumer chat service, validating HTTPS remote URLs and
+  optional loopback HTTP dev URLs, persisting selection without defaulting to
+  `choir-ip.com`). `www/offline.html` retries the saved organisation server or
+  returns to server selection.
+- `plugins/chat-crypto/` (`@mike/chat-crypto`) provides the local native SQLite
+  hybrid crypto Capacitor plugin (`D-MOBILE-STORE`): one native SQLite store
+  shared between the main app (iOS App Group container `group.<bundleId>` with
+  `isExcludedFromBackup = true`; Android `noBackupFilesDir`) and the notification
+  handler, with zero WebAssembly crypto in the mobile WebView and fail-closed
+  `native_crypto_unavailable` when the Rust FFI binary is not linked.
+- `ios-extensions/NotificationService/` (`NotificationService.swift` +
+  `Info.plist`) and `ContentFreePushHandler.java` implement `event_id_only` push
+  handling (`buildEventIdOnlyPusherConfig`): decrypt-only against the shared
+  store with harmless `"New message"` fallback on any error or timeout.
+- `scripts/configure-ios.mjs` and `scripts/ios-project.mjs` set
+  `ITSAppUsesNonExemptEncryption = true` and `remote-notification` in
+  `UIBackgroundModes`, alongside the app's name, permission prompts, URL scheme,
+  app-switcher privacy cover, backup exclusion, keyboard handling, and Mac
+  Catalyst entitlements. `scripts/configure-android.mjs` adds
+  `POST_NOTIFICATIONS` while preserving `allowBackup="false"`, `backup_rules.xml`,
+  and `data_extraction_rules.xml`.
 - `plugins/speech/` is Scripta's own plugin: dictation with Fluid Speech Mini
   (bundled in the app) or Apple's on-device speech recognition, and read-aloud
   with Phonon (downloaded on request) or Apple's voices (below). The app's
@@ -307,37 +313,42 @@ reports Phonon unavailable. Like the iPhone's Phonon download, these are the
 only requests to a host other than the firm's server, and they carry no user
 content.
 
-## Distribution: MDM only
+## Distribution and store posture: self-hosted organisation client
 
-- Ship through the firm's MDM: Apple Business Manager managed distribution (or
-  equivalent enterprise provisioning) and a private/managed Google Play track
-  or EMM-managed APK. Public store distribution is excluded by policy.
-- Builds are signed with firm-owned certificates; the MDM also enforces device
-  compliance (passcode, encryption, supervised) and pushes the WireGuard
-  profile.
-- The native shells are git-ignored and regenerate from `npx cap add`; keep the
-  firm's hardening edits (below) as a patch series or script so they re-apply.
+- The app ships as a signed local client for organisation-hosted servers (no
+  public consumer chat service), ready for either enterprise MDM distribution or
+  public App Store / Google Play submission once Station S10 owner sign-off,
+  export/licence counsel review, and independent cryptography audit complete
+  (`docs/app-store-readiness.md`).
+- Placeholder identifier `news.choir.scripta` stays un-registered with zero
+  external store records, provisioning profiles, domains, or push keys until S10
+  owner authorization.
+- For enterprise MDM deployments: builds are signed with firm-owned
+  certificates, MDM enforces device compliance and WireGuard profiles, and
+  optional single-server builds may pass `APP_SERVER_URL` at sync time.
+- The native shells (`ios/` and `android/`) are git-ignored and regenerate from
+  `npx cap add`; `scripts/configure-ios.mjs` and `scripts/configure-android.mjs`
+  re-apply hardening, export compliance (`ITSAppUsesNonExemptEncryption = true`),
+  and backup exclusions deterministically.
 
 ### License: AGPL-3.0-only and the corresponding-source plan
 
-Scripta is AGPL-3.0-only (repo root `LICENSE`). Firm plan, deliberately stricter
-than the license floor: for every revision handed to staff (including MDM
-installs), publish — or keep a written, retrievable offer for — the
-corresponding source of the exact deployed revision, plus the local
-native-shell modifications (which live outside git in generated projects).
-Because there is no public store track, the offer stays in the firm's own
-channels. Confirm the final wording with firm counsel.
+Scripta is AGPL-3.0-only (repo root `LICENSE`). Both for MDM builds and any
+future store distribution, keep the corresponding source and generated-shell
+build instructions retrievable alongside the third-party cryptographic notices
+(`docs/app-store-readiness.md`, section 4). Confirm the final store notice and
+source offer text with counsel prior to S10 submission.
 
-## Network: WireGuard VPN
+## Network: Organisation server & optional WireGuard VPN
 
-- The shell is expected to run only with an active WireGuard tunnel to the firm
-  network; the API origin must be a host inside that tunnel.
-- The MDM-pushed VPN profile must route the firm API host and its DNS. If the
-  tunnel is split, the split must still cover the API origin; a full tunnel
-  covers everything.
-- A firm build sets `APP_SERVER_URL` to the Scripta host inside the tunnel. The
-  default (our staging deployment) is for development only; do not ship a
-  build pointed at a public server or run the app off-VPN.
+- By default the app launches the bundled signed UI (`www/index.html`) and asks
+  the user for their organisation's server address (`https://` required for
+  remote servers).
+- In enterprise VPN deployments, the MDM-pushed VPN profile routes the firm API
+  host and DNS, and an optional single-server build may set `APP_SERVER_URL`
+  to the host inside the tunnel. Do not run `http://` cleartext against remote
+  hosts; `configure-android.mjs` clears cleartext config unless an explicit
+  `http://` development override is present.
 
 ### Backend strict private mode (PRIVATE_MODE_ALLOWED_EGRESS_HOSTS)
 
@@ -508,25 +519,27 @@ on Android: matter content does not live on the device — the shell caches only
 session material and non-secret settings; everything else is fetched over the
 VPN per view.
 
-### 4. Push notifications: content rule (not implemented)
+### 4. Push notifications: `event_id_only` and local decryption (`S7b`)
 
-Push is not wired in this scaffold. If the firm adds
-`@capacitor/push-notifications`, payloads must carry neutral text only —
-"New activity" — and never matter names, document titles, client or sender
-identities, or excerpts. Detail is shown only after the app opens behind the
-biometric gate. Example payload:
+Push payloads never carry message plaintext, sender names, or room titles.
+`buildEventIdOnlyPusherConfig` in `@mike/chat-crypto` configures Matrix HTTP
+pushers strictly with `format: "event_id_only"`.
 
-```json
-{
-    "notification": { "title": "Mike", "body": "New activity" },
-    "data": { "route": "mike://assistant" }
-}
-```
+- **iOS (`ios-extensions/NotificationService/NotificationService.swift`)**:
+  `UNNotificationServiceExtension` extracts only `event_id` and `room_id`,
+  attempts strictly read-only / decrypt-only decryption (`hybridNseDecryptRoomEvent`)
+  against the shared App Group SQLite store (`group.<bundleId>`), and always
+  delivers `"New message"` on any missing key, locked store, error, or expiration.
+- **Android (`plugins/chat-crypto/android/.../ContentFreePushHandler.java`)**:
+  Extracts only `event_id`, `room_id`, and `unread_count` from data-only FCM
+  payloads, uses `noBackupFilesDir`, and falls back to `"New message"`.
+  `scripts/configure-android.mjs` declares `POST_NOTIFICATIONS`.
 
-Also have MDM disable lock-screen notification previews for the app as defense
-in depth.
+### 5. Deep links and export compliance
 
-### 5. Deep links: mike:// (declaration + hook point)
+`scripts/configure-ios.mjs` writes `ITSAppUsesNonExemptEncryption = true` and
+`remote-notification` (alongside `audio`) in `UIBackgroundModes`, and generates
+`App.entitlements` with the shared App Group identifier (`group.<bundleId>`).
 
 Targets mirror web routes: `mike://assistant`, `mike://library`,
 `mike://projects/<projectId>`. Routing an incoming URL into the web app is not
@@ -610,28 +623,29 @@ the backend speech proxy:
 | `@capacitor/preferences` | declared | non-secret settings only. |
 | `@capacitor/camera` | declared | scanner input. |
 | `@capacitor/browser` | declared | opens a cited web page or chat link in the in-app Safari view (`SFSafariViewController`) instead of leaving the app; the web side is `frontend/src/app/lib/nativeBrowser.ts`. SafariServices is available to Mac Catalyst apps and the plugin has no Catalyst-specific code, so on the Mac it should present the same view as a sheet (not yet verified on a Mac). If `open` rejects, the web side returns false and the link opens as before (`window.open` goes out through `allowNavigation`, to the default browser). |
+| `@mike/chat-crypto` (`plugins/chat-crypto/`) | installed (ESM + Swift/Java shell; fails closed until `HybridCryptoFFI` binary is linked) | local shared SQLite hybrid crypto port (`D-MOBILE-STORE`), `event_id_only` pusher config, Android data-only push handler. |
 | `@mike/speech` (`plugins/speech/`) | installed, iOS and Android (no voice mode on Android) | dictation with Fluid Speech Mini or Apple's on-device recognition; read-aloud with Phonon or the phone's voices. |
 | `@mike/files` (`plugins/files/`) | installed, iOS; Android registered without methods | downloads through the share sheet. |
 | `@aparajita/capacitor-biometric-auth` | required before ship, not installed | biometric unlock. |
 | `@aparajita/capacitor-secure-storage` | required before ship, not installed | Keychain/Keystore token storage. |
-| `@capacitor/push-notifications` | optional, not installed | push (policy above). |
+| `@capacitor/push-notifications` | optional, not installed | APNs/FCM token registration (paired with `event_id_only` + NSE/data handler). |
 | `@capacitor/ios` | installed | iOS platform. |
 | `@capacitor/android` | installed | Android platform. |
 
 ## Remaining work
 
-- [x] Load the hosted web app (`server.url`) with an offline page.
+- [x] Boot signed local bundle by default (`server.url` omitted) with organisation server selection (`www/server-select.mjs`, `www/index.html`, `www/offline.html`).
+- [x] Implement `@mike/chat-crypto` local plugin boundary, `event_id_only` pusher config, iOS NSE (`NotificationService.swift`), Android `ContentFreePushHandler.java`, and `ITSAppUsesNonExemptEncryption = true`.
 - [x] Generate the iOS shell and apply the hardening by script.
 - [x] Native app-switcher cover and backup exclusion (iOS).
 - [x] On-device dictation with Apple's speech recognition (iOS).
 - [x] Downloads through the share sheet (iOS).
-- [ ] Run on a real iPhone; sign with the firm's profile.
+- [ ] Link built `HybridCryptoFFI.xcframework` (iOS) and `libhybrid_crypto_ffi.so` (Android) into the native projects.
+- [ ] Run on a real iPhone and Android device; sign with owner profiles after S10 sign-off.
 - [ ] Implement the biometric gate and secure token storage.
 - [ ] Implement deep-link routing.
-- [ ] Enforce the push payload rule if push is ever enabled.
+- [ ] Wire APNs/FCM registration and end-to-end `event_id_only` push delivery after S10 owner credentials.
 - [ ] Verify server STT format compatibility on real iOS/Android devices.
 - [x] Generate and harden the Android shell (runs in the emulator).
 - [ ] On-device speech and downloads on Android (the plugins' Android modules).
-- [ ] Firm security audit against the station-10 checklist: device-local
-      storage encrypted, window blurs on background, OS backups exclude
-      matter files.
+- [ ] Complete S10 readiness checklist, independent cryptography audit, and export/licence counsel review (`docs/app-store-readiness.md`).

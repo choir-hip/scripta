@@ -3,7 +3,17 @@ import { test } from "node:test";
 
 import { readFileSync } from "node:fs";
 
-import { appBundleId, configureAppTarget, hasUiTestTarget, infoPlistBrand, UI_TEST_TARGET_ID } from "./ios-project.mjs";
+import {
+  appBundleId,
+  appEntitlementsPlist,
+  appGroupId,
+  configureAppTarget,
+  hasUiTestTarget,
+  infoPlistBrand,
+  IOS_BACKGROUND_MODES,
+  IOS_ENCRYPTION_COMPLIANCE,
+  UI_TEST_TARGET_ID,
+} from "./ios-project.mjs";
 
 const SETTINGS = [
   ['"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]"', "App/App-MacCatalyst.entitlements"],
@@ -139,4 +149,47 @@ test("the repository's brand gives a valid Info.plist without any product name i
       assert.doesNotMatch(text, new RegExp(`\\b${guarded}\\b`, "i"));
     }
   }
+});
+
+test("iOS export compliance, background modes, and App Group entitlements", () => {
+  assert.equal(IOS_ENCRYPTION_COMPLIANCE.ITSAppUsesNonExemptEncryption, true);
+  assert.ok(IOS_BACKGROUND_MODES.includes("audio"));
+  assert.ok(IOS_BACKGROUND_MODES.includes("remote-notification"));
+  assert.equal(appGroupId("news.choir.scripta"), "group.news.choir.scripta");
+  assert.throws(() => appGroupId(" "), /invalid bundle identifier/);
+  assert.throws(() => appGroupId("bad bundle id"), /invalid bundle identifier/);
+
+  const entitlements = appEntitlementsPlist("news.choir.scripta");
+  assert.match(entitlements, /com\.apple\.security\.application-groups/);
+  assert.match(entitlements, /<string>group\.news\.choir\.scripta<\/string>/);
+});
+
+test("configure-ios.mjs writes ITSAppUsesNonExemptEncryption, remote-notification, and backup exclusion", () => {
+  const source = readFileSync(new URL("./configure-ios.mjs", import.meta.url), "utf8");
+  assert.match(source, /IOS_ENCRYPTION_COMPLIANCE/);
+  assert.match(source, /IOS_BACKGROUND_MODES/);
+  assert.match(source, /isExcludedFromBackup = true/);
+  assert.match(source, /appEntitlementsPlist/);
+});
+
+test("iOS device, simulator, and Mac Catalyst CODE_SIGN_ENTITLEMENTS settings apply cleanly and idempotently", () => {
+  const entitlementSettings = [
+    ['"CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]"', "App/App.entitlements"],
+    ['"CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]"', "App/App.entitlements"],
+    ['"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]"', "App/App-MacCatalyst.entitlements"],
+  ];
+  const out = configureAppTarget(generated("news.choir.scripta"), entitlementSettings);
+  for (const [name, value] of entitlementSettings) {
+    assert.equal(count(out, `\t\t\t\t${name} = ${value};\n`), 2, name);
+  }
+  assert.equal(configureAppTarget(out, entitlementSettings), out);
+
+  // Re-saved Xcode form with quoted values is also recognized as already configured.
+  const quoted = out.replaceAll("= App/App.entitlements;", '= "App/App.entitlements";').replaceAll("= App/App-MacCatalyst.entitlements;", '= "App/App-MacCatalyst.entitlements";');
+  assert.equal(configureAppTarget(quoted, entitlementSettings), quoted);
+
+  const source = readFileSync(new URL("./configure-ios.mjs", import.meta.url), "utf8");
+  assert.match(source, /"CODE_SIGN_ENTITLEMENTS\[sdk=iphoneos\*\]".*App\/App\.entitlements/);
+  assert.match(source, /"CODE_SIGN_ENTITLEMENTS\[sdk=iphonesimulator\*\]".*App\/App\.entitlements/);
+  assert.match(source, /"CODE_SIGN_ENTITLEMENTS\[sdk=macosx\*\]".*catalystEntitlements/);
 });

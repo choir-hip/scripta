@@ -5,28 +5,208 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>Scripta</title>
     <style>
-      :root { color-scheme: light dark; --bg: #f9fafb; --fg: #111827; --muted: #6b7280; --accent: #0088ff; }
-      @media (prefers-color-scheme: dark) { :root { --bg: #111214; --fg: #f3f4f6; --muted: #9ca3af; } }
-      body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--fg);
-        font: 16px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; padding: env(safe-area-inset-top) 16px env(safe-area-inset-bottom); }
-      main { max-width: 360px; text-align: center; }
-      h1 { font-size: 22px; margin: 0 0 8px; }
-      p { color: var(--muted); margin: 0 0 20px; }
-      button { font: inherit; color: #fff; background: var(--accent); border: 0; border-radius: 999px; padding: 10px 22px; }
-      button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+      :root {
+        color-scheme: light dark;
+        --bg: #f8fafc;
+        --surface: #ffffff;
+        --surface-border: rgba(15, 23, 42, 0.12);
+        --fg: #0f172a;
+        --muted: #475569;
+        --accent: #0b6ef3;
+        --accent-fg: #ffffff;
+        --danger: #b91c1c;
+        --danger-bg: rgba(185, 28, 28, 0.08);
+        --input-bg: #ffffff;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0c0e12;
+          --surface: #151922;
+          --surface-border: rgba(248, 250, 252, 0.14);
+          --fg: #f8fafc;
+          --muted: #94a3b8;
+          --accent: #2563eb;
+          --accent-fg: #ffffff;
+          --danger: #fca5a5;
+          --danger-bg: rgba(248, 113, 113, 0.14);
+          --input-bg: #0f131b;
+        }
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        background: var(--bg);
+        color: var(--fg);
+        font: 16px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        padding: calc(env(safe-area-inset-top) + 20px) 16px calc(env(safe-area-inset-bottom) + 20px);
+      }
+      main {
+        width: 100%;
+        max-width: 420px;
+        background: var(--surface);
+        border: 1px solid var(--surface-border);
+        border-radius: 20px;
+        padding: 24px;
+      }
+      h1 {
+        font-size: 22px;
+        line-height: 1.25;
+        margin: 0 0 8px;
+      }
+      p {
+        margin: 0 0 16px;
+        color: var(--muted);
+        font-size: 14px;
+      }
+      .field {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        margin-bottom: 14px;
+      }
+      label {
+        font-size: 14px;
+        font-weight: 600;
+      }
+      input[type="url"] {
+        width: 100%;
+        font: inherit;
+        color: var(--fg);
+        background: var(--input-bg);
+        border: 1px solid var(--surface-border);
+        border-radius: 12px;
+        padding: 11px 12px;
+      }
+      input[type="url"]:focus-visible,
+      input[type="checkbox"]:focus-visible,
+      button:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+      .checkbox-row {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+        margin-bottom: 16px;
+        font-size: 13px;
+        color: var(--muted);
+      }
+      .checkbox-row input {
+        margin-top: 3px;
+      }
+      .actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+      }
+      button {
+        font: inherit;
+        font-weight: 600;
+        border: 0;
+        border-radius: 999px;
+        padding: 11px 20px;
+        cursor: pointer;
+      }
+      button.primary {
+        color: var(--accent-fg);
+        background: var(--accent);
+        flex: 1 1 auto;
+      }
+      button.secondary {
+        color: var(--fg);
+        background: transparent;
+        border: 1px solid var(--surface-border);
+      }
+      .error {
+        margin: 0 0 14px;
+        padding: 10px 12px;
+        border-radius: 10px;
+        background: var(--danger-bg);
+        color: var(--danger);
+        font-size: 14px;
+      }
+      .saved-box {
+        border: 1px solid var(--surface-border);
+        border-radius: 14px;
+        padding: 14px;
+        margin-bottom: 16px;
+      }
+      .saved-label {
+        font-size: 12px;
+        color: var(--muted);
+        margin-bottom: 4px;
+      }
+      .saved-url {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 14px;
+        word-break: break-all;
+      }
+      .crypto-note {
+        margin: 16px 0 0;
+        padding-top: 14px;
+        border-top: 1px solid var(--surface-border);
+        font-size: 12px;
+        color: var(--muted);
+      }
     </style>
   </head>
   <body>
-    <main>
-      <h1>Can't reach the server</h1>
-      <p>Check your connection (and the firm VPN, if you use one), then try again.</p>
-      <button type="button" id="retry">Try again</button>
+    <main aria-labelledby="screen-title">
+      <h1 id="screen-title">Connect to your organisation</h1>
+      <p>
+        Each organisation hosts its own private server. There is no public consumer chat service—enter
+        the server address provided by your organisation to sign in.
+      </p>
+
+      <p id="server-error" class="error" role="alert" aria-live="polite" hidden></p>
+
+      <section id="saved-server-card" hidden>
+        <div class="saved-box">
+          <div class="saved-label">Organisation server</div>
+          <div id="saved-server-url" class="saved-url"></div>
+        </div>
+        <div class="actions">
+          <button type="button" id="continue-server" class="primary">Continue to sign in</button>
+          <button type="button" id="change-server" class="secondary">Change server</button>
+        </div>
+      </section>
+
+      <form id="server-form" novalidate>
+        <div class="field">
+          <label for="org-server-url">Organisation server address</label>
+          <input
+            id="org-server-url"
+            name="serverUrl"
+            type="url"
+            inputmode="url"
+            autocomplete="url"
+            autocapitalize="none"
+            spellcheck="false"
+            placeholder="https://chat.example.org"
+            required
+          />
+        </div>
+        <label class="checkbox-row">
+          <input type="checkbox" id="allow-loopback-http" />
+          <span>Allow local development HTTP (localhost / 127.0.0.1 only)</span>
+        </label>
+        <div class="actions">
+          <button type="submit" class="primary">Connect</button>
+        </div>
+      </form>
+
+      <p id="crypto-status" class="crypto-note"></p>
     </main>
+
     <script src="server.js"></script>
-    <script>
-      document.getElementById("retry").addEventListener("click", () => {
-        location.replace(window.APP_SERVER_URL || window.MIKE_SERVER_URL || "/");
-      });
+    <script type="module">
+      import { mountServerSelectApp } from "./server-select.mjs";
+      void mountServerSelectApp(document);
     </script>
   </body>
 </html>

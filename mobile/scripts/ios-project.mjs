@@ -96,3 +96,35 @@ export function infoPlistBrand(brand) {
     urlScheme: brand.urlScheme,
   };
 }
+
+/** Export compliance declaration for non-exempt end-to-end encryption. */
+export const IOS_ENCRYPTION_COMPLIANCE = Object.freeze({
+  ITSAppUsesNonExemptEncryption: true,
+});
+
+/** Required background modes for audio read-aloud and silent/NSE push wakeups. */
+export const IOS_BACKGROUND_MODES = Object.freeze(["audio", "remote-notification"]);
+
+/** Shared App Group identifier linking the main app and Notification Service Extension. */
+export function appGroupId(bundleId) {
+  if (typeof bundleId !== "string" || !bundleId.trim() || /\s/.test(bundleId)) {
+    throw new Error(`invalid bundle identifier: ${bundleId}`);
+  }
+  return `group.${bundleId.trim()}`;
+}
+
+/** App entitlements plist giving the main app and NSE shared App Group store access. */
+export function appEntitlementsPlist(bundleId) {
+  const groupId = appGroupId(bundleId);
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+\t<key>com.apple.security.application-groups</key>
+\t<array>
+\t\t<string>${groupId}</string>
+\t</array>
+</dict>
+</plist>
+`;
+}
