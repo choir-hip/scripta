@@ -558,6 +558,8 @@ writeFileSync(
 {
   const source = readFileSync(pbxPath, "utf8");
   const settings = [
+    ['"CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]"', "App/App.entitlements"],
+    ['"CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]"', "App/App.entitlements"],
     ['"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]"', catalystEntitlements],
     // iOS strips dead code by default and the Mac's Debug build does not.
     // Two Rust static libraries (FluidAudio's NemoTextProcessing and

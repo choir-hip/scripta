@@ -274,15 +274,24 @@ test("iOS NotificationService and Android ContentFreePushHandler are read-only a
     assert.equal(nseCode.includes(forbidden), false, `NSE code must not call ${forbidden}`);
   }
 
-  const pushKt = readFileSync(
-    path.join(MOBILE_ROOT, "plugins/chat-crypto/android/src/main/java/news/choir/chatcrypto/ContentFreePushHandler.kt"),
+  const pushJava = readFileSync(
+    path.join(MOBILE_ROOT, "plugins/chat-crypto/android/src/main/java/news/choir/chatcrypto/ContentFreePushHandler.java"),
     "utf8",
   );
-  assert.match(pushKt, /"event_id"/);
-  assert.match(pushKt, /"room_id"/);
-  assert.match(pushKt, /"unread_count"/);
-  assert.match(pushKt, /"New message"/);
-  assert.match(pushKt, /noBackupFilesDir/);
+  assert.match(pushJava, /"event_id"/);
+  assert.match(pushJava, /"room_id"/);
+  assert.match(pushJava, /"unread_count"/);
+  assert.match(pushJava, /"New message"/);
+  assert.match(pushJava, /getNoBackupFilesDir/);
+
+  const pluginJava = readFileSync(
+    path.join(MOBILE_ROOT, "plugins/chat-crypto/android/src/main/java/news/choir/chatcrypto/ChatCryptoPlugin.java"),
+    "utf8",
+  );
+  assert.match(pluginJava, /x\.megolm\.v1\.aes-sha2\.olm-mlkem768/);
+  assert.match(pluginJava, /cross_signing_reset_forbidden/);
+  assert.match(pluginJava, /native_crypto_unavailable/);
+  assert.match(pluginJava, /getNoBackupFilesDir/);
 
   const pluginSwift = readFileSync(
     path.join(MOBILE_ROOT, "plugins/chat-crypto/ios/Sources/ChatCryptoPlugin/ChatCryptoPlugin.swift"),
@@ -297,4 +306,24 @@ test("iOS NotificationService and Android ContentFreePushHandler are read-only a
     "utf8",
   );
   assert.doesNotMatch(manifestXml, /scripta|mike/i);
+});
+
+test("@mike/chat-crypto SwiftPM manifest and Android Gradle module match Capacitor 8 template conventions", () => {
+  const packageSwift = readFileSync(path.join(MOBILE_ROOT, "plugins/chat-crypto/Package.swift"), "utf8");
+  assert.match(packageSwift, /let package = Package\(\s*name: "MikeChatCrypto"/);
+  assert.match(packageSwift, /\.library\(\s*name: "MikeChatCrypto",\s*targets: \["ChatCryptoPlugin"\]\)/);
+
+  const buildGradle = readFileSync(path.join(MOBILE_ROOT, "plugins/chat-crypto/android/build.gradle"), "utf8");
+  assert.match(buildGradle, /apply plugin: 'com\.android\.library'/);
+  assert.doesNotMatch(buildGradle, /kotlin-android/);
+  assert.doesNotMatch(buildGradle, /kotlinOptions/);
+
+  assert.equal(
+    existsSync(path.join(MOBILE_ROOT, "plugins/chat-crypto/android/src/main/java/news/choir/chatcrypto/ChatCryptoPlugin.kt")),
+    false,
+  );
+  assert.equal(
+    existsSync(path.join(MOBILE_ROOT, "plugins/chat-crypto/android/src/main/java/news/choir/chatcrypto/ContentFreePushHandler.kt")),
+    false,
+  );
 });

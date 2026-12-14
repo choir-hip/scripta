@@ -171,3 +171,25 @@ test("configure-ios.mjs writes ITSAppUsesNonExemptEncryption, remote-notificatio
   assert.match(source, /isExcludedFromBackup = true/);
   assert.match(source, /appEntitlementsPlist/);
 });
+
+test("iOS device, simulator, and Mac Catalyst CODE_SIGN_ENTITLEMENTS settings apply cleanly and idempotently", () => {
+  const entitlementSettings = [
+    ['"CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]"', "App/App.entitlements"],
+    ['"CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]"', "App/App.entitlements"],
+    ['"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]"', "App/App-MacCatalyst.entitlements"],
+  ];
+  const out = configureAppTarget(generated("news.choir.scripta"), entitlementSettings);
+  for (const [name, value] of entitlementSettings) {
+    assert.equal(count(out, `\t\t\t\t${name} = ${value};\n`), 2, name);
+  }
+  assert.equal(configureAppTarget(out, entitlementSettings), out);
+
+  // Re-saved Xcode form with quoted values is also recognized as already configured.
+  const quoted = out.replaceAll("= App/App.entitlements;", '= "App/App.entitlements";').replaceAll("= App/App-MacCatalyst.entitlements;", '= "App/App-MacCatalyst.entitlements";');
+  assert.equal(configureAppTarget(quoted, entitlementSettings), quoted);
+
+  const source = readFileSync(new URL("./configure-ios.mjs", import.meta.url), "utf8");
+  assert.match(source, /"CODE_SIGN_ENTITLEMENTS\[sdk=iphoneos\*\]".*App\/App\.entitlements/);
+  assert.match(source, /"CODE_SIGN_ENTITLEMENTS\[sdk=iphonesimulator\*\]".*App\/App\.entitlements/);
+  assert.match(source, /"CODE_SIGN_ENTITLEMENTS\[sdk=macosx\*\]".*catalystEntitlements/);
+});

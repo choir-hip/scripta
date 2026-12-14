@@ -34,7 +34,7 @@ Progress: `goals/mission-19-ios-app.md` and `goals/mission-21-group-chat.md`.
   handler, with zero WebAssembly crypto in the mobile WebView and fail-closed
   `native_crypto_unavailable` when the Rust FFI binary is not linked.
 - `ios-extensions/NotificationService/` (`NotificationService.swift` +
-  `Info.plist`) and `ContentFreePushHandler.kt` implement `event_id_only` push
+  `Info.plist`) and `ContentFreePushHandler.java` implement `event_id_only` push
   handling (`buildEventIdOnlyPusherConfig`): decrypt-only against the shared
   store with harmless `"New message"` fallback on any error or timeout.
 - `scripts/configure-ios.mjs` and `scripts/ios-project.mjs` set
@@ -530,7 +530,7 @@ pushers strictly with `format: "event_id_only"`.
   attempts strictly read-only / decrypt-only decryption (`hybridNseDecryptRoomEvent`)
   against the shared App Group SQLite store (`group.<bundleId>`), and always
   delivers `"New message"` on any missing key, locked store, error, or expiration.
-- **Android (`plugins/chat-crypto/android/.../ContentFreePushHandler.kt`)**:
+- **Android (`plugins/chat-crypto/android/.../ContentFreePushHandler.java`)**:
   Extracts only `event_id`, `room_id`, and `unread_count` from data-only FCM
   payloads, uses `noBackupFilesDir`, and falls back to `"New message"`.
   `scripts/configure-android.mjs` declares `POST_NOTIFICATIONS`.
@@ -623,7 +623,7 @@ the backend speech proxy:
 | `@capacitor/preferences` | declared | non-secret settings only. |
 | `@capacitor/camera` | declared | scanner input. |
 | `@capacitor/browser` | declared | opens a cited web page or chat link in the in-app Safari view (`SFSafariViewController`) instead of leaving the app; the web side is `frontend/src/app/lib/nativeBrowser.ts`. SafariServices is available to Mac Catalyst apps and the plugin has no Catalyst-specific code, so on the Mac it should present the same view as a sheet (not yet verified on a Mac). If `open` rejects, the web side returns false and the link opens as before (`window.open` goes out through `allowNavigation`, to the default browser). |
-| `@mike/chat-crypto` (`plugins/chat-crypto/`) | installed (ESM + Swift/Kotlin shell; fails closed until `HybridCryptoFFI` binary is linked) | local shared SQLite hybrid crypto port (`D-MOBILE-STORE`), `event_id_only` pusher config, Android data-only push handler. |
+| `@mike/chat-crypto` (`plugins/chat-crypto/`) | installed (ESM + Swift/Java shell; fails closed until `HybridCryptoFFI` binary is linked) | local shared SQLite hybrid crypto port (`D-MOBILE-STORE`), `event_id_only` pusher config, Android data-only push handler. |
 | `@mike/speech` (`plugins/speech/`) | installed, iOS and Android (no voice mode on Android) | dictation with Fluid Speech Mini or Apple's on-device recognition; read-aloud with Phonon or the phone's voices. |
 | `@mike/files` (`plugins/files/`) | installed, iOS; Android registered without methods | downloads through the share sheet. |
 | `@aparajita/capacitor-biometric-auth` | required before ship, not installed | biometric unlock. |
@@ -635,7 +635,7 @@ the backend speech proxy:
 ## Remaining work
 
 - [x] Boot signed local bundle by default (`server.url` omitted) with organisation server selection (`www/server-select.mjs`, `www/index.html`, `www/offline.html`).
-- [x] Implement `@mike/chat-crypto` local plugin boundary, `event_id_only` pusher config, iOS NSE (`NotificationService.swift`), Android `ContentFreePushHandler.kt`, and `ITSAppUsesNonExemptEncryption = true`.
+- [x] Implement `@mike/chat-crypto` local plugin boundary, `event_id_only` pusher config, iOS NSE (`NotificationService.swift`), Android `ContentFreePushHandler.java`, and `ITSAppUsesNonExemptEncryption = true`.
 - [x] Generate the iOS shell and apply the hardening by script.
 - [x] Native app-switcher cover and backup exclusion (iOS).
 - [x] On-device dictation with Apple's speech recognition (iOS).

@@ -3,11 +3,11 @@ import PackageDescription
 
 // Local native SQLite hybrid chat cryptography plugin derived from "@mike/chat-crypto".
 let package = Package(
-    name: "ChatCrypto",
+    name: "MikeChatCrypto",
     platforms: [.iOS(.v16)],
     products: [
         .library(
-            name: "ChatCrypto",
+            name: "MikeChatCrypto",
             targets: ["ChatCryptoPlugin"])
     ],
     dependencies: [
