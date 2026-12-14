@@ -8,8 +8,12 @@
 //      (`revokeGrantsForOwner`, S6 O15 conservative all-grants scope).
 //   3. Deactivate agent principals owned by the member and close their paired
 //      homeserver accounts when the identity bridge is configured.
-//   4. Revoke membership in the organization's configured default human Matrix
-//      room when both a default room and a homeserver removal hook are active.
+//   4. Check membership in the organization's configured default human Matrix
+//      room via `matrix-identity` (`listHomeserverRoomMembers`) and either
+//      invoke an injected moderator/admin kick hook or record
+//      `requires_room_moderator_kick` when the member is still joined (Synapse
+//      has no room-less server-admin kick API and user impersonation is
+//      forbidden; the acting admin's joined client must issue the signed kick).
 //
 // Kept in `modules/orgs/` rather than `lib/orgs.ts` because `lib/` must never
 // import from `modules/`.
@@ -24,15 +28,16 @@ import { recordAudit, type AuditEventInput } from "../../lib/audit";
 import type { Db } from "../../lib/db";
 import type { MatrixIdentityConfig } from "../../lib/matrixIdentityConfig";
 import { removeMember, type OrgResult } from "../../lib/orgs";
+import type { ServiceResult } from "../../lib/serviceResult";
 import { revokeGrantsForOwner } from "../agent-threads/agentThreads.service";
 import {
   deactivateAgentPrincipalsForOwner,
   getMatrixAccount,
+  listHomeserverRoomMembers,
   readyMatrixIdentityConfig,
 } from "../matrix-identity/matrixIdentity.service";
 
 const ORG_CHAT_SETTINGS_TABLE = "org_chat_settings";
-const MATRIX_ACCOUNTS_TABLE = "matrix_accounts";
 
 export interface RoomRemovalInput {
   roomId: string;
@@ -47,43 +52,11 @@ export interface OrgOffboardingDeps {
   deactivateAgentPrincipalsForOwner?: typeof deactivateAgentPrincipalsForOwner;
   getMatrixAccount?: typeof getMatrixAccount;
   resolveMatrixUserId?: (userId: string) => Promise<string | null>;
+  listRoomMembers?: (roomId: string) => Promise<ServiceResult<string[]>>;
   removeUserFromRoom?: (input: RoomRemovalInput) => Promise<RoomRemovalResult>;
   readyMatrixConfig?: () => MatrixIdentityConfig | null;
   matrixConfig?: MatrixIdentityConfig | null;
-  fetchImpl?: typeof fetch;
   audit?: (event: AuditEventInput) => Promise<void>;
-}
-
-async function kickUserFromHomeserverRoom(args: {
-  config: MatrixIdentityConfig;
-  roomId: string;
-  matrixUserId: string;
-  reason: string;
-  fetchImpl?: typeof fetch;
-}): Promise<RoomRemovalResult> {
-  const doFetch = args.fetchImpl ?? fetch;
-  try {
-    const response = await doFetch(
-      `${args.config.homeserverUrl}/_matrix/client/v3/rooms/${encodeURIComponent(args.roomId)}/kick`,
-      {
-        method: "POST",
-        headers: {
-          accept: "application/json",
-          "content-type": "application/json",
-          authorization: `Bearer ${args.config.adminAccessToken}`,
-        },
-        body: JSON.stringify({
-          user_id: args.matrixUserId,
-          reason: args.reason,
-        }),
-        redirect: "error",
-        signal: AbortSignal.timeout(args.config.requestTimeoutMs),
-      },
-    );
-    return response.status >= 200 && response.status < 300 ? { ok: true } : { ok: false };
-  } catch {
-    return { ok: false };
-  }
 }
 
 async function lookupPersonMatrixUserId(
@@ -95,39 +68,18 @@ async function lookupPersonMatrixUserId(
   if (deps.resolveMatrixUserId) {
     return deps.resolveMatrixUserId(userId);
   }
-  if (deps.getMatrixAccount) {
-    const account = await deps.getMatrixAccount(db, { userId });
-    if (!account.ok) throw new Error("failed to read matrix account");
-    if (!account.data.enabled) return null;
-    return account.data.state === "active" ? account.data.user_id : null;
-  }
-  if (matrixConfig) {
-    const account = await getMatrixAccount(db, { userId }, { config: matrixConfig });
-    if (!account.ok) throw new Error("failed to read matrix account");
-    if (!account.data.enabled) return null;
-    return account.data.state === "active" ? account.data.user_id : null;
-  }
-
-  const { data, error } = await db
-    .from(MATRIX_ACCOUNTS_TABLE)
-    .select("localpart, server_name, state")
-    .eq("owner_user_id", userId)
-    .eq("kind", "person")
-    .eq("state", "active")
-    .maybeSingle();
-  if (error) throw new Error(error.message);
-  const row = data as { localpart?: unknown; server_name?: unknown } | null;
-  if (typeof row?.localpart === "string" && typeof row?.server_name === "string") {
-    return `@${row.localpart}:${row.server_name}`;
-  }
-  return null;
+  const getAccountFn = deps.getMatrixAccount ?? getMatrixAccount;
+  const account = await getAccountFn(db, { userId }, { config: matrixConfig });
+  if (!account.ok) throw new Error("failed to read matrix account");
+  if (!account.data.enabled) return null;
+  return account.data.state === "active" ? account.data.user_id : null;
 }
 
 /**
  * Remove a member from an organization and execute single-act offboarding
  * cleanup (agent thread grants, agent principals, and default org room
- * membership). Authorization failures from `removeMember` are returned
- * untouched before any revocation runs.
+ * membership check/removal). Authorization failures from `removeMember` are
+ * returned untouched before any revocation runs.
  */
 export async function offboardOrgMember(
   db: Db,
@@ -187,16 +139,19 @@ export async function offboardOrgMember(
       revokedGrants += deactivateRes.data.revokedGrants;
       deactivatedPrincipals += deactivateRes.data.deactivatedPrincipals;
       closedAgentAccounts = deactivateRes.data.closedAccounts;
-      agentDeactivationStatus =
-        matrixConfig === null && deactivatedPrincipals === 0 && closedAgentAccounts === 0
-          ? "skipped_unconfigured"
-          : "deactivated";
+      if (deactivatedPrincipals > 0 || closedAgentAccounts > 0) {
+        agentDeactivationStatus = "deactivated";
+      } else if (matrixConfig === null) {
+        agentDeactivationStatus = "skipped_unconfigured";
+      } else {
+        agentDeactivationStatus = "none_to_deactivate";
+      }
     }
   } catch {
     agentDeactivationStatus = "failed";
   }
 
-  // 3. Revoke membership in the organization's default Matrix room when configured.
+  // 3. Check membership in the organization's default Matrix room when configured.
   let defaultRoomId: string | null = null;
   let roomRemovalStatus: OrgRoomRemovalStatus = "skipped_unconfigured";
   try {
@@ -212,7 +167,7 @@ export async function offboardOrgMember(
       defaultRoomId = typeof configuredRoomId === "string" ? configuredRoomId : null;
       if (!defaultRoomId) {
         roomRemovalStatus = "skipped_unconfigured";
-      } else if (!matrixConfig && !deps.removeUserFromRoom) {
+      } else if (!matrixConfig && !deps.listRoomMembers) {
         roomRemovalStatus = "skipped_unconfigured";
       } else {
         const matrixUserId = await lookupPersonMatrixUserId(
@@ -224,24 +179,25 @@ export async function offboardOrgMember(
         if (!matrixUserId) {
           roomRemovalStatus = "skipped_no_account";
         } else {
-          const removeRoomFn =
-            deps.removeUserFromRoom ??
-            ((input: RoomRemovalInput) =>
-              matrixConfig
-                ? kickUserFromHomeserverRoom({
-                    config: matrixConfig,
-                    roomId: input.roomId,
-                    matrixUserId: input.matrixUserId,
-                    reason: input.reason,
-                    fetchImpl: deps.fetchImpl,
-                  })
-                : Promise.resolve({ ok: false as const }));
-          const roomResult = await removeRoomFn({
-            roomId: defaultRoomId,
-            matrixUserId,
-            reason: "offboarding",
-          });
-          roomRemovalStatus = roomResult.ok ? "removed" : "failed";
+          const listMembersFn =
+            deps.listRoomMembers ??
+            ((roomId: string) => listHomeserverRoomMembers(roomId, { config: matrixConfig }));
+          const membersRes = await listMembersFn(defaultRoomId);
+          if (!membersRes.ok) {
+            roomRemovalStatus =
+              membersRes.kind === "unavailable" ? "skipped_unconfigured" : "failed";
+          } else if (!membersRes.data.includes(matrixUserId)) {
+            roomRemovalStatus = "skipped_not_member";
+          } else if (deps.removeUserFromRoom) {
+            const roomResult = await deps.removeUserFromRoom({
+              roomId: defaultRoomId,
+              matrixUserId,
+              reason: "offboarding",
+            });
+            roomRemovalStatus = roomResult.ok ? "removed" : "failed";
+          } else {
+            roomRemovalStatus = "requires_room_moderator_kick";
+          }
         }
       }
     }

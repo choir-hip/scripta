@@ -8784,7 +8784,7 @@ create table if not exists public.org_chat_settings (
   constraint org_chat_settings_default_room_id_check
     check (
       default_room_id is null
-      or (char_length(default_room_id) between 1 and 255 and default_room_id ~ '^!\S+$')
+      or (char_length(default_room_id) between 4 and 255 and default_room_id ~ '^![^\s[:cntrl:]:]+:[^\s[:cntrl:]]+$')
     )
 );
 

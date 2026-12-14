@@ -99,6 +99,8 @@ export interface HomeserverAdmin {
   listDeviceDetails(userId: string): Promise<HomeserverResult<HomeserverDevice[]>>;
   /** Admin deactivation with erase. Repeating it on a deactivated account succeeds. */
   deactivateUser(userId: string): Promise<HomeserverResult<null>>;
+  /** Admin list of joined Matrix user IDs in a room (`/_synapse/admin/v1/rooms/:roomId/members`). */
+  listRoomMembers(roomId: string): Promise<HomeserverResult<string[]>>;
   /** The admin service account's own user id. */
   adminUserId(): Promise<HomeserverResult<string>>;
   /**
@@ -363,6 +365,16 @@ export function createHomeserverAdmin(options: HomeserverAdminOptions): Homeserv
     async deactivateUser(userId) {
       const result = await call("POST", `/_synapse/admin/v1/deactivate/${userPath(userId)}`, { ...admin, body: { erase: true } });
       return result.ok ? { ok: true, data: null } : result;
+    },
+
+    async listRoomMembers(roomId) {
+      const result = await call("GET", `/_synapse/admin/v1/rooms/${encodeURIComponent(roomId)}/members`, admin);
+      if (!result.ok) return result;
+      const members = result.data.members;
+      if (!Array.isArray(members) || !members.every((entry): entry is string => typeof entry === "string")) {
+        return { ok: false, failure: { kind: "invalid_response" } };
+      }
+      return { ok: true, data: members };
     },
 
     async adminUserId() {

@@ -1,7 +1,10 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { AuditEventInput } from "../../../lib/audit";
 import type { Db } from "../../../lib/db";
 import type { MatrixIdentityConfig } from "../../../lib/matrixIdentityConfig";
+import { failure, internalFailure, ok } from "../../../lib/serviceResult";
 import { offboardOrgMember } from "../orgs.service";
 
 type Row = Record<string, unknown>;
@@ -15,6 +18,7 @@ const AGENT_ACCOUNT_ID = "66666666-6666-4666-8666-666666666666";
 const PERSON_ACCOUNT_ID = "77777777-7777-4777-8777-777777777777";
 const DEFAULT_ROOM_ID = "!orgdefault:home-a.test";
 const OTHER_ROOM_ID = "!privateother:home-a.test";
+const MEMBER_MATRIX_USER_ID = "@pmemberabcdefghijk234:home-a.test";
 
 const TEST_MATRIX_CONFIG = {
   serverName: "home-a.test",
@@ -244,9 +248,10 @@ function makeFakeDb(initial: Record<string, Row[]> = {}) {
 }
 
 describe("orgs.offboarding", () => {
-  it("revokes org membership, all target agent grants, agent principals, and default room membership in one act", async () => {
+  it("revokes org membership, all target agent grants, agent principals, and default room membership when moderator kick hook succeeds", async () => {
     const db = makeFakeDb();
     const audits: AuditEventInput[] = [];
+    const listRoomMembers = vi.fn(async () => ok([MEMBER_MATRIX_USER_ID]));
     const removeUserFromRoom = vi.fn(async () => ({ ok: true as const }));
     const deactivateAgentPrincipalsForOwner = vi.fn(async () => ({
       ok: true as const,
@@ -269,6 +274,7 @@ describe("orgs.offboarding", () => {
       {
         matrixConfig: TEST_MATRIX_CONFIG,
         deactivateAgentPrincipalsForOwner,
+        listRoomMembers,
         removeUserFromRoom,
         audit: async (e) => {
           audits.push(e);
@@ -317,14 +323,15 @@ describe("orgs.offboarding", () => {
     });
     expect(db._tables.agent_delivery_credentials[0]?.revoked_at).toBeTruthy();
 
-    // Principal deactivation and default room removal hooks received exact parameters.
+    // Principal deactivation and default room membership/kick hooks received exact parameters.
     expect(deactivateAgentPrincipalsForOwner).toHaveBeenCalledWith(db, {
       ownerUserId: MEMBER_ID,
       reason: "offboarding",
     });
+    expect(listRoomMembers).toHaveBeenCalledWith(DEFAULT_ROOM_ID);
     expect(removeUserFromRoom).toHaveBeenCalledWith({
       roomId: DEFAULT_ROOM_ID,
-      matrixUserId: "@pmemberabcdefghijk234:home-a.test",
+      matrixUserId: MEMBER_MATRIX_USER_ID,
       reason: "offboarding",
     });
 
@@ -348,11 +355,15 @@ describe("orgs.offboarding", () => {
     });
   });
 
-  it("invokes default homeserver room kick endpoint via fetch when matrixConfig is active", async () => {
+  it("checks Synapse admin room members via matrix-identity and reports requires_room_moderator_kick when target is joined and no moderator hook is supplied", async () => {
     const db = makeFakeDb();
-    const fetchMock = vi.fn<typeof fetch>(
-      async () => new Response(JSON.stringify({}), { status: 200 }),
-    );
+    const audits: AuditEventInput[] = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      return new Response(
+        JSON.stringify({ members: [MEMBER_MATRIX_USER_ID, "@other:home-a.test"], total: 2 }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
     const deactivateAgentPrincipalsForOwner = vi.fn(async () => ({
       ok: true as const,
       data: {
@@ -363,6 +374,51 @@ describe("orgs.offboarding", () => {
       },
     }));
 
+    try {
+      const res = await offboardOrgMember(
+        db,
+        {
+          actorUserId: ADMIN_ID,
+          orgId: ORG_ID,
+          targetUserId: MEMBER_ID,
+        },
+        {
+          matrixConfig: TEST_MATRIX_CONFIG,
+          deactivateAgentPrincipalsForOwner,
+          audit: async (e) => {
+            audits.push(e);
+          },
+        },
+      );
+
+      expect(res).toMatchObject({
+        ok: true,
+        summary: {
+          defaultRoomId: DEFAULT_ROOM_ID,
+          roomRemovalStatus: "requires_room_moderator_kick",
+        },
+      });
+      expect(audits).toHaveLength(1);
+      expect(audits[0]?.detail).toMatchObject({
+        default_room_id: DEFAULT_ROOM_ID,
+        room_removal_status: "requires_room_moderator_kick",
+      });
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchSpy.mock.calls[0]!;
+      expect(url).toBe(
+        `http://127.0.0.1:8008/_synapse/admin/v1/rooms/${encodeURIComponent(DEFAULT_ROOM_ID)}/members`,
+      );
+      expect(init?.method).toBe("GET");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("reports skipped_not_member when target is not in default_room_id and skips removeUserFromRoom", async () => {
+    const db = makeFakeDb();
+    const removeUserFromRoom = vi.fn();
+
     const res = await offboardOrgMember(
       db,
       {
@@ -372,24 +428,181 @@ describe("orgs.offboarding", () => {
       },
       {
         matrixConfig: TEST_MATRIX_CONFIG,
-        deactivateAgentPrincipalsForOwner,
-        fetchImpl: fetchMock,
+        deactivateAgentPrincipalsForOwner: async () =>
+          ok({
+            deactivatedPrincipals: 0,
+            revokedGrants: 0,
+            revokedCredentials: 0,
+            closedAccounts: 1,
+          }),
+        listRoomMembers: async () => ok(["@someoneelseabcdefgh:home-a.test"]),
+        removeUserFromRoom,
       },
     );
 
     expect(res).toMatchObject({
       ok: true,
-      summary: { roomRemovalStatus: "removed", defaultRoomId: DEFAULT_ROOM_ID },
+      summary: {
+        defaultRoomId: DEFAULT_ROOM_ID,
+        roomRemovalStatus: "skipped_not_member",
+      },
     });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchMock.mock.calls[0]!;
-    expect(url).toBe(
-      `http://127.0.0.1:8008/_matrix/client/v3/rooms/${encodeURIComponent(DEFAULT_ROOM_ID)}/kick`,
+    expect(removeUserFromRoom).not.toHaveBeenCalled();
+  });
+
+  it("reports failed when target is in default_room_id and removeUserFromRoom fails, or when room membership lookup fails", async () => {
+    const dbKickFail = makeFakeDb();
+    const kickFailRes = await offboardOrgMember(
+      dbKickFail,
+      {
+        actorUserId: ADMIN_ID,
+        orgId: ORG_ID,
+        targetUserId: MEMBER_ID,
+      },
+      {
+        matrixConfig: TEST_MATRIX_CONFIG,
+        deactivateAgentPrincipalsForOwner: async () =>
+          ok({
+            deactivatedPrincipals: 0,
+            revokedGrants: 0,
+            revokedCredentials: 0,
+            closedAccounts: 1,
+          }),
+        listRoomMembers: async () => ok([MEMBER_MATRIX_USER_ID]),
+        removeUserFromRoom: async () => ({ ok: false }),
+      },
     );
-    expect(init?.method).toBe("POST");
-    expect(JSON.parse(init?.body as string)).toEqual({
-      user_id: "@pmemberabcdefghijk234:home-a.test",
-      reason: "offboarding",
+    expect(kickFailRes).toMatchObject({
+      ok: true,
+      summary: {
+        defaultRoomId: DEFAULT_ROOM_ID,
+        roomRemovalStatus: "failed",
+      },
+    });
+
+    const dbLookup404 = makeFakeDb();
+    const lookup404Res = await offboardOrgMember(
+      dbLookup404,
+      {
+        actorUserId: ADMIN_ID,
+        orgId: ORG_ID,
+        targetUserId: MEMBER_ID,
+      },
+      {
+        matrixConfig: TEST_MATRIX_CONFIG,
+        deactivateAgentPrincipalsForOwner: async () =>
+          ok({
+            deactivatedPrincipals: 0,
+            revokedGrants: 0,
+            revokedCredentials: 0,
+            closedAccounts: 0,
+          }),
+        listRoomMembers: async () => failure("not_found", "Chat room not found.", "chat_room_not_found"),
+      },
+    );
+    expect(lookup404Res).toMatchObject({
+      ok: true,
+      summary: {
+        defaultRoomId: DEFAULT_ROOM_ID,
+        roomRemovalStatus: "failed",
+      },
+    });
+
+    const dbLookup5xx = makeFakeDb();
+    const lookup5xxRes = await offboardOrgMember(
+      dbLookup5xx,
+      {
+        actorUserId: ADMIN_ID,
+        orgId: ORG_ID,
+        targetUserId: MEMBER_ID,
+      },
+      {
+        matrixConfig: TEST_MATRIX_CONFIG,
+        deactivateAgentPrincipalsForOwner: async () =>
+          ok({
+            deactivatedPrincipals: 0,
+            revokedGrants: 0,
+            revokedCredentials: 0,
+            closedAccounts: 0,
+          }),
+        listRoomMembers: async () => internalFailure(new Error("homeserver 503")),
+      },
+    );
+    expect(lookup5xxRes).toMatchObject({
+      ok: true,
+      summary: {
+        defaultRoomId: DEFAULT_ROOM_ID,
+        roomRemovalStatus: "failed",
+      },
+    });
+  });
+
+  it("returns none_to_deactivate when bridge is enabled and 0 principals/accounts were deactivated, vs deactivated when >= 1 was deactivated", async () => {
+    const dbEmpty = makeFakeDb({
+      agent_principals: [],
+      agent_thread_grants: [],
+      agent_delivery_credentials: [],
+      org_chat_settings: [],
+    });
+
+    const noneRes = await offboardOrgMember(
+      dbEmpty,
+      {
+        actorUserId: ADMIN_ID,
+        orgId: ORG_ID,
+        targetUserId: MEMBER_ID,
+      },
+      {
+        matrixConfig: TEST_MATRIX_CONFIG,
+        deactivateAgentPrincipalsForOwner: async () =>
+          ok({
+            deactivatedPrincipals: 0,
+            revokedGrants: 0,
+            revokedCredentials: 0,
+            closedAccounts: 0,
+          }),
+      },
+    );
+    expect(noneRes).toMatchObject({
+      ok: true,
+      summary: {
+        deactivatedPrincipals: 0,
+        closedAgentAccounts: 0,
+        agentDeactivationStatus: "none_to_deactivate",
+      },
+    });
+
+    const dbOne = makeFakeDb({
+      agent_principals: [],
+      agent_thread_grants: [],
+      agent_delivery_credentials: [],
+      org_chat_settings: [],
+    });
+    const deactivatedRes = await offboardOrgMember(
+      dbOne,
+      {
+        actorUserId: ADMIN_ID,
+        orgId: ORG_ID,
+        targetUserId: MEMBER_ID,
+      },
+      {
+        matrixConfig: TEST_MATRIX_CONFIG,
+        deactivateAgentPrincipalsForOwner: async () =>
+          ok({
+            deactivatedPrincipals: 1,
+            revokedGrants: 0,
+            revokedCredentials: 0,
+            closedAccounts: 0,
+          }),
+      },
+    );
+    expect(deactivatedRes).toMatchObject({
+      ok: true,
+      summary: {
+        deactivatedPrincipals: 1,
+        closedAgentAccounts: 0,
+        agentDeactivationStatus: "deactivated",
+      },
     });
   });
 
@@ -397,6 +610,7 @@ describe("orgs.offboarding", () => {
     const db = makeFakeDb();
     const revokeGrantsForOwner = vi.fn();
     const deactivateAgentPrincipalsForOwner = vi.fn();
+    const listRoomMembers = vi.fn();
     const removeUserFromRoom = vi.fn();
 
     const nonAdmin = await offboardOrgMember(
@@ -409,6 +623,7 @@ describe("orgs.offboarding", () => {
       {
         revokeGrantsForOwner,
         deactivateAgentPrincipalsForOwner,
+        listRoomMembers,
         removeUserFromRoom,
       },
     );
@@ -424,6 +639,7 @@ describe("orgs.offboarding", () => {
       {
         revokeGrantsForOwner,
         deactivateAgentPrincipalsForOwner,
+        listRoomMembers,
         removeUserFromRoom,
       },
     );
@@ -431,6 +647,7 @@ describe("orgs.offboarding", () => {
 
     expect(revokeGrantsForOwner).not.toHaveBeenCalled();
     expect(deactivateAgentPrincipalsForOwner).not.toHaveBeenCalled();
+    expect(listRoomMembers).not.toHaveBeenCalled();
     expect(removeUserFromRoom).not.toHaveBeenCalled();
     expect(db._tables.org_members).toHaveLength(3);
     expect(db._tables.agent_thread_grants.every((g) => g.state !== "revoked")).toBe(true);
@@ -509,6 +726,7 @@ describe("orgs.offboarding", () => {
     const db = makeFakeDb({
       matrix_accounts: [],
     });
+    const listRoomMembers = vi.fn();
     const removeUserFromRoom = vi.fn();
 
     const res = await offboardOrgMember(
@@ -520,6 +738,7 @@ describe("orgs.offboarding", () => {
       },
       {
         matrixConfig: TEST_MATRIX_CONFIG,
+        listRoomMembers,
         removeUserFromRoom,
       },
     );
@@ -531,6 +750,7 @@ describe("orgs.offboarding", () => {
         roomRemovalStatus: "skipped_no_account",
       },
     });
+    expect(listRoomMembers).not.toHaveBeenCalled();
     expect(removeUserFromRoom).not.toHaveBeenCalled();
   });
 
@@ -553,6 +773,7 @@ describe("orgs.offboarding", () => {
         deactivateAgentPrincipalsForOwner: async () => {
           throw new Error("SECRET_HOMESERVER_TOKEN");
         },
+        listRoomMembers: async () => ok([MEMBER_MATRIX_USER_ID]),
         removeUserFromRoom: async () => {
           throw new Error("SECRET_ROOM_FAILURE");
         },
@@ -581,5 +802,18 @@ describe("orgs.offboarding", () => {
     expect(serialized).not.toContain("SECRET_DB_INTERNAL_STACK");
     expect(serialized).not.toContain("SECRET_HOMESERVER_TOKEN");
     expect(serialized).not.toContain("SECRET_ROOM_FAILURE");
+  });
+
+  it("has zero direct homeserver fetch() calls anywhere in backend/src/modules/orgs/", () => {
+    const orgsDir = resolve(__dirname, "..");
+    const prodFiles = readdirSync(orgsDir).filter(
+      (name) => name.endsWith(".ts") && !name.endsWith(".test.ts"),
+    );
+    for (const file of prodFiles) {
+      const content = readFileSync(join(orgsDir, file), "utf8");
+      expect(content, `${file} must not call fetch()`).not.toMatch(/\bfetch\s*\(/);
+      expect(content, `${file} must not reference /_matrix/`).not.toContain("/_matrix/");
+      expect(content, `${file} must not reference /_synapse/`).not.toContain("/_synapse/");
+    }
   });
 });

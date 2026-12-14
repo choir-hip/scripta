@@ -1385,6 +1385,7 @@ export type OrgGrantsRevocationStatus = "revoked" | "failed";
 
 export type OrgAgentDeactivationStatus =
   | "deactivated"
+  | "none_to_deactivate"
   | "skipped_unconfigured"
   | "failed";
 
@@ -1392,7 +1393,11 @@ export type OrgRoomRemovalStatus =
   | "removed"
   | "skipped_unconfigured"
   | "skipped_no_account"
+  | "skipped_not_member"
+  | "requires_room_moderator_kick"
   | "failed";
+
+export type OrgMemberOffboardingRoomRemovalStatus = OrgRoomRemovalStatus;
 
 /** Structured result of single-act organization member offboarding. */
 export interface OrgMemberOffboardingSummary {
