@@ -503,6 +503,15 @@ it('tolerates unavailable browser network state', () => {
     expect(state.scopes[0].setTag).toHaveBeenCalledWith('request_origin', 'unknown');
 });
 
+it('tolerates malformed URLs when inspecting browser network state', () => {
+    state.enabled = true;
+    vi.stubGlobal('navigator', { onLine: true });
+    vi.stubGlobal('window', { location: { href: 'not-a-valid-url', origin: 'https://private.example' } });
+    reportNetworkFailure(new TypeError('Failed to fetch'), { method: 'GET', url: 'http://[::1' });
+    expect(state.scopes[0].setTag).toHaveBeenCalledWith('network_state', 'online');
+    expect(state.scopes[0].setTag).toHaveBeenCalledWith('request_origin', 'unknown');
+});
+
 // MIKE-FRONTEND-B/C/D/E: all four mount-time requests of one page failed in
 // the same second, repeatedly, while the session request of that same page
 // had just succeeded. A browser rejects in-flight fetches with the same bare
