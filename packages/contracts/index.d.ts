@@ -1412,3 +1412,38 @@ export interface OrgMemberOffboardingSummary {
   defaultRoomId: string | null;
   roomRemovalStatus: OrgRoomRemovalStatus;
 }
+
+// ── Matrix content-free push notifications (S7a) ──
+
+export type MatrixPushPlatform = "ios" | "android";
+
+export interface MatrixEventIdOnlyPusherConfig {
+  kind: "http";
+  app_id: string;
+  pushkey: string;
+  data: {
+    url: string;
+    format: "event_id_only";
+  };
+}
+
+export interface MatrixPushDevice {
+  id: string;
+  deviceId: string;
+  platform: MatrixPushPlatform;
+  appId: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RegisterMatrixPushDeviceRequest {
+  deviceId: string;
+  platform: MatrixPushPlatform;
+  appId: string;
+  pushkey: string;
+}
+
+export interface RegisterMatrixPushDeviceResponse {
+  device: MatrixPushDevice;
+  pusher_config: MatrixEventIdOnlyPusherConfig;
+}

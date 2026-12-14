@@ -8794,6 +8794,40 @@ revoke all on table public.org_chat_settings from public, anon, authenticated;
 grant select, insert, update, delete on public.org_chat_settings to service_role;
 
 -- ---------------------------------------------------------------------------
+-- Matrix push registrations (backend/migrations/20261213_05_matrix_push_registrations.sql)
+-- ---------------------------------------------------------------------------
+
+create table if not exists public.matrix_push_registrations (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  device_id text not null,
+  platform text not null,
+  app_id text not null,
+  pushkey text not null,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  constraint matrix_push_registrations_platform_check
+    check (platform in ('ios', 'android')),
+  constraint matrix_push_registrations_device_id_check
+    check (char_length(device_id) between 1 and 255),
+  constraint matrix_push_registrations_app_id_check
+    check (char_length(app_id) between 1 and 255),
+  constraint matrix_push_registrations_pushkey_check
+    check (char_length(pushkey) between 1 and 4096)
+);
+
+create unique index if not exists idx_matrix_push_registrations_app_pushkey_unique
+  on public.matrix_push_registrations (app_id, pushkey);
+
+create index if not exists matrix_push_registrations_user_device_idx
+  on public.matrix_push_registrations(user_id, device_id);
+
+alter table public.matrix_push_registrations enable row level security;
+
+revoke all on table public.matrix_push_registrations from public, anon, authenticated;
+grant select, insert, update, delete on public.matrix_push_registrations to service_role;
+
+-- ---------------------------------------------------------------------------
 -- Migration ledger (backend/migrations/20261010_06_schema_migrations.sql)
 -- ---------------------------------------------------------------------------
 -- One row per file in backend/migrations/ that this database has applied;
@@ -8963,5 +8997,6 @@ insert into public.schema_migrations (filename) values
   ('20261213_01_agent_threads.sql'),
   ('20261213_02_agent_principals_unique_private.sql'),
   ('20261213_03_safety_moderation.sql'),
-  ('20261213_04_org_chat_onboarding.sql')
+  ('20261213_04_org_chat_onboarding.sql'),
+  ('20261213_05_matrix_push_registrations.sql')
 on conflict (filename) do nothing;
