@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
+import { storeName as validateCryptoStoreName } from "../../../../../../packages/chat-crypto/src/validate";
 import { chatStoreName, DEVICE_DB, indexedDbDeviceRecords } from "./deviceRecord";
 import { FakeIndexedDb } from "@/__tests__/support/fakeIndexedDb";
 
@@ -7,14 +8,22 @@ const ALICE = "@alice:hs.test";
 const BOB = "@bob:hs.test";
 
 describe("deviceRecord", () => {
-    it("derives name-free, unambiguous store names bound to userId and deviceId", () => {
+    it("derives name-free, unambiguous store names accepted by chat-crypto", () => {
         const a = chatStoreName(ALICE, "DEV1");
         const b = chatStoreName(BOB, "DEV1");
         const a2 = chatStoreName(ALICE, "DEV2");
-        expect(a).toBe("chat:%40alice%3Ahs.test:DEV1");
+        expect(a).toBe("chat:@alice_3ahs.test:DEV1");
+        expect(validateCryptoStoreName(a)).toBe(a);
+        expect(validateCryptoStoreName(b)).toBe(b);
+        expect(validateCryptoStoreName(a2)).toBe(a2);
         expect(a).not.toBe(b);
         expect(a).not.toBe(a2);
         expect(a).not.toMatch(/mike|scripta/i);
+
+        const longUser = `@${"a".repeat(200)}:hs.test`;
+        const bounded = chatStoreName(longUser, "DEVICE12345");
+        expect(bounded.length).toBeLessThanOrEqual(128);
+        expect(validateCryptoStoreName(bounded)).toBe(bounded);
     });
 
     it("reads null when empty or malformed, and claims atomically (first writer wins)", async () => {

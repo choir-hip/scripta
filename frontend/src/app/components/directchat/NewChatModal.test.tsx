@@ -238,12 +238,23 @@ describe("NewChatModal", () => {
         );
         expect(lookupProfile).not.toHaveBeenCalled();
 
-        // Refused federated server -> exact §D.9 wording
+        // Refused federated server / hidden profile -> exact §D.9 wording + Add anyway fallback
         await user.clear(addressInput);
         await user.type(addressInput, "@dave:blocked.example");
         await user.click(screen.getByRole("button", { name: "Look up" }));
         expect(await screen.findByRole("alert")).toHaveTextContent(
             FEDERATION_UNREACHABLE_MESSAGE,
+        );
+        await user.click(screen.getByRole("button", { name: "Add anyway" }));
+        expect(
+            screen.getByRole("button", {
+                name: "Remove @dave:blocked.example",
+            }),
+        ).toBeInTheDocument();
+        await user.click(
+            screen.getByRole("button", {
+                name: "Remove @dave:blocked.example",
+            }),
         );
 
         // Successful federated lookup -> long ID wraps cleanly, no truncate, accessible remove button

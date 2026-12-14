@@ -116,6 +116,22 @@ describe("VerificationModal", () => {
             <VerificationModal
                 open
                 onClose={vi.fn()}
+                view={makeView({ phase: "ready", weStarted: false })}
+                onStartComparison={onStartComparison}
+                onCancel={vi.fn()}
+            />,
+        );
+        expect(
+            screen.getByText(
+                "Waiting for the other device to start the emoji comparison…",
+            ),
+        ).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Compare emoji" })).toBeNull();
+
+        rerender(
+            <VerificationModal
+                open
+                onClose={vi.fn()}
                 view={makeView({ phase: "ready" })}
                 onStartComparison={onStartComparison}
             />,
