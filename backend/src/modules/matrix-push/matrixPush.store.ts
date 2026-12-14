@@ -19,6 +19,8 @@ const REGISTRATION_COLUMNS =
 const MAX_DEVICE_ID_LENGTH = 255;
 const MAX_APP_ID_LENGTH = 255;
 const MAX_PUSHKEY_LENGTH = 4096;
+const UNIQUE_VIOLATION = "23505";
+const MAX_UPSERT_ATTEMPTS = 4;
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -155,25 +157,88 @@ export async function upsertPushRegistration(
   }
 
   const nowIso = (deps?.now ?? (() => new Date()))().toISOString();
-  const { data, error } = await db
-    .from(MATRIX_PUSH_REGISTRATIONS_TABLE)
-    .upsert(
-      {
+  let row: MatrixPushRegistrationRow | null = null;
+  let lastError: unknown = null;
+
+  for (let attempt = 0; attempt < MAX_UPSERT_ATTEMPTS; attempt += 1) {
+    const { data: existingData, error: findError } = await db
+      .from(MATRIX_PUSH_REGISTRATIONS_TABLE)
+      .select(REGISTRATION_COLUMNS)
+      .eq("app_id", appId.data)
+      .eq("pushkey", pushkey.data)
+      .maybeSingle();
+
+    if (findError) return internalFailure(findError);
+
+    const existing = (existingData as MatrixPushRegistrationRow | null) ?? null;
+
+    if (existing && existing.user_id === input.userId) {
+      const { data: updatedData, error: updateError } = await db
+        .from(MATRIX_PUSH_REGISTRATIONS_TABLE)
+        .update({
+          device_id: deviceId.data,
+          platform: platform.data,
+          updated_at: nowIso,
+        })
+        .eq("id", existing.id)
+        .eq("user_id", input.userId)
+        .select(REGISTRATION_COLUMNS)
+        .maybeSingle();
+
+      if (updateError) return internalFailure(updateError);
+      if (updatedData) {
+        row = updatedData as MatrixPushRegistrationRow;
+        break;
+      }
+      // Concurrent delete removed the row between lookup and update; retry.
+      continue;
+    }
+
+    if (existing && existing.user_id !== input.userId) {
+      // Reassigned device: remove the prior user's stale registration before
+      // inserting a brand-new row with a fresh UUID owned by the new user.
+      const { error: deleteError } = await db
+        .from(MATRIX_PUSH_REGISTRATIONS_TABLE)
+        .delete()
+        .eq("app_id", appId.data)
+        .eq("pushkey", pushkey.data)
+        .neq("user_id", input.userId);
+
+      if (deleteError) return internalFailure(deleteError);
+    }
+
+    const { data: insertedData, error: insertError } = await db
+      .from(MATRIX_PUSH_REGISTRATIONS_TABLE)
+      .insert({
         user_id: input.userId,
         device_id: deviceId.data,
         platform: platform.data,
         app_id: appId.data,
         pushkey: pushkey.data,
+        created_at: nowIso,
         updated_at: nowIso,
-      },
-      { onConflict: "user_id,platform,pushkey" },
-    )
-    .select(REGISTRATION_COLUMNS)
-    .single();
+      })
+      .select(REGISTRATION_COLUMNS)
+      .single();
 
-  if (error) return internalFailure(error);
+    if (!insertError) {
+      row = insertedData as MatrixPushRegistrationRow;
+      break;
+    }
 
-  const row = data as MatrixPushRegistrationRow;
+    if ((insertError as { code?: unknown }).code === UNIQUE_VIOLATION) {
+      lastError = insertError;
+      continue;
+    }
+
+    return internalFailure(insertError);
+  }
+
+  if (!row) {
+    return internalFailure(
+      lastError ?? new Error("Failed to upsert push registration after retries."),
+    );
+  }
   await emitAudit(db, deps, {
     userId: input.userId,
     action: "matrix_push.device.registered",
@@ -290,7 +355,9 @@ export async function findRegistrationsByAppAndPushkeys(
   const { data, error } = await db
     .from(MATRIX_PUSH_REGISTRATIONS_TABLE)
     .select(REGISTRATION_COLUMNS)
-    .in("pushkey", uniquePushkeys);
+    .in("pushkey", uniquePushkeys)
+    .order("updated_at", { ascending: false })
+    .order("id", { ascending: true });
 
   if (error) return internalFailure(error);
 

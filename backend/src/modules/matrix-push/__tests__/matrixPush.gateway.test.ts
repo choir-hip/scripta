@@ -12,6 +12,7 @@ function makeLookupDb(registrations: MatrixPushRegistrationRow[]): Db {
   return {
     from() {
       let pushkeys: unknown[] = [];
+      const orders: Array<{ col: string; ascending: boolean }> = [];
       const builder: Record<string, unknown> = {
         select() {
           return builder;
@@ -20,8 +21,26 @@ function makeLookupDb(registrations: MatrixPushRegistrationRow[]): Db {
           pushkeys = vals;
           return builder;
         },
+        order(col: string, opts?: { ascending?: boolean }) {
+          orders.push({ col, ascending: opts?.ascending !== false });
+          return builder;
+        },
         then(onF: (v: unknown) => unknown) {
-          const matched = registrations.filter((r) => pushkeys.includes(r.pushkey));
+          const matched = registrations
+            .filter((r) => pushkeys.includes(r.pushkey))
+            .map((r) => ({ ...r }));
+          if (orders.length > 0) {
+            matched.sort((a, b) => {
+              for (const ord of orders) {
+                const av = String((a as unknown as Record<string, unknown>)[ord.col] ?? "");
+                const bv = String((b as unknown as Record<string, unknown>)[ord.col] ?? "");
+                if (av !== bv) {
+                  return ord.ascending ? av.localeCompare(bv) : bv.localeCompare(av);
+                }
+              }
+              return 0;
+            });
+          }
           return Promise.resolve({ data: matched, error: null }).then(onF);
         },
       };
@@ -268,5 +287,56 @@ describe("matrixPush.gateway", () => {
     expect(JSON.stringify(iosSend.mock.calls)).not.toContain("Plaintext leak test");
     expect(JSON.stringify(iosSend.mock.calls)).not.toContain("Alice");
     expect(JSON.stringify(iosSend.mock.calls)).not.toContain("Private Room");
+  });
+
+  it("fails closed without dispatching to either provider when duplicate rows have conflicting platforms for the same (app_id, pushkey)", async () => {
+    const iosSend = vi.fn(async () => ({ outcome: "sent" as const }));
+    const androidSend = vi.fn(async () => ({ outcome: "sent" as const }));
+    const providers: PushProviderRegistry = {
+      ios: { send: iosSend },
+      android: { send: androidSend },
+    };
+
+    const conflictIos: MatrixPushRegistrationRow = {
+      id: "44444444-4444-4444-8444-444444444444",
+      user_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      device_id: "DEV-IOS",
+      platform: "ios",
+      app_id: "com.example.shared",
+      pushkey: "colliding-pushkey",
+      created_at: "2026-12-13T00:00:00.000Z",
+      updated_at: "2026-12-13T01:00:00.000Z",
+    };
+    const conflictAndroid: MatrixPushRegistrationRow = {
+      id: "55555555-5555-4555-8555-555555555555",
+      user_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      device_id: "DEV-ANDROID",
+      platform: "android",
+      app_id: "com.example.shared",
+      pushkey: "colliding-pushkey",
+      created_at: "2026-12-13T00:00:00.000Z",
+      updated_at: "2026-12-13T02:00:00.000Z",
+    };
+
+    const db = makeLookupDb([conflictIos, conflictAndroid]);
+    const res = await processSygnalNotify(
+      db,
+      {
+        notification: {
+          event_id: "$evt-conflict:home.test",
+          room_id: "!room1:home.test",
+          type: "m.room.encrypted",
+          sender: `@p${"bcdefghijklmnopqrstu"}:home.test`,
+          devices: [
+            { app_id: "com.example.shared", pushkey: "colliding-pushkey" },
+          ],
+        },
+      },
+      { providers },
+    );
+
+    expect(res).toEqual({ ok: true, data: { rejected: [] } });
+    expect(iosSend).not.toHaveBeenCalled();
+    expect(androidSend).not.toHaveBeenCalled();
   });
 });

@@ -22,14 +22,11 @@ create table if not exists public.matrix_push_registrations (
     check (char_length(pushkey) between 1 and 4096)
 );
 
-create unique index if not exists matrix_push_registrations_user_platform_pushkey_idx
-  on public.matrix_push_registrations(user_id, platform, pushkey);
+create unique index if not exists idx_matrix_push_registrations_app_pushkey_unique
+  on public.matrix_push_registrations (app_id, pushkey);
 
 create index if not exists matrix_push_registrations_user_device_idx
   on public.matrix_push_registrations(user_id, device_id);
-
-create index if not exists matrix_push_registrations_app_pushkey_idx
-  on public.matrix_push_registrations(app_id, pushkey);
 
 alter table public.matrix_push_registrations enable row level security;
 

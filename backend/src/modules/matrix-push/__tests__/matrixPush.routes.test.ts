@@ -2,7 +2,8 @@ import crypto from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import request from "supertest";
 import type { Db } from "../../../lib/db";
-import type { MatrixPushRegistrationRow } from "../matrixPush.service";
+import * as matrixPushProviders from "../matrixPush.providers";
+import type { MatrixPushRegistrationRow, PushProviderAdapter } from "../matrixPush.service";
 
 type Row = Record<string, unknown>;
 
@@ -55,9 +56,11 @@ interface Store {
 
 function makeInMemoryDb(store: Store): Db {
   function query(table: "matrix_push_registrations" | "audit_events") {
-    let op: "select" | "insert" | "upsert" | "delete" = "select";
+    let op: "select" | "insert" | "upsert" | "update" | "delete" = "select";
     let insertRows: Row[] = [];
+    let updateValues: Row = {};
     const predicates: Array<(r: Row) => boolean> = [];
+    const orders: Array<{ col: string; ascending: boolean }> = [];
     let mode: "many" | "single" | "maybeSingle" = "many";
 
     const exec = async () => {
@@ -72,17 +75,65 @@ function makeInMemoryDb(store: Store): Db {
 
       if (op === "select") {
         rows = list.filter((r) => matches(r as unknown as Row)).map((r) => ({ ...r }));
+        if (orders.length > 0) {
+          rows.sort((a, b) => {
+            for (const ord of orders) {
+              const av = String(a[ord.col] ?? "");
+              const bv = String(b[ord.col] ?? "");
+              if (av !== bv) {
+                return ord.ascending ? av.localeCompare(bv) : bv.localeCompare(av);
+              }
+            }
+            return 0;
+          });
+        }
+      } else if (op === "insert") {
+        for (const incoming of insertRows) {
+          const conflict = list.find(
+            (r) => r.app_id === incoming.app_id && r.pushkey === incoming.pushkey,
+          );
+          if (conflict) {
+            return {
+              data: null,
+              error: {
+                code: "23505",
+                message: "duplicate key value violates unique constraint \"idx_matrix_push_registrations_app_pushkey_unique\"",
+                details: null,
+                hint: null,
+              },
+              count: null,
+              status: 409,
+              statusText: "Conflict",
+            };
+          }
+          const created: MatrixPushRegistrationRow = {
+            id: crypto.randomUUID(),
+            user_id: String(incoming.user_id),
+            device_id: String(incoming.device_id),
+            platform: incoming.platform as "ios" | "android",
+            app_id: String(incoming.app_id),
+            pushkey: String(incoming.pushkey),
+            created_at: String(incoming.created_at ?? incoming.updated_at),
+            updated_at: String(incoming.updated_at),
+          };
+          list.push(created);
+          rows.push({ ...created });
+        }
+      } else if (op === "update") {
+        for (const item of list) {
+          if (matches(item as unknown as Row)) {
+            Object.assign(item, updateValues);
+            rows.push({ ...item });
+          }
+        }
       } else if (op === "upsert") {
         for (const incoming of insertRows) {
           const existing = list.find(
-            (r) =>
-              r.user_id === incoming.user_id &&
-              r.platform === incoming.platform &&
-              r.pushkey === incoming.pushkey,
+            (r) => r.app_id === incoming.app_id && r.pushkey === incoming.pushkey,
           );
           if (existing) {
             existing.device_id = String(incoming.device_id);
-            existing.app_id = String(incoming.app_id);
+            existing.platform = incoming.platform as "ios" | "android";
             existing.updated_at = String(incoming.updated_at);
             rows.push({ ...existing });
           } else {
@@ -132,6 +183,11 @@ function makeInMemoryDb(store: Store): Db {
         insertRows = Array.isArray(val) ? val : [val];
         return builder;
       },
+      update(val: Row) {
+        op = "update";
+        updateValues = val;
+        return builder;
+      },
       delete() {
         op = "delete";
         return builder;
@@ -140,11 +196,16 @@ function makeInMemoryDb(store: Store): Db {
         predicates.push((r) => r[col] === val);
         return builder;
       },
+      neq(col: string, val: unknown) {
+        predicates.push((r) => r[col] !== val);
+        return builder;
+      },
       in(col: string, vals: unknown[]) {
         predicates.push((r) => vals.includes(r[col]));
         return builder;
       },
-      order() {
+      order(col: string, opts?: { ascending?: boolean }) {
+        orders.push({ col, ascending: opts?.ascending !== false });
         return builder;
       },
       single() {
@@ -412,5 +473,134 @@ describe("/matrix/push and /_matrix/push routes", () => {
       });
     expect(agentRes.status).toBe(200);
     expect(agentRes.body).toEqual({ rejected: [] });
+  });
+
+  it("transfers (app_id, pushkey) ownership cleanly across users/platforms with fresh UUIDs and stops dispatch after deletion", async () => {
+    vi.stubEnv("MATRIX_PUSH_ENABLED", "true");
+    vi.stubEnv("MATRIX_PUSH_SHARED_SECRET", TEST_SECRET);
+    vi.stubEnv("MATRIX_PUSH_GATEWAY_URL", "https://push.example.test");
+
+    const iosSend = vi.fn<PushProviderAdapter["send"]>(async () => ({ outcome: "sent" }));
+    const androidSend = vi.fn<PushProviderAdapter["send"]>(async () => ({ outcome: "sent" }));
+    vi.spyOn(matrixPushProviders, "createDefaultPushProviderRegistry").mockReturnValue({
+      ios: { send: iosSend },
+      android: { send: androidSend },
+    });
+
+    const regA = await request(app)
+      .post("/matrix/push/devices")
+      .set("x-test-user", USER_A)
+      .send({
+        deviceId: "IPHONE-A",
+        platform: "ios",
+        appId: "com.example.shared",
+        pushkey: "shared-tok-1",
+      });
+    expect(regA.status).toBe(200);
+    const regAId = regA.body.device.id as string;
+
+    const regB = await request(app)
+      .post("/matrix/push/devices")
+      .set("x-test-user", USER_B)
+      .send({
+        deviceId: "ANDROID-B",
+        platform: "android",
+        appId: "com.example.shared",
+        pushkey: "shared-tok-1",
+      });
+    expect(regB.status).toBe(200);
+    const regBId = regB.body.device.id as string;
+    expect(regBId).not.toBe(regAId);
+
+    const listA = await request(app).get("/matrix/push/devices").set("x-test-user", USER_A);
+    expect(listA.status).toBe(200);
+    expect(listA.body.devices).toEqual([]);
+
+    const delBByA = await request(app)
+      .delete(`/matrix/push/devices/${regBId}`)
+      .set("x-test-user", USER_A);
+    expect(delBByA.status).toBe(404);
+
+    const notifyRes = await request(app)
+      .post("/_matrix/push/v1/notify")
+      .set("X-Matrix-Push-Secret", TEST_SECRET)
+      .send({
+        notification: {
+          event_id: "$evt-transfer:home.test",
+          room_id: "!room1:home.test",
+          type: "m.room.encrypted",
+          sender: `@p${"bcdefghijklmnopqrstu"}:home.test`,
+          devices: [{ app_id: "com.example.shared", pushkey: "shared-tok-1" }],
+        },
+      });
+    expect(notifyRes.status).toBe(200);
+    expect(notifyRes.body).toEqual({ rejected: [] });
+    expect(iosSend).not.toHaveBeenCalled();
+    expect(androidSend).toHaveBeenCalledTimes(1);
+    expect(androidSend.mock.calls[0]![0]).toEqual({
+      appId: "com.example.shared",
+      pushkey: "shared-tok-1",
+      platform: "android",
+    });
+
+    const delBByB = await request(app)
+      .delete(`/matrix/push/devices/${regBId}`)
+      .set("x-test-user", USER_B);
+    expect(delBByB.status).toBe(204);
+
+    const afterDeleteNotify = await request(app)
+      .post("/_matrix/push/v1/notify")
+      .set("X-Matrix-Push-Secret", TEST_SECRET)
+      .send({
+        notification: {
+          event_id: "$evt-after-del:home.test",
+          room_id: "!room1:home.test",
+          type: "m.room.encrypted",
+          sender: `@p${"bcdefghijklmnopqrstu"}:home.test`,
+          devices: [{ app_id: "com.example.shared", pushkey: "shared-tok-1" }],
+        },
+      });
+    expect(afterDeleteNotify.status).toBe(200);
+    expect(afterDeleteNotify.body).toEqual({ rejected: ["shared-tok-1"] });
+    expect(iosSend).not.toHaveBeenCalled();
+    expect(androidSend).toHaveBeenCalledTimes(1);
+  });
+
+  it("transfers (app_id, pushkey) ownership cleanly on same-platform reassignment without leaving an orphaned row", async () => {
+    vi.stubEnv("MATRIX_PUSH_ENABLED", "true");
+    vi.stubEnv("MATRIX_PUSH_GATEWAY_URL", "https://push.example.test");
+
+    const regA = await request(app)
+      .post("/matrix/push/devices")
+      .set("x-test-user", USER_A)
+      .send({
+        deviceId: "IPHONE-A",
+        platform: "ios",
+        appId: "com.example.ios",
+        pushkey: "same-plat-tok",
+      });
+    expect(regA.status).toBe(200);
+
+    const regB = await request(app)
+      .post("/matrix/push/devices")
+      .set("x-test-user", USER_B)
+      .send({
+        deviceId: "IPHONE-B",
+        platform: "ios",
+        appId: "com.example.ios",
+        pushkey: "same-plat-tok",
+      });
+    expect(regB.status).toBe(200);
+    expect(regB.body.device.id).not.toBe(regA.body.device.id);
+
+    const listA = await request(app).get("/matrix/push/devices").set("x-test-user", USER_A);
+    expect(listA.status).toBe(200);
+    expect(listA.body.devices).toEqual([]);
+
+    const listB = await request(app).get("/matrix/push/devices").set("x-test-user", USER_B);
+    expect(listB.status).toBe(200);
+    expect(listB.body.devices).toHaveLength(1);
+    expect(listB.body.devices[0].id).toBe(regB.body.device.id);
+    expect(store.matrix_push_registrations).toHaveLength(1);
   });
 });

@@ -279,8 +279,19 @@ export async function processSygnalNotify(
   if (!registrationsRes.ok) return registrationsRes;
 
   const registrationByKey = new Map<string, MatrixPushRegistrationRow>();
+  const conflictingKeys = new Set<string>();
   for (const row of registrationsRes.data) {
-    registrationByKey.set(`${row.app_id}\u0000${row.pushkey}`, row);
+    const key = `${row.app_id}\u0000${row.pushkey}`;
+    if (conflictingKeys.has(key)) continue;
+    const existing = registrationByKey.get(key);
+    if (existing) {
+      if (existing.platform !== row.platform) {
+        conflictingKeys.add(key);
+        registrationByKey.delete(key);
+      }
+      continue;
+    }
+    registrationByKey.set(key, row);
   }
 
   const providers =
@@ -289,9 +300,13 @@ export async function processSygnalNotify(
 
   const rejectedSet = new Set<string>();
   for (const device of parsed.data.devices) {
-    const registration = registrationByKey.get(
-      `${device.appId}\u0000${device.pushkey}`,
-    );
+    const key = `${device.appId}\u0000${device.pushkey}`;
+    if (conflictingKeys.has(key)) {
+      // Fail closed on conflicting platform rows: skip dispatch rather than
+      // sending a token to the wrong provider.
+      continue;
+    }
+    const registration = registrationByKey.get(key);
     if (!registration) {
       rejectedSet.add(device.pushkey);
       continue;
