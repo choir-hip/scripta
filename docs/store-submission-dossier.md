@@ -24,7 +24,7 @@ Once Station S7 bundles the encrypted chat client and native cryptography librar
 | **HMAC-SHA-256** | RFC 2104 / FIPS 198-1 | Olm v4 32-byte message authentication tags, Megolm authentication, and sealed storage key/replay-digest MACs | `packages/pqolm/SPEC.md`, [sealed-storage.ts](../packages/chat-crypto/src/sealed-storage.ts) |
 | **HKDF-SHA-256** | RFC 5869 (`hkdf 0.13`, WebCrypto, Node `crypto`) | Hybrid handshake root/chain key derivation, browser driver storage key derivation, and agent sealed-store key derivation | [schedule.rs](../packages/pqolm/src/schedule.rs), [sealed-storage.ts](../packages/chat-crypto/src/sealed-storage.ts), [agentThreads.sealedStore.ts](../backend/src/modules/agent-threads/agentThreads.sealedStore.ts) |
 | **SHA-256** | FIPS 180-4 (`sha2 0.11`) | Handshake transcript digests (`PQPK_B`, `CT`), replay set entries `SHA256(EK_A \|\| CT)`, URL/credential hashes, speech-model manifest checks | [schedule.rs](../packages/pqolm/src/schedule.rs), [20261213_01_agent_threads.sql](../backend/migrations/20261213_01_agent_threads.sql) |
-| **ECDSA P-256 (`ES256`)** *(server-side only)* | FIPS 186-5 (`node:crypto`) | Signs short-lived (60 s) `org.matrix.login.jwt` login tokens on the backend bridge | [matrixIdentity.tokens.ts](../backend/src/modules/matrix-identity/matrixIdentity.tokens.ts) |
+| **Ed25519 (`EdDSA`)** *(server-side login JWT)* | RFC 8032 / RFC 8037 (`node:crypto`) | Signs short-lived (60 s) `org.matrix.login.jwt` login tokens on the backend bridge | [matrixIdentity.tokens.ts](../backend/src/modules/matrix-identity/matrixIdentity.tokens.ts) |
 
 ### 1.2 `ITSAppUsesNonExemptEncryption` Rationale & Repo Status
 

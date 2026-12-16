@@ -8,7 +8,7 @@ import { fakeHomeserver, memoryAccountStore } from "./fakes";
 
 const db = {} as Db;
 const OWNER = "11111111-1111-4111-8111-111111111111";
-const { privateKey } = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+const { privateKey } = crypto.generateKeyPairSync("ed25519");
 const config: MatrixIdentityConfig = {
   serverName: "home-a.test",
   homeserverUrl: "http://synapse.internal:8008",

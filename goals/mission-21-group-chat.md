@@ -441,6 +441,10 @@ owner_rulings:
     decision: "D-EXECUTE (routing, Gemini + Hydrogen)"
     said: "Do NOT use any Claude model (claudeAgent, antigravity/claude-opus-5-5, or antigravity/claude-sonnet-5-5). Run ALL worker and independent reviewer delegates via Antigravity using gemini-4-hydrogen, with the orchestrator on antigravity/gemini-4-neon."
     read_as: "Supersedes the earlier 2026-12-13 Claude Sonnet + Gemini Hydrogen routing after Antigravity's 5-hour third-party Claude quota was reached. Orchestration runs on Antigravity (Gemini 4 Neon); every worker and independent review seat runs on Antigravity (Gemini 4 Hydrogen), with red stations using two independent Gemini 4 Hydrogen review seats with distinct focus angles. Nothing else in the mission's gates changes. Relayed by the launching thread."
+  - on: "2026-12-16"
+    decision: "D-README-PQ, D-LOGIN-JWT, D-DEPLOY (microVM federation)"
+    said: "No we should definitely have the readme describe the system as is. Forget that rule to not mention post-quantum. Yes use eddsa. And I do want to deploy to microvm not raw containers. It should be transparent whether it's on node a or node b. We should have one different server on each for federated testing. Then we can turn the one that uses more resources off after proving it. But the proof is good info to have in the readme."
+    read_as: "README.md describes the hybrid post-quantum E2EE (ML-KEM-768 + X25519) directly as built (still truthful about audit status). Login JWTs between backend identity bridge and homeserver use EdDSA (Ed25519) instead of ES256 (P-256). Staging Matrix homeservers deploy in microVMs (not raw containers), transparent across node-a and node-b, with one different homeserver implementation on each node (Synapse on one, Tuwunel on the other) for cross-node federated proof; after proving federation and recording the results in README.md, turn off the heavier homeserver (Synapse) and keep the lighter one (Tuwunel)."
 
 now:
   status: working

@@ -43,15 +43,15 @@ retry_backoff_limit = 5
 enable = false
 shared_secret_file = "/secrets/registration_shared_secret"
 
-# Sign-in: JWT login with an ES256 public key, as on the Synapse homes. The
+# Sign-in: JWT login with an EdDSA (Ed25519) public key, as on the Synapse homes. The
 # key itself is generated at every bring-up into /secrets/login-jwt.toml
 # (gen-secrets.sh), loaded after this file. Unlike Synapse, Tuwunel can
 # refuse unknown subjects and tokens without an expiry. It also accepts a JWT
 # as a user-interactive auth stage (see README: what the key holder can do).
 [global.jwt]
 enable = true
-format = "ECDSA"
-algorithm = "ES256"
+format = "EDDSA"
+algorithm = "EdDSA"
 audience = ["home-b.test"]
 issuer = ["matrix-local/home-b"]
 register_user = false

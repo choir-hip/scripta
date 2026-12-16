@@ -103,16 +103,13 @@ mints (Matrix login type `org.matrix.login.jwt`), and passwords cannot sign
 in. These are the settings the design (Mission 21 S4b, §2.2) recommends; the
 proof below shows what they do on the real servers.
 
-**Algorithm: ES256** (ECDSA P-256 with SHA-256). The home holds only the
+**Algorithm: EdDSA (Ed25519)** (RFC 8032 / RFC 8037). The home holds only the
 public key, so a copy of the homeserver's configuration or disk cannot mint
-logins. Both servers accept ES256 (Synapse through `authlib` 1.9.1 in the
-pinned image; Tuwunel 2.1.0 with `format = "ECDSA"`), and `node:crypto` signs
-it with no dependency (`dsaEncoding: "ieee-p1363"`). EdDSA (Ed25519) is also
-accepted by both, and its signatures need no encoding care, but ES256 is
-the one the design names and the one more JWT tooling supports; nothing here
-depends on the choice.
+logins. Both servers accept EdDSA (Synapse through `authlib` 1.9.1 in the
+pinned image; Tuwunel 2.1.0 with `format = "EDDSA"`, `algorithm = "EdDSA"`),
+and `node:crypto` signs it with no dependency (`crypto.sign(null, ...)`).
 
-**Keys.** `gen-secrets.sh` makes a new P-256 key pair per home at every
+**Keys.** `gen-secrets.sh` makes a new Ed25519 key pair per home at every
 bring-up. The private key goes to `.state/login-jwt/home-x.key`, which no
 container mounts. The public key goes to `.state/home-x/login-jwt.pub.pem`
 and into the home's generated settings file.

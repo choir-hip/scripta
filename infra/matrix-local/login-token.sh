@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mint a short-lived login token (JWT, ES256) for a localpart on a running
+# Mint a short-lived login token (JWT, EdDSA) for a localpart on a running
 # harness home, standing in for the identity bridge. Harness only:
 #   ./login-token.sh home-a alice [ttl seconds]   -> prints the token
 # Post it to /_matrix/client/v3/login as {"type": "org.matrix.login.jwt", "token": ...}.

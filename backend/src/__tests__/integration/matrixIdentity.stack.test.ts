@@ -53,7 +53,7 @@ const config = (): MatrixIdentityConfig => ({
   homeserverPublicUrl: "https://matrix.example.test",
   registrationSharedSecret: "s".repeat(40),
   adminAccessToken: "admin",
-  loginSigningKey: generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey,
+  loginSigningKey: generateKeyPairSync("ed25519").privateKey,
   loginIssuer: "chat-identity/stack",
   identityReset: "allowed",
   reauthEncryptionSecret: "e".repeat(40),

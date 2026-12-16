@@ -54,12 +54,12 @@ EXT
   printf '*:*:*:*:%s\n' "$(cat "$dir/db_password")" > "$dir/pgpass"
   rm -f "$dir/tls.csr" "$dir/tls.ext"
 
-  # Login tokens (JWT login, ES256). The private key stays in .state/login-jwt/,
-  # which no container mounts: only the harness's token helper (login-token.sh,
-  # standing in for the backend) reads it. The home gets the public key alone,
-  # inside the settings file below. Issuer and audience follow login-token.mjs.
-  openssl ecparam -name prime256v1 -genkey -noout \
-    | openssl pkcs8 -topk8 -nocrypt -out "$state/login-jwt/$home.key"
+  # Login tokens (JWT login, EdDSA / Ed25519). The private key stays in
+  # .state/login-jwt/, which no container mounts: only the harness's token
+  # helper (login-token.sh, standing in for the backend) reads it. The home
+  # gets the public key alone, inside the settings file below. Issuer and
+  # audience follow login-token.mjs.
+  openssl genpkey -algorithm ED25519 -out "$state/login-jwt/$home.key"
   openssl pkey -in "$state/login-jwt/$home.key" -pubout -out "$dir/login-jwt.pub.pem"
   issuer="matrix-local/$home"
   # Synapse: a second --config-path file (see compose.yml). jwt_config is one
@@ -69,7 +69,7 @@ EXT
     echo '# home holds only the public key; the private key stays in .state/login-jwt/.'
     echo 'jwt_config:'
     echo '  enabled: true'
-    echo '  algorithm: ES256'
+    echo '  algorithm: EdDSA'
     echo "  issuer: \"$issuer\""
     echo "  audiences: [\"$name\"]"
     echo '  subject_claim: sub'

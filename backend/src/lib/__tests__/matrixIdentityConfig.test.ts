@@ -8,9 +8,11 @@ import {
 import { BRAND } from "../brand";
 import { validateRuntimeConfiguration } from "../runtimeConfig";
 
-const pkcs8 = (curve: string) =>
-  crypto.generateKeyPairSync("ec", { namedCurve: curve }).privateKey.export({ format: "pem", type: "pkcs8" }).toString();
-const P256 = pkcs8("prime256v1");
+const ED25519 = crypto.generateKeyPairSync("ed25519").privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+const P256 = crypto
+  .generateKeyPairSync("ec", { namedCurve: "prime256v1" })
+  .privateKey.export({ format: "pem", type: "pkcs8" })
+  .toString();
 
 const complete = {
   MATRIX_IDENTITY_ENABLED: "true",
@@ -19,7 +21,7 @@ const complete = {
   MATRIX_HOMESERVER_PUBLIC_URL: "https://matrix.example.test",
   MATRIX_REGISTRATION_SHARED_SECRET: "r".repeat(40),
   MATRIX_ADMIN_ACCESS_TOKEN: "syt_admin",
-  MATRIX_LOGIN_JWT_PRIVATE_KEY: P256,
+  MATRIX_LOGIN_JWT_PRIVATE_KEY: ED25519,
   MATRIX_LOGIN_JWT_ISSUER: "chat-identity/home-a",
   MATRIX_REAUTH_ENCRYPTION_SECRET: "e".repeat(40),
 } as NodeJS.ProcessEnv;
@@ -44,11 +46,11 @@ describe("matrixIdentityConfiguration", () => {
       requestTimeoutMs: 10_000,
       credentialChangeCooldownHours: 24,
     });
-    expect(result.config.loginSigningKey.asymmetricKeyType).toBe("ec");
+    expect(result.config.loginSigningKey.asymmetricKeyType).toBe("ed25519");
   });
 
   it("accepts a PEM written on one line with \\n escapes", () => {
-    const oneLine = P256.replace(/\n/g, "\\n");
+    const oneLine = ED25519.replace(/\n/g, "\\n");
     expect(matrixIdentityConfiguration({ ...complete, MATRIX_LOGIN_JWT_PRIVATE_KEY: oneLine }).status).toBe("ready");
   });
 
@@ -76,7 +78,7 @@ describe("matrixIdentityConfiguration", () => {
     ["a relative URL", { MATRIX_HOMESERVER_URL: "synapse:8008" }, "MATRIX_HOMESERVER_URL"],
     ["a URL with credentials", { MATRIX_HOMESERVER_PUBLIC_URL: "https://u:p@matrix.example.test" }, "MATRIX_HOMESERVER_PUBLIC_URL"],
     ["a short shared secret", { MATRIX_REGISTRATION_SHARED_SECRET: "short" }, "MATRIX_REGISTRATION_SHARED_SECRET"],
-    ["a key on another curve", { MATRIX_LOGIN_JWT_PRIVATE_KEY: pkcs8("secp384r1") }, "MATRIX_LOGIN_JWT_PRIVATE_KEY"],
+    ["a non-Ed25519 key (P-256)", { MATRIX_LOGIN_JWT_PRIVATE_KEY: P256 }, "MATRIX_LOGIN_JWT_PRIVATE_KEY"],
     ["text that is not a key", { MATRIX_LOGIN_JWT_PRIVATE_KEY: "not a key" }, "MATRIX_LOGIN_JWT_PRIVATE_KEY"],
     ["an issuer with spaces", { MATRIX_LOGIN_JWT_ISSUER: "my issuer" }, "MATRIX_LOGIN_JWT_ISSUER"],
     ["an issuer carrying the product name", { MATRIX_LOGIN_JWT_ISSUER: `${BRAND.name}-chat` }, "product name"],

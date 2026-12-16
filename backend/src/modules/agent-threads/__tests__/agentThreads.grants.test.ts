@@ -520,7 +520,7 @@ describe("default homeserver membership check", () => {
   let mode: "joined" | "not_joined" | "missing_room" | "error_500" = "joined";
   const ADMIN_TOKEN = "syt_admin_secret_token";
   const LEAK = "sensitive-homeserver-internal-error-detail";
-  const keys = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const keys = crypto.generateKeyPairSync("ed25519");
   const PRIVATE_PEM = keys.privateKey.export({ format: "pem", type: "pkcs8" }).toString();
 
   beforeAll(async () => {
