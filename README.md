@@ -61,10 +61,28 @@ so any installation can carry its own brand with `npm run brand:rename` and
 ### Federated Hybrid Post-Quantum Group Chat & Addressable Threads
 
 - **1:1 direct messages and group chats on stock Matrix homeservers.**
-  Organisations run standard Matrix homeservers (tested against Synapse 1.167
-  and Tuwunel 2.1, including cross-implementation federation) and federate
-  directly across servers without a central relay
-  ([docs/chat-client.md](docs/chat-client.md)).
+  Organisations run standard Matrix homeservers (tested in CI against Synapse
+  1.167 and Tuwunel 2.1, and proved live across two nodes in jailed Firecracker
+  microVMs between Tuwunel 1.9.4 + RocksDB and Synapse 1.162.0 + PostgreSQL 17)
+  and federate directly across servers over port 443 without a central relay
+  ([docs/chat-client.md](docs/chat-client.md),
+  [infra/matrix-homeserver/README.md](infra/matrix-homeserver/README.md)).
+- **Live cross-node microVM federation & resource footprint (2026-12-16).**
+  Two hardened stock homeservers were deployed in jailed Firecracker microVMs
+  on separate bare-metal hosts (`matrix-a.choir-ip.com` on `node-a` running
+  Tuwunel `1.9.4` + RocksDB; `matrix-b.choir-ip.com` on `node-b` running
+  Synapse `1.162.0` + PostgreSQL 17), verified for Let's Encrypt TLS, 443-only
+  `.well-known` discovery, public `/_synapse/admin/*` refusal (`403`), password
+  login disabled, `EdDSA` (Ed25519) JWT login, and bidirectional encrypted room
+  message delivery (`m.room.encrypted`) across implementations:
+
+  | Service VM | Stack | Configured RAM / Disk | Firecracker RSS | CPU Time | Persistent Disk |
+  | --- | --- | --- | ---: | ---: | ---: |
+  | `matrix-tuwunel` (`node-a`) | Tuwunel `1.9.4` + RocksDB | 512 MiB / 4 GiB | **412.9 MiB** (`207 MiB` cold) | 73.61 s | **68.4 MiB** |
+  | `matrix-synapse` (`node-b`) | Synapse `1.162.0` + PG 17 | 1024 MiB / 8 GiB | **698.3 MiB** | 114.38 s | **139.2 MiB** |
+
+  Staging retains the lighter `matrix-tuwunel` microVM (`matrix-a.choir-ip.com`)
+  and retires the temporary `matrix-synapse` VM after the proof.
 - **Hybrid post-quantum end-to-end encryption (ML-KEM-768 + X25519).**
   Human rooms require our hybrid post-quantum session setup
   (`x.olm-mlkem768.v3` / `x.megolm.v1.aes-sha2.olm-mlkem768`, combining
@@ -189,7 +207,9 @@ RustFS object storage, and local email capture with no managed cloud services.
 For local development details, endpoints, and Ollama setup, see
 [docs/local-development.md](docs/local-development.md). To run two local
 federated Matrix homeservers (Synapse and/or Tuwunel) against the app for chat
-development and E2E testing, see [infra/matrix-local/README.md](infra/matrix-local/README.md).
+development and E2E testing, see [infra/matrix-local/README.md](infra/matrix-local/README.md);
+for production/microVM NixOS homeserver modules, see
+[infra/matrix-homeserver/README.md](infra/matrix-homeserver/README.md).
 
 ### Rebranding & self-hosting
 
@@ -220,7 +240,7 @@ See [docs/observability.md](docs/observability.md) and
 | `packages/matrix-crypto/` | Contained `matrix-sdk-crypto` patches, `hybrid-olm-glue`, browser WASM release builder, and native UniFFI mobile FFI (`ffi-binding/` + `native-core/`) |
 | `packages/chat-crypto/` | Reproducible browser WASM crypto release, sealed IndexedDB driver storage, and `CryptoPort` wrapper |
 | `packages/pdf-text-order/` | Shared PDF text ordering utilities |
-| `infra/` | NixOS staging/production hosting, workstation VMs, vault, egress, and `infra/matrix-local/` federated Matrix test harness |
+| `infra/` | NixOS staging/production hosting, portable Matrix homeserver modules (`infra/matrix-homeserver/`), workstation VMs, vault, egress, and `infra/matrix-local/` federated Matrix test harness |
 | `skills/` | Bundled `SKILL.md` skills |
 | `e2e/` | Playwright browser tests (including federated two-home E2EE chat acceptance tests) |
 | `backend/schema.sql` | Complete fresh-install Postgres schema |
@@ -234,7 +254,7 @@ See [docs/observability.md](docs/observability.md) and
 - [How this fork differs from upstream](docs/reports/fork-divergence-2026-10-21.md)
 - [Local development](docs/local-development.md) and [Manual and production deployment](docs/deployment.md)
 - [Backend architecture](docs/backend-architecture.md) and [Design system](docs/design-system.md)
-- [Federated encrypted chat client](docs/chat-client.md) and [Local Matrix harness](infra/matrix-local/README.md)
+- [Federated encrypted chat client](docs/chat-client.md), [Portable NixOS homeserver modules](infra/matrix-homeserver/README.md), and [Local Matrix harness](infra/matrix-local/README.md)
 - [Cryptography audit dossier](docs/security/mission-21-crypto-audit-dossier.md)
 - [App Store & Google Play readiness](docs/app-store-readiness.md) and [Store submission dossier](docs/store-submission-dossier.md)
 - [Branding & renaming runbook](docs/renaming.md) and [Public legal/support pages](docs/public-pages.md)

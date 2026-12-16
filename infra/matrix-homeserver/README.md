@@ -41,3 +41,22 @@ Put a TLS reverse proxy (such as Caddy) in front on port 443 forwarding
 `/_matrix/*` to port `8008`, serving `/.well-known/matrix/server`
 (`{"m.server": "matrix.example.org:443"}`) and `/.well-known/matrix/client`,
 and blocking `/_synapse/admin/*` from public ingress.
+
+## Measured Live Firecracker Footprint (2026-12-16)
+
+Both modules were deployed inside jailed Firecracker microVMs on separate
+bare-metal hosts (`Tuwunel 1.9.4 + RocksDB` on `node-a` at
+`matrix-a.choir-ip.com` and `Synapse 1.162.0 + PostgreSQL 17` on `node-b` at
+`matrix-b.choir-ip.com`) and verified end-to-end for Let's Encrypt TLS,
+443-only `.well-known` discovery, public `/_synapse/admin/*` blocking (`403`),
+password-login refusal, `EdDSA` (Ed25519) JWT login, and bidirectional
+cross-node `m.room.encrypted` federation:
+
+| Homeserver + DB | Configured RAM / Disk | Firecracker RSS | CPU Time | Persistent Disk |
+| --- | --- | ---: | ---: | ---: |
+| Tuwunel `1.9.4` + RocksDB | 512 MiB / 4 GiB | **412.9 MiB** (`207 MiB` cold) | 73.61 s | **68.4 MiB** |
+| Synapse `1.162.0` + PG 17 | 1024 MiB / 8 GiB | **698.3 MiB** | 114.38 s | **139.2 MiB** |
+
+`tuwunel.nix` automatically emits Tuwunel `1.9.x` flat `[global]` keys or
+`2.x` nested tables based on `cfg.package.version`, with
+`error_on_unknown_config_opts = true` so key drift fails fast at startup.

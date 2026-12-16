@@ -12,6 +12,7 @@ let
 
   renderRuntimeConfig = pkgs.writeShellScript "scripta-synapse-render-config" ''
     set -euo pipefail
+    export PATH="${lib.makeBinPath [ pkgs.coreutils ]}:$PATH"
     umask 077
     mkdir -p /run/scripta-matrix-synapse /var/lib/matrix-synapse
     if [ ! -s ${lib.escapeShellArg cfg.jwtPublicKeyFile} ]; then
@@ -46,7 +47,7 @@ let
       echo "  subject_claim: sub"
       echo "  secret: |"
       ${pkgs.gnused}/bin/sed 's/^/    /' ${lib.escapeShellArg cfg.jwtPublicKeyFile}
-      echo "registration_shared_secret: \"$(cat ${lib.escapeShellArg cfg.registrationSharedSecretFile} | tr -d '\r\n')\""
+      printf 'registration_shared_secret: %s\n' "$(${pkgs.python3}/bin/python3 -c 'import json, sys; print(json.dumps(open(sys.argv[1], "r", encoding="utf-8").read().rstrip("\r\n")))' ${lib.escapeShellArg cfg.registrationSharedSecretFile})"
       echo "macaroon_secret_key: \"$(cat /var/lib/matrix-synapse/macaroon_secret_key)\""
       echo "form_secret: \"$(cat /var/lib/matrix-synapse/form_secret)\""
     } > ${runtimeJwtYaml}.tmp
@@ -130,6 +131,7 @@ in
 
     services.matrix-synapse = {
       enable = true;
+      extras = [ "jwt" ];
       plugins = [ pkgs.python3Packages.authlib ];
       extraConfigFiles = [ runtimeJwtYaml ];
       settings = {
@@ -178,10 +180,9 @@ in
       after = [ "postgresql.service" ];
       requires = [ "postgresql.service" ];
       serviceConfig = {
-        RuntimeDirectory = "scripta-matrix-synapse";
+        RuntimeDirectory = lib.mkForce "matrix-synapse scripta-matrix-synapse";
         RuntimeDirectoryMode = "0750";
-        PermissionsStartOnly = true;
-        ExecStartPre = lib.mkBefore [ "${renderRuntimeConfig}" ];
+        ExecStartPre = lib.mkBefore [ "+${renderRuntimeConfig}" ];
       };
     };
   };

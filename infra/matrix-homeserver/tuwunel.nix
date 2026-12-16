@@ -9,6 +9,7 @@ let
   cfg = config.scripta.matrixTuwunel;
   runtimeCfg = "/run/scripta-matrix-tuwunel/runtime.toml";
   format = pkgs.formats.toml { };
+  isV2 = lib.versionAtLeast (cfg.package.version or "0") "2.0.0";
 
   baseSettings = {
     global = {
@@ -17,10 +18,12 @@ let
       trusted_servers = [ ];
       address = cfg.listenAddresses;
       port = [ cfg.port ];
+      error_on_unknown_config_opts = true;
       well_known = {
         server = "${cfg.serverName}:443";
         client = "https://${cfg.serverName}";
       };
+    } // (if isV2 then {
       registration = {
         enable = false;
         shared_secret_file = cfg.registrationSharedSecretFile;
@@ -32,24 +35,39 @@ let
         allow_incoming = false;
         allow_outgoing = false;
       };
-      jwt = {
-        enable = true;
-        format = "EDDSA";
-        algorithm = "EdDSA";
-        audience = [ cfg.serverName ];
-        issuer = [ cfg.jwtIssuer ];
-        register_user = false;
-        require_exp = true;
-      };
     } // lib.optionalAttrs (cfg.allowedRemoteServers != null) {
       federation.allowed_remote_server_names_experimental = cfg.allowedRemoteServers;
+    } else {
+      allow_registration = false;
+      registration_shared_secret_file = cfg.registrationSharedSecretFile;
+      login_with_password = false;
+      allow_public_room_directory_over_federation = false;
+      allow_local_presence = false;
+      allow_incoming_presence = false;
+      allow_outgoing_presence = false;
+    } // lib.optionalAttrs (cfg.allowedRemoteServers != null) {
+      allowed_remote_server_names_experimental = cfg.allowedRemoteServers;
+    });
+  };
+
+  jwtSettings = {
+    global.jwt = {
+      enable = true;
+      format = "EDDSA";
+      algorithm = "EdDSA";
+      audience = [ cfg.serverName ];
+      issuer = [ cfg.jwtIssuer ];
+      register_user = false;
+      require_exp = true;
     };
   };
 
   baseConfigFile = format.generate "scripta-tuwunel-base.toml" baseSettings;
+  jwtConfigFile = format.generate "scripta-tuwunel-jwt.toml" jwtSettings;
 
   renderRuntimeConfig = pkgs.writeShellScript "scripta-tuwunel-render-config" ''
     set -euo pipefail
+    export PATH="${lib.makeBinPath [ pkgs.coreutils ]}:$PATH"
     umask 077
     mkdir -p /run/scripta-matrix-tuwunel
     if [ ! -s ${lib.escapeShellArg cfg.jwtPublicKeyFile} ]; then
@@ -60,12 +78,12 @@ let
       echo "scripta.matrixTuwunel: missing registrationSharedSecretFile (${cfg.registrationSharedSecretFile})" >&2
       exit 1
     fi
-    cp ${baseConfigFile} ${runtimeCfg}.tmp
     {
+      cat ${baseConfigFile}
       echo ""
-      echo "[global.jwt]"
+      cat ${jwtConfigFile}
       printf 'key = """\n%s\n"""\n' "$(cat ${lib.escapeShellArg cfg.jwtPublicKeyFile})"
-    } >> ${runtimeCfg}.tmp
+    } > ${runtimeCfg}.tmp
     chmod 0640 ${runtimeCfg}.tmp
     chown root:${cfg.group} ${runtimeCfg}.tmp
     mv -f ${runtimeCfg}.tmp ${runtimeCfg}
@@ -173,8 +191,7 @@ in
         StateDirectoryMode = "0700";
         RuntimeDirectory = "scripta-matrix-tuwunel";
         RuntimeDirectoryMode = "0750";
-        PermissionsStartOnly = true;
-        ExecStartPre = "${renderRuntimeConfig}";
+        ExecStartPre = "+${renderRuntimeConfig}";
         ExecStart = "${lib.getExe cfg.package} --config ${runtimeCfg}";
         Restart = "on-failure";
         RestartSec = "5s";
