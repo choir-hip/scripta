@@ -28,7 +28,7 @@ export interface MatrixIdentityConfig {
   homeserverPublicUrl: string;
   registrationSharedSecret: string;
   adminAccessToken: string;
-  /** ES256 (P-256) private key that signs login tokens; the home holds its public half. */
+  /** EdDSA (Ed25519) private key that signs login tokens; the home holds its public half. */
   loginSigningKey: crypto.KeyObject;
   /** The `iss` claim; the home's jwt_config.issuer. Name-neutral. */
   loginIssuer: string;
@@ -104,8 +104,8 @@ function signingKey(raw: string, errors: string[]): crypto.KeyObject | null {
   }
   try {
     const key = crypto.createPrivateKey(raw.replace(/\\n/g, "\n"));
-    if (key.asymmetricKeyType !== "ec" || key.asymmetricKeyDetails?.namedCurve !== "prime256v1") {
-      errors.push("MATRIX_LOGIN_JWT_PRIVATE_KEY must be a P-256 (ES256) private key");
+    if (key.asymmetricKeyType !== "ed25519") {
+      errors.push("MATRIX_LOGIN_JWT_PRIVATE_KEY must be an Ed25519 (EdDSA) private key");
       return null;
     }
     return key;

@@ -21,7 +21,7 @@ export function testConfig(overrides: Partial<MatrixIdentityConfig> = {}): Matri
     homeserverPublicUrl: "https://matrix.example.test",
     registrationSharedSecret: "s".repeat(40),
     adminAccessToken: "syt_admin_token",
-    loginSigningKey: crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey,
+    loginSigningKey: crypto.generateKeyPairSync("ed25519").privateKey,
     loginIssuer: "chat-identity/home-a",
     identityReset: "allowed",
     reauthEncryptionSecret: ENCRYPTION_SECRET,

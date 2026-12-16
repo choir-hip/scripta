@@ -15,7 +15,7 @@
 //   matrixIdentity.rooms.ts      — admin room membership lookups
 //   matrixIdentity.context.ts    — configuration, clients and the caller's active account
 //   matrixIdentity.homeserver.ts — the homeserver calls made with the bridge's credentials
-//   matrixIdentity.tokens.ts     — ES256 login tokens
+//   matrixIdentity.tokens.ts     — EdDSA (Ed25519) login tokens
 //   matrixIdentity.secrets.ts    — the encrypted re-authentication password
 //   matrixIdentity.store.ts      — public.matrix_accounts & agent principal lifecycle
 //

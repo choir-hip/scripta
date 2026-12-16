@@ -1,5 +1,5 @@
 // Login tokens for the homeserver's JWT login (`org.matrix.login.jwt`): a
-// compact JWS signed ES256 with node:crypto, no dependency.
+// compact JWS signed EdDSA (Ed25519) with node:crypto, no dependency.
 //
 // What a token is worth, and why it is minted the way it is (see
 // docs/matrix-identity.md):
@@ -46,12 +46,8 @@ function signLoginJwt(args: {
     exp: iat + LOGIN_TOKEN_TTL_SECONDS,
     jti: crypto.randomBytes(16).toString("hex"),
   };
-  const input = `${b64url({ alg: "ES256", typ: "JWT" })}.${b64url(claims)}`;
-  // JWS wants the raw r||s signature (IEEE P1363), not DER.
-  const signature = crypto.sign("sha256", Buffer.from(input), {
-    key: args.signingKey,
-    dsaEncoding: "ieee-p1363",
-  });
+  const input = `${b64url({ alg: "EdDSA", typ: "JWT" })}.${b64url(claims)}`;
+  const signature = crypto.sign(null, Buffer.from(input), args.signingKey);
   return { token: `${input}.${signature.toString("base64url")}`, claims };
 }
 
@@ -70,7 +66,7 @@ export function mintLoginToken(args: {
 }
 
 /**
- * Mint an ES256 login token strictly for an agent principal's `a…` localpart.
+ * Mint an EdDSA (Ed25519) login token strictly for an agent principal's `a…` localpart.
  * Refuses `p…` person localparts and any non-agent localpart.
  */
 export function mintAgentJwtToken(args: {

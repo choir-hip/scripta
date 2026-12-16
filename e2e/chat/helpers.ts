@@ -374,10 +374,10 @@ export async function replaceCrossSigningIdentityOnHomeB(args: {
         decipher.final(),
     ]).toString("utf8");
 
-    // Mint an ES256 login JWT for Bob on home B and sign in as a new device.
+    // Mint an EdDSA (Ed25519) login JWT for Bob on home B and sign in as a new device.
     const now = Math.floor(Date.now() / 1000);
     const b64url = (v: unknown) => Buffer.from(JSON.stringify(v)).toString("base64url");
-    const header = b64url({ alg: "ES256", typ: "JWT" });
+    const header = b64url({ alg: "EdDSA", typ: "JWT" });
     const claims = b64url({
         sub: localpart,
         iss: admins.homeB.issuer,
@@ -388,7 +388,7 @@ export async function replaceCrossSigningIdentityOnHomeB(args: {
     });
     const priv = crypto.createPrivateKey(admins.homeB.loginKey);
     const sig = crypto
-        .sign("sha256", Buffer.from(`${header}.${claims}`), { key: priv, dsaEncoding: "ieee-p1363" })
+        .sign(null, Buffer.from(`${header}.${claims}`), priv)
         .toString("base64url");
     const loginJwt = `${header}.${claims}.${sig}`;
 

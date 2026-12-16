@@ -434,7 +434,7 @@ export async function getOrCreateAgentPrincipal(
 }
 
 /**
- * Mint a short-lived ES256 Matrix login token strictly for an active agent
+ * Mint a short-lived EdDSA (Ed25519) Matrix login token strictly for an active agent
  * principal's `@a…:home` account whose owner still has an active `person`
  * Matrix account. Refuses `person`/`reset_sink` accounts, `p…` localparts,
  * revoked principals, deactivated agent accounts, and inactive/deleted owners.

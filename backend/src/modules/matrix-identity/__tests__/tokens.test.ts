@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { LOGIN_TOKEN_TTL_SECONDS, mintAgentJwtToken, mintLoginToken } from "../matrixIdentity.tokens";
 
-const { privateKey, publicKey } = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
 const LOCALPART = "pabcdefghijklmnopqrst";
 const AGENT_LOCALPART = "aabcdefghijklmnopqrst";
 const decode = (part: string) => JSON.parse(Buffer.from(part, "base64url").toString("utf8"));
@@ -12,20 +12,16 @@ function mint(now = 1_800_000_000) {
 }
 
 describe("mintLoginToken", () => {
-  it("signs an ES256 compact JWS whose signature verifies with the public key", () => {
+  it("signs an EdDSA compact JWS whose signature verifies with the public key", () => {
     const { token } = mint();
     const [header, payload, signature] = token.split(".");
-    expect(decode(header)).toEqual({ alg: "ES256", typ: "JWT" });
+    expect(decode(header)).toEqual({ alg: "EdDSA", typ: "JWT" });
     const raw = Buffer.from(signature, "base64url");
-    expect(raw).toHaveLength(64); // r||s, not DER
-    expect(
-      crypto.verify("sha256", Buffer.from(`${header}.${payload}`), { key: publicKey, dsaEncoding: "ieee-p1363" }, raw),
-    ).toBe(true);
+    expect(raw).toHaveLength(64);
+    expect(crypto.verify(null, Buffer.from(`${header}.${payload}`), publicKey, raw)).toBe(true);
     // A changed claim no longer verifies.
     const forged = Buffer.from(JSON.stringify({ ...decode(payload), sub: "admin" })).toString("base64url");
-    expect(
-      crypto.verify("sha256", Buffer.from(`${header}.${forged}`), { key: publicKey, dsaEncoding: "ieee-p1363" }, raw),
-    ).toBe(false);
+    expect(crypto.verify(null, Buffer.from(`${header}.${forged}`), publicKey, raw)).toBe(false);
   });
 
   it("carries sub, iss, aud, iat, a 60 s exp and a random jti, and nothing else", () => {
@@ -67,7 +63,7 @@ describe("mintLoginToken", () => {
 });
 
 describe("mintAgentJwtToken", () => {
-  it("signs an ES256 compact JWS strictly for an agent localpart", () => {
+  it("signs an EdDSA compact JWS strictly for an agent localpart", () => {
     const { token, claims } = mintAgentJwtToken({
       localpart: AGENT_LOCALPART,
       serverName: "home-a.test",
@@ -76,7 +72,7 @@ describe("mintAgentJwtToken", () => {
       now: 1_800_000_000,
     });
     const [header, payload, signature] = token.split(".");
-    expect(decode(header)).toEqual({ alg: "ES256", typ: "JWT" });
+    expect(decode(header)).toEqual({ alg: "EdDSA", typ: "JWT" });
     expect(decode(payload)).toEqual(claims);
     expect(claims).toMatchObject({
       sub: AGENT_LOCALPART,
@@ -86,12 +82,7 @@ describe("mintAgentJwtToken", () => {
       exp: 1_800_000_060,
     });
     expect(
-      crypto.verify(
-        "sha256",
-        Buffer.from(`${header}.${payload}`),
-        { key: publicKey, dsaEncoding: "ieee-p1363" },
-        Buffer.from(signature, "base64url"),
-      ),
+      crypto.verify(null, Buffer.from(`${header}.${payload}`), publicKey, Buffer.from(signature, "base64url")),
     ).toBe(true);
   });
 

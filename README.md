@@ -2,12 +2,12 @@
 
 ![Scripta](docs/assets/link-image.jpg)
 
-An open-source, self-hosted AI workspace and federated end-to-end encrypted
-messaging platform for organisations and client consulting. Run it on your own
-infrastructure, connect with colleagues and external organisations over
-federated chat, and use it from the web, Microsoft Word, iPhone, Android, or
-Mac against the AI models you choose — including private and hardware-attested
-ones.
+An open-source, self-hosted AI workspace and federated hybrid post-quantum
+end-to-end encrypted messaging platform for organisations and client consulting.
+Run it on your own infrastructure, connect with colleagues and external
+organisations over federated chat, and use it from the web, Microsoft Word,
+iPhone, Android, or Mac against the AI models you choose — including private
+and hardware-attested ones.
 
 Scripta is built for private organisational deployments, not as a public
 consumer service: each organisation runs its own server, and organisations
@@ -58,19 +58,25 @@ so any installation can carry its own brand with `npm run brand:rename` and
   experimental background subagents under **Settings → Features**) and open
   cited web sources as saved reader copies with highlighted quotes.
 
-### Federated End-to-End Encrypted Group Chat & Addressable Threads
+### Federated Hybrid Post-Quantum Group Chat & Addressable Threads
 
 - **1:1 direct messages and group chats on stock Matrix homeservers.**
-  Organisations run standard Matrix homeservers (tested against Synapse and
-  Tuwunel) and federate directly across servers without a central relay
+  Organisations run standard Matrix homeservers (tested against Synapse 1.167
+  and Tuwunel 2.1, including cross-implementation federation) and federate
+  directly across servers without a central relay
   ([docs/chat-client.md](docs/chat-client.md)).
-- **Hybrid end-to-end encryption (currently unaudited).** Human rooms require
-  our hybrid session setup (`x.olm-mlkem768.v3` / `x.megolm.v1.aes-sha2.olm-mlkem768`,
-  combining X25519 and ML-KEM-768 inside `packages/pqolm/` and
+- **Hybrid post-quantum end-to-end encryption (ML-KEM-768 + X25519).**
+  Human rooms require our hybrid post-quantum session setup
+  (`x.olm-mlkem768.v3` / `x.megolm.v1.aes-sha2.olm-mlkem768`, combining
+  NIST FIPS 203 ML-KEM-768 with X25519 inside `packages/pqolm/` and
   `packages/matrix-crypto/`) with zero classical Olm fallback, zero server-side
-  key backup, and cross-signing device verification. The cryptography is
-  implemented and covered by reproducible builds and test vectors, and is
-  awaiting an independent external audit
+  key backup, and Ed25519 cross-signing device verification. This protects
+  encrypted message traffic against harvest-now-decrypt-later attacks while
+  running on unpatched stock Matrix homeservers. Short-lived (60 s) login JWTs
+  between the backend identity bridge and homeserver are signed with `EdDSA`
+  (Ed25519). The cryptography is covered by reproducible builds and NIST ACVP,
+  Wycheproof, and Rust/WASM/Go cross-implementation test vectors, and has not
+  yet undergone an independent third-party audit
   ([docs/security/mission-21-crypto-audit-dossier.md](docs/security/mission-21-crypto-audit-dossier.md)).
 - **Opaque identities & private discovery.** People receive opaque
   `@p<20-char>:server` addresses and agents receive `@a<20-char>:server`
@@ -210,7 +216,7 @@ See [docs/observability.md](docs/observability.md) and
 | `desktop/` | Legacy Electron Mac wrapper (superseded by Mac Catalyst in `mobile/`) |
 | `packages/brand/` | Central product branding config (`brand.json`) and rename/sync/check tooling |
 | `packages/contracts/` | Shared TypeScript API/event wire contracts (`@mike/contracts`) and embed test vectors |
-| `packages/pqolm/` | Rust hybrid session-setup crate (`x.olm-mlkem768.v3`, `SPEC.md`, test vectors) |
+| `packages/pqolm/` | Rust hybrid post-quantum session-setup crate (`x.olm-mlkem768.v3`, ML-KEM-768 + X25519, `SPEC.md`, test vectors) |
 | `packages/matrix-crypto/` | Contained `matrix-sdk-crypto` patches, `hybrid-olm-glue`, browser WASM release builder, and native UniFFI mobile FFI (`ffi-binding/` + `native-core/`) |
 | `packages/chat-crypto/` | Reproducible browser WASM crypto release, sealed IndexedDB driver storage, and `CryptoPort` wrapper |
 | `packages/pdf-text-order/` | Shared PDF text ordering utilities |

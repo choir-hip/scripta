@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Harness-only login-token minter: it stands in for the identity bridge,
 // which will mint these in the backend. It signs a short-lived JWT for one
-// localpart on one home with that home's ES256 private key from
+// localpart on one home with that home's EdDSA (Ed25519) private key from
 // .state/login-jwt/ (gen-secrets.sh). The home holds only the public key.
 // Node 22, no dependencies. Run it through login-token.sh:
 //   ./login-token.sh home-a alice        -> eyJ... (valid for 60 s)
@@ -26,11 +26,10 @@ export function loginPrivateKey(state, home) {
     return crypto.createPrivateKey(fs.readFileSync(path.join(state, "login-jwt", `${home}.key`)));
 }
 
-// Sign header.claims as a compact JWS. ES256 signatures are the raw r||s form
-// JWS uses (ieee-p1363), not DER.
-export function signEs256(header, claims, privateKey) {
+// Sign header.claims as a compact JWS using EdDSA (Ed25519).
+export function signEdDsa(header, claims, privateKey) {
     const input = `${b64url(header)}.${b64url(claims)}`;
-    const signature = crypto.sign("sha256", Buffer.from(input), { key: privateKey, dsaEncoding: "ieee-p1363" });
+    const signature = crypto.sign(null, Buffer.from(input), privateKey);
     return `${input}.${signature.toString("base64url")}`;
 }
 
@@ -40,7 +39,7 @@ export function loginClaims(home, localpart, { ttlSeconds = DEFAULT_TTL_SECONDS,
 }
 
 export function mintLoginToken(state, home, localpart, options = {}) {
-    return signEs256({ alg: "ES256", typ: "JWT" }, loginClaims(home, localpart, options), loginPrivateKey(state, home));
+    return signEdDsa({ alg: "EdDSA", typ: "JWT" }, loginClaims(home, localpart, options), loginPrivateKey(state, home));
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {

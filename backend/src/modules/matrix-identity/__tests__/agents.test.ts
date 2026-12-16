@@ -381,7 +381,7 @@ describe("provisionAgentPrincipal & getOrCreateAgentPrincipal", () => {
 });
 
 describe("mintAgentLoginToken", () => {
-  it("mints an ES256 login token strictly for the agent's @a…:home account, never the owner's", async () => {
+  it("mints an EdDSA login token strictly for the agent's @a…:home account, never the owner's", async () => {
     const t = testBridge();
     const ownerRow = await t.provision(OWNER);
     const provisioned = await provisionAgentPrincipal(db, { ownerUserId: OWNER, runtime: "private-agent" }, t.overrides);
@@ -407,7 +407,7 @@ describe("mintAgentLoginToken", () => {
     expect(minted.data.userId).toMatch(/^@a[a-z2-7]{20}:home-a\.test$/);
 
     const { header, payload, signingInput, signature } = decodeJwtPayload(minted.data.loginToken);
-    expect(header).toEqual({ alg: "ES256", typ: "JWT" });
+    expect(header).toEqual({ alg: "EdDSA", typ: "JWT" });
     expect(payload).toMatchObject({
       sub: provisioned.data.localpart,
       iss: t.config!.loginIssuer,
@@ -415,7 +415,7 @@ describe("mintAgentLoginToken", () => {
     });
     expect(payload.sub).not.toBe(ownerRow.localpart);
     const pub = crypto.createPublicKey(t.config!.loginSigningKey);
-    expect(crypto.verify("sha256", signingInput, { key: pub, dsaEncoding: "ieee-p1363" }, signature)).toBe(true);
+    expect(crypto.verify(null, signingInput, pub, signature)).toBe(true);
   });
 
   it("refuses another owner when ownerUserId is provided, a revoked principal, or inactive agent account", async () => {

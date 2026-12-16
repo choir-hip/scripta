@@ -269,7 +269,7 @@ homeserver URL ever reach a browser, and only in API responses.
 | `MATRIX_HOMESERVER_PUBLIC_URL` | yes | How a browser reaches the homeserver's client API. Must be https in production. |
 | `MATRIX_REGISTRATION_SHARED_SECRET` | yes | The homeserver's `registration_shared_secret`, at least 32 characters. |
 | `MATRIX_ADMIN_ACCESS_TOKEN` | yes | The access token of a dedicated admin service account on the homeserver. |
-| `MATRIX_LOGIN_JWT_PRIVATE_KEY` | yes | An ES256 (P-256) private key in PKCS#8 PEM. Literal `\n` escapes are accepted. The homeserver's `jwt_config.secret` holds the public half. |
+| `MATRIX_LOGIN_JWT_PRIVATE_KEY` | yes | An EdDSA (Ed25519) private key in PKCS#8 PEM. Literal `\n` escapes are accepted. The homeserver's `jwt_config.secret` holds the public half. |
 | `MATRIX_LOGIN_JWT_ISSUER` | yes | The token's `iss`, equal to the homeserver's `jwt_config.issuer`. Use letters, digits and `._:/-`. It must not contain the product name. |
 | `MATRIX_IDENTITY_RESET` | no | `allowed` (the default) or `off`. See "The re-authentication password". |
 | `MATRIX_REAUTH_ENCRYPTION_SECRET` | while `allowed` | At least 32 characters, used only for this. Generate it with `openssl rand -hex 32`. Only the length is checked, so it must be random: a long guessable phrase passes the check and protects nothing. |
@@ -284,14 +284,14 @@ refuses to start and names the setting. It does not name the setting's value.
 Make a key pair with:
 
 ```bash
-openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt -out login-jwt.key
+openssl genpkey -algorithm ED25519 -out login-jwt.key
 openssl pkey -in login-jwt.key -pubout -out login-jwt.pub.pem
 ```
 
 The homeserver needs the settings in `infra/matrix-local/config/home-a.yaml`
 and the `jwt_config` that `infra/matrix-local/gen-secrets.sh` writes:
 
-- `jwt_config` with `algorithm: ES256`, `secret` set to the public key,
+- `jwt_config` with `algorithm: EdDSA`, `secret` set to the public key,
   `issuer`, `audiences: [<server name>]` and `subject_claim: sub`;
 - `password_config: {enabled: only_for_reauth}`;
 - `enable_registration: false`;

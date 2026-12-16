@@ -44,7 +44,7 @@ const SHARED_SECRET = "registration-shared-secret-0123456789abcdef";
 const ADMIN_TOKEN = "syt_admin_service_account_token";
 const ENCRYPTION_SECRET = "reauth-encryption-secret-0123456789abcdef";
 const LEAK = "internal: db password hunter2";
-const keys = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+const keys = crypto.generateKeyPairSync("ed25519");
 const PRIVATE_PEM = keys.privateKey.export({ format: "pem", type: "pkcs8" }).toString();
 
 // ── A stub homeserver ────────────────────────────────────────────────────
@@ -162,9 +162,9 @@ const session = (user: string) => request(app).post("/matrix/session").set("x-te
 function claimsOf(token: string) {
   const [header, payload, signature] = token.split(".");
   const verified = crypto.verify(
-    "sha256",
+    null,
     Buffer.from(`${header}.${payload}`),
-    { key: keys.publicKey, dsaEncoding: "ieee-p1363" },
+    keys.publicKey,
     Buffer.from(signature, "base64url"),
   );
   return { verified, header: JSON.parse(Buffer.from(header, "base64url").toString()), claims: JSON.parse(Buffer.from(payload, "base64url").toString()) };
@@ -221,7 +221,7 @@ describe("POST /matrix/session", () => {
     });
     const { verified, header, claims } = claimsOf(res.body.login_token);
     expect(verified).toBe(true);
-    expect(header.alg).toBe("ES256");
+    expect(header.alg).toBe("EdDSA");
     expect(claims).toMatchObject({ sub: row.localpart, aud: "home-a.test", iss: "chat-identity/home-a" });
     expect(claims.exp - claims.iat).toBe(60);
     expect(requests.filter((r) => r === "POST /_synapse/admin/v1/register")).toHaveLength(1);

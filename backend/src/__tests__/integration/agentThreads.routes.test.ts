@@ -293,7 +293,7 @@ function makeInMemoryDb(store: Store): Db {
 }
 
 const ADMIN_TOKEN = "syt_admin_service_account_token";
-const keys = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+const keys = crypto.generateKeyPairSync("ed25519");
 const PRIVATE_PEM = keys.privateKey.export({ format: "pem", type: "pkcs8" }).toString();
 
 const OWNER_A = "11111111-1111-4111-8111-111111111111";

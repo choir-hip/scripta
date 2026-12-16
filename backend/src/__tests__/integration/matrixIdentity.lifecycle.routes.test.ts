@@ -82,7 +82,7 @@ const ADMIN_TOKEN = "syt_admin_service_account_token";
 const ADMIN_ID = "@bridgeadmin:home-a.test";
 const ENCRYPTION_SECRET = "reauth-encryption-secret-0123456789abcdef";
 const LEAK = "internal: db password hunter2";
-const keys = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+const keys = crypto.generateKeyPairSync("ed25519");
 const PRIVATE_PEM = keys.privateKey.export({ format: "pem", type: "pkcs8" }).toString();
 
 // ── A stub homeserver ────────────────────────────────────────────────────

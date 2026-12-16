@@ -291,7 +291,7 @@ set:
 - `MATRIX_HOMESERVER_PUBLIC_URL`, the browser's address, over https;
 - `MATRIX_REGISTRATION_SHARED_SECRET`;
 - `MATRIX_ADMIN_ACCESS_TOKEN`;
-- `MATRIX_LOGIN_JWT_PRIVATE_KEY`, an ES256 PKCS#8 PEM;
+- `MATRIX_LOGIN_JWT_PRIVATE_KEY`, an EdDSA (Ed25519) PKCS#8 PEM;
 - `MATRIX_LOGIN_JWT_ISSUER`;
 - `MATRIX_REAUTH_ENCRYPTION_SECRET`, unless `MATRIX_IDENTITY_RESET=off`. It
   must be random (`openssl rand -hex 32`); only its length is checked.

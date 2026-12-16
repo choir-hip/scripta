@@ -7,7 +7,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { audienceFor, b64url, issuerFor, loginClaims, loginPrivateKey, mintLoginToken, signEs256 } from "./login-token.mjs";
+import { audienceFor, b64url, issuerFor, loginClaims, loginPrivateKey, mintLoginToken, signEdDsa } from "./login-token.mjs";
 
 const JWT = "org.matrix.login.jwt";
 const DEVICE_ALGS = ["x.olm-mlkem768.v3", "x.megolm.v1.aes-sha2.olm-mlkem768"];
@@ -93,7 +93,7 @@ async function synapseSignin(ctx, H, O) {
     step(`${L}: JWT login end to end`);
     const r1 = await h.jwtLogin(h.mint(localpart), { refresh_token: true, initial_device_display_name: "Web browser" });
     const d1 = { token: r1.json.access_token, deviceId: r1.json.device_id, refreshToken: r1.json.refresh_token };
-    check(`${L}: a minted ES256 token (60 s) signs in with a new device, access token and refresh token`,
+    check(`${L}: a minted EdDSA token (60 s) signs in with a new device, access token and refresh token`,
         r1.status === 200 && r1.json.user_id === user.userId && /^[A-Z]{10}$/.test(d1.deviceId ?? "") && Boolean(d1.token && d1.refreshToken) && r1.json.expires_in_ms <= 15 * 60 * 1000,
         `${r1.status} user ${r1.json.user_id} device ${d1.deviceId} expires_in_ms ${r1.json.expires_in_ms} refresh token ${d1.refreshToken ? "present" : "absent"}`);
     const list1 = await h.devices(d1.token);
@@ -134,26 +134,26 @@ async function synapseSignin(ctx, H, O) {
         return check(`${L}: refused: ${name}`, r.status === 403 && !r.json.access_token, h.err(r));
     };
     const without = (claim) => { const c = base(); delete c[claim]; return c; };
-    await refused("an expired token (exp 300 s ago)", signEs256({ alg: "ES256" }, { ...base(), iat: now - 360, exp: now - 300 }, h.key));
-    await refused(`a token for another audience (${O.name})`, signEs256({ alg: "ES256" }, { ...base(), aud: O.name }, h.key));
-    await refused("a token with no audience", signEs256({ alg: "ES256" }, without("aud"), h.key));
-    await refused(`a token from another issuer (${issuerFor(O.id)})`, signEs256({ alg: "ES256" }, { ...base(), iss: issuerFor(O.id) }, h.key));
-    await refused("a token with no issuer", signEs256({ alg: "ES256" }, without("iss"), h.key));
-    await refused("a token with no subject", signEs256({ alg: "ES256" }, without("sub"), h.key));
-    await refused("a token not valid before ten minutes from now (nbf)", signEs256({ alg: "ES256" }, { ...base(), nbf: now + 600 }, h.key));
-    await refused("a token issued ten minutes in the future (iat)", signEs256({ alg: "ES256" }, { ...base(), iat: now + 600, exp: now + 660 }, h.key));
-    await refused(`this home's claims signed with ${O.label}'s login key`, signEs256({ alg: "ES256" }, base(), otherKey));
-    await refused(`a token minted for ${O.label} (its key, issuer and audience)`, signEs256({ alg: "ES256" }, { ...loginClaims(O.id, localpart) }, otherKey));
+    await refused("an expired token (exp 300 s ago)", signEdDsa({ alg: "EdDSA" }, { ...base(), iat: now - 360, exp: now - 300 }, h.key));
+    await refused(`a token for another audience (${O.name})`, signEdDsa({ alg: "EdDSA" }, { ...base(), aud: O.name }, h.key));
+    await refused("a token with no audience", signEdDsa({ alg: "EdDSA" }, without("aud"), h.key));
+    await refused(`a token from another issuer (${issuerFor(O.id)})`, signEdDsa({ alg: "EdDSA" }, { ...base(), iss: issuerFor(O.id) }, h.key));
+    await refused("a token with no issuer", signEdDsa({ alg: "EdDSA" }, without("iss"), h.key));
+    await refused("a token with no subject", signEdDsa({ alg: "EdDSA" }, without("sub"), h.key));
+    await refused("a token not valid before ten minutes from now (nbf)", signEdDsa({ alg: "EdDSA" }, { ...base(), nbf: now + 600 }, h.key));
+    await refused("a token issued ten minutes in the future (iat)", signEdDsa({ alg: "EdDSA" }, { ...base(), iat: now + 600, exp: now + 660 }, h.key));
+    await refused(`this home's claims signed with ${O.label}'s login key`, signEdDsa({ alg: "EdDSA" }, base(), otherKey));
+    await refused(`a token minted for ${O.label} (its key, issuer and audience)`, signEdDsa({ alg: "EdDSA" }, { ...loginClaims(O.id, localpart) }, otherKey));
     const good = h.mint(localpart).split(".");
     await refused(`a valid token whose claims were changed after signing (sub -> admin${TAG})`, `${good[0]}.${b64url({ ...JSON.parse(Buffer.from(good[1], "base64url")), sub: `admin${TAG}` })}.${good[2]}`);
     await refused('an unsigned token (alg "none")', unsigned({ alg: "none", typ: "JWT" }, base()));
-    await refused('an unsigned token (alg "none") with an empty signature and the ES256 claims', unsigned({ alg: "none" }, base()));
+    await refused('an unsigned token (alg "none") with an empty signature and the EdDSA claims', unsigned({ alg: "none" }, base()));
     await refused("an HS256 token keyed with this home's public key PEM (algorithm confusion)", hs256(base(), pem));
     await refused("an HS256 token keyed with the public key PEM without its final newline", hs256(base(), pem.trimEnd()));
     // Behaviour the bridge has to live with, recorded rather than hidden.
-    const skew = await h.jwtLogin(signEs256({ alg: "ES256" }, { ...base(), iat: now - 90, exp: now - 30 }, h.key));
+    const skew = await h.jwtLogin(signEdDsa({ alg: "EdDSA" }, { ...base(), iat: now - 90, exp: now - 30 }, h.key));
     check(`${L}: records: a token 30 s past exp is still accepted (Synapse allows 120 s of clock skew)`, skew.status === 200, h.err(skew));
-    const noExp = await h.jwtLogin(signEs256({ alg: "ES256" }, without("exp"), h.key));
+    const noExp = await h.jwtLogin(signEdDsa({ alg: "EdDSA" }, without("exp"), h.key));
     check(`${L}: records: a token with no exp claim is accepted`, noExp.status === 200, `${h.err(noExp)} device ${noExp.json.device_id}`);
     finding(`${L}: Synapse's jwt_config cannot require exp: a token minted without one never expires. The minter must always set exp; only the private key's secrecy bounds the damage.`);
     const replay = h.mint(localpart);
@@ -308,7 +308,7 @@ async function tuwunelSignin(ctx, H, O) {
     const list = d1.token ? await h.devices(d1.token) : [];
     const dk = h.deviceKeys(user.userId, d1.deviceId ?? "NONE");
     const up = await api(H, "POST", "/_matrix/client/v3/keys/upload", d1.token, { device_keys: dk.keys });
-    check(`${L}: a minted ES256 token signs in with a device that is listed and can upload keys`,
+    check(`${L}: a minted EdDSA token signs in with a device that is listed and can upload keys`,
         r1.status === 200 && Boolean(d1.deviceId) && list.includes(d1.deviceId) && up.status === 200, `${r1.status} device ${d1.deviceId}; listed ${list.includes(d1.deviceId)}; /keys/upload ${up.status}`);
 
     step(`${L}: token hygiene`);
@@ -320,11 +320,11 @@ async function tuwunelSignin(ctx, H, O) {
         return check(`${L}: refused: ${name}`, r.status >= 400 && r.status < 500 && !r.json.access_token, h.err(r));
     };
     const without = (claim) => { const c = base(); delete c[claim]; return c; };
-    await refused("an expired token (exp 300 s ago)", signEs256({ alg: "ES256" }, { ...base(), iat: now - 360, exp: now - 300 }, h.key));
-    await refused("a token with no exp claim (require_exp)", signEs256({ alg: "ES256" }, without("exp"), h.key));
-    await refused(`a token for another audience (${O.name})`, signEs256({ alg: "ES256" }, { ...base(), aud: O.name }, h.key));
-    await refused(`a token from another issuer (${issuerFor(O.id)})`, signEs256({ alg: "ES256" }, { ...base(), iss: issuerFor(O.id) }, h.key));
-    await refused(`this home's claims signed with ${O.label}'s login key`, signEs256({ alg: "ES256" }, base(), loginPrivateKey(STATE, O.id)));
+    await refused("an expired token (exp 300 s ago)", signEdDsa({ alg: "EdDSA" }, { ...base(), iat: now - 360, exp: now - 300 }, h.key));
+    await refused("a token with no exp claim (require_exp)", signEdDsa({ alg: "EdDSA" }, without("exp"), h.key));
+    await refused(`a token for another audience (${O.name})`, signEdDsa({ alg: "EdDSA" }, { ...base(), aud: O.name }, h.key));
+    await refused(`a token from another issuer (${issuerFor(O.id)})`, signEdDsa({ alg: "EdDSA" }, { ...base(), iss: issuerFor(O.id) }, h.key));
+    await refused(`this home's claims signed with ${O.label}'s login key`, signEdDsa({ alg: "EdDSA" }, base(), loginPrivateKey(STATE, O.id)));
     await refused('an unsigned token (alg "none")', unsigned({ alg: "none", typ: "JWT" }, base()));
     await refused("an HS256 token keyed with this home's public key PEM (algorithm confusion)", hs256(base(), pem));
     await refused("a token for a localpart with no account (register_user = false)", h.mint(`ghost${TAG}`));
