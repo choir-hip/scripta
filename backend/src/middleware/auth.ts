@@ -24,7 +24,11 @@ function summarizeMfaFactors(
 
 function isLoginMfaBootstrapRoute(req: Request) {
   const path = req.originalUrl.split("?")[0];
-  if (path === "/auth/session" || path.startsWith("/auth/mfa/")) {
+  if (
+    path === "/auth/session" ||
+    path.startsWith("/auth/mfa/") ||
+    path === "/auth/mobile/mfa/verify"
+  ) {
     return true;
   }
   return (

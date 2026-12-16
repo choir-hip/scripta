@@ -252,7 +252,7 @@ stations:
     review: two seats
     depends_on: [S7, S8]
     carrier: "main 42f304998 (org chat onboarding migration 20261213_04_org_chat_onboarding.sql + single-act offboarding d3dc45fa landed and reviewed; staging two-home Matrix homeserver deploy & drill PAUSED on D-DEPLOY owner gate)"
-    status: blocked_on_owner
+    status: pending
   - id: S11
     name: repeatable rename and the Scripta name (owner ruling 2026-12-11)
     scope: "Make renaming the product a repeatable, verified operation: extend packages/brand with idempotent, tested rename/sync scripts covering the surfaces its README lists as not yet centralised (mobile display name and identifiers' configuration, desktop packaging names, Word add-in manifest, auth email sender name, storage-key migration notes), add brand-leak guards, and write the runbook docs/renaming.md separating safe automated renames from irreversible or costly external bindings. Then apply the name Scripta / scripta with those scripts. Not in scope without the owner's sign-off: renaming live infrastructure units, data paths or buckets; any store record, registered bundle or application id, domain, OAuth registration. Protocol labels stay name-neutral; MIKE_* environment variables keep working."
@@ -268,7 +268,7 @@ stations:
     review: two seats
     depends_on: [S9]
     carrier: "main 8fedcd053 (docs/security/mission-21-crypto-audit-dossier.md + docs/store-submission-dossier.md assembled; external audit engagement, permanent store records/bundle IDs/APNs/FCM credentials, counsel review, and submission PAUSED on owner gates)"
-    status: blocked_on_owner
+    status: pending
 
 decisions_for_the_owner:
   - id: D-AGENT-WIRE
@@ -443,10 +443,10 @@ owner_rulings:
     read_as: "Supersedes the earlier 2026-12-13 Claude Sonnet + Gemini Hydrogen routing after Antigravity's 5-hour third-party Claude quota was reached. Orchestration runs on Antigravity (Gemini 4 Neon); every worker and independent review seat runs on Antigravity (Gemini 4 Hydrogen), with red stations using two independent Gemini 4 Hydrogen review seats with distinct focus angles. Nothing else in the mission's gates changes. Relayed by the launching thread."
 
 now:
-  status: paused_on_owner_gate
-  slice: "All local Mission 21 engineering, crypto, web, addressable-agent-threads, mobile, safety, org onboarding/offboarding, rebase rehearsal, and audit/store dossiers are landed on main through 441018b6 (S0, S1, S2, S3.0-S3.7f/S3.8/S3.9, S4, S5 C1-C7b, S6 A0-E1, S7a-S7b, S8a-S8b, S9 local code, S10 dossiers, S11). S5 C7b (584cb2a3) and S6 E1 (51050e62) proved all §F and §G.1 two-home federated E2EE + rogue-agent invariants in Chromium against real Docker Synapses and WasmCrypto. S3.8 (41ed8aeb) delivered UniFFI native mobile FFI over shared native-core with kernel-verified zero-write NSE decrypt-only SQLite, iOS xcframework, and Android arm64-v8a .so with 0 upstream patch lines. S3.9 (e15f0d05) proved upstream containment PASS at 1,693/2,000 lines (20/20 clean on Target A e80ca8e8; 19/20 clean + 1 mechanical hunk on Target B 2eebe29c). Mission is now cleanly paused at the S9/S10 owner gate."
-  source_ref: "origin/main at the commit carrying this card, on top of merge 441018b6 (2026-12-13)"
-  deploy_identity: "staging: commit eba0d3e7 was the last GitHub Actions deploy (CI run 49181508475 success, Deploy staging run 49182149989 success, 2026-12-13). Subsequent pushes (fbeba943, 42f304998, 74530d1f, and this push) passed full local npm run verify (13/13 checks) + gitleaks (0 leaks), while GitHub Actions returned HTTP 422 (Actions disabled on repository since ~00:55Z 2026-12-14). No staging Matrix homeserver is deployed."
+  status: working
+  slice: "All local Mission 21 engineering, crypto, web chat (/chat in AppSidebar), addressable-agent-threads, mobile bundled chat app (S7b/S7c: server select, Bearer/MFA auth, Chats/New Chat/Account, native ChatCrypto E2EE, embeds, safety/moderation, content-free push), org onboarding/offboarding, rebase rehearsal, GitHub transfer/rename to choir-hip/scripta, README rewrite, and S10 audit/store dossiers are landed on main. Paused cleanly at the remaining S9/S10 owner gates."
+  source_ref: "origin/main at the commit carrying this card (choir-hip/scripta, 2026-12-16)"
+  deploy_identity: "staging: CI run 49811236250 on choir-hip/scripta (794f5e8c) passed 10/10 jobs on 2026-12-16 after GitHub Actions were re-enabled; this push updates staging.nix repoUrl to choir-hip/scripta and ships S7c mobile bundled chat + backend mobile auth/CORS + README rewrite. No staging Matrix homeserver is deployed."
   candidate:
     id: none
     state: none
@@ -482,11 +482,11 @@ now:
     evidence_ref: docs/reports/group-chat-handoff-2026-12-10.md
     owner_ratification_ref: "owner_rulings 2026-12-09 and 2026-12-10"
   belief:
-    believed_state: "All local code, crypto, E2E proofs, mobile bundled shell + native FFI + content-free push, safety/moderation, org onboarding/offboarding, rebase rehearsal, and S10 audit/store dossiers are landed on main and verified. Upstream patch containment holds at 1,693/2,000 lines (0 lines added by S6 D1, S6 N1, or S3.8) and cleanly rebases across 95 upstream commits (~15 min observed). S3.7g staged identity reset remains intentionally deferred behind D-EMAIL-SENDER."
+    believed_state: "All local code, crypto, E2E proofs, web chat (/chat in AppSidebar), mobile bundled chat app (S7b/S7c: server select -> Bearer/MFA sign-in -> Chats/New Chat/Account -> native ChatCrypto E2EE + safety/moderation + embeds), native FFI + content-free push, org onboarding/offboarding, rebase rehearsal, GitHub transfer/rename to choir-hip/scripta, README rewrite, and S10 audit/store dossiers are landed on main and verified. Upstream patch containment holds at 1,693/2,000 lines and cleanly rebases across 95 upstream commits. S3.7g staged identity reset remains intentionally deferred behind D-EMAIL-SENDER."
     main_uncertainty: "Real-device iOS/Android signing and APNs/FCM delivery (pending Apple/Google developer credentials and HybridCryptoFFI xcframework/AAR linking inside generated Capacitor Xcode/Gradle projects); staging two-home federation drill across live servers (pending D-DEPLOY); independent cryptographic audit verdict and App Store / Google Play counsel & review outcomes."
-    next_observation: "Owner direction on S9/S10 gates: re-enabling GitHub Actions, staging two-home Matrix deployment authorization (D-DEPLOY), independent crypto audit engagement, Apple/Google accounts/certificates/push credentials, and permanent rename/store cutover."
-  blocker_or_risk: "Paused cleanly on owner gates only: (1) GitHub Actions disabled on yusefmosiah/mike (HTTP 422 since ~00:55Z 2026-12-14), blocking automated remote CI & staging deploys; (2) D-DEPLOY authorization to provision two staging Matrix homeservers and run the S9 staging drill; (3) S10 independent crypto audit engagement before any user-facing 'post-quantum' claims; (4) Apple/Google developer accounts, signing certificates, APNs/FCM credentials, bundle/app ID registration, github.com/choir-hip/scripta repo creation, and legal counsel review of D-LICENCE / App Store 3.1.3 & 4.8 / public-page commitments; (5) D-EMAIL-SENDER choice before building S3.7g staged identity reset. Disk: ~130 GiB free on /System/Volumes/Data."
-  next_action: "STOP at owner gate and deliver the final Mission 21 handoff report to the owner thread; await explicit owner authorization before any staging infra deploy, GitHub repo setting change, external account/store creation, or spend."
+    next_observation: "Owner direction on S9/S10 gates: staging two-home Matrix deployment authorization (D-DEPLOY), independent crypto audit engagement, Apple/Google accounts/certificates/push credentials, and permanent store/domain cutover."
+  blocker_or_risk: "Paused cleanly on remaining owner gates only: (1) D-DEPLOY authorization to provision two staging Matrix homeservers and run the S9 staging drill; (2) S10 independent crypto audit engagement before any user-facing 'post-quantum' claims; (3) Apple/Google developer accounts, signing certificates, APNs/FCM credentials, bundle/app ID registration, and legal counsel review of D-LICENCE / App Store 3.1.3 & 4.8 / public-page commitments; (4) D-EMAIL-SENDER choice before building S3.7g staged identity reset. (GitHub transfer to choir-hip/scripta and Actions re-enablement completed 2026-12-16.)"
+  next_action: "Push S7c mobile bundled chat + backend mobile auth/CORS + choir-hip/scripta rename finish + README rewrite to origin/main, verify CI and Deploy staging green, and pause at remaining S9/S10 owner gates."
 
 receipts:
   - id: S1

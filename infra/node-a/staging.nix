@@ -44,7 +44,7 @@ let
   clientIp = "header_up X-Forwarded-For {client_ip}";
   root = "/var/lib/mike-staging";
   overrideFile = ./staging/compose.override.yml;
-  repoUrl = "https://github.com/yusefmosiah/mike.git";
+  repoUrl = "https://github.com/choir-hip/scripta.git";
   # The private half is the STAGING_DEPLOY_KEY secret in GitHub Actions.
   deployKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMcYQsagy/DP5CBDNQANFALDxb06V5kcu80CjslAvLbZ github-actions mike staging deploy";
   # The VMs handed out one per account: every workstation but the owner's.

@@ -80,3 +80,23 @@ export function requestOriginIsWordAddin(
     return false;
   }
 }
+
+/**
+ * Bundled Capacitor mobile shells (iOS `capacitor://localhost`, Android
+ * `https://localhost`). These origins are granted credential-free CORS access
+ * for Bearer-authenticated API calls and `/auth/mobile/*` token endpoints,
+ * never cookie-based CSRF trust (`requestOriginIsTrusted`).
+ */
+export function requestOriginIsMobileApp(origin: string | undefined): boolean {
+  if (!origin) return false;
+  try {
+    const parsed = new URL(origin);
+    return (
+      (parsed.protocol === "capacitor:" || parsed.protocol === "https:") &&
+      parsed.hostname === "localhost" &&
+      parsed.port === ""
+    );
+  } catch {
+    return false;
+  }
+}

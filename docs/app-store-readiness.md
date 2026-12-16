@@ -156,7 +156,7 @@ What the owner has set, and what is still open.
 | Rename scripts and runbook ([renaming.md](renaming.md)) | Agent build | Done: landed by station S11 (`npm run brand:rename`, `brand:sync`, `brand:check`); `brand:rename --app-id` sets the ids and is refused once they are published. |
 | Bundle identifier, Android application id | Owner act, then agent build | Chosen `news.choir.scripta` (2026-12-12) and set in the brand setting with `brand:rename --app-id`; still a placeholder until a store record exists. The Electron Mac app keeps `com.yusefmosiah.mike` so it does not collide with the Catalyst app ([renaming.md](renaming.md), section 8). |
 | URL scheme | Owner act | Open. The placeholder is `scripta`; the runbook recommends a scheme without the product's name before anything is published. |
-| Website, source repository | Owner act | `website` is `https://choir-ip.com` (currently). `sourceUrl` is `https://github.com/choir-hip/scripta`, which does not exist yet: the source offer and source links are dead until the repository is created ([renaming.md](renaming.md), section 8). |
+| Website, source repository | Owner act | `website` is `https://choir-ip.com` (currently). `sourceUrl` is `https://github.com/choir-hip/scripta`, live as of 2026-12-16 (transferred and renamed from `yusefmosiah/mike`; [renaming.md](renaming.md), section 8). |
 | Associated domains, push topic | Owner act, then agent build | Not started. They follow the domain and the bundle id; nothing registered. |
 | Store records (App Store Connect, Play Console) | Owner act | Not started; needs accounts. |
 | Mobile, desktop and infrastructure identifiers that still carry the old name | Agent build after the name; infrastructure needs the owner's sign-off | Listed by class in [renaming.md](renaming.md), section 3; most are internal names recommended to stay. |
@@ -164,10 +164,18 @@ What the owner has set, and what is still open.
 
 ## What is not ready, in one list
 
-1. No chat client exists yet (web or mobile); the encrypted core, the
-   browser binding and the identity bridge's backend are landed and off by
-   default.
-2. The mobile app now boots from its signed local bundle (`mobile/www/`) with organisation server selection, the `@mike/chat-crypto` native SQLite plugin boundary (`D-MOBILE-STORE`), iOS Notification Service Extension, Android data-only push handler, and `ITSAppUsesNonExemptEncryption = true` (S7b), but native `HybridCryptoFFI` binary linking, real-device signing/push integration, and mobile safety/moderation UI wiring remain open before shipping.
+1. The web chat client (`/chat`, linked in the app sidebar when enabled),
+   the encrypted core, the browser binding, the identity bridge, addressable
+   agent-threads, and safety/moderation endpoints are landed behind flags
+   (off by default until staging homeservers are deployed in S9).
+2. The mobile app boots from its signed local bundle (`mobile/www/`) with
+   organisation server selection, Bearer sign-in/MFA, Chats/New Chat/Account
+   navigation, org colleague + federated `@p…:server` discovery, E2EE room
+   messaging over `@mike/chat-crypto`, click-to-load `x.artifact.embed`
+   rendering, in-app report/block/terms consent, iOS Notification Service
+   Extension, Android data-only push handler, and `ITSAppUsesNonExemptEncryption = true`
+   (S7b/S7c). Real-device native `HybridCryptoFFI` linking, signing certificates,
+   and live APNs/FCM credentials remain open pending owner store/developer accounts.
 3. The public pages (landing, privacy, terms, contact and deletion) are
    built but off by default and their legal text is an unreviewed draft. Still
    needed from the owner: copy approval and counsel's review (then clear the

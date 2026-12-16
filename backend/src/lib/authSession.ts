@@ -163,6 +163,25 @@ export function createRequestAuth(req: Request, res: Response): AuthClient {
   );
 }
 
+/**
+ * An in-memory, cookie-free GoTrue client for mobile Bearer-token auth calls
+ * (`/auth/mobile/*`). Never reads or writes HTTP cookies.
+ */
+export function createStatelessAuth(): AuthClient {
+  const store = new Map<string, string>();
+  const storage: SupportedStorage = {
+    isServer: true,
+    getItem: (key) => store.get(key) ?? null,
+    setItem: (key, value) => {
+      store.set(key, value);
+    },
+    removeItem: (key) => {
+      store.delete(key);
+    },
+  };
+  return createAuthClient(storage, "mobile-stateless-session");
+}
+
 export interface PublicAuthUser {
   id: string;
   email: string;

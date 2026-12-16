@@ -11,11 +11,16 @@ import type { AuthClient } from "../../lib/gotrue";
 import {
   clearRequestAuthCookies,
   createRequestAuth,
+  createStatelessAuth,
   publicAuthUser,
 } from "../../lib/authSession";
 import { ssoConfiguration, ssoDomainSchema } from "../../lib/ssoConfig";
 import { sendInternalError } from "../../lib/httpError";
-import { requestOriginIsWordAddin } from "../../lib/origins";
+import {
+  requestOriginIsMobileApp,
+  requestOriginIsTrusted,
+  requestOriginIsWordAddin,
+} from "../../lib/origins";
 import { requireAuth } from "../../middleware/auth";
 import { asyncRoute, routerErrorHandler } from "../../middleware/asyncRoute";
 import { requireTrustedOrigin } from "../../middleware/trustedOrigin";
@@ -37,9 +42,14 @@ import {
   issueWordHandoff,
   listMfaFactors,
   mfaAssuranceLevel,
+  mobileLogoutSchema,
+  mobileMfaVerifySchema,
+  mobileRefreshSchema,
   passwordSchema,
   newPasswordProblem,
+  refreshMobileSession,
   sendPasswordReset,
+  serializeMobileSession,
   signInWithPassword,
   signOut,
   signUpWithPassword,
@@ -55,11 +65,183 @@ import {
 
 export const authRouter = Router();
 
-authRouter.use(requireTrustedOrigin);
 authRouter.use((_req, res, next) => {
   res.setHeader("Cache-Control", "private, no-store");
   next();
 });
+
+function requireMobileOrTrustedOrigin(
+  req: Request,
+  res: Response,
+  next: () => void,
+): void {
+  const origin = req.get("origin");
+  if (!requestOriginIsMobileApp(origin) && !requestOriginIsTrusted(origin)) {
+    res.status(403).json({
+      code: "untrusted_origin",
+      detail: "The request origin is not allowed.",
+    });
+    return;
+  }
+  next();
+}
+
+// ---------------------------------------------------------------------------
+// Mobile Bearer-token auth (bundled Capacitor shell: never sets cookies)
+// ---------------------------------------------------------------------------
+
+authRouter.post(
+  "/mobile/login",
+  requireMobileOrTrustedOrigin,
+  asyncRoute(async (req, res) => {
+    const parsed = credentialsSchema.safeParse(req.body);
+    if (!parsed.success) return invalidBody(res);
+
+    try {
+      const client = createStatelessAuth();
+      const { data, error } = await signInWithPassword(client, parsed.data);
+      if (error || !data.user || !data.session) return authError(res, error);
+
+      let mfaRequired = false;
+      let mfaFactors: Array<{
+        id: string;
+        friendly_name: string | null;
+        factor_type: string;
+      }> = [];
+      try {
+        const assurance = await mfaAssuranceLevel(client);
+        if (
+          !assurance.error &&
+          assurance.data?.nextLevel === "aal2" &&
+          assurance.data?.currentLevel !== "aal2"
+        ) {
+          mfaRequired = true;
+          const listed = await listMfaFactors(client);
+          const totp = listed.data?.totp ?? [];
+          mfaFactors = totp
+            .filter((factor) => factor.status === "verified")
+            .map((factor) => ({
+              id: factor.id,
+              friendly_name: factor.friendly_name ?? null,
+              factor_type: factor.factor_type,
+            }));
+        }
+      } catch {
+        // If assurance lookup fails, proceed with standard session enforcement on API routes.
+      }
+
+      res.json({
+        user: publicAuthUser(data.user),
+        session: serializeMobileSession(data.session),
+        mfa: {
+          required: mfaRequired,
+          factors: mfaFactors,
+        },
+      });
+    } catch (error) {
+      authError(res, error);
+    }
+  }),
+);
+
+authRouter.post(
+  "/mobile/mfa/verify",
+  requireMobileOrTrustedOrigin,
+  requireAuth,
+  asyncRoute(async (req, res) => {
+    const parsed = mobileMfaVerifySchema.safeParse(req.body);
+    if (!parsed.success) return invalidBody(res);
+    const accessToken =
+      typeof res.locals.token === "string" ? res.locals.token : "";
+    if (!accessToken) {
+      res.status(401).json({ detail: "Invalid or expired session" });
+      return;
+    }
+
+    try {
+      const client = createStatelessAuth();
+      const applied = await applyHandoffSession(client, {
+        accessToken,
+        refreshToken: parsed.data.refreshToken,
+      });
+      if (applied.error || !applied.data.session) {
+        return authError(res, applied.error);
+      }
+      const { data, error } = await challengeAndVerifyMfa(client, {
+        factorId: parsed.data.factorId,
+        code: parsed.data.code,
+      });
+      if (error || !data?.user) return authError(res, error);
+      const upgraded = await client.getSession();
+      const nextSession = upgraded.data.session;
+      if (!nextSession) {
+        return authError(res, upgraded.error);
+      }
+      res.json({
+        user: publicAuthUser(data.user),
+        session: serializeMobileSession(nextSession),
+      });
+    } catch (error) {
+      authError(res, error);
+    }
+  }),
+);
+
+authRouter.post(
+  "/mobile/refresh",
+  requireMobileOrTrustedOrigin,
+  asyncRoute(async (req, res) => {
+    const parsed = mobileRefreshSchema.safeParse(req.body);
+    if (!parsed.success) return invalidBody(res);
+
+    try {
+      const client = createStatelessAuth();
+      const { data, error } = await refreshMobileSession(
+        client,
+        parsed.data.refreshToken,
+      );
+      if (error || !data.user || !data.session) return authError(res, error);
+      res.json({
+        user: publicAuthUser(data.user),
+        session: serializeMobileSession(data.session),
+      });
+    } catch (error) {
+      authError(res, error);
+    }
+  }),
+);
+
+authRouter.post(
+  "/mobile/logout",
+  requireMobileOrTrustedOrigin,
+  asyncRoute(async (req, res) => {
+    const parsed = mobileLogoutSchema.safeParse(req.body ?? {});
+    if (!parsed.success) return invalidBody(res);
+    const authHeader = req.headers.authorization ?? "";
+    const accessToken = authHeader.startsWith("Bearer ")
+      ? authHeader.slice(7).trim()
+      : "";
+    if (accessToken && parsed.data.refreshToken) {
+      try {
+        const client = createStatelessAuth();
+        await applyHandoffSession(client, {
+          accessToken,
+          refreshToken: parsed.data.refreshToken,
+        });
+        await signOut(
+          client,
+          parsed.data.scope === "global" ? "global" : "local",
+        );
+      } catch (error) {
+        console.error("[auth/mobile/logout] upstream sign-out failed", error);
+      }
+    }
+    res.status(204).end();
+  }),
+);
+
+// Cookie-based web and Word add-in routes stay strictly on trusted web origins.
+authRouter.use(requireTrustedOrigin);
 
 function requestOrigin(req: Request): string {
   return new URL(req.get("origin") as string).origin;

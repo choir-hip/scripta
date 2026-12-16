@@ -11,7 +11,7 @@
 
 ### 1.1 Upstream Pins & Crate Dependencies
 
-Pinned in [UPSTREAM](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/packages/matrix-crypto/UPSTREAM) and [Cargo.toml](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/packages/pqolm/Cargo.toml):
+Pinned in [UPSTREAM](../../packages/matrix-crypto/UPSTREAM) and [Cargo.toml](../../packages/pqolm/Cargo.toml):
 
 | Component | Repository / Crate | Pinned Revision / Version | Notes |
 |---|---|---|---|
@@ -24,7 +24,7 @@ Pinned in [UPSTREAM](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/
 
 ### 1.2 Handshake Specification & Wire Identifiers
 
-Authoritative specification: [SPEC.md](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/packages/pqolm/SPEC.md) (806 lines, revision 3, dated 2026-12-11; implemented by `pqolm` v0.3.0 in [lib.rs](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/packages/pqolm/src/lib.rs)):
+Authoritative specification: [SPEC.md](../../packages/pqolm/SPEC.md) (806 lines, revision 3, dated 2026-12-11; implemented by `pqolm` v0.3.0 in [lib.rs](../../packages/pqolm/src/lib.rs)):
 
 | Identifier | Exact Value | Role |
 |---|---|---|
@@ -36,11 +36,11 @@ Authoritative specification: [SPEC.md](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b
 | To-device content field | `x.kem` | Carries `{ "key_id": "<kid>", "ciphertext": "<CT, base64>" }` on pre-key (`type: 0`) messages. |
 | Olm message version | Version 4 | Uses full 32-byte HMAC-SHA-256 tag (never Olm v3's truncated 8-byte tag). |
 
-All wire and key labels in `WIRE_NAMES` (`packages/pqolm/src/lib.rs:84-91`) are permanently free of any product name, enforced by [labels.rs](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/packages/pqolm/tests/labels.rs), [verify.sh](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/packages/matrix-crypto/verify.sh), `packages/brand/test/repository.test.mjs`, and `backend/src/modules/matrix-identity/__tests__/shared.test.ts`.
+All wire and key labels in `WIRE_NAMES` (`packages/pqolm/src/lib.rs:84-91`) are permanently free of any product name, enforced by [labels.rs](../../packages/pqolm/tests/labels.rs), [verify.sh](../../packages/matrix-crypto/verify.sh), `packages/brand/test/repository.test.mjs`, and `backend/src/modules/matrix-identity/__tests__/shared.test.ts`.
 
 ### 1.3 Upstream Containment Line Count & Schema Tripwires
 
-Measured and enforced by [verify.sh](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/packages/matrix-crypto/verify.sh) (`containment()` at lines 87-118) and documented in [packages/matrix-crypto/README.md](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/packages/matrix-crypto/README.md):
+Measured and enforced by [verify.sh](../../packages/matrix-crypto/verify.sh) (`containment()` at lines 87-118) and documented in [packages/matrix-crypto/README.md](../../packages/matrix-crypto/README.md):
 
 - **Counted upstream patch lines:** **1,693 / 2,000** lines added+removed inside upstream files (**307 lines headroom** under `D-CONTAINMENT`):
   - `matrix-rust-sdk` (`patches/sdk/0001` through `0020`): **1,647** lines.
@@ -56,7 +56,7 @@ Measured and enforced by [verify.sh](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-9
 
 ### 1.4 Deterministic Pinned-Container Release Verification
 
-The checked-in browser crypto artifact (`packages/chat-crypto/release/`) is pinned and verified by [release-manifest.json](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/packages/chat-crypto/release/release-manifest.json) (format `2`):
+The checked-in browser crypto artifact (`packages/chat-crypto/release/`) is pinned and verified by [release-manifest.json](../../packages/chat-crypto/release/release-manifest.json) (format `2`):
 
 - **Pinned container:** `rust:1.99.1-slim-trixie@sha256:e97df055c54a05160e7c67ba3b2963de6ddb95903911baf8922dbcd1b394f698` (`linux/amd64`, `dockerfile_sha256`: `c13cbe84c60f0f9b1e8d9f9d49b9e916ab3c6af65ab61277eb822af93a77ea29`, clean build volume).
 - **Pinned toolchain:** `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, `cargo 1.99.1`, `wasm-bindgen 0.2.130`, `wasm-pack 0.14.0`, `wasm-opt version 133`, `node v22.24.0`, `npm 10.9.9`, `typescript 7.0.2`, `Debian clang 19.1.7`, `LLVM 23.1.1-rust-1.99.1-stable`.
@@ -70,7 +70,7 @@ The checked-in browser crypto artifact (`packages/chat-crypto/release/`) is pinn
 
 ### 2.1 Hybrid Handshake (`x.olm-mlkem768.v3`)
 
-Implemented in [lib.rs](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/packages/pqolm/src/lib.rs) and [kem.rs](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/packages/pqolm/src/kem.rs) per [SPEC.md](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/packages/pqolm/SPEC.md) §6–§9:
+Implemented in [lib.rs](../../packages/pqolm/src/lib.rs) and [kem.rs](../../packages/pqolm/src/kem.rs) per [SPEC.md](../../packages/pqolm/SPEC.md) §6–§9:
 
 1. **Whole-object validation (fail closed):** Entry points accept complete signed Matrix objects (`device_keys`, `signed_curve25519`, `x.mlkem768` signed prekey) and forbid starting a handshake from bare public keys. Initiator verifies `user_id`/`device_id`, `x.olm-mlkem768.v3` presence in `algorithms`, Ed25519 signatures over Matrix canonical JSON by `SK_B`, `x.mlkem768` fields (`user_id`, `device_id`, `key_id`, boolean `fallback`), and FIPS 203 §7.2 encapsulation-key modulus check on the 1,184-byte `PQPK_B`.
 2. **Three X25519 agreements + ML-KEM-768 encapsulation:**
@@ -82,7 +82,7 @@ Implemented in [lib.rs](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61
 
 ### 2.2 HKDF-SHA-256 Domain Separation & Transcript Binding
 
-Implemented in [schedule.rs](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/packages/pqolm/src/schedule.rs):
+Implemented in [schedule.rs](../../packages/pqolm/src/schedule.rs):
 
 ```text
 ikm  = 0xFF × 32 || DH1 || DH2 || DH3 || SS                      (160 bytes)
@@ -105,7 +105,7 @@ chain_key = out[32..64]
 
 ### 2.3 Durable Replay Set, Atomic Prekey Erasure & Rotation Schedule
 
-Implemented in [store.rs](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/packages/pqolm/src/store.rs) and `packages/matrix-crypto/patches/sdk/0007, 0009, 0013, 0015, 0016`:
+Implemented in [store.rs](../../packages/pqolm/src/store.rs) and `packages/matrix-crypto/patches/sdk/0007, 0009, 0013, 0015, 0016`:
 
 - **One-time prekey erasure:** When `LR == 0` / `FB == 0`, step 9.11 erases the ML-KEM 64-byte seed and Curve25519 one-time key inside the same atomic write transaction that stores the new Olm session and its `x.olm-mlkem768.v3` algorithm record.
 - **Last-resort replay set:** When `LR == 1`, `SHA256(EK_A || CT)` is appended to the replay set for `kid` (`MAX_REPLAY_RECORD = 10,000` entries per prekey). Once full, the prekey refuses all further exchanges and rotates immediately.
@@ -120,7 +120,7 @@ Implemented in [store.rs](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f
 
 ### 2.4 Strict Refusals & Device Trust Rules
 
-Documented in [SPEC.md](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/packages/pqolm/SPEC.md) §12 and [packages/matrix-crypto/README.md](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/packages/matrix-crypto/README.md):
+Documented in [SPEC.md](../../packages/pqolm/SPEC.md) §12 and [packages/matrix-crypto/README.md](../../packages/matrix-crypto/README.md):
 
 - **Refused classical & recovery mechanisms (patches `0008`, `0017`, `0018`, `0019`):**
   - Classical Olm (`m.olm.v1.curve25519-aes-sha2` / v2) refused in both directions (`EventError::UnsupportedAlgorithm`, `SessionCreationError::Hybrid(AlgorithmNotOffered)`).
@@ -132,8 +132,8 @@ Documented in [SPEC.md](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61
   - Local-only device trust without owner cross-signing signature is refused; local blacklisting (`m.blacklisted`) still excludes.
   - **Whole-room stop (`D-TRUST-RULE` ambiguity 10):** Any room member's unacknowledged identity change aborts `share_room_key` with `VerifiedUserChangedIdentity` for the entire room until acknowledged (`pin_current_master_key` or `withdraw_verification`).
 - **Sealed browser driver storage & replay guard (`packages/chat-crypto/`):**
-  - [deviceSecret.ts](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/frontend/src/app/lib/chat/session/deviceSecret.ts) generates a 32-byte random per-device secret inside the Worker (`<store>::device-secret`), never exposed to page memory.
-  - [sealed-storage.ts](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/packages/chat-crypto/src/sealed-storage.ts) derives distinct HKDF-SHA-256 keys for HMAC-SHA-256 storage key names, AES-256-GCM storage values (bound with hashed key name as AAD), and HMAC-SHA-256 replay event-id digests.
+  - [deviceSecret.ts](../../frontend/src/app/lib/chat/session/deviceSecret.ts) generates a 32-byte random per-device secret inside the Worker (`<store>::device-secret`), never exposed to page memory.
+  - [sealed-storage.ts](../../packages/chat-crypto/src/sealed-storage.ts) derives distinct HKDF-SHA-256 keys for HMAC-SHA-256 storage key names, AES-256-GCM storage values (bound with hashed key name as AAD), and HMAC-SHA-256 replay event-id digests.
   - `ReplayGuard` (`packages/chat-crypto/src/replay.ts`) records seen `(sessionId, messageIndex)` pairs and clamps `rotationPeriodMessages` to `MAX_INDEX` (`driver.ts:1914-1917`).
 
 ---
@@ -142,7 +142,7 @@ Documented in [SPEC.md](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61
 
 ### 3.1 `packages/pqolm` Vector Suites
 
-Verified in [kem_vectors.rs](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/packages/pqolm/tests/kem_vectors.rs), [vectors.rs](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/packages/pqolm/tests/vectors.rs), and [negative.rs](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/packages/pqolm/tests/negative.rs):
+Verified in [kem_vectors.rs](../../packages/pqolm/tests/kem_vectors.rs), [vectors.rs](../../packages/pqolm/tests/vectors.rs), and [negative.rs](../../packages/pqolm/tests/negative.rs):
 
 | Suite | File(s) | Count | Coverage |
 |---|---|---|---|
@@ -153,7 +153,7 @@ Verified in [kem_vectors.rs](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c26
 
 ### 3.2 Two-Home Federated Synapse Acceptance Evidence (`S5 C7b`)
 
-Recorded in [mission-21-s5-c7b-acceptance-2026-12-13.md](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/docs/reports/mission-21-s5-c7b-acceptance-2026-12-13.md) (`e2e/chat/chat-acceptance.spec.ts`, run against real Docker federated Synapse `1.167` `home-a` + `home-b`, Postgres `db-a` + `db-b`, GoTrue, Express bridge backends, production `next build` + `next start`, real `WasmCrypto` Worker + IndexedDB + `navigator.locks`):
+Recorded in [mission-21-s5-c7b-acceptance-2026-12-13.md](../../docs/reports/mission-21-s5-c7b-acceptance-2026-12-13.md) (`e2e/chat/chat-acceptance.spec.ts`, run against real Docker federated Synapse `1.167` `home-a` + `home-b`, Postgres `db-a` + `db-b`, GoTrue, Express bridge backends, production `next build` + `next start`, real `WasmCrypto` Worker + IndexedDB + `navigator.locks`):
 
 - **Production bundle guard:** `1,990` files in `.next/` scanned (`0` occurrences of `chat_crypto_test_double`), and `check-chat-crypto-unloaded.mjs` confirmed WASM/worker chunks are isolated strictly to `/chat` routes.
 - **Two-home E2E & restart ordering (Items 1–2):** Alice (`home-a`) and Bob (`home-b`) completed bridge JWT login, device bootstrap, invite-before-join consent gating, 1:1 DM + group messaging, and chronological ordering across `home-b` Synapse restart.
@@ -173,39 +173,39 @@ Per `docs/reports/mission-21-s6-artifact-threads-design-2026-12-13.md` §J.2, S6
 
 - **Invariant I1:** Every agent is its own Matrix user (`^a[a-z2-7]{20}$`), never a device signed by its human owner's cross-signing identity.
 - **Invariant I2:** Human clients pass only joined human users to `prepareRoom` and `encryptRoomEvent`:
-  1. **Layer 1 (Client classifier & recipient filter):** [eventKinds.ts](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/frontend/src/app/lib/chat/eventKinds.ts) (`isAgentLocalpart`, `isAgentUser`, `classifySender`, `failClosed`, `filterAgentRecipients`) classifies any `^a[a-z2-7]{20}$` localpart (on any home) and any user named in `x.agent.principal` or `x.agent.grant` state as `"agent"`. [client.ts](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/frontend/src/app/lib/chat/client.ts) (`#recipientsFor`, lines 1108-1119) strips all agents before and after any custom `filterRecipients` seam prior to calling `prepareRoom` and `encryptRoomEvent`.
-  2. **Layer 2 (Crypto driver / port fail-closed refusal):** [session.ts](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/frontend/src/app/lib/chat/session/session.ts) (line 403) passes `refuseUsers: { localpartPattern: AGENT_LOCALPART_RE.source }` in `OpenParams` to the worker. [driver.ts](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/packages/chat-crypto/src/driver.ts) (`isRefusedUser`, `checkRefusedUsers`, lines 1849-1895) rejects any `prepareRoom` or `encryptRoomEvent` call containing a refused user with `{ code: "recipient-refused", message: "one or more recipients are refused" }` before any `keys-query`, `keys-claim`, or `shareRoomKey` (leaving `userDevices` and `identityState` allowed; worker protocol bumped to `PROTOCOL_VERSION = 7`, ReDoS-guarded in `packages/chat-crypto/src/validate.ts`).
+  1. **Layer 1 (Client classifier & recipient filter):** [eventKinds.ts](../../frontend/src/app/lib/chat/eventKinds.ts) (`isAgentLocalpart`, `isAgentUser`, `classifySender`, `failClosed`, `filterAgentRecipients`) classifies any `^a[a-z2-7]{20}$` localpart (on any home) and any user named in `x.agent.principal` or `x.agent.grant` state as `"agent"`. [client.ts](../../frontend/src/app/lib/chat/client.ts) (`#recipientsFor`, lines 1108-1119) strips all agents before and after any custom `filterRecipients` seam prior to calling `prepareRoom` and `encryptRoomEvent`.
+  2. **Layer 2 (Crypto driver / port fail-closed refusal):** [session.ts](../../frontend/src/app/lib/chat/session/session.ts) (line 403) passes `refuseUsers: { localpartPattern: AGENT_LOCALPART_RE.source }` in `OpenParams` to the worker. [driver.ts](../../packages/chat-crypto/src/driver.ts) (`isRefusedUser`, `checkRefusedUsers`, lines 1849-1895) rejects any `prepareRoom` or `encryptRoomEvent` call containing a refused user with `{ code: "recipient-refused", message: "one or more recipients are refused" }` before any `keys-query`, `keys-claim`, or `shareRoomKey` (leaving `userDevices` and `identityState` allowed; worker protocol bumped to `PROTOCOL_VERSION = 7`, ReDoS-guarded in `packages/chat-crypto/src/validate.ts`).
   3. **Layer 3 (Crate-level deny-list):** Deliberately **omitted** (`0` upstream lines spent; `O17` in S6 design §C.4), because Layer 2 blocks disallowed member lists before `matrix-sdk-crypto` is called and `matrix-sdk-crypto` only ever shares with the passed user list.
-- **Agent-side exclusion:** [agentThreads.sync.ts](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/backend/src/modules/agent-threads/agentThreads.sync.ts) (`listJoinedHumanMembers`, lines 175-196) excludes `ownAgentUserId`, `principalsByAgent`, `grantsByOwner`, and `isAgentMatrixUserId`, ensuring an agent shares its outbound `x.artifact.embed` keys only with joined humans.
+- **Agent-side exclusion:** [agentThreads.sync.ts](../../backend/src/modules/agent-threads/agentThreads.sync.ts) (`listJoinedHumanMembers`, lines 175-196) excludes `ownAgentUserId`, `principalsByAgent`, `grantsByOwner`, and `isAgentMatrixUserId`, ensuring an agent shares its outbound `x.artifact.embed` keys only with joined humans.
 
 ### (b) Restricted Agent Sync Dropping All `to_device` Events & Allowlisted Client
 
-- **Server-side filter:** `AGENT_RESTRICTED_SYNC_FILTER` in [agentThreads.matrixClient.ts](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/backend/src/modules/agent-threads/agentThreads.matrixClient.ts) (lines 39-62) sets `room.timeline.limit: 0`, restricts `room.state.types` to `m.room.member`, `m.room.power_levels`, `m.room.create`, `m.room.encryption`, `x.agent.grant`, `x.agent.principal`, and excludes all `account_data`, `ephemeral`, and `presence`.
-- **Pre-crypto `to_device` discard:** `runAgentSyncPass` in [agentThreads.sync.ts](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/backend/src/modules/agent-threads/agentThreads.sync.ts) (lines 302-314) unconditionally passes `toDevice: []` to `deps.port.receiveSync(...)`. Even if a modified human client or compromised homeserver sends a `to_device` room key to the agent, the crypto machine never receives it.
+- **Server-side filter:** `AGENT_RESTRICTED_SYNC_FILTER` in [agentThreads.matrixClient.ts](../../backend/src/modules/agent-threads/agentThreads.matrixClient.ts) (lines 39-62) sets `room.timeline.limit: 0`, restricts `room.state.types` to `m.room.member`, `m.room.power_levels`, `m.room.create`, `m.room.encryption`, `x.agent.grant`, `x.agent.principal`, and excludes all `account_data`, `ephemeral`, and `presence`.
+- **Pre-crypto `to_device` discard:** `runAgentSyncPass` in [agentThreads.sync.ts](../../backend/src/modules/agent-threads/agentThreads.sync.ts) (lines 302-314) unconditionally passes `toDevice: []` to `deps.port.receiveSync(...)`. Even if a modified human client or compromised homeserver sends a `to_device` room key to the agent, the crypto machine never receives it.
 - **Allowlisted Matrix client:** `AgentMatrixClient` (`AgentEndpoint` union in `agentThreads.matrixClient.ts:70-132`) exposes only `login`, `keys-upload`, `keys-query`, `keys-claim`, `send-to-device` (`m.room.encrypted` or `m.room_key.withheld`), `signatures-upload`, `device-signing-upload`, `restricted-sync`, `join`, `leave`, `agent-principal-state` (pinned to `x.agent.principal` and the agent's own user ID), and `encrypted-room-send` (pinned to `m.room.encrypted`). No room-read, plaintext-send, media, or `preview_url` endpoint exists.
 
 ### (c) Agent Handling of Human Identity Changes (`O6`)
 
 - When a human member's cross-signing identity changes in a room where an agent holds a grant, `share_room_key` fails with `identity-needs-acknowledgement` (`agentThreads.gateway.ts:490-523`).
-- The delivery job ([agentThreads.jobs.ts](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/backend/src/modules/agent-threads/agentThreads.jobs.ts), line 198) fails closed with `identity_needs_acknowledgement` and **never** calls `acknowledgeIdentityChange` automatically.
-- Resolution requires an explicit, owner-authenticated, audited action via `acknowledgeHumanIdentityForAgent` ([agentThreads.gateway.ts](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/backend/src/modules/agent-threads/agentThreads.gateway.ts), lines 580-654), which verifies principal ownership, rejects agent targets, records `agent.identity.acknowledged` with `previousMasterKey` and `masterKey`, and discards the room's outbound session.
+- The delivery job ([agentThreads.jobs.ts](../../backend/src/modules/agent-threads/agentThreads.jobs.ts), line 198) fails closed with `identity_needs_acknowledgement` and **never** calls `acknowledgeIdentityChange` automatically.
+- Resolution requires an explicit, owner-authenticated, audited action via `acknowledgeHumanIdentityForAgent` ([agentThreads.gateway.ts](../../backend/src/modules/agent-threads/agentThreads.gateway.ts), lines 580-654), which verifies principal ownership, rejects agent targets, records `agent.identity.acknowledged` with `previousMasterKey` and `masterKey`, and discards the room's outbound session.
 
 ### (d) Strict `p…` vs. `a…` Namespace Isolation
 
-- **Format & DB constraints:** [matrixIdentity.shared.ts](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/backend/src/modules/matrix-identity/matrixIdentity.shared.ts) (`PERSON_LOCALPART = /^p[a-z2-7]{20}$/`, `AGENT_LOCALPART = /^a[a-z2-7]{20}$/`) and [20261213_01_agent_threads.sql](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/backend/migrations/20261213_01_agent_threads.sql) (`matrix_accounts_localpart_format` CHECK constraint, lines 25-28) enforce disjoint 100-bit base32 localpart namespaces (`p…` for `person`/`reset_sink`; `a…` for `agent`).
-- **Token minter isolation:** [matrixIdentity.tokens.ts](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/backend/src/modules/matrix-identity/matrixIdentity.tokens.ts) (`mintLoginToken` rejects any non-`p…` localpart; `mintAgentJwtToken` rejects any non-`a…` localpart). [matrixIdentity.agents.ts](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/backend/src/modules/matrix-identity/matrixIdentity.agents.ts) requires an active `person` owner account and registers agents with neutral `AGENT_DISPLAY_NAME = "Agent"`.
+- **Format & DB constraints:** [matrixIdentity.shared.ts](../../backend/src/modules/matrix-identity/matrixIdentity.shared.ts) (`PERSON_LOCALPART = /^p[a-z2-7]{20}$/`, `AGENT_LOCALPART = /^a[a-z2-7]{20}$/`) and [20261213_01_agent_threads.sql](../../backend/migrations/20261213_01_agent_threads.sql) (`matrix_accounts_localpart_format` CHECK constraint, lines 25-28) enforce disjoint 100-bit base32 localpart namespaces (`p…` for `person`/`reset_sink`; `a…` for `agent`).
+- **Token minter isolation:** [matrixIdentity.tokens.ts](../../backend/src/modules/matrix-identity/matrixIdentity.tokens.ts) (`mintLoginToken` rejects any non-`p…` localpart; `mintAgentJwtToken` rejects any non-`a…` localpart). [matrixIdentity.agents.ts](../../backend/src/modules/matrix-identity/matrixIdentity.agents.ts) requires an active `person` owner account and registers agents with neutral `AGENT_DISPLAY_NAME = "Agent"`.
 - **Dual-event room attribution:** Attribution in-room requires matching `x.agent.grant` (state key = owner's `@p…`) and `x.agent.principal` (state key = agent's `@a…`), preventing third-party spoofing because Matrix forbids writing a `@`-prefixed state key that differs from the sender.
 
 ### (e) 60-Second Pre-Key Hold Interplay & Outbound Session Discard (`discardRoomKey`)
 
-- As proven in [mission-21-s6-a0-probe-2026-12-13.md](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/docs/reports/mission-21-s6-a0-probe-2026-12-13.md) (Probes 1 & 4), a human client that has never tracked an agent holds the agent's pre-key message in `OlmMachine::hybrid_hold` (`HOLD_MS = 60_000`, capped at 256 messages / 1 MiB per user, 512 / 4 MiB per server, 1,024 / 8 MiB global), triggers one `/keys/query`, pins the agent's cross-signing identity, and decrypts on the follow-up sync (`trust: "unverified"`, `signedByOwner: true`).
+- As proven in [mission-21-s6-a0-probe-2026-12-13.md](../../docs/reports/mission-21-s6-a0-probe-2026-12-13.md) (Probes 1 & 4), a human client that has never tracked an agent holds the agent's pre-key message in `OlmMachine::hybrid_hold` (`HOLD_MS = 60_000`, capped at 256 messages / 1 MiB per user, 512 / 4 MiB per server, 1,024 / 8 MiB global), triggers one `/keys/query`, pins the agent's cross-signing identity, and decrypts on the follow-up sync (`trust: "unverified"`, `signedByOwner: true`).
 - If the agent's identity changes (e.g., store loss) or a receiver does not acknowledge/sync within 60 seconds, the receiver drops the held room key silently without notifying the sender.
 - To prevent stranding subsequent embeds on an unreadable Megolm session, `packages/chat-crypto` (`S6 D1`) exposes `discardRoomKey(roomId)` (`OlmMachine::discard_room_key` / `invalidateGroupSession`, **0 upstream lines**), and `agentThreads.gateway.ts` invokes it after idle timeouts (`shouldDiscardBeforeDelivery`), after `acknowledgeHumanIdentityForAgent`, and upon room leave/revocation, forcing a fresh outbound Megolm session on the next delivery.
 
 ### (f) Proof That Agent Key Store Holds Zero Human Inbound Megolm Sessions
 
 - **A0 Empirical Probe (`mission-21-s6-a0-probe-2026-12-13.md`, Probe 1, lines 56-58):** On real `WasmCrypto` + `release/binding/node.mjs` + `Homeserver`, raw `OlmMachine.roomKeyCounts()` on the agent returned `{ total: 0, backedUp: 0 }` before human chat and `{ total: 0, backedUp: 0 }` after human chat plus a faulty `m.room.encrypted` `to_device` key sent to `[BOB, AGENT]` (dropped by `toDevice: []`), incrementing only for the agent's own paired inbound copy of its own outbound session (`total: 1`, then `2` after invalidation).
-- **Real-binding integration regression ([agentThreads.realBinding.test.ts](/Users/wiz/.t3/worktrees/mike/t3-4fa2498b-945b68c2689f61d8/backend/src/modules/agent-threads/__tests__/agentThreads.realBinding.test.ts), lines 182-571):** Drives real `WasmCrypto`, `Homeserver`, `createAgentGateway`, and `createAgentMatrixClient`. Even when Bob explicitly calls `bobPort.encryptRoomEvent` with `members: [ALICE_ID, BOB_ID, AGENT_ID]` and places a real encrypted to-device room key in `AGENT_ID`'s homeserver inbox, `gateway.sync()` drops it (`toDeviceDroppedCount >= 1`), `receiveSync` spy sees `toDevice: []` and `roomKeys: []` on every sync, and `agentPort.decryptRoomEvent` on both Alice's and Bob's human messages returns `{ kind: "undecryptable", reason: "missing-key" }`.
+- **Real-binding integration regression ([agentThreads.realBinding.test.ts](../../backend/src/modules/agent-threads/__tests__/agentThreads.realBinding.test.ts), lines 182-571):** Drives real `WasmCrypto`, `Homeserver`, `createAgentGateway`, and `createAgentMatrixClient`. Even when Bob explicitly calls `bobPort.encryptRoomEvent` with `members: [ALICE_ID, BOB_ID, AGENT_ID]` and places a real encrypted to-device room key in `AGENT_ID`'s homeserver inbox, `gateway.sync()` drops it (`toDeviceDroppedCount >= 1`), `receiveSync` spy sees `toDevice: []` and `roomKeys: []` on every sync, and `agentPort.decryptRoomEvent` on both Alice's and Bob's human messages returns `{ kind: "undecryptable", reason: "missing-key" }`.
 
 ---
 

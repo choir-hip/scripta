@@ -46,7 +46,11 @@ import {
   handleUnhandledError,
   protectInternalErrorResponses,
 } from "./middleware/internalErrorResponse";
-import { configuredAllowedOrigins, requestOriginIsTrusted } from "./lib/origins";
+import {
+  configuredAllowedOrigins,
+  requestOriginIsMobileApp,
+  requestOriginIsTrusted,
+} from "./lib/origins";
 import { assertPrivateModeBoot } from "./lib/privateMode";
 import { envInt } from "./lib/runtimeConfig";
 import { tagCurrentRequest } from "./lib/observability/sentry";
@@ -182,37 +186,48 @@ export { configuredAllowedOrigins } from "./lib/origins";
 
 const allowedOrigins = configuredAllowedOrigins();
 
+const corsSharedOptions = {
+  allowedHeaders: ["Authorization", "Content-Type"],
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  // The request id is the correlation key between a user report, the
+  // access log, and the Sentry event. Browsers hide response headers from
+  // cross-origin scripts unless they are listed here, so a dev build or a
+  // self-hoster serving the API from another origin could not read it.
+  exposedHeaders: ["X-Request-ID", "X-Mike-Audio-Provider", "X-Mike-Audio-Model", "X-Mike-Audio-Cost"],
+};
+
 app.use(
-  cors({
-    origin: (origin, callback) => {
-      // Allow server-to-server requests (no Origin header) and any
-      // explicitly listed origin. A disallowed origin resolves to `false`
-      // (cors omits the Access-Control-Allow-Origin header and the browser
-      // blocks the response) rather than calling back with an Error —
-      // throwing here would propagate to Express's default handler and turn
-      // every disallowed cross-origin request, including preflight, into an
-      // HTTP 500.
-      callback(null, !origin || requestOriginIsTrusted(origin));
-    },
-    credentials: true,
-    allowedHeaders: ["Authorization", "Content-Type"],
-    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    // The request id is the correlation key between a user report, the
-    // access log, and the Sentry event. Browsers hide response headers from
-    // cross-origin scripts unless they are listed here, so a dev build or a
-    // self-hoster serving the API from another origin could not read it.
-    exposedHeaders: ["X-Request-ID", "X-Mike-Audio-Provider", "X-Mike-Audio-Model", "X-Mike-Audio-Cost"],
+  cors((req, callback) => {
+    const origin = req.header("origin");
+    // Allow server-to-server requests (no Origin header) and any explicitly
+    // trusted web/add-in origin with cookies (`credentials: true`).
+    if (!origin || requestOriginIsTrusted(origin)) {
+      callback(null, { ...corsSharedOptions, origin: true, credentials: true });
+      return;
+    }
+    // Bundled Capacitor mobile shells (`capacitor://localhost`, `https://localhost`)
+    // authenticate via Bearer tokens, never cross-site cookies (`credentials: false`).
+    if (requestOriginIsMobileApp(origin)) {
+      callback(null, { ...corsSharedOptions, origin: true, credentials: false });
+      return;
+    }
+    // Disallowed origin resolves to `origin: false` (never an Error, which would
+    // turn preflights into HTTP 500).
+    callback(null, { origin: false });
   }),
 );
 
 // Only the authentication endpoints are rate limited: they guard against
 // password guessing and email abuse. Chat, export, import and deletion
 // requests are not, so long-running and scripted work is never refused.
-app.post("/auth/login", authLoginIpLimiter);
+app.post(["/auth/login", "/auth/mobile/login"], authLoginIpLimiter);
 app.post(["/auth/signup", "/auth/password-reset"], authEmailLimiter);
-app.post(["/auth/oauth", "/auth/exchange", "/auth/handoff"], authFlowLimiter);
 app.post(
-  ["/auth/mfa/verify", "/auth/mfa/challenge-and-verify"],
+  ["/auth/oauth", "/auth/exchange", "/auth/handoff", "/auth/mobile/refresh"],
+  authFlowLimiter,
+);
+app.post(
+  ["/auth/mfa/verify", "/auth/mfa/challenge-and-verify", "/auth/mobile/mfa/verify"],
   authMfaLimiter,
 );
 
@@ -251,7 +266,7 @@ app.use(express.json({ limit: JSON_BODY_LIMIT }));
 
 // Body-aware account throttling complements the per-IP login limiter. The key
 // is a one-way digest, so email addresses never enter the limiter store.
-app.post("/auth/login", authLoginAccountLimiter);
+app.post(["/auth/login", "/auth/mobile/login"], authLoginAccountLimiter);
 
 app.use("/auth", authRouter);
 app.use("/chat", chatRouter);
