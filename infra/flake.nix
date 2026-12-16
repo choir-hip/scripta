@@ -11,6 +11,11 @@
   };
 
   outputs = { self, nixpkgs, microvm }: {
+    nixosModules = {
+      matrix-tuwunel = import ./matrix-homeserver/tuwunel.nix;
+      matrix-synapse = import ./matrix-homeserver/synapse.nix;
+    };
+
     nixosConfigurations.node-a = nixpkgs.lib.nixosSystem {
       system = "x86_64-linux";
       specialArgs = { inherit microvm; };
