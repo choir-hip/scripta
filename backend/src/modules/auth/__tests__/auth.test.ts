@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const {
   authClient,
   createRequestAuth,
+  createStatelessAuth,
   clearRequestAuthCookies,
   issueAuthHandoff,
   consumeAuthHandoff,
@@ -20,12 +21,16 @@ const {
     resetPasswordForEmail: vi.fn(),
     signOut: vi.fn(),
     setSession: vi.fn(),
+    refreshSession: vi.fn(),
     mfa: {
+      listFactors: vi.fn(),
+      getAuthenticatorAssuranceLevel: vi.fn(),
       verify: vi.fn(),
       challengeAndVerify: vi.fn(),
     },
   },
   createRequestAuth: vi.fn(),
+  createStatelessAuth: vi.fn(),
   clearRequestAuthCookies: vi.fn(),
   issueAuthHandoff: vi.fn(),
   consumeAuthHandoff: vi.fn(),
@@ -33,6 +38,7 @@ const {
 
 vi.mock("../../../lib/authSession", () => ({
   createRequestAuth,
+  createStatelessAuth,
   clearRequestAuthCookies,
   publicAuthUser: (user: {
     id: string;
@@ -52,10 +58,14 @@ vi.mock("../../../lib/authHandoff", () => ({
 }));
 vi.mock("../../../middleware/auth", () => ({
   requireAuth: (
-    _req: unknown,
+    req: { headers?: { authorization?: string } },
     res: { locals: Record<string, unknown> },
     next: () => void,
   ) => {
+    const authHeader = req.headers?.authorization ?? "";
+    if (authHeader.startsWith("Bearer ")) {
+      res.locals.token = authHeader.slice(7).trim();
+    }
     res.locals.authClient = authClient;
     res.locals.authSource = "cookie";
     next();
@@ -81,6 +91,7 @@ describe("auth routes", () => {
     for (const key of ["SSO_ENABLED", "SSO_ALLOWED_DOMAINS"])
       delete process.env[key];
     createRequestAuth.mockReset().mockReturnValue(authClient);
+    createStatelessAuth.mockReset().mockReturnValue(authClient);
     clearRequestAuthCookies.mockReset();
     issueAuthHandoff.mockReset();
     consumeAuthHandoff.mockReset();
@@ -468,5 +479,171 @@ describe("auth routes", () => {
     expect(JSON.stringify(response.body)).not.toContain(
       "handoff-refresh-token",
     );
+  });
+
+  it("signs in a bundled Capacitor mobile app with Bearer tokens and zero cookies", async () => {
+    authClient.signInWithPassword.mockResolvedValue({
+      data: {
+        user,
+        session: {
+          access_token: "mobile-access-1",
+          refresh_token: "mobile-refresh-1",
+          expires_at: 1900000000,
+        },
+      },
+      error: null,
+    });
+    authClient.mfa.getAuthenticatorAssuranceLevel.mockResolvedValue({
+      data: { currentLevel: "aal1", nextLevel: "aal1" },
+      error: null,
+    });
+
+    const response = await request(app)
+      .post("/auth/mobile/login")
+      .set("Origin", "capacitor://localhost")
+      .send({ email: user.email, password: "correct horse" });
+
+    expect(response.status).toBe(200);
+    expect(response.headers["set-cookie"]).toBeUndefined();
+    expect(response.headers["cache-control"]).toBe("private, no-store");
+    expect(createStatelessAuth).toHaveBeenCalledTimes(1);
+    expect(createRequestAuth).not.toHaveBeenCalled();
+    expect(response.body).toEqual({
+      user: {
+        id: user.id,
+        email: user.email,
+        pendingEmail: null,
+        createdWithGoogle: false,
+      },
+      session: {
+        access_token: "mobile-access-1",
+        refresh_token: "mobile-refresh-1",
+        expires_at: 1900000000,
+      },
+      mfa: {
+        required: false,
+        factors: [],
+      },
+    });
+  });
+
+  it("signals MFA requirement and verifies TOTP on /auth/mobile/mfa/verify", async () => {
+    const factorId = "11111111-1111-4111-8111-111111111111";
+    authClient.signInWithPassword.mockResolvedValue({
+      data: {
+        user,
+        session: {
+          access_token: "aal1-access",
+          refresh_token: "aal1-refresh",
+          expires_at: 1900000000,
+        },
+      },
+      error: null,
+    });
+    authClient.mfa.getAuthenticatorAssuranceLevel.mockResolvedValue({
+      data: { currentLevel: "aal1", nextLevel: "aal2" },
+      error: null,
+    });
+    authClient.mfa.listFactors.mockResolvedValue({
+      data: {
+        totp: [
+          {
+            id: factorId,
+            friendly_name: "Authenticator",
+            factor_type: "totp",
+            status: "verified",
+          },
+        ],
+      },
+      error: null,
+    });
+
+    const loginRes = await request(app)
+      .post("/auth/mobile/login")
+      .set("Origin", "https://localhost")
+      .send({ email: user.email, password: "correct horse" });
+
+    expect(loginRes.status).toBe(200);
+    expect(loginRes.body.mfa).toEqual({
+      required: true,
+      factors: [
+        { id: factorId, friendly_name: "Authenticator", factor_type: "totp" },
+      ],
+    });
+
+    authClient.setSession.mockResolvedValue({
+      data: { user, session: { access_token: "aal1-access", refresh_token: "aal1-refresh" } },
+      error: null,
+    });
+    authClient.mfa.challengeAndVerify.mockResolvedValue({
+      data: { user },
+      error: null,
+    });
+    authClient.getSession.mockResolvedValue({
+      data: {
+        session: {
+          access_token: "aal2-access",
+          refresh_token: "aal2-refresh",
+          expires_at: 1900003600,
+        },
+      },
+      error: null,
+    });
+
+    const verifyRes = await request(app)
+      .post("/auth/mobile/mfa/verify")
+      .set("Origin", "https://localhost")
+      .set("Authorization", "Bearer aal1-access")
+      .send({ factorId, code: "123456", refreshToken: "aal1-refresh" });
+
+    expect(verifyRes.status).toBe(200);
+    expect(verifyRes.body.session.access_token).toBe("aal2-access");
+    expect(verifyRes.body.session.refresh_token).toBe("aal2-refresh");
+  });
+
+  it("refreshes and logs out a mobile Bearer session while rejecting untrusted origins", async () => {
+    const blockedMobile = await request(app)
+      .post("/auth/mobile/login")
+      .set("Origin", "https://attacker.example")
+      .send({ email: user.email, password: "correct horse" });
+    expect(blockedMobile.status).toBe(403);
+    expect(blockedMobile.body.code).toBe("untrusted_origin");
+
+    // Standard cookie /auth/login MUST still reject Capacitor origins in production.
+    const blockedCookieLogin = await request(app)
+      .post("/auth/login")
+      .set("Origin", "capacitor://localhost")
+      .send({ email: user.email, password: "correct horse" });
+    expect(blockedCookieLogin.status).toBe(403);
+    expect(blockedCookieLogin.body.code).toBe("untrusted_origin");
+
+    authClient.refreshSession.mockResolvedValue({
+      data: {
+        user,
+        session: {
+          access_token: "mobile-access-2",
+          refresh_token: "mobile-refresh-2",
+          expires_at: 1900007200,
+        },
+      },
+      error: null,
+    });
+
+    const refreshRes = await request(app)
+      .post("/auth/mobile/refresh")
+      .set("Origin", "capacitor://localhost")
+      .send({ refreshToken: "mobile-refresh-1" });
+    expect(refreshRes.status).toBe(200);
+    expect(refreshRes.body.session.access_token).toBe("mobile-access-2");
+
+    authClient.setSession.mockResolvedValue({ data: { user, session }, error: null });
+    authClient.signOut.mockResolvedValue({ error: null });
+    const logoutRes = await request(app)
+      .post("/auth/mobile/logout")
+      .set("Origin", "capacitor://localhost")
+      .set("Authorization", "Bearer mobile-access-2")
+      .send({ refreshToken: "mobile-refresh-2" });
+    expect(logoutRes.status).toBe(204);
+    expect(authClient.signOut).toHaveBeenCalledWith({ scope: "local" });
   });
 });

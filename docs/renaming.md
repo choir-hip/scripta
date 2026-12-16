@@ -272,7 +272,7 @@ unless stated.
 | Custom URL scheme (`urlScheme`, today the placeholder `scripta`) | Links people hold | Old links stop opening the app | A scheme that contains the product's name has to change again at the next rename. Choose the permanent scheme with the final bundle id (station S10) and make it name-free; until then `scripta` is a placeholder. Once published, keep any old scheme registered beside a new one (both configure scripts would list two) |
 | OAuth consent screens and redirect URIs (Google, Slack, Microsoft) | Provider consoles: app name, logo, verified domain | Consent shows the old name; a changed redirect URI fails sign-in until re-registered | Rename the consent screen; re-verify if Google requires |
 | Domain names, TLS, pinned hostnames | DNS, certificates, Caddy, `allowNavigation` in the apps, GoTrue `SITE_URL` and allow lists | Sessions, links and email links break | Buy or choose; migrate with redirects |
-| `website` (`https://choir-ip.com`) and `sourceUrl` (`github.com/choir-hip/scripta`, not created yet) | Public links; the AGPL offer of source | A dead link breaks the source offer | Create the repository at `sourceUrl` before any build that shows the link is distributed (section 8) |
+| `website` (`https://choir-ip.com`) and `sourceUrl` (`https://github.com/choir-hip/scripta`, live as of 2026-12-16) | Public links; the AGPL offer of source | A dead link breaks the source offer | Transferred from `yusefmosiah/mike` to `choir-hip/scripta` on 2026-12-16; keep `sourceUrl` synced if the repository moves again (section 8) |
 | Repository name | Clone URLs, CI, the ruleset, deploy keys, `gh api` paths in docs | GitHub redirects, but scripts with the old path need updating | Rename on GitHub; then update docs |
 | Live systemd units, data directories, buckets holding production data | See class D | Data stranded or a failed boot | Planned migration with backups |
 | Word add-in ids (`<Id>`, `MikeOSS.Group`, `MikeOSS.OpenMike`, `MikeTaskpane`) | A tenant's centralized deployment or AppSource | A new `<Id>` is a new add-in; ribbon customizations break | Keep the ids; only the display strings change |
@@ -421,11 +421,10 @@ these are development builds):
   setting and session live in `~/Library/Application Support/Mike`
   (`desktop.dataDirName`), which a rename or an id change never touches.
 
-**Dead links until `github.com/choir-hip/scripta` exists** (the repository
-was not created, renamed or transferred; the git remote, CI, the staging
-deploy's `repoUrl` in `infra/node-a/staging.nix` and the `gh api` path in
-`docs/ci.md` still name the current repository, which is right until it
-moves):
+**Repository moved on 2026-12-16:** `yusefmosiah/mike` was transferred and
+renamed to `https://github.com/choir-hip/scripta`, and `infra/node-a/staging.nix`,
+`docs/ci.md`, and `README.md` now point to `choir-hip/scripta`. The `sourceUrl`
+and AGPL source offer links are now live:
 
 - The AGPL source offer the agent states (`OPEN_SOURCE_NOTE`,
   `backend/src/lib/agentIdentity.ts`): the agent tells people the source
@@ -455,6 +454,6 @@ Open for the owner:
   old wordmark.
 - The URL scheme: `scripta` is a placeholder; a scheme without the product's
   name is recommended before anything is published (section 4).
-- Creating `github.com/choir-hip/scripta` and moving the source there.
+- ~~Creating `github.com/choir-hip/scripta` and moving the source there.~~ *(Done 2026-12-16.)*
 - The Terms and Privacy pages the sign-up page should link to.
 - An id for the Electron Mac app, only if it ships before it is retired.

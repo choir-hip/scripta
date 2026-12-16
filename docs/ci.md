@@ -36,7 +36,7 @@ The repository ruleset "main: CI must pass" requires these jobs, by name, on
 pull requests into `main` (admins push directly). Renaming or adding a job
 here means updating the ruleset too, or a pull request waits forever on a
 check that never reports:
-`gh api repos/yusefmosiah/mike/rulesets` lists it, and a `PUT` to its id
+`gh api repos/choir-hip/scripta/rulesets` lists it, and a `PUT` to its id
 replaces `required_status_checks`.
 "Crypto release reproduces" (2026-12-12) is a job of `CI`, so it gates the
 deploy as soon as it is on `main`; until the ruleset lists it too, a pull

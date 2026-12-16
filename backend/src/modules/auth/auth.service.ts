@@ -56,6 +56,16 @@ export const verificationSchema = factorSchema.extend({
     .regex(/^\d{6}$/),
   challengeId: z.string().uuid().optional(),
 });
+export const mobileRefreshSchema = z.object({
+  refreshToken: z.string().trim().min(1).max(4096),
+});
+export const mobileMfaVerifySchema = verificationSchema.extend({
+  refreshToken: z.string().trim().min(1).max(4096),
+});
+export const mobileLogoutSchema = z.object({
+  refreshToken: z.string().trim().min(1).max(4096).optional(),
+  scope: z.enum(["local", "global"]).optional(),
+});
 export const friendlyNameSchema = z.string().trim().min(1).max(100);
 
 export type Credentials = z.infer<typeof credentialsSchema>;
@@ -192,6 +202,30 @@ export function applyHandoffSession(
     access_token: tokens.accessToken,
     refresh_token: tokens.refreshToken,
   });
+}
+
+export function refreshMobileSession(
+  client: AuthClient,
+  refreshToken: string,
+) {
+  return client.refreshSession({ refresh_token: refreshToken });
+}
+
+export interface MobileAuthSessionPayload {
+  access_token: string;
+  refresh_token: string;
+  expires_at: number | null;
+}
+
+export function serializeMobileSession(
+  session: Pick<Session, "access_token" | "refresh_token" | "expires_at">,
+): MobileAuthSessionPayload {
+  return {
+    access_token: session.access_token,
+    refresh_token: session.refresh_token,
+    expires_at:
+      typeof session.expires_at === "number" ? session.expires_at : null,
+  };
 }
 
 export function sendPasswordReset(

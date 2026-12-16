@@ -9,6 +9,7 @@
         color-scheme: light dark;
         --bg: #f8fafc;
         --surface: #ffffff;
+        --surface-alt: #f1f5f9;
         --surface-border: rgba(15, 23, 42, 0.12);
         --fg: #0f172a;
         --muted: #475569;
@@ -16,12 +17,14 @@
         --accent-fg: #ffffff;
         --danger: #b91c1c;
         --danger-bg: rgba(185, 28, 28, 0.08);
+        --notice-bg: rgba(11, 110, 243, 0.1);
         --input-bg: #ffffff;
       }
       @media (prefers-color-scheme: dark) {
         :root {
           --bg: #0c0e12;
           --surface: #151922;
+          --surface-alt: #1c2230;
           --surface-border: rgba(248, 250, 252, 0.14);
           --fg: #f8fafc;
           --muted: #94a3b8;
@@ -29,6 +32,7 @@
           --accent-fg: #ffffff;
           --danger: #fca5a5;
           --danger-bg: rgba(248, 113, 113, 0.14);
+          --notice-bg: rgba(37, 99, 235, 0.18);
           --input-bg: #0f131b;
         }
       }
@@ -38,20 +42,72 @@
       body {
         margin: 0;
         min-height: 100vh;
-        display: grid;
-        place-items: center;
         background: var(--bg);
         color: var(--fg);
         font: 16px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      }
+      #connect-shell {
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
         padding: calc(env(safe-area-inset-top) + 20px) 16px calc(env(safe-area-inset-bottom) + 20px);
       }
-      main {
+      #connect-shell[hidden],
+      #chat-app-shell[hidden] {
+        display: none;
+      }
+      main,
+      .card-shell {
         width: 100%;
-        max-width: 420px;
+        max-width: 440px;
+        margin: 0 auto;
         background: var(--surface);
         border: 1px solid var(--surface-border);
         border-radius: 20px;
         padding: 24px;
+      }
+      #chat-app-shell {
+        min-height: 100vh;
+        display: flex;
+        flex-direction: column;
+        padding-top: env(safe-area-inset-top);
+      }
+      .workspace-shell,
+      .room-view {
+        min-height: calc(100vh - env(safe-area-inset-top));
+        width: 100%;
+        max-width: 680px;
+        margin: 0 auto;
+        display: flex;
+        flex-direction: column;
+      }
+      .top-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 12px 16px;
+        background: var(--surface);
+        border-bottom: 1px solid var(--surface-border);
+      }
+      .top-bar-title {
+        flex: 1 1 auto;
+        min-width: 0;
+      }
+      .panel-body {
+        flex: 1 1 auto;
+        padding: 16px;
+        padding-bottom: calc(env(safe-area-inset-bottom) + 84px);
+      }
+      .section-heading {
+        font-size: 15px;
+        margin: 12px 0 8px;
+        color: var(--muted);
+      }
+      .section-header-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
       }
       h1 {
         font-size: 22px;
@@ -63,6 +119,11 @@
         color: var(--muted);
         font-size: 14px;
       }
+      .muted-line {
+        font-size: 13px;
+        color: var(--muted);
+        word-break: break-all;
+      }
       .field {
         display: flex;
         flex-direction: column;
@@ -73,7 +134,12 @@
         font-size: 14px;
         font-weight: 600;
       }
-      input[type="url"] {
+      input[type="url"],
+      input[type="email"],
+      input[type="password"],
+      input[type="text"],
+      input[type="search"],
+      select {
         width: 100%;
         font: inherit;
         color: var(--fg);
@@ -82,8 +148,8 @@
         border-radius: 12px;
         padding: 11px 12px;
       }
-      input[type="url"]:focus-visible,
-      input[type="checkbox"]:focus-visible,
+      input:focus-visible,
+      select:focus-visible,
       button:focus-visible {
         outline: 2px solid var(--accent);
         outline-offset: 2px;
@@ -104,37 +170,91 @@
         flex-wrap: wrap;
         gap: 10px;
       }
+      .inline-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-top: 8px;
+      }
       button {
         font: inherit;
         font-weight: 600;
         border: 0;
         border-radius: 999px;
-        padding: 11px 20px;
+        padding: 10px 18px;
         cursor: pointer;
       }
       button.primary {
         color: var(--accent-fg);
         background: var(--accent);
-        flex: 1 1 auto;
       }
       button.secondary {
         color: var(--fg);
         background: transparent;
         border: 1px solid var(--surface-border);
       }
+      button.text-btn {
+        color: var(--accent);
+        background: transparent;
+        padding: 4px 8px;
+        font-size: 13px;
+      }
       .error {
-        margin: 0 0 14px;
+        margin: 8px 16px;
         padding: 10px 12px;
         border-radius: 10px;
         background: var(--danger-bg);
         color: var(--danger);
         font-size: 14px;
       }
-      .saved-box {
+      .notice {
+        margin: 8px 16px;
+        padding: 10px 12px;
+        border-radius: 10px;
+        background: var(--notice-bg);
+        color: var(--fg);
+        font-size: 14px;
+      }
+      .saved-box,
+      .list-card,
+      .empty-box {
+        background: var(--surface);
         border: 1px solid var(--surface-border);
         border-radius: 14px;
         padding: 14px;
-        margin-bottom: 16px;
+        margin-bottom: 12px;
+      }
+      .room-row {
+        width: 100%;
+        text-align: left;
+        background: var(--surface);
+        border: 1px solid var(--surface-border);
+        border-radius: 14px;
+        padding: 14px;
+        margin-bottom: 10px;
+        color: var(--fg);
+        display: block;
+      }
+      .row-top {
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .row-title {
+        font-weight: 600;
+        font-size: 15px;
+        word-break: break-word;
+      }
+      .row-meta {
+        font-size: 13px;
+        color: var(--muted);
+        word-break: break-word;
+      }
+      .unread-count {
+        font-size: 12px;
+        color: var(--accent);
+        font-weight: 600;
       }
       .saved-label {
         font-size: 12px;
@@ -143,7 +263,7 @@
       }
       .saved-url {
         font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        font-size: 14px;
+        font-size: 13px;
         word-break: break-all;
       }
       .crypto-note {
@@ -153,60 +273,159 @@
         font-size: 12px;
         color: var(--muted);
       }
+      .timeline {
+        flex: 1 1 auto;
+        padding: 12px 16px;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .history-note {
+        font-size: 12px;
+        text-align: center;
+        color: var(--muted);
+        margin: 4px 0 8px;
+      }
+      .msg-bubble {
+        max-width: 88%;
+        background: var(--surface);
+        border: 1px solid var(--surface-border);
+        border-radius: 14px;
+        padding: 10px 12px;
+        align-self: flex-start;
+      }
+      .msg-bubble.own {
+        background: var(--surface-alt);
+        align-self: flex-end;
+      }
+      .msg-meta {
+        font-size: 12px;
+        color: var(--muted);
+        margin-bottom: 4px;
+        word-break: break-all;
+      }
+      .msg-body {
+        font-size: 15px;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .msg-refused {
+        font-size: 13px;
+        color: var(--muted);
+        font-style: italic;
+      }
+      .msg-actions {
+        display: flex;
+        gap: 6px;
+        margin-top: 6px;
+      }
+      .embed-card {
+        border: 1px solid var(--surface-border);
+        border-radius: 10px;
+        padding: 10px;
+        background: var(--bg);
+      }
+      .embed-title {
+        font-weight: 600;
+        font-size: 14px;
+        margin: 4px 0;
+        word-break: break-word;
+      }
+      .embed-meta {
+        font-size: 12px;
+        color: var(--muted);
+        word-break: break-all;
+      }
+      .composer {
+        display: flex;
+        gap: 8px;
+        padding: 10px 12px calc(env(safe-area-inset-bottom) + 10px);
+        background: var(--surface);
+        border-top: 1px solid var(--surface-border);
+      }
+      .bottom-nav {
+        position: fixed;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        display: flex;
+        justify-content: space-around;
+        background: var(--surface);
+        border-top: 1px solid var(--surface-border);
+        padding: 8px 12px calc(env(safe-area-inset-bottom) + 8px);
+      }
+      .nav-btn {
+        background: transparent;
+        color: var(--muted);
+        border-radius: 12px;
+        padding: 8px 14px;
+        font-size: 14px;
+      }
+      .nav-btn.active {
+        color: var(--accent);
+        background: var(--notice-bg);
+      }
     </style>
   </head>
   <body>
-    <main aria-labelledby="screen-title">
-      <h1 id="screen-title">Connect to your organisation</h1>
-      <p>
-        Each organisation hosts its own private server. There is no public consumer chat service—enter
-        the server address provided by your organisation to sign in.
-      </p>
+    <div id="connect-shell">
+      <main aria-labelledby="screen-title">
+        <h1 id="screen-title">Connect to your organisation</h1>
+        <p>
+          Each organisation hosts its own private server. There is no public consumer chat service—enter
+          the server address provided by your organisation to sign in.
+        </p>
 
-      <p id="server-error" class="error" role="alert" aria-live="polite" hidden></p>
+        <p id="server-error" class="error" role="alert" aria-live="polite" hidden></p>
 
-      <section id="saved-server-card" hidden>
-        <div class="saved-box">
-          <div class="saved-label">Organisation server</div>
-          <div id="saved-server-url" class="saved-url"></div>
-        </div>
-        <div class="actions">
-          <button type="button" id="continue-server" class="primary">Continue to sign in</button>
-          <button type="button" id="change-server" class="secondary">Change server</button>
-        </div>
-      </section>
+        <section id="saved-server-card" hidden>
+          <div class="saved-box">
+            <div class="saved-label">Organisation server</div>
+            <div id="saved-server-url" class="saved-url"></div>
+          </div>
+          <div class="actions">
+            <button type="button" id="continue-server" class="primary">Continue to sign in</button>
+            <button type="button" id="change-server" class="secondary">Change server</button>
+          </div>
+        </section>
 
-      <form id="server-form" novalidate>
-        <div class="field">
-          <label for="org-server-url">Organisation server address</label>
-          <input
-            id="org-server-url"
-            name="serverUrl"
-            type="url"
-            inputmode="url"
-            autocomplete="url"
-            autocapitalize="none"
-            spellcheck="false"
-            placeholder="https://chat.example.org"
-            required
-          />
-        </div>
-        <label class="checkbox-row">
-          <input type="checkbox" id="allow-loopback-http" />
-          <span>Allow local development HTTP (localhost / 127.0.0.1 only)</span>
-        </label>
-        <div class="actions">
-          <button type="submit" class="primary">Connect</button>
-        </div>
-      </form>
+        <form id="server-form" novalidate>
+          <div class="field">
+            <label for="org-server-url">Organisation server address</label>
+            <input
+              id="org-server-url"
+              name="serverUrl"
+              type="url"
+              inputmode="url"
+              autocomplete="url"
+              autocapitalize="none"
+              spellcheck="false"
+              placeholder="https://chat.example.org"
+              required
+            />
+          </div>
+          <label class="checkbox-row">
+            <input type="checkbox" id="allow-loopback-http" />
+            <span>Allow local development HTTP (localhost / 127.0.0.1 only)</span>
+          </label>
+          <div class="actions">
+            <button type="submit" class="primary">Connect</button>
+          </div>
+        </form>
 
-      <p id="crypto-status" class="crypto-note"></p>
-    </main>
+        <p id="crypto-status" class="crypto-note"></p>
+      </main>
+    </div>
+
+    <div id="chat-app-shell" hidden></div>
 
     <script src="server.js"></script>
     <script type="module">
       import { mountServerSelectApp } from "./server-select.mjs";
-      void mountServerSelectApp(document);
+      import { mountMobileChatApp } from "./mobile-chat-app.mjs";
+      await mountServerSelectApp(document);
+      await mountMobileChatApp(document);
     </script>
   </body>
 </html>

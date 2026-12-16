@@ -2,144 +2,157 @@
 
 ![Scripta](docs/assets/link-image.jpg)
 
-An open-source AI agent for knowledge work: research, analysis, writing and
-documents. You can host it yourself, use it from the web, Word, an iPhone or
-a Mac, and run it against the models you choose. That includes private and
-attested ones.
+An open-source, self-hosted AI workspace and federated end-to-end encrypted
+messaging platform for organisations and client consulting. Run it on your own
+infrastructure, connect with colleagues and external organisations over
+federated chat, and use it from the web, Microsoft Word, iPhone, Android, or
+Mac against the AI models you choose — including private and hardware-attested
+ones.
 
-This repository is a fork of
+Scripta is built for private organisational deployments, not as a public
+consumer service: each organisation runs its own server, and organisations
+federate directly with one another.
+
+This repository (`https://github.com/choir-hip/scripta`) is a fork of
 [open-legal-products/mike](https://github.com/open-legal-products/mike), an
-open-source legal AI platform. We forked on 2026-10-07 and have since
-diverged a long way. Legal work is still a strength: the legal workflows,
-contract templates and US case-law tools are all here. But the assistant no
-longer assumes you are a lawyer. For what changed, what we took from
-upstream, and what we hope to contribute back, see
-[How this fork differs from upstream](docs/reports/fork-divergence-2026-10-21.md).
+open-source legal AI platform. We forked on 2026-10-07 and have since diverged
+a long way. Legal workflows, contract templates, and US case-law tools are all
+still here, while the workspace itself serves general knowledge work and
+federated organisational collaboration. See
+[How this fork differs from upstream](docs/reports/fork-divergence-2026-10-21.md)
+for what changed and what we aim to contribute back.
 
-The web app, the Word add-in and the API read the product's name from
-[`packages/brand/brand.json`](packages/brand/README.md), so an install can
-carry its own name.
+The web app, Word add-in, API, and mobile/desktop configurations read the
+product name and links from [`packages/brand/brand.json`](packages/brand/README.md),
+so any installation can carry its own brand with `npm run brand:rename` and
+`npm run brand:sync` ([docs/renaming.md](docs/renaming.md)).
 
 ## What it does
 
-### Assistant
+### AI Assistant
 
-- **Chat over projects, folders and a document library.** Run reusable
-  workflows and tabular reviews, and keep scoped memory.
-- **Every model call runs on [Pi Durable](docs/backend-architecture.md) and
-  pi-ai.** Turns are stored in Postgres:
-  - An answer interrupted by a restart continues where it stopped.
-  - Long threads compact their own context. The summary names the messages
-    it covers by id, and the assistant can search and read the full history
-    (`history_search`, `history_read`), including what the summary left out.
-  - A conversation is a tree: edit a prompt, regenerate an answer, move
-    between versions, or branch into a new thread.
-- **Models come from several lanes** (see
-  [Configured models](docs/configured-models.md)):
-  - native Anthropic, Google and OpenAI APIs;
-  - routers: OpenCode Go, OpenRouter and Vercel AI Gateway;
-  - Ollama, and any OpenAI-compatible endpoint you declare.
+- **Chat over projects, folders, and a document library.** Run reusable
+  workflows and tabular reviews, and keep scoped memory across projects and
+  accounts.
+- **Durable execution on [Pi Durable](docs/backend-architecture.md) and pi-ai.**
+  Every turn is stored in Postgres:
+  - Answers interrupted by a server restart resume where they stopped.
+  - Long threads compact their own context with message-id references and
+    search/read tools (`history_search`, `history_read`) over the full history.
+  - Conversations are trees: edit prompts, regenerate answers, switch versions,
+    or branch into new threads.
+- **Pluggable model lanes** ([docs/configured-models.md](docs/configured-models.md)):
+  - Native Anthropic, Google, and OpenAI APIs;
+  - Routers: OpenCode Go, OpenRouter, and Vercel AI Gateway;
+  - Local Ollama and any declared OpenAI-compatible endpoint.
+- **Strict private mode & hardware attestation.** Keeps egress strictly to
+  operator-declared endpoints. On attested lanes, gateway hardware attestation
+  is verified before every request and recorded in the audit log.
+- **Shared AI threads.** Multiple team members can collaborate in a shared
+  assistant thread with database-backed generation claims and `/nr` notes.
+- **Skills (`SKILL.md`).** Import skills from GitHub or zip archives, save
+  skills from a chat, and restore earlier versions.
+- **Visible, versioned memory.** Scoped memory files can be inspected, edited,
+  or rolled back at any time ([docs/memory.md](docs/memory.md)).
+- **Subagents and web search.** Delegate research to subagents (including
+  experimental background subagents under **Settings → Features**) and open
+  cited web sources as saved reader copies with highlighted quotes.
 
-  The picker groups models by provider and shows which ones can see images.
-- **A strict private mode** keeps traffic to the endpoints the operator
-  declares. Before every request on an attested lane, the gateway's hardware
-  attestation is checked, and the receipt is kept in the audit log.
-- **Shared threads.** Several people can work in one thread. A claim in the
-  database lets only one answer generate at a time. Each prompt shows who
-  wrote it, and `/nr` adds a note without asking for a reply.
-- **Skills** use the standard `SKILL.md` format. Import them from GitHub or a
-  zip, save one from a chat, and restore earlier versions.
-- **Memory you can see and correct.** The assistant edits memory from a chat
-  when you ask it to remember, correct or forget something, and says what it
-  changed. A quiet chat is reviewed for anything worth keeping. Every version
-  of a memory file is kept and can be viewed.
-- **Subagents and web search.** The assistant can hand work to subagents and
-  search the web through pluggable providers. Web pages it cites open as a
-  saved reader copy, with the quote highlighted.
-- **Background subagents** *(experimental; off by default, under Settings →
-  Features; in chats outside projects for now)*:
-  - A subagent can keep working after the assistant has answered. Its report
-    arrives in the chat when it finishes, and the assistant replies to it,
-    even if you have closed the app.
-  - The assistant can message a subagent to redirect it or give it more work,
-    collect reports while it works, and stop one. Subagents can message the
-    chat and each other.
-  - A restart ends them; the chat is told which were cut off.
+### Federated End-to-End Encrypted Group Chat & Addressable Threads
 
-### Documents
+- **1:1 direct messages and group chats on stock Matrix homeservers.**
+  Organisations run standard Matrix homeservers (tested against Synapse and
+  Tuwunel) and federate directly across servers without a central relay
+  ([docs/chat-client.md](docs/chat-client.md)).
+- **Hybrid end-to-end encryption (currently unaudited).** Human rooms require
+  our hybrid session setup (`x.olm-mlkem768.v3` / `x.megolm.v1.aes-sha2.olm-mlkem768`,
+  combining X25519 and ML-KEM-768 inside `packages/pqolm/` and
+  `packages/matrix-crypto/`) with zero classical Olm fallback, zero server-side
+  key backup, and cross-signing device verification. The cryptography is
+  implemented and covered by reproducible builds and test vectors, and is
+  awaiting an independent external audit
+  ([docs/security/mission-21-crypto-audit-dossier.md](docs/security/mission-21-crypto-audit-dossier.md)).
+- **Opaque identities & private discovery.** People receive opaque
+  `@p<20-char>:server` addresses and agents receive `@a<20-char>:server`
+  addresses provisioned through the backend identity bridge (`/matrix/*`).
+  Colleagues in the same organisation are found by display name or email;
+  external contacts on federated servers are added by exact chat address. There
+  is no public user directory.
+- **Addressable threads & structured URL-addressed artifact embeds.**
+  Human chats do not allow `@tag` bot summoning or agent chat prose. Instead, a
+  room member can grant a specific agent explicit permission to deliver
+  structured URL-addressed artifacts (`x.artifact.embed` — `document`, `image`,
+  `video`, `audio`, `interactive_code`, or `external`) attributed to the agent
+  on behalf of its owner. Clients validate the closed schema fail-closed and
+  render agent artifacts uniformly alongside external URLs behind click-to-load
+  isolation.
+- **Safety, consent, and moderation.** Invites require explicit Accept or
+  Decline; users can block accounts/servers, submit reports to a human review
+  queue (`/safety/*`), and accept operator Terms of Use and Privacy Policy
+  pages ([docs/public-pages.md](docs/public-pages.md)).
 
-- **Word files are edited as real tracked changes** that Word can accept or
-  reject:
-  - Edits address paragraphs by a stable id and change only the runs they
-    touch.
-  - A document that would not open, or that adds lint errors, is not saved.
-  - A corpus of Word-authored files checks the results against Word's own
-    output.
-- **One document model.** Word, PDF, Markdown, text, spreadsheets and slides
-  are read into one block model. Scanned PDFs are read with local OCR.
-- **Images and plain text.** Images reach the model only if it can see them.
-  They are cleaned once, with metadata stripped and size capped. Text,
-  Markdown and CSV files upload as themselves and have their own viewers. A
-  very long paste into the composer is attached as a text document.
-- **Uploads finish without you.** Once a file has reached storage, it is
-  processed and added to its project or tabular review even if you close the
-  app before the upload confirms.
-- **Citation checking.** The assistant checks the citations in documents it
-  drafts or edits. It finds each source, keeps a snapshot, matches the quote,
-  and asks a second model whether the source supports the claim (see
-  [Inline citations](docs/inline-citations.md)).
-- **Word add-in.** Chats in the [Word add-in](word-addin/README.md) and in
-  tabular reviews survive a backend restart, like the assistant's.
+### Documents, Citations & Publications
 
-### Code and workstations
+- **Real tracked changes in `.docx` files.** Edits address paragraphs by stable
+  ID, touch only modified runs, validate against Word's schema before saving,
+  and are tested against a corpus of Word-authored files.
+- **Unified document model.** Word, PDF (with local OCR for scans), Markdown,
+  plain text, CSV, spreadsheets, and slides are read into a single block model
+  with background upload processing.
+- **Citation verification.** Drafted and edited documents can be checked against
+  retrieved sources with saved snapshots and quote matching
+  ([docs/inline-citations.md](docs/inline-citations.md)).
+- **Published document links.** Share read-only or versioned publications as
+  URLs ([docs/publishing.md](docs/publishing.md)).
+- **Microsoft Word add-in** ([word-addin/README.md](word-addin/README.md)).
+  Brings durable assistant chat and tracked-change editing directly into Word's
+  task pane.
 
-- **A workstation for each account** *(needs a Linux host with KVM; the
-  least mature part)*:
-  - Each account has its own small VM. Every conversation runs in one: an
-    account that cannot get a workstation cannot chat.
-  - A snapshot is taken every turn.
-  - A logging proxy is the VM's only way out.
-  - Your documents appear read-only under `~/mike`, and files come back as
-    new documents or versions.
-- **Code mode.** The assistant works in Python, in the account's workstation.
-  Its one tool runs a code cell, the cell calls the assistant's other tools
-  as functions, and variables persist between cells. Each function has a
-  one-line entry in an index saying when to use it; its full documentation
-  is a lookup away. Code mode is the only mode, so there is no conversation
-  without a workstation; a turn that cannot reach one is refused with a
-  message saying why.
-- **A secrets [vault](docs/vault.md)** lets the assistant use a credential
-  without the model, the VM or the backend ever holding it.
+### Code Mode, Workstations & Vault
 
-### Voice and apps
+- **Per-account workstations** *(requires a Linux host with KVM)*: each account
+  runs in an isolated micro-VM with per-turn snapshots, a logging egress proxy,
+  read-only document mounts, and write-back as new documents or versions.
+- **Python code mode.** The assistant executes code cells inside the account's
+  workstation with persistent variables and tool functions.
+- **Secrets vault** ([docs/vault.md](docs/vault.md)). Lets the assistant use
+  credentials without the model, VM, or backend holding raw secrets.
 
-- **Dictation and read-aloud.** Dictate into the composer, and have any
-  answer read aloud. Both work through a server speech endpoint, in the
-  browser, or on the device. A personal
-  [vocabulary](docs/dictation-vocabulary.md) spells names right.
-- **[iPhone and Android apps](mobile/README.md)** *(experimental, unsigned)*
-  wrap the web app. They add on-device dictation (Fluid Speech Mini) and
-  read-aloud (Phonon). On phones, project chats show the chat first, with
-  files and documents in slide-over panels.
-- **Hands-free [voice mode](docs/voice-chat.md) on iPhone** *(in progress)*:
-  - Talk and listen; it knows when you have finished a turn.
-  - You can interrupt it.
-  - It learns your voice and ignores other voices.
-  - It is still being tuned and not yet verified on a device.
-- **A [Mac app](docs/mac-app.md)** wraps the hosted web app with menus and
-  shortcuts. It is upstream's app without its "Start on this Mac" mode, which
-  runs the whole stack inside the app.
+### Mobile, Desktop & Voice
 
-### What is not yet finished
+- **Bundled iPhone, Android, and Mac Catalyst app** ([mobile/README.md](mobile/README.md)).
+  Boots directly from a signed local bundle (`mobile/www/`) with no remote code
+  loading (`server.url` omitted by default): users connect to their
+  organisation's server, sign in via Bearer auth (with TOTP MFA), browse rooms
+  and invites, start 1:1 DMs and federated group chats, and encrypt/decrypt
+  through the native SQLite `@mike/chat-crypto` plugin (`HybridCryptoFFI`, zero
+  WASM fallback in mobile WebViews) with content-free (`event_id_only`) push
+  notifications and on-device speech (Fluid Speech Mini dictation & Phonon
+  read-aloud).
+- **Dictation, read-aloud, and hands-free voice mode**
+  ([docs/voice-chat.md](docs/voice-chat.md)). Supports server speech endpoints,
+  browser speech, and on-device mobile models with a personal
+  [dictation vocabulary](docs/dictation-vocabulary.md).
+- **Mac app** ([docs/mac-app.md](docs/mac-app.md)). The legacy Electron wrapper
+  in `desktop/` is being replaced by the Mac Catalyst build of `mobile/`.
 
-Status markers are in [`goals/STATUS.md`](goals/STATUS.md). Most work since
-2026-10-10 is deployed to staging but not yet accepted by the owner. Voice
-mode, the phone apps, code mode and workstations are the least mature parts.
+### Feature flags & current maturity
+
+Several newer capabilities are built and tested behind opt-in flags while
+staging deployment, external cryptographic audit, and store registration gates
+are completed:
+
+- Federated chat (`CHAT_CLIENT_ENABLED`, `MATRIX_IDENTITY_ENABLED`),
+  addressable agent threads (`AGENT_THREADS_ENABLED`), and public legal pages
+  (`PUBLIC_SITE_ENABLED`) default to off until configured by the operator.
+- See [goals/STATUS.md](goals/STATUS.md), [goals/mission-21-group-chat.md](goals/mission-21-group-chat.md),
+  and [docs/app-store-readiness.md](docs/app-store-readiness.md) for current
+  readiness and open owner gates.
 
 ## Quick start
 
-The included Docker Compose stack runs the app, Postgres, GoTrue, RustFS
-object storage and local email capture. It needs no managed infrastructure.
+The Docker Compose stack runs the web app, Express API, Postgres, GoTrue,
+RustFS object storage, and local email capture with no managed cloud services.
 
 1. Copy the local environment templates:
 
@@ -149,16 +162,15 @@ object storage and local email capture. It needs no managed infrastructure.
    ```
 
 2. In `backend/.env`, set `DOWNLOAD_SIGNING_SECRET` and
-   `USER_API_KEYS_ENCRYPTION_SECRET` to separate values. Generate each one
-   with:
+   `USER_API_KEYS_ENCRYPTION_SECRET` to distinct 32-byte hex values:
 
    ```bash
    openssl rand -hex 32
    ```
 
-3. Add a model key to `backend/.env`, unless you plan to use Ollama only.
-   It can be an Anthropic, Gemini or OpenAI key, or a router key
-   (`OPENCODE_API_KEY`, `OPENROUTER_API_KEY` or `AI_GATEWAY_API_KEY`).
+3. Add a model API key to `backend/.env` (Anthropic, Google Gemini, OpenAI,
+   `OPENCODE_API_KEY`, `OPENROUTER_API_KEY`, or `AI_GATEWAY_API_KEY`), or point
+   at local Ollama.
 
 4. Start the stack:
 
@@ -167,97 +179,87 @@ object storage and local email capture. It needs no managed infrastructure.
    ```
 
 5. Open [http://localhost:3000](http://localhost:3000) and create an account.
-   New accounts go straight to the assistant.
 
-The bundled credentials and infrastructure are for local development only.
-[Local development](docs/local-development.md) covers service endpoints,
-authentication, Ollama and first-run setup. The backend talks to Postgres
-directly (`DATABASE_URL`) and signs people in through GoTrue. There is no
-PostgREST or Supabase gateway.
+For local development details, endpoints, and Ollama setup, see
+[docs/local-development.md](docs/local-development.md). To run two local
+federated Matrix homeservers (Synapse and/or Tuwunel) against the app for chat
+development and E2E testing, see [infra/matrix-local/README.md](infra/matrix-local/README.md).
+
+### Rebranding & self-hosting
+
+Edit `packages/brand/brand.json` (or run `npm run brand:rename -- --name ...`),
+then run `npm run brand:sync` and `npm run brand:check` to update all user-facing
+surfaces consistently. See [docs/renaming.md](docs/renaming.md).
 
 ### Telemetry
 
-By default the app sends scrubbed error reports to the project's Sentry.
-They contain no document content, user identities or request data. To opt
-out, set `SENTRY_DISABLED=true`. To use your own Sentry, set `SENTRY_DSN`.
-The [observability guide](docs/observability.md) gives the exact policy and
-per-runtime variables, and the [Sentry data audit](docs/sentry-data-audit.md)
-lists what is sent.
+By default the app sends scrubbed error reports to the configured Sentry DSN
+with no document content, user identities, or request bodies. Set
+`SENTRY_DISABLED=true` to opt out, or set `SENTRY_DSN` to use your own instance.
+See [docs/observability.md](docs/observability.md) and
+[docs/sentry-data-audit.md](docs/sentry-data-audit.md).
 
 ## Repository
 
 | Path | Purpose |
 | --- | --- |
-| `frontend/` | Next.js web application |
-| `backend/` | Express API, document processing, database access and model calls |
-| `word-addin/` | Microsoft Word task-pane add-in (beta) |
-| `mobile/` | iPhone and Android apps (Capacitor) and the on-device speech plugin |
-| `desktop/` | Mac app (Electron), being replaced by the Catalyst build of `mobile/` ([docs/mac-app.md](docs/mac-app.md)) |
-| `packages/` | Shared code: `brand` (the product name), `contracts` (wire types), `pdf-text-order` |
-| `skills/` | Skills kept in the repository |
-| `infra/` | NixOS hosting: staging, workstation VMs, the vault, egress |
-| `e2e/` | Playwright tests for the web app |
-| `backend/schema.sql` | Complete schema for fresh databases |
-| `backend/migrations/` | Dated migrations for existing deployments |
-| `docker-compose.yml` | Local application and infrastructure stack |
-| `docs/` | Development, deployment, testing and feature guides |
-| `goals/` | Missions, status and project accounting |
+| `frontend/` | Next.js web application (assistant, documents, `/chat` client, public pages) |
+| `backend/` | Express API, Pi Durable agent engine, document processing, Matrix identity bridge, agent-threads, safety/moderation, push gateway |
+| `mobile/` | Bundled Capacitor iPhone, Android, and Mac Catalyst app, native `@mike/chat-crypto`, `@mike/speech`, and `@mike/files` plugins, iOS Notification Service Extension |
+| `word-addin/` | Microsoft Word task-pane add-in |
+| `desktop/` | Legacy Electron Mac wrapper (superseded by Mac Catalyst in `mobile/`) |
+| `packages/brand/` | Central product branding config (`brand.json`) and rename/sync/check tooling |
+| `packages/contracts/` | Shared TypeScript API/event wire contracts (`@mike/contracts`) and embed test vectors |
+| `packages/pqolm/` | Rust hybrid session-setup crate (`x.olm-mlkem768.v3`, `SPEC.md`, test vectors) |
+| `packages/matrix-crypto/` | Contained `matrix-sdk-crypto` patches, `hybrid-olm-glue`, browser WASM release builder, and native UniFFI mobile FFI (`ffi-binding/` + `native-core/`) |
+| `packages/chat-crypto/` | Reproducible browser WASM crypto release, sealed IndexedDB driver storage, and `CryptoPort` wrapper |
+| `packages/pdf-text-order/` | Shared PDF text ordering utilities |
+| `infra/` | NixOS staging/production hosting, workstation VMs, vault, egress, and `infra/matrix-local/` federated Matrix test harness |
+| `skills/` | Bundled `SKILL.md` skills |
+| `e2e/` | Playwright browser tests (including federated two-home E2EE chat acceptance tests) |
+| `backend/schema.sql` | Complete fresh-install Postgres schema |
+| `backend/migrations/` | Incremental SQL migrations applied by `backend/scripts/migrate.sh` |
+| `docs/` | Architecture, deployment, security, testing, and store readiness documentation |
+| `goals/` | Mission logs, rulings, and project status |
 
 ## Documentation
 
 - [Documentation index](docs/README.md)
 - [How this fork differs from upstream](docs/reports/fork-divergence-2026-10-21.md)
-- [Local development](docs/local-development.md)
-- [Manual and production deployment](docs/deployment.md)
-- [Backend architecture](docs/backend-architecture.md)
-- [Design system](docs/design-system.md)
+- [Local development](docs/local-development.md) and [Manual and production deployment](docs/deployment.md)
+- [Backend architecture](docs/backend-architecture.md) and [Design system](docs/design-system.md)
+- [Federated encrypted chat client](docs/chat-client.md) and [Local Matrix harness](infra/matrix-local/README.md)
+- [Cryptography audit dossier](docs/security/mission-21-crypto-audit-dossier.md)
+- [App Store & Google Play readiness](docs/app-store-readiness.md) and [Store submission dossier](docs/store-submission-dossier.md)
+- [Branding & renaming runbook](docs/renaming.md) and [Public legal/support pages](docs/public-pages.md)
 - [Configured models](docs/configured-models.md) and [model costs](docs/model-costs.md)
-- [Publishing documents as links](docs/publishing.md)
-- [Resuming interrupted answers](docs/resume-interrupted-answers.md)
-- [Inline citations](docs/inline-citations.md)
-- [Secrets vault](docs/vault.md)
-- [Voice chat](docs/voice-chat.md) and [its contract](docs/voice-chat-contract.md)
-- [Mac app](docs/mac-app.md) and [phone apps](mobile/README.md)
-- [Microsoft Word add-in](word-addin/README.md)
-- [MCP connectors](docs/connectors.md)
-- [Scoped memory](docs/memory.md)
-- [CourtListener integration](docs/courtlistener.md)
-- [Google Drive](docs/google-drive.md) and [Gmail and Calendar](docs/google-workspace.md)
-- [Tamper-evident exports](docs/tamper-evident-exports.md)
-- [Preset contract templates and publisher credits](docs/preset-templates.md)
-- [Troubleshooting](docs/troubleshooting.md)
-- [Safe local testing](docs/safe-local-testing.md)
-- [End-to-end testing and CI](docs/e2e-ci.md)
-- [Contributing](CONTRIBUTING.md)
-- [Open-source credits](CREDITS.md)
-- [Security policy](SECURITY.md)
+- [Publishing documents as links](docs/publishing.md), [Inline citations](docs/inline-citations.md), and [Tamper-evident exports](docs/tamper-evident-exports.md)
+- [Resuming interrupted answers](docs/resume-interrupted-answers.md), [Scoped memory](docs/memory.md), and [Secrets vault](docs/vault.md)
+- [Voice chat](docs/voice-chat.md), [Mac app](docs/mac-app.md), [Mobile apps](mobile/README.md), and [Word add-in](word-addin/README.md)
+- [MCP connectors](docs/connectors.md), [Google Drive](docs/google-drive.md), [Gmail & Calendar](docs/google-workspace.md), and [CourtListener](docs/courtlistener.md)
+- [CI, coverage, and testing](docs/ci.md), [Safe local testing](docs/safe-local-testing.md), and [E2E testing](docs/e2e-ci.md)
+- [Contributing](CONTRIBUTING.md), [Open-source credits](CREDITS.md), and [Security policy](SECURITY.md)
 
 ## System workflows
 
-The system assistant and tabular-review workflows are maintained upstream, in
-the
-[`Open-Legal-Products/mike-workflows`](https://github.com/Open-Legal-Products/mike-workflows)
-repository. [Contributing](CONTRIBUTING.md#mike-workflows) explains how
-they are packaged and synchronised with this application.
+System assistant and tabular-review workflows are maintained upstream in
+[`Open-Legal-Products/mike-workflows`](https://github.com/Open-Legal-Products/mike-workflows).
+See [CONTRIBUTING.md](CONTRIBUTING.md#mike-workflows) for synchronisation details.
 
 ## Gmail and Google Calendar
 
-Gmail and Calendar are separate, optional connections in **Settings →
-Connectors**:
+Gmail and Calendar are optional, explicitly opted-in connections under
+**Settings → Connectors** ([docs/google-workspace.md](docs/google-workspace.md)):
 
-- Google sign-in never connects them automatically.
-- Each service can use any permitted Google account, including one that
-  differs from your sign-in account.
-- Read access is the default. Write permissions need a separate consent.
-- You approve the exact contents of every send, edit or delete before it
-  happens.
-
-[Gmail and Google Calendar](docs/google-workspace.md) covers setup, the
-technical approach, limits and manual acceptance tests.
+- Google sign-in never connects Gmail or Calendar automatically.
+- Read access is the default; write permissions require separate consent.
+- Every send, edit, or delete requires explicit user approval of the exact
+  contents.
 
 ## License
 
-[GNU Affero General Public License v3.0](LICENSE), like upstream. The bundled
+[GNU Affero General Public License v3.0](LICENSE). Bundled
 [public contract templates](docs/preset-templates.md#maintaining-the-catalog)
-keep their publishers' separate licenses and notices. Third-party models and
-datasets used by the speech features are listed in [CREDITS.md](CREDITS.md).
+keep their publishers' separate licenses and notices. Third-party models,
+datasets, and cryptography crate notices are documented in [CREDITS.md](CREDITS.md)
+and `packages/chat-crypto/release/THIRD-PARTY-NOTICES.txt`.
