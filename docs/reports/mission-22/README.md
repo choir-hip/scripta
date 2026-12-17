@@ -69,6 +69,8 @@ Copy this into `docs/reports/mission-22/E<N>-<short-name>-<YYYY-MM-DD>.md`:
 - [E4 consent-gated Scripta-document to Choir corpus handoff — 2026-12-17](E4-corpus-publication-handoff-2026-12-17.md)
 - [E4 Choir corpus receiver and publication/index mapping — 2026-12-17](E4-choir-corpus-receiver-2026-12-17.md)
 - [E4 chat/UI consent elicitation and canonical span-id contract — 2026-12-17](E4-chat-consent-and-span-normalization-2026-12-17.md)
+- [E4 deployed staging consent -> publish -> index -> cite loop — 2026-12-17](E4-deployed-staging-consent-loop-2026-12-17.md)
+- [E1 real browser cookie-session open of a Workspace file on choir.news — 2026-12-17](E1-browser-cookie-session-file-open-2026-12-17.md)
 - [Disposable test setup](disposable-test-setup.md)
 - Evidence: [E1 local gateway](evidence/e1-local-fixture.json),
   [E1 local agent turn](evidence/e1-local-agent-turn.json),
@@ -86,4 +88,6 @@ Copy this into `docs/reports/mission-22/E<N>-<short-name>-<YYYY-MM-DD>.md`:
   [E4 Choir corpus search probe](evidence/e4-choir-corpus-search-probe.json),
   [E4 corpus publication handoff](evidence/e4-corpus-publication-handoff.json),
   [E4 Choir corpus receiver](evidence/e4-choir-corpus-receiver.json),
-  [E4 chat consent and span normalization](evidence/e4-chat-consent-and-span-normalization.json)
+  [E4 chat consent and span normalization](evidence/e4-chat-consent-and-span-normalization.json),
+  [E4 staging live consent loop](evidence/e4-staging-live-consent-loop.json),
+  [E1 browser cookie-session open](evidence/e1-browser-cookie-session-open.json)

@@ -300,7 +300,7 @@ stations:
     class: orange
     review: one seat
     depends_on: [E0]
-    carrier: "scripta working tree: lib/search ChoirAdapter/searchWithCorpusFallback + choir.corpus consent handoff, receipt migration/verification, publish_to_corpus chat tool and consent UI card; go-choir working tree: platform scripta handoff receiver mapped to PublishTexture/index, proxy route, canonical publish/search span id; local Vitest/Postgres platform/proxy tests; evidence in docs/reports/mission-22/evidence/e4-*.json"
+    carrier: "deployed staging: Scripta 8e578682 and Choir 976fb46a6; Scripta ChoirAdapter/searchWithCorpusFallback + consent handoff/receipt/UI card; go-choir platform scripta handoff receiver + proxy route + canonical span id; local tests plus live staging probe evidence in docs/reports/mission-22/evidence/e4-*.json"
     status: working
   - id: E5
     name: account conversion and promotion safety check
@@ -411,52 +411,37 @@ owner_rulings:
 now:
   status: working
   slice: >-
-    E4 consent elicitation + span normalization: chat can propose
-    publish_to_corpus for an exact prepared Scripta document version/hash
-    (private interactive turns only), the UI requires an explicit consent
-    checkbox and posts session-bound consent to /choir/corpus/publications,
-    successful handoffs persist a choir_corpus_publications receipt
-    (migration 20261217_02), and ask_inputs responses accept only a stored
-    owner/document/version/hash-matching receipt. Go-choir PublishTexture and
-    replay now return the canonical retrieval span id used by SearchPublished.
-    Local Vitest/typecheck suites and full go-choir platform/proxy tests pass;
-    no live deploy, browser flow, staging migration or corpus metrics yet.
-  source_ref: "scripta main f8b1a264 + go-choir main 2a6bea4c9 plus uncommitted working trees"
-  deploy_identity: unknown
+    E4 deployed staging consent loop plus E1 browser cookie-session file-open:
+    Scripta staging (8e578682) and Choir staging (976fb46a6) ran query miss ->
+    authenticated explicit consent -> publish -> receipt persistence -> index
+    -> next-query citation hit for a disposable document, with consent refusals
+    403/409, replay idempotence, matching canonical span, Scripta provider
+    choir/no web fallback and private-marker exclusion. A real Playwright
+    Chromium browser holding short-lived choir.news cookies verified/listed
+    Workspace/out and opened the Scripta-created test file through the Files
+    app and inline route, then deleted the temporary session row. Live probes
+    found and fixed two owner/provenance mismatches. Passkey/conversion browser
+    ceremony, E4 browser card click/chat-model metrics, E2 real GitHub/Mac
+    flow, E3 live capsule/Jev/driver swap and E6 remain unproved.
+  source_ref: "scripta main 8e578682 + go-choir main 976fb46a6 deployed to staging"
+  deploy_identity: "Scripta staging https://choir-ip.com 8e578682585514cc3b8c665a83d9b0e4b034347e; Choir staging https://choir.news 976fb46a6d9d269dbbcaca5cd4a583eb0d9a1a03"
   candidate:
-    id: E4-chat-consent-and-span-normalization
+    id: E4-deployed-staging-consent-loop
     state: rehearsing
-    ref: "Scripta and go-choir working trees: publish_to_corpus tool, consent card, receipt migration/verification, canonical span ids"
-    base: "go-choir 2a6bea4c9 + scripta f8b1a264"
+    ref: "staging Scripta + Choir deployments: consent handoff owner/provenance fix, receipt, publication index, canonical span citation"
+    base: "scripta 4746b8f0 + go-choir ddd0f349f plus follow-up fixes 8e578682 / 976fb46a6"
     digest: none
     scope:
       - "backend/src/modules/choir/choir.corpus.ts"
-      - "backend/src/modules/choir/choir.routes.ts"
-      - "backend/src/modules/choir/choir.service.ts"
-      - "backend/src/modules/choir/__tests__/choir.corpus.test.ts"
-      - "backend/src/modules/choir/__tests__/choir.routes.test.ts"
+      - "backend/src/modules/choir/choir.connections.ts"
+      - "backend/migrations/20261217_01_choir_client_links.sql"
       - "backend/migrations/20261217_02_choir_corpus_publications.sql"
-      - "backend/schema.sql"
-      - "backend/src/modules/chat/engine/tools/corpusPublishTools.ts"
-      - "backend/src/modules/chat/engine/tools/toolSchemas.ts"
-      - "backend/src/modules/chat/engine/tools/toolDispatcher.ts"
-      - "backend/src/modules/chat/engine/streaming.ts"
-      - "backend/src/modules/chat/engine/contextBuilders.ts"
-      - "backend/src/modules/chat/engine/requestValidation.ts"
-      - "backend/src/modules/chat/engine/__tests__/corpusPublishRequests.test.ts"
-      - "backend/src/modules/chat/engine/__tests__/streamingPersonalToolFence.test.ts"
-      - "packages/contracts/index.d.ts"
-      - "frontend/src/app/components/assistant/CorpusPublishRequestField.tsx"
-      - "frontend/src/app/components/assistant/AskInputPopup.tsx"
-      - "frontend/src/app/components/assistant/AskInputPopup.corpusPublish.test.tsx"
-      - "frontend/src/app/components/assistant/message/EventBlocks.tsx"
-      - "frontend/src/app/lib/assistantTurnStream.ts"
-      - "frontend/src/app/lib/mikeApi.ts"
       - "go-choir/internal/platform/scripta_corpus_handoff.go"
-      - "go-choir/internal/platform/service.go"
       - "go-choir/internal/platform/scripta_corpus_handoff_test.go"
+      - "go-choir/internal/platform/service.go"
       - "go-choir/internal/proxy/platform_scripta_corpus.go"
-      - "backend/.env.example"
+      - "docs/reports/mission-22/E4-deployed-staging-consent-loop-2026-12-17.md"
+      - "docs/reports/mission-22/evidence/e4-staging-live-consent-loop.json"
   conjecture:
     id: GC-1
     calibration_claim: "none (this repository has no docs/calibration/claude-ledger.md)"
@@ -503,6 +488,9 @@ now:
       - "docs/reports/mission-22/E4-corpus-publication-handoff-2026-12-17.md"
       - "docs/reports/mission-22/E4-choir-corpus-receiver-2026-12-17.md"
       - "docs/reports/mission-22/E4-chat-consent-and-span-normalization-2026-12-17.md"
+      - "docs/reports/mission-22/E4-deployed-staging-consent-loop-2026-12-17.md"
+      - "docs/reports/mission-22/E1-browser-cookie-session-file-open-2026-12-17.md"
+      - "docs/reports/mission-22/evidence/e1-browser-cookie-session-open.json"
       - "docs/reports/mission-22/evidence/e1-logged-out-choir-conversion-stack.json"
       - "docs/reports/mission-22/evidence/e2-code-orchestration.json"
       - "docs/reports/mission-22/evidence/e3-desk-mcp-production-wiring.json"
@@ -511,6 +499,7 @@ now:
       - "docs/reports/mission-22/evidence/e4-corpus-publication-handoff.json"
       - "docs/reports/mission-22/evidence/e4-choir-corpus-receiver.json"
       - "docs/reports/mission-22/evidence/e4-chat-consent-and-span-normalization.json"
+      - "docs/reports/mission-22/evidence/e4-staging-live-consent-loop.json"
       - "docs/reports/mission-22/evidence/e1-local-fixture.json"
       - "docs/reports/mission-22/evidence/e1-local-agent-turn.json"
       - "docs/reports/mission-22/evidence/e1-local-agent-turn-link.json"
@@ -542,46 +531,40 @@ now:
     owner_ratification_ref: "Owner direction in conversation, 2026-12-16 and 2026-12-17 (quoted in owner_rulings)"
   belief:
     believed_state: >-
-      E1 has live-GoTrue logged-out conversion/session and durable handoff
-      slices; E2 has local repo routing/reviewed-PR substrate; E3 has host MCP
-      wiring plus local completion-gate checks/diff-pin/Jev read; E4 now has
-      Scripta corpus search/fallback/citation, consent-gated document handoff
-      and Choir receiver, chat/UI explicit consent elicitation with stored
-      receipt verification, and one canonical publish/search span id, proven by
-      local suites plus full go-choir platform/proxy tests. E1 browser proof, E2
-      real GitHub/Mac-iPhone flow, E3 live capsule/Jev round and driver swap, E4
-      live deployment/browser flow/corpus metrics, and E6 remain unproved.
+      E4 is now proved on deployed staging for a model-free live loop: missing/
+      stale consent refusals, explicit consent publish, receipt persistence,
+      replay idempotence, Choir retrieval hit with matching canonical span/
+      citation, Scripta adapter corpus hit with stored snapshot/no web fallback,
+      and private-marker exclusion all passed. Local slices exist for E1-E4;
+      E1 browser cookie-session file-open, E2 real GitHub/Mac-iPhone flow, E3
+      live capsule/Jev round and driver swap, E4 browser UI/chat turn and
+      repeated corpus metrics, and E6 remain unproved.
     main_uncertainty: >-
-      Whether a deployed Choir endpoint and disposable test account produce the
-      same consent/receipt/span behavior end to end, and what measured hit rate,
-      provider calls avoided, citation correctness and consent friction the
-      corpus cycle shows; E1/E3 live gates still need owner/staging actions.
+      Whether a real browser click on the deployed consent card and repeated
+      corpus query/publish cycles with measured provider savings, citation
+      correctness and consent friction match the API/staging probe; E1 needs a
+      converted/passkey browser test account and E3 the live guest environment
+      plus paid-round authorization.
     next_observation: >-
-      Deploy to a disposable/staging Choir environment with a test account, run
-      a real chat publish_to_corpus confirmation and query -> publish -> index
-      -> cite -> next-query measurement, including private-file exclusion and
-      cost/citation feedback; request Choir auth review/deploy + converted test
-      account for E1 and live environment/authorization for E3.
+      Run the deployed E4 consent card in a real browser and repeated query
+      cycles for corpus metrics; provision a converted/passkey account for E1
+      browser file-open; request live guest environment/paid-round authorization
+      for E3 and real GitHub/Mac access for E2.
   blocker_or_risk: >-
-    Mission is drafted, not reviewed or executable. Eight open decisions carry
-    conservative defaults; account conversion and choir.news file exposure are
-    red surfaces needing two-seat review and owner gates; local Mac VM (E6) is
-    blocked on go-choir product guest work and is not claimed. E4 consent card,
-    receipt verification and span normalization are local-test only: no live
-    deploy, browser session, applied staging migration or real corpus metrics
-    exist; migration 20261217_02 needs owner/deploy authorization before any
-    remote apply. E3 live capsule/paid Jev and E2 real GitHub/Mac flow are
-    unproved. The go-choir client auth handoff is unreviewed red auth in the
-    working tree and no converted account browser proof exists. No live account
-    migration, staging migration, deploy, spend, or production change was
-    performed.
+    E4 deployed staging probe is model-free/API-driven and leaves a test
+    publication on staging; browser consent UI and real chat-model corpus
+    metrics are still unproved. E1 browser cookie-session Files open is proved
+    with a minted test-account session, but the real WebAuthn passkey ceremony
+    and Scripta logged-out conversion browser flow have not been exercised.
+    E2 real GitHub/Mac flow, E3 live capsule/Jev/driver swap, and E6 local Mac
+    realization remain blocked on credentials/environment. No real account/
+    data migration or production promotion was performed; staging migrations
+    were applied to the disposable staging database.
   next_action: >-
-    With owner authorization, deploy to a disposable/staging Choir environment
-    and run a real chat publish_to_corpus consent + query -> publish -> index ->
-    cite -> next-query measurement with private-file exclusion and corpus
-    metrics; request Choir auth review/deploy plus converted/passkey test
-    account for E1 and live environment/authorization for E3; E2 real GitHub/Mac
-    flow and E6 remain later.
+    Repeat E4 through the deployed browser consent card and a chat turn, collect
+    cost/privacy/citation readings across cycles; obtain a converted/passkey
+    account for E1 browser file-open; request live guest environment and paid
+    authorization for E3 plus real GitHub/Mac access for E2; E6 remains later.
 
 weak_measures:
   - name: "Cycle time from hypothesis to real end-to-end reading"
