@@ -175,7 +175,7 @@ describe("E4 consent-gated Scripta-document to Choir corpus handoff", () => {
       recordPublication: async (_db: unknown, row: Record<string, unknown>) => {
         receipts.push(row);
       },
-      choirCredential: async () => ({ host: base, apiKey: "choir_sk_test_computer_bound" }),
+      choirCredential: async () => ({ host: base, choirUserId: "choir-user-1", apiKey: "choir_sk_test_computer_bound" }),
     };
     const baseInput = {
       userId: "u1",
@@ -284,7 +284,7 @@ describe("E4 consent-gated Scripta-document to Choir corpus handoff", () => {
       schema: "choir.corpus_publication_handoff.v1",
       content: content,
       content_sha256: contentSha256,
-      consent,
+      consent: { ...consent, granted_by: "choir-user-1" },
       metadata: {
         source_kind: "scripta_document",
         document_id: "doc-1",
@@ -369,7 +369,7 @@ describe("E4 consent-gated Scripta-document to Choir corpus handoff", () => {
     expect(
       await publishScriptaDocumentToCorpus({} as never, input, {
         ...baseDeps,
-        choirCredential: async () => ({ host: "https://other.example", apiKey: "choir_sk_other" }),
+        choirCredential: async () => ({ host: "https://other.example", choirUserId: "choir-user-other", apiKey: "choir_sk_other" }),
       }),
     ).toMatchObject({ ok: false, kind: "unavailable", code: "corpus_publish_host_mismatch" });
     expect(publishBodies).toHaveLength(0);
