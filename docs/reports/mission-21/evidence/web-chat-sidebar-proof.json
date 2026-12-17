@@ -1,0 +1,88 @@
+{
+  "stages": [
+    {
+      "step": "after_gate",
+      "url": "https://choir-ip.com/login",
+      "hasEmail": 1
+    },
+    {
+      "step": "after_login",
+      "url": "https://choir-ip.com/assistant"
+    },
+    {
+      "step": "chat_open",
+      "url": "https://choir-ip.com/chat",
+      "text": "Scripta\nAssistant\nIDE\nProjects\nLibrary\nTabular Review\nWorkflows\nChat\nRecent Projects\nNo projects yet\nAssistant History\nNo chats yet\nM\nmission22-chat-1797539431-9f97a7\nFree\n\nSetting up encrypted chat…"
+    }
+  ],
+  "sidebar": {
+    "url": "https://choir-ip.com/assistant",
+    "chat_button_count": 1,
+    "chat_nav_text": "Chat",
+    "body_has_chat_word": true
+  },
+  "chat_page": {
+    "url": "https://choir-ip.com/chat",
+    "text": "Scripta\nAssistant\nIDE\nProjects\nLibrary\nTabular Review\nWorkflows\nChat\nRecent Projects\nNo projects yet\nAssistant History\nNo chats yet\nM\nmission22-chat-1797539431-9f97a7\nFree\nAccept chat terms to continue\n\nReview and accept the Terms of Use and Privacy Policy before entering encrypted chat rooms.\n\nActive version: 2026-12-13\n\nI have read and agree to the Terms of Use, including zero tolerance for objectionable content or abusive behaviour.\nAccept and continue",
+    "new_chat_visible": false,
+    "terms_gate_visible": true,
+    "encryption_text_visible": true
+  },
+  "bridge_account_fetch": {
+    "status": 200,
+    "body": {
+      "enabled": true,
+      "server_name": "matrix-a.choir-ip.com",
+      "homeserver_base_url": "https://matrix-a.choir-ip.com",
+      "user_id": "@pbvzshoeazt2gx55xh2rk:matrix-a.choir-ip.com",
+      "state": "active"
+    }
+  },
+  "api": [
+    {
+      "method": "GET",
+      "url": "/api/auth/session",
+      "status": 401
+    },
+    {
+      "method": "GET",
+      "url": "/api/auth/session",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "url": "/api/matrix/account",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "url": "/api/matrix/account",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "url": "/api/matrix/account",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "url": "/api/safety/terms",
+      "status": 200
+    },
+    {
+      "method": "POST",
+      "url": "/api/matrix/session",
+      "status": 200
+    },
+    {
+      "method": "GET",
+      "url": "/api/matrix/account",
+      "status": 200
+    }
+  ],
+  "page_errors": [],
+  "console_errors": [
+    "Failed to load resource: the server responded with a status of 401 ()",
+    "Failed to load resource: the server responded with a status of 404 ()"
+  ]
+}
