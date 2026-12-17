@@ -68,6 +68,8 @@ import type {
     AcceptTermsRequest,
     ArtifactEmbedKind,
     ComputerDevice,
+    CorpusPublicationReceipt,
+    CorpusPublicationRequest,
     CreateSafetyBlockRequest,
     CreateSafetyReportRequest,
     CreatedComputerDevice,
@@ -2546,6 +2548,16 @@ export async function listStandaloneDocuments(): Promise<Document[]> {
 
 export async function getDocument(documentId: string): Promise<Document> {
     return apiRequest<Document>(`/single-documents/${documentId}`);
+}
+
+export async function publishDocumentToCorpus(
+    input: CorpusPublicationRequest,
+): Promise<CorpusPublicationReceipt> {
+    return apiRequest("/choir/corpus/publications", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(input),
+    });
 }
 
 export async function getPublishingConfig(): Promise<PublishingConfig> {

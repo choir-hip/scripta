@@ -10,12 +10,16 @@ import { FileTypeIcon } from "../shared/FileTypeIcon";
 import { ConnectorActionCard } from "../shared/ConnectorActionCard";
 import { AddDocumentsModal } from "../modals/AddDocumentsModal";
 import { SecretRequestField } from "../vault/SecretRequestField";
-import type { DeliverEmbedResponse } from "@mike/contracts";
+import type {
+    CorpusPublicationReceipt,
+    DeliverEmbedResponse,
+} from "@mike/contracts";
 import {
     PublishRequestField,
     type PublishedLink,
 } from "../modals/PublishRequestField";
 import { DeliverToThreadRequestField } from "./DeliverToThreadRequestField";
+import { CorpusPublishRequestField } from "./CorpusPublishRequestField";
 import {
     LIQUID_GLASS_SUBTLE_CLASS,
     LIQUID_GLASS_TRANSLUCENT_CLASS,
@@ -39,6 +43,8 @@ type PendingDecision = { id: string; decision: ApprovalDecision };
 type PendingSecret = { id: string; name: string };
 /** A publication created by the handler that is about to submit. */
 type PendingPublication = { id: string; publicationId: string };
+/** A corpus publication created by the handler that is about to submit. */
+type PendingCorpusPublication = { id: string; publicationId: string };
 /** A thread delivery approved by the handler that is about to submit. */
 type PendingDelivery = { id: string; deliveryId: string };
 
@@ -73,6 +79,9 @@ export function AskInputPopup({
     const [published, setPublished] = useState<Record<string, PublishedLink>>(
         {},
     );
+    const [corpusPublished, setCorpusPublished] = useState<
+        Record<string, CorpusPublicationReceipt>
+    >({});
     const [delivered, setDelivered] = useState<
         Record<string, DeliverEmbedResponse>
     >({});
@@ -118,6 +127,7 @@ export function AskInputPopup({
                 item.kind === "approval" ||
                 item.kind === "secret" ||
                 item.kind === "publish" ||
+                item.kind === "corpus_publish" ||
                 item.kind === "deliver_to_thread"
             )
                 return !!answers[item.id];
@@ -265,6 +275,7 @@ export function AskInputPopup({
         pendingSecret?: PendingSecret,
         pendingPublication?: PendingPublication,
         pendingDelivery?: PendingDelivery,
+        pendingCorpusPublication?: PendingCorpusPublication,
     ): AskInputsResponse => {
         const responses: AskInputResponseItem[] = event.items.map(
             (item): AskInputResponseItem => {
@@ -303,6 +314,25 @@ export function AskInputPopup({
                           publication_id: publicationId,
                       }
                     : { id: item.id, kind: "publish" as const, skipped: true };
+            }
+            if (item.kind === "corpus_publish") {
+                const publicationId =
+                    pendingCorpusPublication?.id === item.id
+                        ? pendingCorpusPublication.publicationId
+                        : answers[item.id];
+                return publicationId &&
+                    !skipped.has(item.id) &&
+                    item.id !== pendingSkipId
+                    ? {
+                          id: item.id,
+                          kind: "corpus_publish" as const,
+                          publication_id: publicationId,
+                      }
+                    : {
+                          id: item.id,
+                          kind: "corpus_publish" as const,
+                          skipped: true,
+                      };
             }
             if (item.kind === "secret") {
                 const name =
@@ -459,6 +489,16 @@ export function AskInputPopup({
                     ? `${index + 1}. Did not publish "${requested}".`
                     : `${index + 1}. Published "${requested}" as a link (publication ${item.publication_id}).`;
             }
+            if (item.kind === "corpus_publish") {
+                const asked = itemsById.get(item.id);
+                const requested =
+                    asked?.kind === "corpus_publish"
+                        ? asked.filename
+                        : "the document";
+                return item.skipped || !item.publication_id
+                    ? `${index + 1}. Did not publish "${requested}" to the Choir corpus.`
+                    : `${index + 1}. Published "${requested}" to the public Choir corpus (publication ${item.publication_id}).`;
+            }
             if (item.kind === "secret") {
                 const asked = itemsById.get(item.id);
                 const requested = asked?.kind === "secret" ? asked.name : "credential";
@@ -495,6 +535,7 @@ export function AskInputPopup({
                 item.kind !== "approval" &&
                 item.kind !== "secret" &&
                 item.kind !== "publish" &&
+                item.kind !== "corpus_publish" &&
                 item.kind !== "deliver_to_thread",
         );
         // Skipping every question is declining them, not "go ahead with
@@ -519,6 +560,7 @@ export function AskInputPopup({
         pendingSecret?: PendingSecret,
         pendingPublication?: PendingPublication,
         pendingDelivery?: PendingDelivery,
+        pendingCorpusPublication?: PendingCorpusPublication,
     ) => {
         if (submitted || !onSubmit) return;
         const response = buildResponse(
@@ -527,6 +569,7 @@ export function AskInputPopup({
             pendingSecret,
             pendingPublication,
             pendingDelivery,
+            pendingCorpusPublication,
         );
         setSubmitted(true);
         onSubmit(response, buildContent(response), responseFiles(response));
@@ -560,6 +603,26 @@ export function AskInputPopup({
             submit(undefined, undefined, undefined, {
                 id,
                 publicationId: link.publication.id,
+            });
+    };
+
+    const corpusPublicationCreated = (
+        id: string,
+        receipt: CorpusPublicationReceipt,
+    ) => {
+        if (submitted) return;
+        setCorpusPublished((prev) => ({ ...prev, [id]: receipt }));
+        setAnswers((prev) => ({
+            ...prev,
+            [id]: receipt.publication.publication_id,
+        }));
+        setSkippedFor(id, false);
+        setConfirmed((prev) => new Set(prev).add(id));
+        goToNextUnresolved(id);
+        if (!firstUnresolvedId(id))
+            submit(undefined, undefined, undefined, undefined, undefined, {
+                id,
+                publicationId: receipt.publication.publication_id,
             });
     };
 
@@ -623,9 +686,12 @@ export function AskInputPopup({
                                                     : item.kind === "publish"
                                                       ? "Publish link"
                                                       : item.kind ===
-                                                          "deliver_to_thread"
-                                                        ? "Send to thread"
-                                                        : "Question";
+                                                          "corpus_publish"
+                                                        ? "Publish corpus"
+                                                        : item.kind ===
+                                                            "deliver_to_thread"
+                                                          ? "Send to thread"
+                                                          : "Question";
                                         return (
                                             <TabPillButtonUI
                                                 key={item.id}
@@ -681,6 +747,12 @@ export function AskInputPopup({
                                         ) : activeItem.kind === "publish" ? (
                                             <p className="text-sm text-gray-800">
                                                 Publish this as a link?
+                                            </p>
+                                        ) : activeItem.kind ===
+                                          "corpus_publish" ? (
+                                            <p className="text-sm text-gray-800">
+                                                Publish this to the public
+                                                Choir corpus?
                                             </p>
                                         ) : activeItem.kind ===
                                           "deliver_to_thread" ? (
@@ -831,6 +903,27 @@ export function AskInputPopup({
                                             }
                                         />
                                     ) : activeItem.kind ===
+                                      "corpus_publish" ? (
+                                        <CorpusPublishRequestField
+                                            item={activeItem}
+                                            published={
+                                                corpusPublished[activeItem.id]
+                                            }
+                                            disabled={
+                                                submitted ||
+                                                skipped.has(activeItem.id)
+                                            }
+                                            onPublished={(receipt) =>
+                                                corpusPublicationCreated(
+                                                    activeItem.id,
+                                                    receipt,
+                                                )
+                                            }
+                                            onDecline={() =>
+                                                setSkippedFor(activeItem.id)
+                                            }
+                                        />
+                                    ) : activeItem.kind ===
                                       "deliver_to_thread" ? (
                                         <DeliverToThreadRequestField
                                             item={activeItem}
@@ -945,6 +1038,7 @@ export function AskInputPopup({
                                 // Publish and thread-delivery cards show their own decline
                                 // action beside their primary action, until declined.
                                 ((activeItem.kind !== "publish" &&
+                                    activeItem.kind !== "corpus_publish" &&
                                     activeItem.kind !== "deliver_to_thread") ||
                                     skipped.has(activeItem.id)) && (
                                 <div className="mt-auto flex items-center justify-end gap-2 pt-3">
@@ -960,7 +1054,9 @@ export function AskInputPopup({
                                     >
                                         {skipped.has(activeItem.id)
                                             ? "Unskip"
-                                            : activeItem.kind === "publish"
+                                            : activeItem.kind === "publish" ||
+                                                activeItem.kind ===
+                                                    "corpus_publish"
                                               ? "Don't publish"
                                               : activeItem.kind ===
                                                   "deliver_to_thread"
@@ -969,6 +1065,8 @@ export function AskInputPopup({
                                     </button>
                                     {activeItem.kind !== "secret" &&
                                         activeItem.kind !== "publish" &&
+                                        activeItem.kind !==
+                                            "corpus_publish" &&
                                         activeItem.kind !==
                                             "deliver_to_thread" && (
                                     <PillButtonUI

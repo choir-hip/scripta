@@ -1,0 +1,88 @@
+{
+  "recorded_at": "2026-12-17T06:29:59.979Z",
+  "environment": "local disposable git checkouts with bare remotes and a fake gh CLI; no GitHub network call",
+  "evidence_class": "local test",
+  "discovered_repositories": [
+    {
+      "slug": "acme/go-choir",
+      "branch": "mission-22-choir-change",
+      "base": "main",
+      "path": "/private/var/folders/28/gwvkv0wn6lq64jvqvmny5xnw0000gn/T/mission22-code-lCB5Vy/repos/go-choir"
+    },
+    {
+      "slug": "acme/scripta",
+      "branch": "mission-22-scripta-change",
+      "base": "main",
+      "path": "/private/var/folders/28/gwvkv0wn6lq64jvqvmny5xnw0000gn/T/mission22-code-lCB5Vy/repos/scripta"
+    }
+  ],
+  "proposals": [
+    {
+      "kind": "approval",
+      "tool_name": "open_code_pull_request",
+      "title": "Open pull request in acme/scripta",
+      "repository": "acme/scripta",
+      "branch": "mission-22-scripta-change (base main)",
+      "files": "A\tbackend/src/choir/example.ts",
+      "binding": {
+        "type": "code_pr",
+        "repo_path": "/private/var/folders/28/gwvkv0wn6lq64jvqvmny5xnw0000gn/T/mission22-code-lCB5Vy/repos/scripta",
+        "repo_slug": "acme/scripta",
+        "branch": "mission-22-scripta-change",
+        "base": "main",
+        "head_sha": "c4c1d51feca13e6a0ebd1643bfa73e317e9671d1",
+        "diff_digest": "420a68a5142d1da02c52aa421d6a3b06fd743afd972d87b275a72336a8e36724",
+        "title": "Mission 22 Scripta change",
+        "body": "Disposable local probe for acme/scripta."
+      }
+    },
+    {
+      "kind": "approval",
+      "tool_name": "open_code_pull_request",
+      "title": "Open pull request in acme/go-choir",
+      "repository": "acme/go-choir",
+      "branch": "mission-22-choir-change (base main)",
+      "files": "A\tinternal/example/change.go",
+      "binding": {
+        "type": "code_pr",
+        "repo_path": "/private/var/folders/28/gwvkv0wn6lq64jvqvmny5xnw0000gn/T/mission22-code-lCB5Vy/repos/go-choir",
+        "repo_slug": "acme/go-choir",
+        "branch": "mission-22-choir-change",
+        "base": "main",
+        "head_sha": "26e3aa3638955d82a1eeaa05b0b83dd0d595df88",
+        "diff_digest": "b94aa4de3885b933800ff3e8bb869ced0b4be18d29b580de041e139b99d97f84",
+        "title": "Mission 22 go-choir change",
+        "body": "Disposable local probe for acme/go-choir."
+      }
+    }
+  ],
+  "approvals": [
+    {
+      "repository": "acme/scripta",
+      "status": "ok",
+      "content": "{\"ok\":true,\"opened\":true,\"repository\":\"acme/scripta\",\"branch\":\"mission-22-scripta-change\",\"base\":\"main\",\"url\":\"https://github.com/acme/scripta/pull/7\"}"
+    },
+    {
+      "repository": "acme/go-choir",
+      "status": "ok",
+      "content": "{\"ok\":true,\"opened\":true,\"repository\":\"acme/go-choir\",\"branch\":\"mission-22-choir-change\",\"base\":\"main\",\"url\":\"https://github.com/acme/go-choir/pull/7\"}"
+    }
+  ],
+  "pushed_branches": {
+    "acme/scripta": {
+      "branch": "mission-22-scripta-change",
+      "head": "c4c1d51feca13e6a0ebd1643bfa73e317e9671d1",
+      "base_unchanged": "3c51c80c11f1b18c51d5b984def315988f30985e"
+    },
+    "acme/go-choir": {
+      "branch": "mission-22-choir-change",
+      "head": "26e3aa3638955d82a1eeaa05b0b83dd0d595df88",
+      "base_unchanged": "f5dc15a79c84b282694e477b71d9d0cbee1cb1b9"
+    }
+  },
+  "gh_cli_calls": [
+    "pr create --repo acme/scripta --base main --head mission-22-scripta-change --title Mission 22 Scripta change --body-file -",
+    "pr create --repo acme/go-choir --base main --head mission-22-choir-change --title Mission 22 go-choir change --body-file -"
+  ],
+  "no_push_before_approval": true
+}

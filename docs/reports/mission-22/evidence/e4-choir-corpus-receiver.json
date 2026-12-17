@@ -1,0 +1,26 @@
+{
+  "recorded_at": "2026-12-17T02:24:00Z",
+  "environment": "go-choir local tests with a real throwaway PostgreSQL platform store (dbxtest), real PublishTexture/SearchPublished, and a local httptest proxy; no deployment",
+  "evidence_class": "local test",
+  "tests": {
+    "TestScriptaCorpusHandoffPublishesAndIndexesForRetrieval": "pass: internal caller required; missing/false/nonpublic/wrong-owner/wrong-hash/changed-content/wrong-schema handoffs rejected; valid handoff mapped to PublishTexture -> 201 response; replay returned Replayed true with same publication/version; SearchPublished returned the publication/route/content hash/source/span/snippet",
+    "TestScriptaCorpusPublicationRequiresAuthAndBindsOwnerFromCredential": "pass: proxy route /api/platform/corpus/publications rejects anonymous call before corpusd; authenticated cookie binds owner_id=user-1 and forwards the handoff to corpusd internal receiver"
+  },
+  "commands": [
+    "nix develop -c env GOFLAGS=-mod=mod go test ./internal/platform -run TestScriptaCorpusHandoffPublishesAndIndexesForRetrieval -count=1 -> ok (2.315s)",
+    "nix develop -c env GOFLAGS=-mod=mod go test ./internal/proxy -run TestScriptaCorpusPublicationRequiresAuthAndBindsOwnerFromCredential -count=1 -> ok (0.519s)",
+    "gofmt -l on changed Go files -> clean",
+    "git diff --check in both repos -> clean"
+  ],
+  "wired": {
+    "receiver": "internal/platform/scripta_corpus_handoff.go: validates choir.corpus_publication_handoff.v1 consent/content hash/provenance and maps onto PublishTexture; registered at /internal/platform/publications/scripta-corpus",
+    "proxy": "internal/proxy/platform_scripta_corpus.go: authenticated POST /api/platform/corpus/publications binds owner from Choir credential and forwards to corpusd with internal auth",
+    "indexing": "existing PublishTexture graph/route/retrieval span/citation path; next SearchPublished returns the handed-off publication/route/source/span/content hash/snippet",
+    "scripta_env": "backend/.env.example CHOIR_CORPUS_PUBLISH_URL now points to https://choir.news/api/platform/corpus/publications"
+  },
+  "not_proved": [
+    "No staging/production deploy or live Scripta->Choir network call; receiver/proxy are local-test only",
+    "Chat/UI consent elicitation for Scripta documents remains unwired (authenticated /choir/corpus/publications route is the handoff API)",
+    "Real corpus cost/privacy/citation metrics not collected; E1 browser proof still needs Choir auth review/deploy + converted/passkey account; E3 live capsule/Jev/driver swap and E6 remain unproved"
+  ]
+}

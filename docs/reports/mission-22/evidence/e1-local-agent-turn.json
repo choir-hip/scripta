@@ -1,0 +1,14 @@
+{
+  "recorded_at": "2026-12-17T05:48:14.838Z",
+  "environment": "local-fixture",
+  "computer_id": "computer-mission22-fixture",
+  "file_path": "Workspace/out/mission22-agent-1797486494639-q6td2jv0.txt",
+  "file_bytes": 65,
+  "tool_index_offered": true,
+  "agent_turn_tool_result_ok": true,
+  "listing_entry_seen": true,
+  "inline_url": "http://127.0.0.1:59480/api/files/Workspace/out/mission22-agent-1797486494639-q6td2jv0.txt?disposition=inline",
+  "inline_status": 200,
+  "inline_body_sha256": "sha256:2adcf7f053df1723dbbb8a1088ef428b9af45669f95b784901a9d325ff526b61",
+  "corpus_index_check": "separate Choir search check in the E1 cycle record"
+}

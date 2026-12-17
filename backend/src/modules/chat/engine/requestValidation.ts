@@ -330,11 +330,12 @@ export function parseOptionalAskInputsResponse(
       response.kind !== "approval" &&
       response.kind !== "secret" &&
       response.kind !== "publish" &&
+      response.kind !== "corpus_publish" &&
       response.kind !== "deliver_to_thread"
     ) {
       return {
         ok: false,
-        detail: `${field}.kind must be "choice", "multi_choice", "text", "documents", "approval", "secret", "publish", or "deliver_to_thread"`,
+        detail: `${field}.kind must be "choice", "multi_choice", "text", "documents", "approval", "secret", "publish", "corpus_publish", or "deliver_to_thread"`,
       };
     }
     if (
@@ -344,7 +345,7 @@ export function parseOptionalAskInputsResponse(
       return { ok: false, detail: `${field}.skipped must be a boolean` };
     }
 
-    if (response.kind === "publish") {
+    if (response.kind === "publish" || response.kind === "corpus_publish") {
       if (
         response.publication_id !== undefined &&
         typeof response.publication_id !== "string"

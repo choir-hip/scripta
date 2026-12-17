@@ -1,0 +1,14 @@
+{
+  "recorded_at": "2026-12-17T05:48:35.795Z",
+  "environment": "staging-test-account",
+  "computer_id": "computer-6c50d6e566143ae32cdb660faa60e24d",
+  "file_path": "Workspace/out/mission22-agent-1797486514980-fk6xhft7.txt",
+  "file_bytes": 65,
+  "tool_index_offered": true,
+  "agent_turn_tool_result_ok": true,
+  "listing_entry_seen": true,
+  "inline_url": "https://choir.news/api/files/Workspace/out/mission22-agent-1797486514980-fk6xhft7.txt?disposition=inline",
+  "inline_status": 200,
+  "inline_body_sha256": "sha256:91c2a4e076fc8ae07e994b6505974b4ab69c4cfba3262e064ff1469e0b5ba37e",
+  "corpus_index_check": "separate Choir search check in the E1 cycle record"
+}

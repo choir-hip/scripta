@@ -1,0 +1,51 @@
+{
+  "recorded_at": "2026-12-17T02:40:00Z",
+  "environment": "local unit/integration tests only; throwaway PostgreSQL in go-choir platform tests; no deployment or live Scripta->Choir call",
+  "evidence_class": "local test",
+  "span_normalization": {
+    "go_choir_platform": "PublishTexture now returns retrieval_span_ids containing the canonical object id (obj:choir.retrieval_span:<owner>:<key-sha>) used by SearchPublished; replay also reads and returns the same canonical retrieval source/span ids; proxy/handoff responses pass them through unchanged",
+    "scripta": "ChoirAdapter citation.span_id consumes SearchPublished's canonical span_id, so publish receipt and next-query citation now name the same span"
+  },
+  "consent_elicitation": {
+    "chat_tool": "publish_to_corpus (CORPUS_PUBLISH_TOOLS) is offered only for configured corpus publication on private interactive turns; withheld from shared, guest, Auto Mode, and non-interactive turns",
+    "request_item": "corpus_publish ask_inputs card carries document_id, version_id, filename, title, content_sha256 and untrusted purpose; prepared by prepareScriptaDocumentForCorpus without contacting Choir",
+    "ui": "CorpusPublishRequestField shows exact version/title/filename/content SHA-256 and requires explicit consent checkbox; calls POST /api/choir/corpus/publications with granted true, public audience, document scope, exact hash",
+    "server_binding": "route binds consent to signed-in Scripta user and server time via bindCorpusConsentToSession, ignoring client granted_by/granted_at",
+    "receipt_verification": "successful handoff persists a choir_corpus_publications row (migration 20261217_02); ask_inputs_response canonicalization accepts only a publication_id matching that owner's stored document/version/hash receipt, and fills route/version/hash from the server record",
+    "model_visibility": "context replay tells the model the document was explicitly consented and published, with stored route/publication/version/hash; skipped/invalid receipts are reported as not published",
+    "choir_auth": "publishScriptaDocumentToCorpus resolves the sealed linked Choir identity credential via choir.connections.resolveChoirIdentityCredential, requires same-origin host as CHOIR_CORPUS_PUBLISH_URL, and sends Authorization: Bearer <computer-bound key>; unlinked users are refused before fetch"
+  },
+  "tests": {
+    "backend": {
+      "command": "npm test --prefix backend -- src/modules/choir/__tests__/choir.corpus.test.ts src/modules/choir/__tests__/choir.routes.test.ts src/modules/chat/engine/__tests__/corpusPublishRequests.test.ts src/modules/chat/engine/__tests__/publishRequests.test.ts src/modules/chat/engine/__tests__/requestValidation.test.ts src/modules/chat/engine/__tests__/pythonToolDocs.test.ts src/modules/chat/engine/__tests__/streamingPersonalToolFence.test.ts src/modules/chat/engine/__tests__/subagents.test.ts src/__tests__/architecture.test.ts src/__tests__/migrationLedger.test.ts src/lib/guardrails/__tests__/autoMode.test.ts",
+      "result": "11 files, 254 tests passed"
+    },
+    "frontend": {
+      "command": "npm test --prefix frontend -- src/app/components/assistant/AskInputPopup.corpusPublish.test.tsx src/app/components/assistant/AskInputPopup.deliverToThread.test.tsx src/app/lib/assistantTurnStream.test.ts",
+      "result": "3 files, 131 tests passed"
+    },
+    "go_choir": {
+      "command": "nix develop -c env GOFLAGS=-mod=mod go test ./internal/platform ./internal/proxy -count=1",
+      "result": "ok github.com/yusefmosiah/go-choir/internal/platform 510.905s; ok github.com/yusefmosiah/go-choir/internal/proxy 11.241s",
+      "focused_tests": [
+        "TestScriptaCorpusHandoffPublishesAndIndexesForRetrieval (publish span == replay span == SearchPublished span)",
+        "TestScriptaCorpusPublicationRequiresAuthAndBindsOwnerFromCredential"
+      ]
+    },
+    "typechecks": [
+      "npx tsc --noEmit -p backend/tsconfig.json -> ok",
+      "npm run typecheck:test --prefix backend -> ok",
+      "npm run typecheck:contracts --prefix backend -> ok",
+      "npm run typecheck --prefix frontend -> ok",
+      "gofmt -l on changed Go files -> clean",
+      "git diff --check in both repos -> clean"
+    ]
+  },
+  "not_proved": [
+    "No deployed Choir endpoint or live Scripta->Choir corpus handoff was exercised; local fixtures and tests only",
+    "Migration 20261217_02 was checked by migrationLedger but not applied to any live/remote database",
+    "No real browser session went through the consent card UI; component tests cover rendering/API calls",
+    "No real corpus cost/privacy/citation metrics collected; no real Choir ranking or citation feedback loop measured",
+    "E1 converted-account browser proof, E2 real GitHub/Mac/iPhone flow, E3 live capsule/Jev/driver swap, and E6 local Mac realization remain unproved"
+  ]
+}

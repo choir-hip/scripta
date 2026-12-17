@@ -54,6 +54,7 @@ const KNOWN_EFFECTS: Readonly<Record<string, Effect>> = {
   save_skill: "create", install_skill: "create",
   // The person publishes from a form; the call itself only asks.
   publish_document: "share",
+  publish_to_corpus: "share",
   deliver_to_thread: "share",
   // The open web: a query or URL can carry matter text to any host.
   web_search: "egress", fetch_web_page: "egress",

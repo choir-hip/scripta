@@ -1,6 +1,32 @@
 # Status and Agenda
 
-## Current repair planning — 2026-10-28
+## Current direction — 2026-12-16 (refactored 2026-12-17)
+
+See [Mission 22: Scripta as a client of the Choir platform](mission-22-scripta-choir-client.md),
+drafted from the owner's 2026-12-16 direction and refactored on 2026-12-17
+into an iterative learning experiment. Scripta is to become a client
+and human surface of the Choir platform: Scripta accounts convert to or link
+with Choir accounts; each user's Scripta workstation becomes a Choir computer
+whose filesystem is visible and whose files open on `choir.news`; Scripta chat
+becomes the Mac/iPhone/web wedge and a repo-agnostic orchestrator of coding
+agents; coding agents drive durable Choir desks over MCP (harness as desk /
+Scripta as desk); and each question runs a repeating corpus loop (Choir search
+with fallback → explicit publishing → consensual indexing → citation/credit →
+better next answer) across the Choir graph. The mission is structured as
+iterative, evidence-gated experiment cycles rather than a fixed ladder. The
+goal file is `drafted`, not yet reviewed or executable; its owner decisions
+carry conservative defaults.
+
+[Mission 21 group chat](mission-21-group-chat.md) remains an active separate
+throughline (remaining S9/S10 owner gates). The
+[architecture repair plan](../docs/architecture-repair-plan-2026-10-28.md)
+remains the current repair plan for existing defects and acceptance checks
+until its items are reconciled with Mission 22. Mission 13 is superseded by
+Mission 22. [goals/README.md](README.md) indexes the current and historical
+plans. Historical receipts and agenda below do not override the current
+direction.
+
+## Repair planning — 2026-10-28
 
 See [Architecture repair plan](../docs/architecture-repair-plan-2026-10-28.md)
 for the owner's clarified single-client-installation, per-user-VM, and

@@ -54,11 +54,19 @@ import {
 } from "./connectorApprovals";
 import { runVaultTool, VAULT_TOOL_NAMES } from "./vaultTools";
 import { PUBLISH_TOOL_NAME, runPublishTool } from "./publishTools";
+import { PUBLISH_TO_CORPUS_TOOL_NAME, runPublishToCorpusTool } from "./corpusPublishTools";
 import {
   DELIVER_TO_THREAD_TOOL_NAME,
   runDeliverToThreadTool,
 } from "./deliverThreadTools";
 import { COMPUTER_TOOL_NAMES, runComputerTool } from "../../../computers/computers.service";
+import {
+  CHOIR_WRITE_TOOL_NAME,
+  CODE_LIST_TOOL_NAME,
+  CODE_PULL_REQUEST_TOOL_NAME,
+} from "./toolSchemas";
+import { listCodeRepositories, proposeCodePullRequest } from "../../../code/code.service";
+import { choirWorkspaceSegments, type ChoirComputerGateway } from "../../../choir/choir.service";
 import type { MemoryEditTarget } from "../../../memory/memory.service";
 import { parseAskInputs } from "./askInputs";
 import {
@@ -112,7 +120,7 @@ import {
   type TextMatch,
 } from "./documentOps";
 import {
-  search as webSearch,
+  searchWithCorpusFallback as webSearchWithFallback,
   fetchPage as webFetchPage,
   getWebSnapshot,
   type SearchProvider,
@@ -283,6 +291,8 @@ export async function runToolCalls(
     model?: string | null;
     /** The user's workstation VM, resolved once per turn (lib/workstation); save_to_mike needs it. */
     workstation?: WorkstationTarget | null;
+    /** The user's explicit/test Choir computer gateway (Mission 22 E1). */
+    choirConnection?: ChoirComputerGateway | null;
     /**
      * The workstation is this user's own (not a host's, for a guest): their
      * documents are synced to ~/mike before the turn's first command, and
@@ -525,6 +535,58 @@ export async function runToolCalls(
       /* ignore */
     }
 
+    if (tc.function.name === CODE_LIST_TOOL_NAME || tc.function.name === CODE_PULL_REQUEST_TOOL_NAME) {
+      const target = options.workstation ?? null;
+      if (!target || !options.workspaceOwned) {
+        toolResults.push({
+          role: "tool",
+          tool_call_id: tc.id,
+          content: JSON.stringify({ ok: false, error: "Code repository tools work only in your own workstation." }),
+        });
+        continue;
+      }
+      if (tc.function.name === CODE_LIST_TOOL_NAME) {
+        const listed = await listCodeRepositories(target);
+        toolResults.push({
+          role: "tool",
+          tool_call_id: tc.id,
+          content: listed.ok
+            ? JSON.stringify({ ok: true, repositories: listed.data.repositories })
+            : JSON.stringify({
+                ok: false,
+                error: listed.kind === "error" ? "Your workstation could not list its repositories." : listed.detail,
+              }),
+        });
+        continue;
+      }
+      if (!options.connectorApprovals) {
+        toolResults.push({
+          role: "tool",
+          tool_call_id: tc.id,
+          content: JSON.stringify({
+            ok: false,
+            error: "This conversation cannot pause for the person to approve opening a pull request.",
+          }),
+        });
+        continue;
+      }
+      const proposed = await proposeCodePullRequest(target, args);
+      if (proposed.ok) {
+        approvalItems.push(proposed.data.item);
+        toolResults.push({ role: "tool", tool_call_id: tc.id, content: proposed.data.content });
+      } else {
+        toolResults.push({
+          role: "tool",
+          tool_call_id: tc.id,
+          content: JSON.stringify({
+            ok: false,
+            error: proposed.kind === "error" ? "The pull request could not be prepared." : proposed.detail,
+          }),
+        });
+      }
+      continue;
+    }
+
     if (VAULT_TOOL_NAMES.has(tc.function.name)) {
       const outcome = await runVaultTool({
         db,
@@ -573,6 +635,22 @@ export async function runToolCalls(
       const label = typeof args.doc_id === "string" ? args.doc_id : "";
       const indexed = docIndex?.[(await resolveTurnDocLabel(label)) ?? label];
       const outcome = await runPublishTool({
+        db,
+        args,
+        userId,
+        userEmail: options.userEmail ?? null,
+        document: indexed ?? null,
+        canAsk: !!options.connectorApprovals,
+      });
+      if (outcome.item) approvalItems.push(outcome.item);
+      toolResults.push({ role: "tool", tool_call_id: tc.id, content: outcome.content });
+      continue;
+    }
+
+    if (tc.function.name === PUBLISH_TO_CORPUS_TOOL_NAME) {
+      const label = typeof args.doc_id === "string" ? args.doc_id : "";
+      const indexed = docIndex?.[(await resolveTurnDocLabel(label)) ?? label];
+      const outcome = await runPublishToCorpusTool({
         db,
         args,
         userId,
@@ -2097,20 +2175,27 @@ export async function runToolCalls(
       const limit = typeof args.limit === "number" ? args.limit : 5;
       const provider = args.provider as SearchProvider | undefined;
       try {
-        const results = await webSearch(query, { limit, provider });
+        const outcome = await webSearchWithFallback(query, { limit, provider });
         recordWeb({
           type: "web_search",
           query,
-          ...(provider ? { provider } : {}),
-          results: results.map((result) => ({
+          ...(outcome.provider ? { provider: outcome.provider } : {}),
+          ...(outcome.corpus ? { corpus: outcome.corpus } : {}),
+          results: outcome.results.map((result) => ({
             url: result.url,
             ...(result.title ? { title: result.title } : {}),
+            ...(result.source ? { source: result.source } : {}),
           })),
         });
         toolResults.push({
           role: "tool",
           tool_call_id: tc.id,
-          content: JSON.stringify({ results, count: results.length }),
+          content: JSON.stringify({
+            results: outcome.results,
+            count: outcome.results.length,
+            provider: outcome.provider,
+            ...(outcome.corpus ? { corpus: outcome.corpus } : {}),
+          }),
         });
       } catch (err) {
         recordWeb({ type: "web_search", query, ...(provider ? { provider } : {}), results: [], error: true });
@@ -2121,6 +2206,62 @@ export async function runToolCalls(
             error: err instanceof Error ? err.message : String(err),
           }),
         });
+      }
+    } else if (tc.function.name === CHOIR_WRITE_TOOL_NAME) {
+      const connection = options.choirConnection ?? null;
+      const path = typeof args.path === "string" ? args.path.trim() : "";
+      const content = typeof args.content === "string" ? args.content : "";
+      if (!connection) {
+        toolResults.push({
+          role: "tool",
+          tool_call_id: tc.id,
+          content: JSON.stringify({ error: "No Choir computer is linked to this account." }),
+        });
+      } else if (!path) {
+        toolResults.push({
+          role: "tool",
+          tool_call_id: tc.id,
+          content: JSON.stringify({ error: "write_choir_file needs a Workspace-relative path." }),
+        });
+      } else {
+        const segments = choirWorkspaceSegments(path);
+        const ensured = await connection.ensureWorkspace();
+        const detailOf = (failure: { kind: string; detail?: string }) =>
+          failure.kind === "error" ? "Choir computer request failed" : (failure.detail ?? "Choir computer request failed");
+        if (!segments.ok) {
+          toolResults.push({
+            role: "tool",
+            tool_call_id: tc.id,
+            content: JSON.stringify({ error: segments.detail }),
+          });
+        } else if (!ensured.ok) {
+          toolResults.push({
+            role: "tool",
+            tool_call_id: tc.id,
+            content: JSON.stringify({ error: detailOf(ensured) }),
+          });
+        } else {
+          const wrote = await connection.writeFile(path, content);
+          if (!wrote.ok) {
+            toolResults.push({
+              role: "tool",
+              tool_call_id: tc.id,
+              content: JSON.stringify({ error: detailOf(wrote) }),
+            });
+          } else {
+            toolResults.push({
+              role: "tool",
+              tool_call_id: tc.id,
+              content: JSON.stringify({
+                ok: true,
+                computer_id: connection.computerId,
+                file_path: segments.segments.join("/"),
+                bytes: Buffer.byteLength(content, "utf8"),
+                inline_url: connection.openInChoirNewsUrl(path),
+              }),
+            });
+          }
+        }
       }
     } else if (tc.function.name === "save_to_mike") {
       const target = options.workstation ?? null;

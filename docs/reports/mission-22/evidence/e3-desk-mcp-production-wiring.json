@@ -1,0 +1,29 @@
+{
+  "recorded_at": "2026-12-17T01:58:30Z",
+  "environment": "go-choir local unit tests (real agentcore reducer + SQLite store; Unix socket wire; no live capsule boot or Claude call)",
+  "evidence_class": "local test",
+  "tests": {
+    "TestAssignmentDeskMCPHostServesAndReducesThroughRealReducer": "pass: desk_context, forged-binding refusal, desk_precommit -> rule precommit record, desk_report -> non-final management record, desk_ask -> management Ask record, desk_reply -> management Reply record, desk_records, desk_complete(completed) escalates and leaves assignment open",
+    "TestStartAssignmentDeskMCPWiresTheHostSocketForClaudeAssignments": "pass: non-claude assignment binds no socket; claude assignment binds host desk socket and stop removes the host",
+    "TestArgsWithDeskMCPConfiguresTheHostSocketServer": "pass: --mcp-config becomes choirdesk stdio server with fixed guest path; --allowedTools gains deskmcp tool names; plain Args unchanged",
+    "TestEnvCarriesDeskPathsButNotAsSecrets": "pass: desk socket/server paths survive delegate Env as clean absolute paths",
+    "internal_capsule_suite": "pass (no capsule boot; linux control socket cross-built)",
+    "internal_deskmcp_cmd_choir_desk_mcp_internal_deskjudge_internal_claudedelegate": "pass",
+    "linux_cross_build": "CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/capsule-broker ./cmd/choir-desk-mcp ./internal/capsule ./internal/agentcore -> ok",
+    "guest_paths_check": "GOFLAGS=-mod=mod scripts/check-guest-floor-paths --content -> ok (165 floor packages covered by 173 listed paths)"
+  },
+  "wired": {
+    "host": "internal/agentcore/desk_mcp_host.go: deskmcp.NewHost + ServeSocket over per-assignment socket /run/capsule/desk.sock; Backend.Reduce sends one-intent trays through rlmReductionForCall/commit",
+    "socket": "internal/capsule/control_socket_linux.go: Executor.ListenAssignmentControlSocket creates host listener in capsule merged tree, chowned to capsule namespace identity, closed on capsule destroy",
+    "delegate_config": "internal/claudedelegate/spec.go ArgsWithDeskMCP + cmd/capsule-broker/delegate.go + internal/capsule/executor.go pass fixed CHOIR_DESK_SOCKET/CHOIR_DESK_MCP_BIN paths and deskmcp.McpConfigJSON",
+    "packaging": "flake.nix + nix/autoputer-vm.nix + nix/guest-content-paths.txt + scripts/guest-content-digest include cmd/choir-desk-mcp"
+  },
+  "not_proved": [
+    "No live capsule boot, claude Code MCP connection, or paid model round",
+    "desk_complete(completed) escalates because host-run assignment checks and Jev change read are not wired; failed/blocked/partial follow admitted path",
+    "desk_run_checked capsule job + receipt wait is wired to reducer but not exercised against a live capsule",
+    "desk_restate body shape and RecordRoute durable recording remain partial; ask synthesizes conservative request fields from optional req string",
+    "Second harness/driver swap and the d@e proof remain future E3 steps",
+    "E1 browser cookie-session proof still waits on Choir auth review/deploy and converted test account"
+  ]
+}

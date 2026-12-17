@@ -1,0 +1,13 @@
+{
+  "recorded_at": "2026-12-17T06:13:58.815Z",
+  "environment": "isolated local Postgres (migration file applied twice)",
+  "database_version": "PostgreSQL 14.10 (Postgres.app local cluster)",
+  "identity_link_state": "linked",
+  "computer_link": {
+    "state": "active",
+    "choir_computer_id": "computer-pg-rehearsal"
+  },
+  "resolver_computer_id": "computer-pg-rehearsal",
+  "resolver_url": "https://choir.example/api/files/Workspace/out/pg.txt?disposition=inline",
+  "revoked_link_refused": true
+}

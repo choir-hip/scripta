@@ -1,4 +1,4 @@
-export type SearchProvider = "keenable" | "tavily" | "exa" | "parallel";
+export type SearchProvider = "keenable" | "tavily" | "exa" | "parallel" | "choir";
 
 export interface SearchResult {
   title: string;
@@ -7,6 +7,17 @@ export interface SearchResult {
   publishedDate?: string;
   score?: number;
   rawContent?: string;
+  /** Where the result came from: a web provider or the Choir corpus. */
+  source?: "web" | "choir";
+  /** Choir corpus citation metadata, when the result is a published work. */
+  citation?: {
+    publication_id: string;
+    publication_version_id: string;
+    source_id?: string;
+    span_id?: string;
+    content_hash?: string;
+    source_revision_hash?: string;
+  };
 }
 
 export interface SearchOptions {

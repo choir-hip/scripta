@@ -18,6 +18,7 @@ import {
   type WorkstationTarget,
 } from "../../lib/workstation";
 import { listWorkstationSkills } from "../workflows/workflows.service";
+import type { ChoirComputerGateway } from "../choir/choir.service";
 import { buildWorkspaceView, uniqueName, type WorkspaceView } from "./workspace.view";
 
 /** Bytes per ssh session; a big first sync is several sessions. */
@@ -209,4 +210,208 @@ export function syncWorkspaceOncePerTurn(
 /** Clears the per-turn sync cache after a skill save or install so the next cell sees the new files. */
 export function invalidateWorkspaceTurnSync(turn: object | undefined): void {
   if (turn) synced.delete(turn);
+}
+
+
+type ChoirTreeEntry = { load: () => Promise<Buffer | null> };
+
+export type ChoirWorkspaceSyncDeps = {
+  buildView?: typeof buildWorkspaceView;
+  listSkills?: typeof listWorkstationSkills;
+  download?: (storagePath: string) => Promise<ArrayBuffer | null>;
+};
+
+function failureDetail(result: { kind: string; detail?: string }): string {
+  return result.kind === "error" ? "the Choir workspace request failed" : result.detail ?? "the Choir workspace request failed";
+}
+
+async function ensureChoirDirectory(
+  gateway: ChoirComputerGateway,
+  path: string,
+  known: Set<string>,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const parts = path.split("/").filter(Boolean);
+  let current = "";
+  for (const part of parts) {
+    current = current ? `${current}/${part}` : part;
+    if (known.has(current)) continue;
+    const result = await gateway.createDirectory(current);
+    if (!result.ok && result.kind !== "conflict") {
+      return { ok: false, error: failureDetail(result) };
+    }
+    known.add(current);
+  }
+  return { ok: true };
+}
+
+async function listChoirFiles(
+  gateway: ChoirComputerGateway,
+  path: string,
+  out: string[],
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const listed = await gateway.listDirectory(path);
+  if (!listed.ok) {
+    if (listed.kind === "not_found") return { ok: true };
+    return { ok: false, error: failureDetail(listed) };
+  }
+  for (const entry of listed.data) {
+    const child = `${path}/${entry.name}`;
+    if (entry.type === "directory") {
+      const nested = await listChoirFiles(gateway, child, out);
+      if (!nested.ok) return nested;
+    } else {
+      out.push(child);
+    }
+  }
+  return { ok: true };
+}
+
+async function syncChoirTree(
+  gateway: ChoirComputerGateway,
+  entries: Map<string, ChoirTreeEntry>,
+  pruneRoots: string[],
+  knownDirs: Set<string>,
+): Promise<TreeSyncResult> {
+  let written = 0;
+  let skipped = 0;
+  for (const [path, entry] of entries) {
+    const bytes = await entry.load().catch(() => null);
+    if (!bytes) {
+      skipped += 1;
+      continue;
+    }
+    const existing = await gateway.readFile(path);
+    if (existing.ok && existing.data.equals(bytes)) {
+      skipped += 1;
+      continue;
+    }
+    if (!existing.ok && existing.kind !== "not_found") {
+      return { ok: false, error: failureDetail(existing) };
+    }
+    const parent = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+    if (parent) {
+      const prepared = await ensureChoirDirectory(gateway, parent, knownDirs);
+      if (!prepared.ok) return prepared;
+    }
+    const wrote = await gateway.writeFile(path, bytes);
+    if (!wrote.ok) return { ok: false, error: failureDetail(wrote) };
+    written += 1;
+  }
+
+  let deleted = 0;
+  for (const root of pruneRoots) {
+    const files: string[] = [];
+    const listed = await listChoirFiles(gateway, root, files);
+    if (!listed.ok) return listed;
+    for (const path of files) {
+      if (entries.has(path)) continue;
+      const removed = await gateway.deleteFile(path);
+      if (!removed.ok) return { ok: false, error: failureDetail(removed) };
+      deleted += 1;
+    }
+  }
+  return { ok: true, files: entries.size - skipped, written, deleted, skipped };
+}
+
+function choirTreeEntries(view: WorkspaceView, download: (storagePath: string) => Promise<ArrayBuffer | null>): Map<string, ChoirTreeEntry> {
+  const entries = new Map<string, ChoirTreeEntry>();
+  for (const [path, file] of view) {
+    entries.set(path, {
+      load: async () => {
+        const raw = await download(file.storagePath);
+        return raw ? Buffer.from(raw) : null;
+      },
+    });
+  }
+  return entries;
+}
+
+/**
+ * Brings the Choir computer's Workspace subtree up to date with the user's
+ * accessible documents and skills. This is the Mission 22 E1 replacement for
+ * the SSH `~/mike` copy when a Choir computer is linked: files land under
+ * Workspace/projects, Workspace/library, Workspace/templates and
+ * Workspace/skills, and stale files in those roots are deleted. Workspace/out
+ * and Workspace/repos stay agent-owned and are never pruned here.
+ */
+export async function syncWorkspaceToChoir(
+  db: Db,
+  user: { id: string; email: string | null | undefined },
+  gateway: ChoirComputerGateway,
+  deps: ChoirWorkspaceSyncDeps = {},
+): Promise<WorkspaceSyncResult> {
+  const prepared = await gateway.ensureWorkspace();
+  if (!prepared.ok) return { ok: false, error: failureDetail(prepared) };
+  const download = deps.download ?? downloadFile;
+  const view = await (deps.buildView ?? buildWorkspaceView)(db, user);
+  const knownDirs = new Set<string>(["out"]);
+  const docs = await syncChoirTree(
+    gateway,
+    choirTreeEntries(view, download),
+    ["projects", "library", "templates"],
+    knownDirs,
+  );
+  if (!docs.ok) return docs;
+
+  const skills = await (deps.listSkills ?? listWorkstationSkills)(db, user).catch(() => []);
+  const skillEntries = new Map<string, ChoirTreeEntry>();
+  const taken = new Set<string>();
+  for (const skill of skills) {
+    const dir = uniqueName(skill.name, taken);
+    const skillMd = Buffer.from(skill.skillMd, "utf8");
+    skillEntries.set(`skills/${dir}/SKILL.md`, { load: async () => skillMd });
+    let bundle: Promise<Map<string, Buffer>> | null = null;
+    const files = () => {
+      bundle ??= (async () => {
+        const raw = skill.filesPath ? await download(skill.filesPath) : null;
+        const unpacked = raw ? await unpackSkillZip(Buffer.from(raw)) : [];
+        return new Map(unpacked.map((file) => [file.path, file.bytes]));
+      })();
+      return bundle;
+    };
+    for (const file of skill.files) {
+      if (file.path === "SKILL.md") continue;
+      skillEntries.set(`skills/${dir}/${file.path}`, {
+        load: async () => (await files()).get(file.path) ?? null,
+      });
+    }
+  }
+  const skillResult = await syncChoirTree(gateway, skillEntries, ["skills"], knownDirs);
+  if (!skillResult.ok) return { ok: false, error: skillResult.error };
+  return {
+    ok: true,
+    files: docs.files + skillResult.files,
+    written: docs.written + skillResult.written,
+    deleted: docs.deleted + skillResult.deleted,
+    skipped: docs.skipped + skillResult.skipped,
+    view,
+  };
+}
+
+/**
+ * Sync once per turn through the Choir computer gateway, cached on the turn
+ * object exactly like syncWorkspaceOncePerTurn.
+ */
+export function syncWorkspaceToChoirOncePerTurn(
+  turn: object | undefined,
+  db: Db,
+  user: { id: string; email: string | null | undefined },
+  gateway: ChoirComputerGateway,
+  deps?: ChoirWorkspaceSyncDeps,
+): Promise<WorkspaceSyncResult> {
+  const run = async (): Promise<WorkspaceSyncResult> => {
+    try {
+      return await syncWorkspaceToChoir(db, user, gateway, deps);
+    } catch (error: unknown) {
+      console.warn("[workspace] Choir sync failed", { error: error instanceof Error ? error.name : "unknown" });
+      return { ok: false, error: "the documents could not be brought up to date in the Choir workspace" };
+    }
+  };
+  if (!turn) return run();
+  let pending = synced.get(turn);
+  if (!pending) {
+    pending = run();
+    synced.set(turn, pending);
+  }
+  return pending;
 }

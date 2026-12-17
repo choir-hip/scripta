@@ -1,0 +1,12 @@
+{
+  "recorded_at": "2026-12-17T05:55:42.252Z",
+  "environment": "local-fixture",
+  "computer_id": "computer-mission22-fixture",
+  "file_path": "Workspace/out/mission22-e1-1797486942232-zpukga4m.txt",
+  "file_bytes": 53,
+  "listing_entry_seen": true,
+  "inline_url": "http://127.0.0.1:59697/api/files/Workspace/out/mission22-e1-1797486942232-zpukga4m.txt?disposition=inline",
+  "inline_status": 200,
+  "inline_body_sha256": "sha256:c4cf0e3e3ce3e51c65753f1673636c26eee82bebc51607cf2771b21ae49e2fb7",
+  "corpus_index_check": "local fixture exposes only /api/files and /health (no corpus route), so the write path cannot index"
+}

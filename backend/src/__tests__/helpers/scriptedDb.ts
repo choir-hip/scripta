@@ -66,7 +66,7 @@ export function scriptedDb(steps: Step[]) {
         return builder;
       };
     }
-    for (const filter of ["eq", "is", "not", "in", "or", "order", "range", "limit"]) {
+    for (const filter of ["eq", "neq", "gt", "gte", "lt", "lte", "like", "ilike", "is", "not", "in", "or", "order", "range", "limit"]) {
       builder[filter] = (...args: unknown[]) => {
         call.filters.push([filter, ...args]);
         return builder;

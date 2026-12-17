@@ -8,6 +8,13 @@
   environment variables, database upgrades, and deployment safety
 - [Current project agenda](../goals/STATUS.md) — current mission state, owner
   constraints, and proposed course
+- [Goals and plans index](../goals/README.md) — current direction, active
+  missions, and historical mission records
+- [Mission 22: Scripta as a client of the Choir platform](../goals/mission-22-scripta-choir-client.md) —
+  drafted 2026-12-16, refactored 2026-12-17 as an iterative learning experiment:
+  Choir accounts, Scripta computer as Choir computer with files openable on
+  `choir.news`, Scripta chat as desk and coding-agent orchestrator, and a
+  repeating search → publish → index → cite corpus loop
 - [Whole-project accounting](../goals/TRIAGE.md) — all phases/missions, omitted
   requests, inherited release obligations, evidence levels and dependencies
 - [How this fork differs from upstream](reports/fork-divergence-2026-10-21.md) —

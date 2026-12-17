@@ -1763,6 +1763,34 @@ describe("ask_inputs frames", () => {
     expect(await eventsOf([{ type: "ask_inputs", event_id: "ask-bad", items: [{ ...publish, document_id: "" }] }])).toEqual([]);
   });
 
+  it("keeps a live corpus_publish consent card and drops malformed ones", async () => {
+    const corpus = {
+      id: "corpus-1",
+      kind: "corpus_publish",
+      document_id: "doc-1",
+      version_id: "v1",
+      filename: "Retention Field Note.md",
+      title: "Retention field note",
+      content_sha256: "a".repeat(64),
+      purpose: "Add the note to the corpus.",
+    };
+    const event = { type: "ask_inputs", event_id: "ask-corpus", items: [corpus] };
+    expect(await eventsOf([event])).toEqual([event]);
+    expect(
+      await eventsOf([
+        {
+          type: "ask_inputs",
+          event_id: "ask-bad-corpus",
+          items: [
+            { ...corpus, content_sha256: "not-a-hash" },
+            { ...corpus, document_id: "" },
+            { ...corpus, version_id: 3 },
+          ],
+        },
+      ]),
+    ).toEqual([]);
+  });
+
   it("keeps a live deliver_to_thread approval card and drops malformed ones", async () => {
     const deliver = {
       id: "del-1",

@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import { findCorpusPublicationReceipt } from "../../choir/choir.service";
 import path from "node:path";
 import type { Db } from "../../../lib/db";
 import { ensureDocAccess } from "../../../lib/access";
@@ -310,6 +311,7 @@ export async function enrichWithPriorEvents(
           item?.kind !== "approval" &&
           item?.kind !== "secret" &&
           item?.kind !== "publish" &&
+          item?.kind !== "corpus_publish" &&
           item?.kind !== "deliver_to_thread",
       ).length;
       if (count > 0)
@@ -321,6 +323,10 @@ export async function enrichWithPriorEvents(
         }
         if (item?.kind === "publish") {
           lines.push(`- asked user to publish ${untrustedRef(item.filename)} as a link`);
+          continue;
+        }
+        if (item?.kind === "corpus_publish") {
+          lines.push(`- asked user to publish ${untrustedRef(item.filename)} to the public Choir corpus`);
           continue;
         }
         if (item?.kind === "deliver_to_thread") {
@@ -383,6 +389,10 @@ export async function enrichWithPriorEvents(
         const row = response as Record<string, unknown>;
         if (row.kind === "publish") {
           lines.push(publishedLine(row, untrustedRef));
+          continue;
+        }
+        if (row.kind === "corpus_publish") {
+          lines.push(corpusPublishedLine(row, untrustedRef));
           continue;
         }
         if (row.kind === "deliver_to_thread") {
@@ -898,10 +908,11 @@ export function parseAskInputsResponsePayload(
           kind !== "approval" &&
           kind !== "secret" &&
           kind !== "publish" &&
+          kind !== "corpus_publish" &&
           kind !== "deliver_to_thread")
       )
         return null;
-      if (kind === "publish") {
+      if (kind === "publish" || kind === "corpus_publish") {
         // Only the id travels from the client; the server reads the rest.
         const publicationId = cleanAskInputResponseId(current.publication_id);
         if (skipped || !publicationId) return { id, kind, skipped: true };
@@ -1083,6 +1094,56 @@ async function describePublished(
   }
 }
 
+/**
+ * A corpus publication answer names a receipt by id; what the assistant is
+ * told (route, version, content hash) is read from the handoff record the
+ * server stored, which must belong to the person and match the item's document
+ * version and content hash. Anything else is recorded as not published.
+ */
+async function describeCorpusPublished(
+  db: Db,
+  userId: string,
+  items: AskInputItem[],
+  canonical: AskInputResponseItem[],
+): Promise<void> {
+  for (const [index, answer] of canonical.entries()) {
+    if (answer.kind !== "corpus_publish" || !answer.publication_id) continue;
+    const item = items.find((candidate) => candidate.id === answer.id);
+    if (item?.kind !== "corpus_publish" || !item) {
+      canonical[index] = { id: answer.id, kind: "corpus_publish", skipped: true };
+      continue;
+    }
+    const found = await findCorpusPublicationReceipt(db, userId, answer.publication_id);
+    const receipt = found.ok ? found.data : null;
+    const valid =
+      !!receipt &&
+      receipt.scripta_user_id === userId &&
+      receipt.document_id === item.document_id &&
+      receipt.version_id === (item.version_id ?? receipt.version_id) &&
+      receipt.content_sha256 === item.content_sha256;
+    canonical[index] = valid
+      ? {
+          id: answer.id,
+          kind: "corpus_publish",
+          publication_id: receipt!.publication_id,
+          publication_version_id: receipt!.publication_version_id,
+          route_path: receipt!.route_path,
+          content_sha256: receipt!.content_sha256,
+        }
+      : { id: answer.id, kind: "corpus_publish", skipped: true };
+  }
+}
+
+function corpusPublishedLine(row: Record<string, unknown>, untrustedRef: (value: unknown) => string): string {
+  if (row.skipped || typeof row.publication_id !== "string") {
+    return "- user did not publish the document to the Choir corpus";
+  }
+  const route = typeof row.route_path === "string" ? untrustedRef(row.route_path) : "a Choir corpus route";
+  const version = typeof row.publication_version_id === "string" ? `, version ${untrustedRef(row.publication_version_id)}` : "";
+  const hash = typeof row.content_sha256 === "string" ? `, content hash ${row.content_sha256}` : "";
+  return `- user explicitly consented and published the document to the public Choir corpus at ${route} (publication ${untrustedRef(row.publication_id)}${version}${hash})`;
+}
+
 function publishedLine(row: Record<string, unknown>, untrustedRef: (value: unknown) => string): string {
   if (row.skipped || typeof row.url !== "string") return "- user did not publish the document";
   const who = [
@@ -1143,6 +1204,16 @@ function canonicalAskInputsResponses(
       );
       continue;
     }
+    if (item.kind === "corpus_publish" && answer.kind === "corpus_publish") {
+      // Checked against the stored corpus handoff receipt before it is stored.
+      canonical.push(
+        !answer.skipped && answer.publication_id
+          ? { id: item.id, kind: "corpus_publish", publication_id: answer.publication_id }
+          : { id: item.id, kind: "corpus_publish", skipped: true },
+      );
+      continue;
+    }
+    if (answer.kind === "corpus_publish" || item.kind === "corpus_publish") return null;
     if (answer.kind === "publish" || item.kind === "publish") return null;
     if (item.kind === "deliver_to_thread" && answer.kind === "deliver_to_thread") {
       canonical.push(
@@ -1267,6 +1338,7 @@ export async function appendAskInputsResponseToAssistantMessage(
   const canonical = canonicalAskInputsResponses(askEvent.items, response);
   if (!canonical) return "invalid";
   await describePublished(db, authorUserId, askEvent.items, canonical);
+  await describeCorpusPublished(db, authorUserId, askEvent.items, canonical);
 
   const storedResponse = {
     type: "ask_inputs_response" as const,

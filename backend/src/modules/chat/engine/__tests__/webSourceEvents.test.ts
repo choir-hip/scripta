@@ -1,9 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
 
-const search = vi.hoisted(() => ({ search: vi.fn(), fetchPage: vi.fn(), getWebSnapshot: vi.fn() }));
+const search = vi.hoisted(() => ({ searchWithCorpusFallback: vi.fn(), fetchPage: vi.fn(), getWebSnapshot: vi.fn() }));
 vi.mock("../../../../lib/search/index", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../../../lib/search/index")>()),
-  search: search.search,
+  searchWithCorpusFallback: search.searchWithCorpusFallback,
   fetchPage: search.fetchPage,
   getWebSnapshot: search.getWebSnapshot,
 }));
@@ -14,7 +14,7 @@ import { runToolCalls } from "../tools/toolDispatcher";
 // streamed as an event naming the call that made it.
 
 afterEach(() => {
-  search.search.mockReset();
+  search.searchWithCorpusFallback.mockReset();
   search.fetchPage.mockReset();
   search.getWebSnapshot.mockReset();
 });
@@ -35,10 +35,13 @@ const run = async (calls: { id: string; name: string; args: Record<string, unkno
 };
 
 it("records a search with its query and every result, under the call", async () => {
-  search.search.mockResolvedValue([
-    { title: "Lease law", url: "https://a.example/lease", snippet: "..." },
-    { title: "", url: "https://b.example/", snippet: "..." },
-  ]);
+  search.searchWithCorpusFallback.mockResolvedValue({
+    results: [
+      { title: "Lease law", url: "https://a.example/lease", snippet: "..." },
+      { title: "", url: "https://b.example/", snippet: "..." },
+    ],
+    provider: undefined,
+  });
   const { result, streamed } = await run([{ id: "cell1.1", name: "web_search", args: { query: "break clause" } }]);
   const event = {
     type: "web_search",
@@ -80,7 +83,7 @@ it("records a page read with its hash and the span read, and a failed read as an
 });
 
 it("names the call on frames a tool streams, and nothing after the calls end", async () => {
-  search.search.mockResolvedValue([]);
+  search.searchWithCorpusFallback.mockResolvedValue({ results: [], provider: undefined });
   const { streamed } = await run([{ id: "c7", name: "web_search", args: { query: "x" } }]);
   expect(streamed.every((event) => event.call_id === "c7")).toBe(true);
 });

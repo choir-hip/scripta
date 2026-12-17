@@ -50,5 +50,25 @@
   {
     "key": "route:/_matrix/push",
     "reason": "S7a Sygnal push gateway webhook (/v1/notify) called server-to-server by Matrix homeservers; returns 404 unless MATRIX_PUSH_ENABLED=true."
+  },
+  {
+    "key": "module:choir",
+    "reason": "Mission 22 Choir client module (computer files gateway, account handoff, corpus publication); design and cycle evidence live under docs/reports/mission-22 until product feature documentation lands."
+  },
+  {
+    "key": "route:/auth/choir",
+    "reason": "Mission 22 Choir registered-client PKCE handoff start/callback; the flow is documented in the mission cycle records until product docs land."
+  },
+  {
+    "key": "route:/choir",
+    "reason": "Mission 22 consent-gated corpus publication API mounted by the web app for the provider-agnostic corpus loop; documented in docs/reports/mission-22 until product docs land."
+  },
+  {
+    "key": "tool:publish_to_corpus",
+    "reason": "Mission 22 consent-gated corpus publication tool; paused on an explicit owner consent form and documented in docs/reports/mission-22/E4-chat-consent-and-span-normalization-2026-12-17.md."
+  },
+  {
+    "key": "module:code",
+    "reason": "Mission 22 internal repo discovery and approval-gated pull-request service called by chat; no HTTP surface of its own."
   }
 ]

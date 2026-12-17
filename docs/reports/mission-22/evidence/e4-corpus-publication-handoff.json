@@ -1,0 +1,32 @@
+{
+  "recorded_at": "2026-12-17T02:15:30Z",
+  "environment": "local Scripta service test with a real local HTTP fixture implementing the proposed Choir corpus publication/index/search contract; no real Choir server or deployment",
+  "evidence_class": "local test",
+  "test": "E4 consent-gated Scripta-document to Choir corpus handoff in backend/src/modules/choir/__tests__/choir.corpus.test.ts",
+  "checks": {
+    "consent_gate_no_consent": "refused with corpus_consent_required, no HTTP request",
+    "consent_gate_false": "refused with corpus_consent_required, no HTTP request",
+    "consent_gate_wrong_principal": "refused with corpus_consent_principal, no HTTP request",
+    "consent_gate_stale": "refused with corpus_consent_stale, no HTTP request",
+    "content_hash_mismatch": "refused with corpus_content_changed, no HTTP request",
+    "handoff_request": "schema choir.corpus_publication_handoff.v1 with source ids, title, content, content_sha256, consent, metadata provenance origin scripta/user/document/version/project/filename",
+    "handoff_route": "POST /choir/corpus/publications (requireAuth) -> publishScriptaDocumentToCorpus -> CHOIR_CORPUS_PUBLISH_URL",
+    "publication_response": "fixture returned publication_id, publication_version_id, route_path, content_hash, retrieval_source_id, retrieval_span_ids, citation_ids, consent_id",
+    "next_query_hit": "searchWithCorpusFallback returned provider choir, corpus {checked:true, hit:true}, route URL and citation metadata",
+    "citation_snapshot": "snapshot content contained the published quote",
+    "private_exclusion": "unpublished marker was not indexed; query reported corpus miss and fell back"
+  },
+  "commands": [
+    "npm test --prefix backend -- src/modules/choir/__tests__ src/lib/search/__tests__ src/modules/chat/engine/__tests__/webSourceEvents.test.ts src/__tests__/architecture.test.ts src/__tests__/migrationLedger.test.ts -> 10 passed | 2 skipped (12), 67 passed | 3 skipped (70)",
+    "npx tsc --noEmit -p backend/tsconfig.json -> clean",
+    "npm run typecheck:test --prefix backend -> clean",
+    "npm run typecheck:contracts --prefix backend -> clean",
+    "npm run typecheck --prefix frontend -> clean"
+  ],
+  "not_proved": [
+    "The receiving Choir endpoint/index is a local fixture; no real Choir corpus publication endpoint or contract review/deploy exists for the handoff schema yet",
+    "No real staging/production corpus query or persisted citation/credit feedback metrics",
+    "No chat-tool/UI elicitation wiring for corpus publication yet; the authenticated /choir/corpus/publications route is the handoff API",
+    "E1 browser proof still needs Choir auth review/deploy and converted/passkey account; E3 live capsule/Jev and driver swap still unproved; E6 unimplemented"
+  ]
+}

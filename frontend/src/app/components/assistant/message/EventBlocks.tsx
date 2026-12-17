@@ -571,6 +571,13 @@ export function AskInputsBlock({
                                     : itemResponse.url
                                       ? `Published: ${itemResponse.url}`
                                       : "Published";
+                            if (itemResponse.kind === "corpus_publish")
+                                return itemResponse.skipped ||
+                                    !itemResponse.publication_id
+                                    ? "Not published to corpus"
+                                    : itemResponse.route_path
+                                      ? `Published to corpus: ${itemResponse.route_path}`
+                                      : "Published to corpus";
                             if (itemResponse.kind === "deliver_to_thread")
                                 return itemResponse.skipped ||
                                     itemResponse.decision === "decline" ||
@@ -602,9 +609,12 @@ export function AskInputsBlock({
                                             : item.kind === "publish"
                                               ? "Publish link"
                                               : item.kind ===
-                                                  "deliver_to_thread"
-                                                ? "Send to thread"
-                                                : "Question"}
+                                                  "corpus_publish"
+                                                ? "Publish to corpus"
+                                                : item.kind ===
+                                                    "deliver_to_thread"
+                                                  ? "Send to thread"
+                                                  : "Question"}
                                 </p>
                                 <p className="mt-0.5 [overflow-wrap:anywhere]">
                                     {item.kind === "documents"
@@ -614,7 +624,9 @@ export function AskInputsBlock({
                                           ? `${item.connector_name}: ${item.title}`
                                           : item.kind === "secret"
                                             ? `${item.name}, for ${item.hosts.join(", ")}`
-                                            : item.kind === "publish"
+                                            : item.kind === "publish" ||
+                                                item.kind ===
+                                                    "corpus_publish"
                                               ? item.filename
                                               : item.kind ===
                                                   "deliver_to_thread"

@@ -182,6 +182,10 @@ export const TOOL_STUBS: Readonly<Record<string, ToolStub>> = {
     group: "Drafting and editing",
     text: "ask the person to publish a document as a link (they choose who can open it and set any password); the turn pauses until they do.",
   },
+  publish_to_corpus: {
+    group: "Drafting and editing",
+    text: "ask the person to publish a frozen document version to the public shared Choir corpus; the turn pauses for explicit consent.",
+  },
   deliver_to_thread: {
     group: "Drafting and editing",
     text: "ask the person to deliver an existing published document or external HTTPS link to an authorized thread via their agent.",

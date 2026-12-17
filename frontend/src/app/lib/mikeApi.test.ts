@@ -215,6 +215,7 @@ import {
     decideCodeApproval,
     revokeCodeApproval,
     postChatNote,
+    publishDocumentToCorpus,
 } from "./mikeApi";
 
 const fetchMock = vi.fn();
@@ -3589,5 +3590,44 @@ describe("audio endpoints", () => {
         );
 
         await expect(synthesizeSpeech("Hi")).rejects.toThrow(MikeApiError);
+    });
+});
+
+describe("publishDocumentToCorpus", () => {
+    it("posts the explicit public-document consent to the Choir corpus endpoint", async () => {
+        const receipt = {
+            publication: {
+                publication_id: "pub-1",
+                publication_version_id: "pub-1-v1",
+                route_path: "/pub/texture/retention-note-abc",
+                content_hash: "a".repeat(64),
+            },
+            source: {
+                document_id: "doc-1",
+                version_id: "v1",
+                title: "Retention note",
+                content_sha256: "a".repeat(64),
+                source_doc_id: "scripta:doc-1",
+                source_revision_id: "scripta:v1",
+            },
+        };
+        fetchMock.mockResolvedValue(jsonResponse(receipt, { status: 201 }));
+        const input = {
+            document_id: "doc-1",
+            version_id: "v1",
+            title: "Retention note",
+            consent: {
+                granted: true as const,
+                audience: "public" as const,
+                scope: "document" as const,
+                content_sha256: "a".repeat(64),
+            },
+        };
+        await expect(publishDocumentToCorpus(input)).resolves.toEqual(receipt);
+        const { url, init } = lastFetchCall();
+        expect(url).toBe("/api/choir/corpus/publications");
+        expect(init.method).toBe("POST");
+        expect(init.headers).toMatchObject({ "Content-Type": "application/json" });
+        expect(JSON.parse(init.body as string)).toEqual(input);
     });
 });
