@@ -111,6 +111,9 @@ const ROUTELESS_MODULES: Record<string, true> = {
   // Workspace syncs a user's documents into their workstation and saves
   // files back (Mission 16); the chat engine calls it, nothing over HTTP.
   workspace: true,
+  // Code discovers workstation repositories and opens reviewed pull requests
+  // (Mission 22 E2); the chat engine calls it, nothing over HTTP.
+  code: true,
 };
 
 describe("backend architecture", () => {

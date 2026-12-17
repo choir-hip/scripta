@@ -12,6 +12,9 @@ export {
   syncSkills,
   syncWorkspace,
   syncWorkspaceOncePerTurn,
+  syncWorkspaceToChoir,
+  syncWorkspaceToChoirOncePerTurn,
+  type ChoirWorkspaceSyncDeps,
   type WorkspaceSyncResult,
 } from "./workspace.sync";
 export { saveToMike, workspaceRelative, MAX_SAVE_BYTES, type SaveToMikeInput, type SaveToMikeResult } from "./workspace.save";

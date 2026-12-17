@@ -188,19 +188,102 @@ export class ParallelAdapter implements ProviderAdapter {
   }
 }
 
-export function getProviderAdapter(providerName?: SearchProvider): ProviderAdapter {
-  const chosen =
-    providerName ||
-    (process.env.SEARCH_PROVIDER as SearchProvider) ||
-    "keenable";
+function choirPlatformBase(env: NodeJS.ProcessEnv = process.env): string {
+  return (env.CHOIR_PLATFORM_URL ?? "").trim().replace(/\/+$/, "");
+}
 
-  switch (chosen.toLowerCase()) {
+export function choirCorpusConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
+  return choirPlatformBase(env).length > 0;
+}
+
+export class ChoirAdapter implements ProviderAdapter {
+  async search(query: string, options: SearchOptions): Promise<SearchResult[]> {
+    const base = choirPlatformBase();
+    if (!base) {
+      throw new Error("Choir platform URL not configured (set CHOIR_PLATFORM_URL).");
+    }
+    const url = `${base}/api/platform/retrieval/search?q=${encodeURIComponent(query)}`;
+    const res = await fetch(url, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!res.ok) {
+      throw new Error(`Choir corpus search failed (${res.status}).`);
+    }
+    const data = (await res.json()) as {
+      results?: Array<{
+        publication_id?: string;
+        publication_version_id?: string;
+        title?: string;
+        route_path?: string;
+        source_id?: string;
+        span_id?: string;
+        content_hash?: string;
+        source_revision_hash?: string;
+        snippet?: string;
+        score?: number;
+      }>;
+    };
+    const limit = options.limit ?? 10;
+    const results: SearchResult[] = [];
+    for (const r of (data.results ?? []).slice(0, limit)) {
+      if (!r.route_path || !r.publication_id || !r.publication_version_id) continue;
+      const route = r.route_path.startsWith("/") ? r.route_path : `/${r.route_path}`;
+      let absolute: string;
+      try {
+        absolute = new URL(route, `${base}/`).toString();
+      } catch {
+        continue;
+      }
+      const snippet = r.snippet ?? "";
+      results.push({
+        title: r.title ?? "",
+        url: absolute,
+        snippet,
+        score: r.score,
+        source: "choir",
+        citation: {
+          publication_id: r.publication_id,
+          publication_version_id: r.publication_version_id,
+          ...(r.source_id ? { source_id: r.source_id } : {}),
+          ...(r.span_id ? { span_id: r.span_id } : {}),
+          ...(r.content_hash ? { content_hash: r.content_hash } : {}),
+          ...(r.source_revision_hash ? { source_revision_hash: r.source_revision_hash } : {}),
+        },
+      });
+    }
+    return results;
+  }
+}
+
+export function searchProviderName(providerName?: SearchProvider, env: NodeJS.ProcessEnv = process.env): SearchProvider {
+  const chosen = providerName || (env.SEARCH_PROVIDER as SearchProvider | undefined) || "keenable";
+  switch (String(chosen).toLowerCase()) {
+    case "tavily":
+      return "tavily";
+    case "exa":
+      return "exa";
+    case "parallel":
+      return "parallel";
+    case "choir":
+      return "choir";
+    case "keenable":
+    default:
+      return "keenable";
+  }
+}
+
+export function getProviderAdapter(providerName?: SearchProvider): ProviderAdapter {
+  switch (searchProviderName(providerName)) {
     case "tavily":
       return new TavilyAdapter();
     case "exa":
       return new ExaAdapter();
     case "parallel":
       return new ParallelAdapter();
+    case "choir":
+      return new ChoirAdapter();
     case "keenable":
     default:
       return new KeenableAdapter();

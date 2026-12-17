@@ -101,10 +101,14 @@ export const TOOL_SOURCES: Record<string, "sources" | "none" | "pending"> = {
   stop_agent: "none",
   // Code: a cell's sources are the calls it makes (`<cell call_id>.<n>`)
   run_python: "sources",
+  write_choir_file: "none",
+  list_code_repositories: "none", // lists repository identities, records no source
+  open_code_pull_request: "none", // proposes a reviewed branch/PR; no document source
   // Vault: credential leases, audited by the vault itself, not sources
   vault_secrets: "none",
   vault_request_secret: "none",
   publish_document: "none",
+  publish_to_corpus: "none",
   deliver_to_thread: "none",
   vault_lease: "none",
   // The person's computer: what is on their screen is not a source

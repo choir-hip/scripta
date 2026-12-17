@@ -45,9 +45,13 @@ import {
   WORKFLOW_TOOLS,
   VAULT_TOOLS,
   PUBLISH_TOOLS,
+  CORPUS_PUBLISH_TOOLS,
   DELIVER_THREAD_TOOLS,
   computerToolsFor,
   WORKSTATION_TOOLS,
+  CHOIR_TOOLS,
+  CODE_TOOLS,
+  CODE_READONLY_TOOLS,
   toolName,
   isDocumentMutatingTool,
   withoutDocumentMutatingTools,
@@ -69,7 +73,10 @@ import {
   skillsPromptSection,
 } from "./contextBuilders";
 import { voiceTurnContext } from "./prompts";
-import { syncWorkspaceOncePerTurn } from "../../workspace/workspace.service";
+import {
+  syncWorkspaceOncePerTurn,
+  syncWorkspaceToChoirOncePerTurn,
+} from "../../workspace/workspace.service";
 import {
   getCachedCaseOpinionTexts,
   type CourtlistenerTurnState,
@@ -96,6 +103,7 @@ import {
   type WorkstationProvisioningFailure,
 } from "../../../lib/workstation";
 import { vaultEnabled } from "../../../lib/vault/client";
+import { choirCorpusPublishConfigured, resolveChoirGatewayForUser } from "../../choir/choir.service";
 import { publishingConfig } from "../../publications/publications.service";
 import { agentThreadsEnabled } from "../../agent-threads/agentThreads.service";
 import { DELIVER_TO_THREAD_TOOL_NAME } from "./tools/deliverThreadTools";
@@ -662,6 +670,12 @@ export async function runLLMStream(params: {
   const googleWorkspaceTools = personalToolsFenced ? [] : await buildGoogleWorkspaceTools(userId, db);
   // The person's own computer, while its helper app is connected.
   const computers = userId && !personalToolsFenced ? await listOnlineDevices(db, userId) : [];
+  // Choir computer gateway from the explicit test-user mapping (Mission 22 E1);
+  // replaced by the reviewed account/computer link when that lands.
+  const choirConnection =
+    userId && !personalToolsFenced
+      ? await resolveChoirGatewayForUser(db, userId)
+      : null;
   const workstationProvisioning: {
     failure: WorkstationProvisioningFailure | null;
   } = { failure: null };
@@ -674,9 +688,15 @@ export async function runLLMStream(params: {
   let guestAllowed = !isGuest || !!guestCode?.standing;
   // A guest runs code in the host's workstation but cannot save its files
   // into Scripta, and the host's documents are not re-synced for them.
+  const codeTools =
+    !workstation || isGuest || personalToolsFenced
+      ? []
+      : params.connectorApprovals
+        ? CODE_TOOLS
+        : CODE_READONLY_TOOLS;
   const workstationTools = !workstation || isGuest
     ? []
-    : [...WORKSTATION_TOOLS, ...(vaultEnabled() ? VAULT_TOOLS : [])];
+    : [...WORKSTATION_TOOLS, ...(vaultEnabled() ? VAULT_TOOLS : []), ...codeTools];
   // Code mode is the only mode: the model works through run_python in a
   // persistent kernel in the user's workstation (lib/codemode), and every
   // tool below is a function there. A turn with no kernel to run in does
@@ -704,12 +724,16 @@ export async function runLLMStream(params: {
     ...workstationTools,
     // Publishing pauses for the person, like ask_inputs.
     ...(includeAskInputs && !autoMode && !isGuest && publishingConfig().enabled ? PUBLISH_TOOLS : []),
+    ...(includeAskInputs && !autoMode && !isGuest && !personalToolsFenced && choirCorpusPublishConfigured()
+      ? CORPUS_PUBLISH_TOOLS
+      : []),
     // Thread delivery acts as the owner and pauses for approval (never in shared, guest, Auto Mode, or non-interactive turns).
     ...(includeAskInputs && !autoMode && !isGuest && !personalToolsFenced && agentThreadsEnabled()
       ? DELIVER_THREAD_TOOLS
       : []),
     // Never in a shared or guest turn: it is the signed-in person's computer.
     ...(computers.length > 0 ? computerToolsFor(computers) : []),
+    ...(choirConnection ? CHOIR_TOOLS : []),
   ];
   const advertisedTools = [
     ...baseTools,
@@ -1328,11 +1352,18 @@ export async function runLLMStream(params: {
       const names = child ? new Set(specs.map((spec) => spec.name)) : pythonToolNames;
       if (call.input.reset === true) kernels.discard(key);
       if (workstation) await snapshotOncePerTurn(turnEditState, workstation.snapshot);
-      // ~/mike and ~/skills: once per turn, only in the user's own
-      // workstation.
-      const sync = workstation && !isGuest
-        ? await syncWorkspaceOncePerTurn(turnEditState, db, { id: userId, email: userEmail }, workstation)
-        : null;
+      // Workspace documents and skills: once per turn, in the user's own
+      // Choir computer when linked, else the legacy workstation (~/mike).
+      const sync = choirConnection && !isGuest
+        ? await syncWorkspaceToChoirOncePerTurn(
+            turnEditState,
+            db,
+            { id: userId, email: userEmail },
+            choirConnection,
+          )
+        : workstation && !isGuest
+          ? await syncWorkspaceOncePerTurn(turnEditState, db, { id: userId, email: userEmail }, workstation)
+          : null;
       let session;
       try {
         session = await kernels.acquire(key, kernelLauncher, specs);
@@ -1714,6 +1745,7 @@ export async function runLLMStream(params: {
           userEmail,
           model,
           workstation,
+          choirConnection,
           workspaceOwned: !!workstation && !isGuest,
           chatId: conversationId ?? null,
           // Memory is the person's: a delegated subagent does not change it.

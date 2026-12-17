@@ -1,0 +1,12 @@
+{
+  "recorded_at": "2026-12-17T05:42:05.546Z",
+  "environment": "staging-test-account",
+  "computer_id": "computer-6c50d6e566143ae32cdb660faa60e24d",
+  "file_path": "Workspace/out/mission22-e1-1797486125069-8db62331.txt",
+  "file_bytes": 53,
+  "listing_entry_seen": true,
+  "inline_url": "https://choir.news/api/files/Workspace/out/mission22-e1-1797486125069-8db62331.txt?disposition=inline",
+  "inline_status": 200,
+  "inline_body_sha256": "sha256:d979386e0604d77522c4f6e7ceff2a8908de0e285591c48eb7246fae644f2f18",
+  "corpus_index_check": "not part of the files gateway; see the cycle record's separate Choir search check"
+}

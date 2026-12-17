@@ -35,6 +35,7 @@ import {
 } from "../contextBuilders";
 import { TOOL_ERROR_MESSAGE } from "../types";
 import { executeApprovedVaultLease } from "./vaultTools";
+import { executeApprovedCodePullRequest } from "../../../code/code.service";
 
 /** Tool output replayed to the model after an approved call, per call. */
 export const MAX_APPROVAL_RESULT_CHARS = 4_000;
@@ -115,7 +116,9 @@ export async function runApprovedConnectorActions(args: {
         connector_id:
           item.binding.type === "mcp"
             ? item.binding.connector_id
-            : item.binding.provider,
+            : item.binding.type === "google"
+              ? item.binding.provider
+              : "",
         connector_name: item.connector_name,
         tool_name: item.tool_name,
         openai_tool_name: item.tool_name,
@@ -126,14 +129,21 @@ export async function runApprovedConnectorActions(args: {
       });
       continue;
     }
-    const { content: result, event } =
-      item.binding.type === "vault"
-        ? await executeApprovedVaultLease(db, userId, item)
-        : item.binding.type === "google"
-          ? item.binding.provider === "google-drive"
-            ? await executeApprovedGoogleDriveCall(userId, item, db)
-            : await executeApprovedGoogleWorkspaceCall(userId, item, db)
-          : await executeApprovedMcpToolCall(userId, item, db);
+    const binding = item.binding;
+    let outcome: { content: string; event: McpToolEvent };
+    if (binding.type === "vault") {
+      outcome = await executeApprovedVaultLease(db, userId, item);
+    } else if (binding.type === "code_pr") {
+      outcome = await executeApprovedCodePullRequest(db, userId, item);
+    } else if (binding.type === "google") {
+      outcome =
+        binding.provider === "google-drive"
+          ? await executeApprovedGoogleDriveCall(userId, item, db)
+          : await executeApprovedGoogleWorkspaceCall(userId, item, db);
+    } else {
+      outcome = await executeApprovedMcpToolCall(userId, item, db);
+    }
+    const { content: result, event } = outcome;
     // These events are stored and streamed outside runLLMStream, so apply its
     // rule here: the user never sees a connector's raw error text.
     events.push({

@@ -22,6 +22,7 @@ import { downloadsRouter } from "./modules/downloads/downloads.routes";
 import { sourceDocumentsRouter } from "./modules/source-documents/sourceDocuments.routes";
 import { auditRouter } from "./modules/audit/audit.routes";
 import { authRouter } from "./modules/auth/auth.routes";
+import { choirCorpusRouter, choirRouter } from "./modules/choir/choir.routes";
 import { uploadSessionsRouter } from "./modules/uploads/uploads.routes";
 import { audioRouter } from "./modules/audio/audio.routes";
 import { citationsRouter } from "./modules/citations/citations.routes";
@@ -223,7 +224,7 @@ app.use(
 app.post(["/auth/login", "/auth/mobile/login"], authLoginIpLimiter);
 app.post(["/auth/signup", "/auth/password-reset"], authEmailLimiter);
 app.post(
-  ["/auth/oauth", "/auth/exchange", "/auth/handoff", "/auth/mobile/refresh"],
+  ["/auth/oauth", "/auth/exchange", "/auth/handoff", "/auth/mobile/refresh", "/auth/choir/start", "/auth/choir/convert/start"],
   authFlowLimiter,
 );
 app.post(
@@ -268,6 +269,8 @@ app.use(express.json({ limit: JSON_BODY_LIMIT }));
 // is a one-way digest, so email addresses never enter the limiter store.
 app.post(["/auth/login", "/auth/mobile/login"], authLoginAccountLimiter);
 
+app.use("/auth/choir", choirRouter);
+app.use("/choir", choirCorpusRouter);
 app.use("/auth", authRouter);
 app.use("/chat", chatRouter);
 app.use("/citation-checks", citationsRouter);

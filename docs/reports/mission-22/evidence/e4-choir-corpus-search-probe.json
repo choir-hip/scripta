@@ -1,0 +1,29 @@
+{
+  "recorded_at": "2026-12-17T02:11:00Z",
+  "environment": "local Scripta unit/integration test with an in-test HTTP Choir retrieval-search fixture and stubbed Keenable fetch; no real Choir deployment or real publication API call",
+  "evidence_class": "local test",
+  "test": "E4 Choir corpus search loop (local fixture) in backend/src/lib/search/__tests__/choirCorpus.test.ts",
+  "checks": {
+    "provider_registration": "ChoirAdapter resolved by getProviderAdapter('choir')",
+    "first_query_corpus_miss": "Choir retrieval search checked, no hits, fell back to Keenable; corpus metadata {checked:true, hit:false, fallback_provider:'keenable'}",
+    "web_snapshot_stored": "https://example.com/web-fallback snapshot content present",
+    "explicit_consent_publish_gate": "local /test/publish fixture refused publication without consent:true (400), accepted with consent:true (201)",
+    "second_query_corpus_hit": "provider 'choir', corpus {checked:true, hit:true}, web provider not called again",
+    "citation_metadata": "result carries publication_id, publication_version_id, source_id, span_id, content_hash, source_revision_hash; URL is <choir-platform>/pub/retrieval-loop-note",
+    "citation_snapshot": "getWebSnapshot(url).content equals the published snippet and contains the quoted phrase",
+    "private_computer_file_excluded": "private-computer-marker never returned by the published-index fixture; query falls back with corpus hit false"
+  },
+  "commands": [
+    "npm test --prefix backend -- src/lib/search/__tests__/choirCorpus.test.ts src/lib/search/__tests__/search.test.ts src/modules/chat/engine/__tests__/webSourceEvents.test.ts src/modules/chat/engine/__tests__/fetchWebPageDispatch.test.ts src/modules/choir/__tests__ src/__tests__/architecture.test.ts -> 8 passed | 2 skipped (10), 45 passed | 3 skipped (48)",
+    "npx tsc --noEmit -p backend/tsconfig.json -> clean",
+    "npm run typecheck:test --prefix backend -> clean",
+    "npm run typecheck:contracts --prefix backend -> clean",
+    "npm run typecheck --prefix frontend -> clean"
+  ],
+  "not_proved": [
+    "The publication/index step in the test is a local consent-gated fixture endpoint, not the real Choir publication/index contract; Scripta-to-Choir publication bridge remains unimplemented",
+    "No real Choir staging/production retrieval search or published corpus was queried; no credits/citations feedback persisted beyond request/response metadata",
+    "No Mac/iPhone browser flow or real E1 converted account proof",
+    "E3 live claude-mode capsule/Jev round and driver swap still unproved; E6 local realization unimplemented"
+  ]
+}

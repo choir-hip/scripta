@@ -8828,6 +8828,130 @@ revoke all on table public.matrix_push_registrations from public, anon, authenti
 grant select, insert, update, delete on public.matrix_push_registrations to service_role;
 
 -- ---------------------------------------------------------------------------
+-- Mission 22: Choir client links (backend/migrations/20261217_01_choir_client_links.sql)
+-- ---------------------------------------------------------------------------
+create table if not exists public.choir_identity_links (
+  id uuid primary key default gen_random_uuid(),
+  scripta_user_id uuid not null unique
+    references auth.users(id) on delete cascade,
+  choir_host text not null,
+  choir_user_id text not null,
+  state text not null default 'linked'
+    check (state in ('linked', 'grace', 'revoked')),
+  proof text not null
+    check (proof in ('verified_email', 'explicit_claim', 'admin_import')),
+  choir_credential_ciphertext text,
+  choir_credential_iv text,
+  choir_credential_tag text,
+  linked_at timestamptz not null default now(),
+  verified_at timestamptz,
+  revoked_at timestamptz,
+  created_by uuid references auth.users(id) on delete set null,
+  updated_at timestamptz not null default now(),
+  unique (choir_host, choir_user_id),
+  constraint choir_identity_links_credential_complete check (
+    (choir_credential_ciphertext is null and choir_credential_iv is null and choir_credential_tag is null)
+    or (choir_credential_ciphertext is not null and choir_credential_iv is not null and choir_credential_tag is not null)
+  )
+);
+
+create index if not exists choir_identity_links_host_user_idx
+  on public.choir_identity_links (choir_host, choir_user_id);
+
+alter table public.choir_identity_links enable row level security;
+revoke all on table public.choir_identity_links from public, anon, authenticated;
+grant select, insert, update, delete on table public.choir_identity_links to service_role;
+
+create table if not exists public.choir_computer_links (
+  id uuid primary key default gen_random_uuid(),
+  scripta_user_id uuid not null references auth.users(id) on delete cascade,
+  choir_host text not null,
+  choir_computer_id text not null,
+  desktop_id text not null default 'primary',
+  legacy_vm text,
+  state text not null default 'provisioning'
+    check (state in ('provisioning', 'active', 'degraded', 'retired')),
+  files_subroot text not null default 'Workspace',
+  created_at timestamptz not null default now(),
+  verified_at timestamptz,
+  retired_at timestamptz,
+  updated_at timestamptz not null default now(),
+  unique (choir_host, choir_computer_id),
+  unique (scripta_user_id, choir_host, desktop_id)
+);
+
+create index if not exists choir_computer_links_user_host_idx
+  on public.choir_computer_links (scripta_user_id, choir_host);
+
+alter table public.choir_computer_links enable row level security;
+revoke all on table public.choir_computer_links from public, anon, authenticated;
+grant select, insert, update, delete on table public.choir_computer_links to service_role;
+
+-- Short-lived PKCE/state records for the Scripta -> Choir client handoff.
+-- The verifier is sealed under the server envelope key; state is stored only
+-- as a SHA-256 hash and is consumed once.
+create table if not exists public.choir_handoff_states (
+  id uuid primary key default gen_random_uuid(),
+  intent text not null default 'link'
+    check (intent in ('link', 'sign_in')),
+  scripta_user_id uuid references auth.users(id) on delete cascade,
+  scripta_email text,
+  state_hash text not null unique,
+  choir_host text not null,
+  client_id text not null,
+  redirect_uri text not null,
+  code_verifier_ciphertext text not null,
+  code_verifier_iv text not null,
+  code_verifier_tag text not null,
+  next_path text,
+  created_at timestamptz not null default now(),
+  expires_at timestamptz not null,
+  consumed_at timestamptz,
+  constraint choir_handoff_states_expiry_check check (expires_at > created_at),
+  constraint choir_handoff_states_link_fields check (
+    intent <> 'link' or (scripta_user_id is not null and scripta_email is not null)
+  )
+);
+
+create index if not exists choir_handoff_states_user_idx
+  on public.choir_handoff_states (scripta_user_id, expires_at);
+
+alter table public.choir_handoff_states enable row level security;
+revoke all on table public.choir_handoff_states from public, anon, authenticated;
+grant select, insert, update, delete on table public.choir_handoff_states to service_role;
+
+create table if not exists public.choir_corpus_publications (
+  id uuid primary key default gen_random_uuid(),
+  scripta_user_id uuid not null references auth.users(id) on delete cascade,
+  document_id uuid not null references public.documents(id) on delete cascade,
+  version_id uuid not null references public.document_versions(id) on delete cascade,
+  title text not null,
+  content_sha256 text not null check (content_sha256 ~ '^[0-9a-f]{64}$'),
+  publication_id text not null,
+  publication_version_id text not null,
+  route_path text not null,
+  retrieval_source_id text,
+  retrieval_span_ids jsonb not null default '[]'::jsonb,
+  citation_ids jsonb not null default '[]'::jsonb,
+  state text,
+  replayed boolean not null default false,
+  consent_audience text not null check (consent_audience = 'public'),
+  consent_scope text not null check (consent_scope = 'document'),
+  created_at timestamptz not null default now(),
+  unique (scripta_user_id, publication_id, publication_version_id)
+);
+
+create index if not exists choir_corpus_publications_user_idx
+  on public.choir_corpus_publications (scripta_user_id, created_at desc);
+
+create index if not exists choir_corpus_publications_document_idx
+  on public.choir_corpus_publications (document_id, version_id);
+
+alter table public.choir_corpus_publications enable row level security;
+revoke all on table public.choir_corpus_publications from public, anon, authenticated;
+grant select, insert, update, delete on table public.choir_corpus_publications to service_role;
+
+-- ---------------------------------------------------------------------------
 -- Migration ledger (backend/migrations/20261010_06_schema_migrations.sql)
 -- ---------------------------------------------------------------------------
 -- One row per file in backend/migrations/ that this database has applied;
@@ -8998,5 +9122,7 @@ insert into public.schema_migrations (filename) values
   ('20261213_02_agent_principals_unique_private.sql'),
   ('20261213_03_safety_moderation.sql'),
   ('20261213_04_org_chat_onboarding.sql'),
-  ('20261213_05_matrix_push_registrations.sql')
+  ('20261213_05_matrix_push_registrations.sql'),
+  ('20261217_01_choir_client_links.sql'),
+  ('20261217_02_choir_corpus_publications.sql')
 on conflict (filename) do nothing;

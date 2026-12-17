@@ -1,0 +1,38 @@
+{
+  "recorded_at": "2026-12-17T02:05:30Z",
+  "environment": "go-choir local unit tests (real agentcore store/reducer and deskjudge; no live capsule job or paid Jev call)",
+  "evidence_class": "local test",
+  "test": "TestDeskMCPCompletionGateRunsChecksReadsChangeAndPinsDiff",
+  "checks": {
+    "assignment_checks_extracted_from_cast_body": [
+      "go test ./...",
+      "go vet ./..."
+    ],
+    "checks_run_through_backend": true,
+    "check_receipts_passed_into_admission": true,
+    "change_text_passed_to_jev_state": true,
+    "jev_answer": "suffice",
+    "admission_verdict": "admit",
+    "execution_refs_include_checks_and_agent_ref": true,
+    "evidence_refs_include_completion_read_and_jev_choice": true,
+    "changed_diff_after_prepare_refused_before_reducer": true,
+    "commands": [
+      "nix develop -c env GOFLAGS=-mod=mod go test ./internal/agentcore -run 'TestAssignmentDeskMCPHostServesAndReducesThroughRealReducer|TestStartAssignmentDeskMCPWiresTheHostSocketForClaudeAssignments|TestDeskMCPCompletionGateRunsChecksReadsChangeAndPinsDiff' -count=1 -> ok",
+      "nix develop -c env GOFLAGS=-mod=mod go test ./internal/claudedelegate ./internal/capsule ./internal/deskmcp ./cmd/choir-desk-mcp -count=1 -> all ok",
+      "nix develop -c env GOFLAGS=-mod=mod CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/capsule-broker ./cmd/choir-desk-mcp ./internal/capsule ./internal/agentcore -> ok"
+    ]
+  },
+  "wired": {
+    "checks": "desk_mcp_host.go assignmentCompletionChecks reads checks/acceptance_checks from the assignment Cast Directive body; defaultRunCompletionCheck runs each via reducer IntentJob and waits for capsule job view/receipt",
+    "diff_read": "capsule.Executor.GrantedSourcePatch renders bounded /workspace/platform source patch via UnfinishedPatchFromChanges; defaultReadCompletionChange returns text+digest; Jev reads up to deskjudge.ReadBoundTokens*4 bytes",
+    "diff_pin": "PrepareCompletion pins patch digest; Reduce refuses Complete(completed) if digest changed, is missing, or re-read fails",
+    "jev": "Host deskjudge.Admit uses deskMCPJudge -> rt.judgeCall when candidateJudge is bound; fail-closed escalation when no judge"
+  },
+  "not_proved": [
+    "No live capsule job ran for assignment checks and no paid Jev call ran",
+    "Jev reads only the bounded source patch text, not surrounding context; truncated patches escalate",
+    "Checks are read from Cast JSON checks/acceptance_checks but are not yet a typed engineeringCastSpec field",
+    "Live claude-mode capsule MCP round and second driver swap remain unproved",
+    "E1 browser cookie-session proof still waits on Choir auth review/deploy and converted/passkey test account"
+  ]
+}

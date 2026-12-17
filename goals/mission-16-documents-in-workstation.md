@@ -1,5 +1,12 @@
 # Mission 16: Documents in the workstation
 
+> **Carried into Mission 22 (2026-12-16, refactored 2026-12-17).** The intent
+> that documents are ordinary files in the agent's computer carries forward
+> into [Mission 22](mission-22-scripta-choir-client.md) experiment E1: the
+> working files live in the Choir computer and open on `choir.news`, not
+> through a Scripta-only copy/sync path. This file remains the history of the
+> earlier Scripta workstation phase.
+
 Owner direction, 2026-10-11: "I think we just need to get the docs in the VM.
 ... we're going to have a NAS ... in the VM, we're going to have read access
 over the NAS and no way to write into it [directly], [but] a safe way [to

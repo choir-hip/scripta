@@ -301,3 +301,10 @@ export function unenrollMfaFactor(
 ) {
   return client.mfa.unenroll(args);
 }
+
+export {
+  findScriptaAccountForChoirEmail,
+  issueConvertedChoirSession,
+  type ChoirScriptaAccount,
+  type ConvertedChoirSessionResult,
+} from "./auth.choir";

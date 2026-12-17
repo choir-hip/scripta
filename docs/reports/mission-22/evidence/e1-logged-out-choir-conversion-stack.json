@@ -1,0 +1,20 @@
+{
+  "recorded_at": "2026-12-17T01:17:30Z",
+  "environment": "isolated local Docker Compose project mission22-stack-test (db + auth/GoTrue + mailpit), schema.sql loaded into fresh volume, torn down after run",
+  "command": "scripts/mission-22/run-choir-conversion-stack.sh",
+  "test_file": "backend/src/__tests__/integration/choirConversion.stack.test.ts",
+  "result": "1 passed (1), 2 tests passed (2)",
+  "checks": {
+    "converted_session_cookie_set": true,
+    "session_cookie_name": "mike-session",
+    "auth_session_returns_scripta_user": true,
+    "auth_session_response_contains_access_token": false,
+    "recent_sign_in_protected_status": 403,
+    "recent_sign_in_code": "recent_sign_in_required",
+    "mfa_enrolled_conversion_status": 409,
+    "mfa_enrolled_code": "choir_mfa_required",
+    "mfa_enrolled_sets_cookies": false,
+    "mfa_enrolled_creates_link": false,
+    "link_row_proof": "verified_email"
+  }
+}

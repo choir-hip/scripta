@@ -31,6 +31,7 @@ export const DOCUMENT_MUTATING_TOOL_NAMES: ReadonlySet<string> = new Set([
   "save_to_mike",
   "save_skill",
   "install_skill",
+  "write_choir_file",
 ]);
 
 /** Read a tool schema's function name, whatever shape the entry arrived in. */
@@ -380,6 +381,85 @@ export const WORKSTATION_TOOLS = [
   },
 ];
 
+/** Write a UTF-8 working file in the user's linked Choir computer. */
+export const CHOIR_WRITE_TOOL_NAME = "write_choir_file";
+
+export const CHOIR_TOOLS = [
+  {
+    type: "function",
+    function: {
+      name: CHOIR_WRITE_TOOL_NAME,
+      description:
+        "Write a UTF-8 text file in the user's Choir computer Workspace subtree (path is relative to Workspace, for example out/summary.md). Returns the Choir computer id, Workspace path, bytes written, and the inline choir.news URL that opens the file. This writes a working file in the computer only; it does not publish the file, create a document, or add it to the Choir corpus. The parent directory must exist under Workspace/out, projects, library, skills, or repos.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: {
+            type: "string",
+            description: "Path relative to the Choir computer Workspace subtree, such as out/notes.md.",
+          },
+          content: {
+            type: "string",
+            description: "UTF-8 file text to write.",
+          },
+        },
+        required: ["path", "content"],
+      },
+    },
+  },
+];
+
+/** Repo-agnostic coding orchestration (Mission 22 E2). */
+export const CODE_LIST_TOOL_NAME = "list_code_repositories";
+export const CODE_PULL_REQUEST_TOOL_NAME = "open_code_pull_request";
+
+const CODE_REPOSITORY_TOOLS = [
+  {
+    type: "function",
+    function: {
+      name: CODE_LIST_TOOL_NAME,
+      description:
+        "List the git repositories checked out in the user's workstation: path, GitHub owner/repo, current branch, default branch, and whether there are uncommitted changes. Use this to route a coding task or change to the repository that owns it; the person does not choose a repository or folder.",
+      parameters: { type: "object", properties: {} },
+    },
+  },
+] as const;
+
+const CODE_PULL_REQUEST_TOOL = {
+  type: "function",
+  function: {
+    name: CODE_PULL_REQUEST_TOOL_NAME,
+    description:
+      "Propose opening a pull request for the current committed feature branch of a workspace repository. Commit the work on a feature branch first; the base/main branch is never pushed. The person reviews the repository, branch, files, diff, and title in the chat and approves; on approval the branch is pushed and a pull request is opened with GitHub CLI. Refuses uncommitted changes, detached HEAD, no commits ahead, and base/main branches.",
+    parameters: {
+      type: "object",
+      properties: {
+        repository: {
+          type: "string",
+          description:
+            "The owning repository: GitHub owner/repo or the repository path/suffix from list_code_repositories. Optional only when one repository is checked out.",
+        },
+        title: {
+          type: "string",
+          description: "Pull request title, one line.",
+        },
+        description: {
+          type: "string",
+          description: "Pull request body explaining what changed and how it was checked.",
+        },
+        base: {
+          type: "string",
+          description: "Optional base branch name; defaults to origin's default branch.",
+        },
+      },
+      required: ["title"],
+    },
+  },
+} as const;
+
+export const CODE_TOOLS = [...CODE_REPOSITORY_TOOLS, CODE_PULL_REQUEST_TOOL];
+export const CODE_READONLY_TOOLS = [...CODE_REPOSITORY_TOOLS];
+
 /**
  * Offered with the workstation when the host runs the secrets vault
  * (infra/vault): the agent uses a stored credential through the vault,
@@ -502,6 +582,39 @@ export const PUBLISH_TOOLS = [
           purpose: {
             type: "string",
             description: "One sentence for the person: what is being published and for whom.",
+          },
+        },
+        required: ["doc_id"],
+      },
+    },
+  },
+];
+
+/**
+ * Offered when the deployment can hand documents to the Choir corpus and the
+ * conversation can pause for explicit owner consent.
+ */
+export const CORPUS_PUBLISH_TOOLS = [
+  {
+    type: "function",
+    function: {
+      name: "publish_to_corpus",
+      description:
+        "Ask the person to publish a frozen version of a document to the public shared Choir corpus, where it can be indexed, searched and cited. Use it only when they ask for a work to join the corpus or agree to corpus publication. You only propose: the turn pauses on a consent form showing the document, title and content hash; nothing is published unless the person explicitly confirms, and private computer files are never included. Only text, Markdown and HTML documents can be published yet. Their answer, with the publication route and id if they publish, arrives in the next message.",
+      parameters: {
+        type: "object",
+        properties: {
+          doc_id: {
+            type: "string",
+            description: "The document to hand to the corpus, by its doc id in this conversation.",
+          },
+          title: {
+            type: "string",
+            description: "Optional one-line title for the published work (up to 200 characters); defaults to the document's name.",
+          },
+          purpose: {
+            type: "string",
+            description: "One sentence for the person: what is being published to the corpus and why.",
           },
         },
         required: ["doc_id"],
@@ -1153,7 +1266,7 @@ export const TOOLS = [
     function: {
       name: "web_search",
       description:
-        "Search the web for current or outside information on any subject: news, sports, prices, legal authorities, regulatory updates, company filings, market facts. Returns ranked results: {\"results\": [{\"title\", \"url\", \"snippet\"}], \"count\"}.",
+        "Search for information. When the Choir corpus is configured, searches the Choir corpus of published works first and falls back to the configured web provider if the corpus has no hits or is unavailable; otherwise searches the web. Private computer files are never in the corpus. Returns ranked results: {\"results\": [{\"title\", \"url\", \"snippet\"}], \"count\"} plus provider and, when the corpus was tried, a corpus object saying whether it hit or fell back.",
       parameters: {
         type: "object",
         properties: {
@@ -1167,8 +1280,8 @@ export const TOOLS = [
           },
           provider: {
             type: "string",
-            enum: ["keenable", "tavily", "exa", "parallel"],
-            description: "Optional specific search provider override.",
+            enum: ["keenable", "tavily", "exa", "parallel", "choir"],
+            description: "Optional specific search provider override. choir is the shared corpus of published works.",
           },
         },
         required: ["query"],

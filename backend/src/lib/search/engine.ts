@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
-import type { FetchedPage, SearchOptions, SearchResult } from "./types";
-import { getProviderAdapter } from "./providers";
+import type { FetchedPage, SearchOptions, SearchProvider, SearchResult } from "./types";
+import { choirCorpusConfigured, getProviderAdapter, searchProviderName } from "./providers";
 import { assertSafeEgressUrl } from "./egress";
 import { htmlToReaderMarkdown } from "./reader";
 
@@ -35,12 +35,7 @@ function snapshotKeys(rawUrl: string): string[] {
  * as a snapshot so a web citation of it can be checked, unless the page
  * itself was fetched, which is the better source.
  */
-export async function search(
-  query: string,
-  options: SearchOptions = {},
-): Promise<SearchResult[]> {
-  const adapter = getProviderAdapter(options.provider);
-  const results = await adapter.search(query, options);
+function rememberSearchResults(results: SearchResult[]): void {
   for (const result of results) {
     const content = (result.rawContent || result.snippet || "").trim();
     if (!result.url || !content) continue;
@@ -59,7 +54,73 @@ export async function search(
     };
     for (const key of keys) remember(key, snapshot);
   }
+}
+
+export async function search(
+  query: string,
+  options: SearchOptions = {},
+): Promise<SearchResult[]> {
+  const adapter = getProviderAdapter(options.provider);
+  const results = await adapter.search(query, options);
+  rememberSearchResults(results);
   return results;
+}
+
+export type CorpusLoopSearchMetadata = {
+  checked: boolean;
+  hit: boolean;
+  fallback_provider?: SearchProvider;
+  error?: boolean;
+};
+
+export type SearchWithFallbackOutcome = {
+  results: SearchResult[];
+  provider: SearchProvider;
+  corpus?: CorpusLoopSearchMetadata;
+};
+
+/**
+ * Scripta corpus loop search: when no provider is named and the Choir platform
+ * URL is configured, search the Choir corpus of published works first; if the
+ * corpus has no hits (or is unavailable), fall back to the configured web
+ * provider. Private computer files are never part of the Choir corpus search.
+ */
+export async function searchWithCorpusFallback(
+  query: string,
+  options: SearchOptions = {},
+): Promise<SearchWithFallbackOutcome> {
+  if (options.provider) {
+    const results = await search(query, options);
+    const provider = searchProviderName(options.provider);
+    return provider === "choir"
+      ? { results, provider, corpus: { checked: true, hit: results.length > 0 } }
+      : { results, provider };
+  }
+  const fallbackProvider = searchProviderName();
+  if (choirCorpusConfigured()) {
+    let corpusError = false;
+    try {
+      const corpusResults = await search(query, { ...options, provider: "choir" });
+      if (corpusResults.length > 0) {
+        return { results: corpusResults, provider: "choir", corpus: { checked: true, hit: true } };
+      }
+    } catch {
+      corpusError = true;
+    }
+    const results = await search(query, { ...options, provider: fallbackProvider });
+    return {
+      results,
+      provider: fallbackProvider,
+      corpus: {
+        checked: true,
+        hit: false,
+        fallback_provider: fallbackProvider,
+        ...(corpusError ? { error: true } : {}),
+      },
+    };
+  }
+  const results = await search(query, options);
+  return { results, provider: fallbackProvider };
 }
 
 /**

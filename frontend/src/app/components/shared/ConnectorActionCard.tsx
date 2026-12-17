@@ -38,6 +38,11 @@ const labels: Record<string, string> = {
   hosts: "Hosts",
   for: "For",
   reason: "Reason",
+  repository: "Repository",
+  branch: "Branch",
+  pull_request: "Pull request",
+  files: "Files changed",
+  diff: "Diff",
 };
 
 function display(value: unknown): string {
@@ -51,6 +56,8 @@ function display(value: unknown): string {
 }
 
 function consequenceNote(item: ConnectorApprovalItem): string | null {
+  if (item.binding.type === "code_pr")
+    return "Approving pushes this feature branch to origin and opens a pull request. The base branch is never pushed directly.";
   if (item.binding.type === "vault")
     return "Approving lets the assistant send changes (posts, pushes, deletions) with this credential to these hosts for the next 15 minutes. It still cannot see the credential.";
   if (item.tool_name === "google_drive_replace_file_content")

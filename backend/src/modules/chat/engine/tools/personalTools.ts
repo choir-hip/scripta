@@ -1,7 +1,7 @@
 import { GOOGLE_DRIVE_TOOL_PREFIX } from "../../../../lib/integrations/googleDrive";
 import { isGoogleWorkspaceTool } from "../../../../lib/integrations/googleWorkspace";
 import { DELIVER_TO_THREAD_TOOL_NAME } from "./deliverThreadTools";
-import { COMPUTER_TOOLS } from "./toolSchemas";
+import { CHOIR_WRITE_TOOL_NAME, COMPUTER_TOOLS } from "./toolSchemas";
 
 const COMPUTER_TOOL_NAMES = new Set(COMPUTER_TOOLS.map((tool) => tool.function.name));
 
@@ -23,6 +23,7 @@ export function isPersonalTool(name: string): boolean {
     name.startsWith("mcp_") ||
     name.startsWith(GOOGLE_DRIVE_TOOL_PREFIX) ||
     isGoogleWorkspaceTool(name) ||
-    COMPUTER_TOOL_NAMES.has(name)
+    COMPUTER_TOOL_NAMES.has(name) ||
+    name === CHOIR_WRITE_TOOL_NAME
   );
 }

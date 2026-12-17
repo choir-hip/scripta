@@ -317,3 +317,23 @@ describe.each([...AUDIENCES.slice(0, 3), AUDIENCES[4]])("%s, in Python", (_label
     for (const name of PERSONAL_NAMES) expect(offered.tools).not.toContain(name);
   });
 });
+
+describe("corpus publication consent tool", () => {
+  it("offers publish_to_corpus only when configured for a private interactive turn", async () => {
+    vi.stubEnv("CHOIR_CORPUS_PUBLISH_URL", "https://choir.example/api/platform/corpus/publications");
+    await runLLMStream(baseParams() as never);
+    expect(pythonToolNames(request())).toContain("publish_to_corpus");
+
+    streamChatWithTools.mockClear();
+    await runLLMStream({ ...baseParams(), memorySharedAudience: true } as never);
+    expect(pythonToolNames(request())).not.toContain("publish_to_corpus");
+
+    streamChatWithTools.mockClear();
+    await runLLMStream({ ...baseParams(), autoMode: true } as never);
+    expect(pythonToolNames(request())).not.toContain("publish_to_corpus");
+
+    streamChatWithTools.mockClear();
+    await runLLMStream({ ...baseParams(), includeAskInputs: false } as never);
+    expect(pythonToolNames(request())).not.toContain("publish_to_corpus");
+  });
+});

@@ -7,6 +7,7 @@ import type { AssistantEvent, Citation } from "@/app/components/shared/types";
 import type { AssistantTurnHandle } from "@/app/lib/assistantTurns";
 import type {
     ConnectorApprovalItem,
+    CorpusPublishRequestItem,
     DeliverToThreadRequestItem,
     PublishRequestItem,
     SecretRequestItem,
@@ -85,6 +86,23 @@ function isPublishRequestItem(
         (item.audience === "public" || item.audience === "password") &&
         typeof item.require_sign_in === "boolean" &&
         (item.expires_in_days === null || typeof item.expires_in_days === "number") &&
+        typeof item.purpose === "string"
+    );
+}
+
+/** A Choir corpus publication consent card the server built (publish_to_corpus). */
+function isCorpusPublishRequestItem(
+    item: Record<string, unknown>,
+): item is CorpusPublishRequestItem {
+    return (
+        item.kind === "corpus_publish" &&
+        hasText(item.id) &&
+        hasText(item.document_id) &&
+        hasText(item.filename) &&
+        hasText(item.title) &&
+        typeof item.content_sha256 === "string" &&
+        /^[0-9a-f]{64}$/.test(item.content_sha256) &&
+        (item.version_id === null || typeof item.version_id === "string") &&
         typeof item.purpose === "string"
     );
 }
@@ -1275,11 +1293,13 @@ export async function consumeAssistantTurnStream(
             // by the server too: keep them whole, or the live pause shows no card at all.
             if (
                 row.kind === "publish" ||
+                row.kind === "corpus_publish" ||
                 row.kind === "secret" ||
                 row.kind === "deliver_to_thread"
             ) {
               if (
                   isPublishRequestItem(row) ||
+                  isCorpusPublishRequestItem(row) ||
                   isSecretRequestItem(row) ||
                   isDeliverToThreadRequestItem(row)
               ) {

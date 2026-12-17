@@ -1,8 +1,19 @@
 ---
-readiness: approved direction 2026-10-09; phases not yet built
+readiness: superseded 2026-12-16 by mission-22-scripta-choir-client.md; historical record
 ---
 
 # Mission 13: Workstation VMs
+
+> **Superseded 2026-12-16.** This mission is a historical record. Its
+> Scripta-owned workstation VM, harness-outside design, and documents-outside
+> placement are replaced by [Mission 22](mission-22-scripta-choir-client.md):
+> the per-user workstation becomes a Choir computer whose files open on
+> `choir.news`, with Choir accounts and the desk/coding-orchestrator surface.
+> Mission 16 already reversed the documents placement, and the
+> [architecture repair plan](../docs/architecture-repair-plan-2026-10-28.md)
+> updated the one-VM-per-user and collaboration direction. Keep the
+> containment/recovery and no-unique-state history below; do not execute this
+> mission against the current direction.
 
 Owner direction, 2026-10-09. Mike gets a real operating system to work in, and
 the safety comes from containment and recovery rather than from a classifier

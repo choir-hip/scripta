@@ -1,5 +1,13 @@
 # Architecture repair plan
 
+> **Direction update — 2026-12-16.** The owner set a new platform direction in
+> [Mission 22](../goals/mission-22-scripta-choir-client.md): Scripta becomes a
+> client of the Choir platform (Choir accounts, Scripta computer as Choir
+> computer with files openable on `choir.news`, chat as desk/coding-agent
+> orchestrator). This repair plan remains the current plan for existing
+> behavior and unresolved repair commitments until reconciled with Mission 22;
+> its finished repairs are not reverted. Mission 13 is superseded.
+
 Date: 2026-10-28. Status: reviewed plan (Devin and DeepSeek closure reviews
 accepted the first-round integration); updated the same day with evidence from
 the mobile investigation. The owner authorized: commit this plan, then delegate

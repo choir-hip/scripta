@@ -116,6 +116,7 @@ export type AskInputItem =
   | ConnectorApprovalItem
   | SecretRequestItem
   | PublishRequestItem
+  | CorpusPublishRequestItem
   | DeliverToThreadRequestItem;
 
 /**
@@ -165,6 +166,26 @@ export type PublishRequestItem = {
 };
 
 /**
+ * The assistant asks the user to publish a Scripta document version to the
+ * public Choir corpus (Mission 22 E4). Nothing is published until the user
+ * explicitly confirms this exact version and content hash in the dedicated
+ * consent form; the response carries only the Choir publication id.
+ */
+export type CorpusPublishRequestItem = {
+  id: string;
+  kind: "corpus_publish";
+  document_id: string;
+  /** The version inspected and hashed for this consent request; null for the current one. */
+  version_id: string | null;
+  filename: string;
+  title: string;
+  /** SHA-256 of the extracted document text the user is consenting to publish. */
+  content_sha256: string;
+  /** Why the assistant suggests publishing to the corpus, in its words; shown as untrusted text. */
+  purpose: string;
+};
+
+/**
  * The assistant asks the user to store a credential in the vault. The value
  * goes from a dedicated form straight to the vault, sealed in the browser;
  * the response carries only the stored secret's name.
@@ -182,6 +203,43 @@ export type SecretRequestItem = {
   injection: VaultInjection;
   /** A stored secret (its id) this one replaces: same name, new value and settings. */
   replaces?: string;
+};
+
+/** Browser request to POST /api/choir/corpus/publications. */
+export type CorpusPublicationRequest = {
+  document_id: string;
+  version_id?: string | null;
+  title?: string;
+  consent: {
+    granted: true;
+    audience: "public";
+    scope: "document";
+    content_sha256: string;
+  };
+};
+
+/** Choir publication receipt returned by POST /api/choir/corpus/publications. */
+export type CorpusPublicationReceipt = {
+  publication: {
+    publication_id: string;
+    publication_version_id: string;
+    route_path: string;
+    content_hash: string;
+    retrieval_source_id?: string;
+    retrieval_span_ids?: string[];
+    citation_ids?: string[];
+    consent_id?: string;
+    state?: string;
+    replayed?: boolean;
+  };
+  source: {
+    document_id: string;
+    version_id: string;
+    title: string;
+    content_sha256: string;
+    source_doc_id: string;
+    source_revision_id: string;
+  };
 };
 
 export type VaultInjection =
@@ -249,6 +307,18 @@ export type ConnectorApprovalBinding =
       chat_id: string | null;
       /** How the lease attaches the secret, when not the way it was stored. */
       injection?: VaultInjection | null;
+    }
+  | {
+      /** Opening a pull request for a branch reviewed in the chat (Mission 22 E2). */
+      type: "code_pr";
+      repo_path: string;
+      repo_slug: string;
+      branch: string;
+      base: string;
+      head_sha: string;
+      diff_digest: string;
+      title: string;
+      body: string;
     };
 
 export type AskInputsEvent = {
@@ -309,6 +379,17 @@ export type AskInputResponseItem =
       audience?: "public" | "password";
       require_sign_in?: boolean;
       expires_at?: string | null;
+    }
+  | {
+      id: string;
+      kind: "corpus_publish";
+      /** The Choir corpus publication the user created from the consent form. */
+      publication_id?: string;
+      skipped?: boolean;
+      /** Filled in by the server from the stored receipt, never by the client. */
+      publication_version_id?: string;
+      route_path?: string;
+      content_sha256?: string;
     }
   | {
       id: string;
@@ -492,7 +573,14 @@ export type WebSearchEvent = {
   call_id?: string;
   query: string;
   provider?: string;
-  results: { url: string; title?: string }[];
+  results: { url: string; title?: string; source?: "web" | "choir" }[];
+  /** Present when the Choir corpus was tried first (Mission 22 E4). */
+  corpus?: {
+    checked: boolean;
+    hit: boolean;
+    fallback_provider?: string;
+    error?: boolean;
+  };
   error?: boolean;
 };
 
