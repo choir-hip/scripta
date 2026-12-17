@@ -150,7 +150,7 @@ export type CorpusPublishDeps = {
   now?: () => Date;
   endpoint?: string;
   recordPublication?: (db: Db, row: CorpusPublicationRecord) => Promise<void>;
-  choirCredential?: (db: Db, userId: string) => Promise<{ host: string; apiKey: string } | null>;
+  choirCredential?: (db: Db, userId: string) => Promise<{ host: string; choirUserId: string; apiKey: string } | null>;
 };
 
 const sha256 = (text: string) => crypto.createHash("sha256").update(text, "utf8").digest("hex");
@@ -360,7 +360,7 @@ export async function publishScriptaDocumentToCorpus(
     return failure("unavailable", "Choir corpus publishing is not configured.", "corpus_publish_unconfigured");
   }
   const credential = await (deps.choirCredential ?? resolveChoirIdentityCredential)(db, input.userId);
-  if (!credential?.apiKey) {
+  if (!credential?.apiKey || !credential.choirUserId) {
     return failure("forbidden", "Link your Choir account before publishing to the Choir corpus.", "choir_not_linked");
   }
   let endpointOrigin = "";
@@ -383,7 +383,9 @@ export async function publishScriptaDocumentToCorpus(
     title: doc.title,
     content: doc.content,
     content_sha256: doc.content_sha256,
-    consent,
+    // Choir binds consent to its own authenticated owner, while provenance
+    // keeps the Scripta user/account that owns the document version.
+    consent: { ...consent, granted_by: credential.choirUserId },
     metadata: {
       source_kind: "scripta_document",
       document_id: doc.document_id,
