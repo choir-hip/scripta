@@ -594,11 +594,10 @@ export function ChatShell({
                         createDirectRoom={(userId) =>
                             roomActions.createDirectRoom(userId)
                         }
+                        searchContacts={roomActions.searchContacts}
                         createGroupRoom={(args) =>
                             roomActions.createGroupRoom(args)
                         }
-                        listOrganizations={roomActions.listOrganizations}
-                        resolveContacts={roomActions.resolveContacts}
                     />
                     <InviteMemberModal
                         open={inviteModalRoom !== null}
@@ -623,8 +622,7 @@ export function ChatShell({
                         inviteMember={(rId, uId) =>
                             roomActions.inviteMember(rId, uId)
                         }
-                        listOrganizations={roomActions.listOrganizations}
-                        resolveContacts={roomActions.resolveContacts}
+                        searchContacts={roomActions.searchContacts}
                     />
                 </>
             )}

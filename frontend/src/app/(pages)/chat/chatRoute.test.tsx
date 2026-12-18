@@ -2,9 +2,15 @@ import { Component, type ReactNode } from "react";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChatFlagProvider } from "@/app/contexts/ChatFlagContext";
-import { getMatrixAccount, MikeApiError } from "@/app/lib/mikeApi";
+import {
+    getMatrixAccount,
+    getMatrixChatHandle,
+    MikeApiError,
+    setMatrixChatHandle,
+} from "@/app/lib/mikeApi";
 
 class NotFoundBoundary extends Component<
     { children: ReactNode; onError: (error: Error) => void },
@@ -53,6 +59,8 @@ vi.mock("@/app/lib/mikeApi", async (importOriginal) => {
     return {
         ...actual,
         getMatrixAccount: vi.fn(),
+        getMatrixChatHandle: vi.fn(),
+        setMatrixChatHandle: vi.fn(),
     };
 });
 
@@ -68,6 +76,10 @@ describe("/chat route feature gate (G.0)", () => {
             "fetch",
             vi.fn(() => Promise.reject(new Error("no network in test"))),
         );
+        vi.mocked(getMatrixChatHandle).mockResolvedValue({
+            handle: "alice",
+            server_name: "home.example",
+        });
     });
 
     afterEach(() => {
@@ -225,7 +237,7 @@ describe("/chat route feature gate (G.0)", () => {
         ).toBeInTheDocument();
     });
 
-    it("mounts LiveChatGate when both flags are on and no override is provided", async () => {
+    it("mounts LiveChatGate when both flags are on, a handle exists, and no override is provided", async () => {
         vi.mocked(getMatrixAccount).mockResolvedValue({
             enabled: true,
             server_name: "home.example",
@@ -243,6 +255,46 @@ describe("/chat route feature gate (G.0)", () => {
         const live = await screen.findByTestId("live-chat-gate");
         expect(live).toHaveAttribute("data-room", "!r1:home.example");
         expect(live).toHaveAttribute("data-user", "user-1");
+    });
+
+    it("asks for a server-local chat name before mounting the encrypted client", async () => {
+        const user = userEvent.setup();
+        vi.mocked(getMatrixAccount).mockResolvedValue({
+            enabled: true,
+            server_name: "home.example",
+            homeserver_base_url: "https://matrix.home.example",
+            user_id: "@alice:home.example",
+            state: "active",
+        });
+        vi.mocked(getMatrixChatHandle).mockResolvedValue({
+            handle: null,
+            server_name: "home.example",
+        });
+        vi.mocked(setMatrixChatHandle).mockResolvedValue({
+            handle: "alice",
+            server_name: "home.example",
+        });
+
+        render(
+            <ChatFlagProvider enabled>
+                <ChatRouteEntry initialRoomId="!r1:home.example" />
+            </ChatFlagProvider>,
+        );
+
+        expect(
+            await screen.findByRole("heading", {
+                name: "Choose your chat name",
+            }),
+        ).toBeInTheDocument();
+        expect(screen.queryByTestId("live-chat-gate")).toBeNull();
+        await user.type(screen.getByLabelText("Chat name"), "@Alice");
+        await user.click(
+            screen.getByRole("button", { name: "Continue to chat" }),
+        );
+        await waitFor(() =>
+            expect(setMatrixChatHandle).toHaveBeenCalledWith("alice"),
+        );
+        expect(await screen.findByTestId("live-chat-gate")).toBeInTheDocument();
     });
 
     it("never imports crypto.worker or vendored crypto in (pages)/chat or components/directchat", () => {

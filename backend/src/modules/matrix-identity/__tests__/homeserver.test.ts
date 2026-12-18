@@ -282,6 +282,23 @@ describe("homeserver client", () => {
     expect(JSON.stringify(errRes)).not.toContain("hunter2");
   });
 
+  it("updates a display name through the admin user route without passing error text", async () => {
+    expect(await client().setDisplayName("@pabcdefghijklmnopqrst:home-a.test", "yusef")).toEqual({
+      ok: true,
+      data: null,
+    });
+    expect(seen[0]).toMatchObject({
+      method: "PUT",
+      url: "/_synapse/admin/v2/users/%40pabcdefghijklmnopqrst%3Ahome-a.test",
+      authorization: `Bearer ${ADMIN_TOKEN}`,
+      body: { displayname: "yusef" },
+    });
+    mode = "error500";
+    const failedRes = await client().setDisplayName("@pabcdefghijklmnopqrst:home-a.test", "yusef");
+    expect(failedRes).toEqual({ ok: false, failure: { kind: "server_error", status: 500 } });
+    expect(JSON.stringify(failedRes)).not.toContain("hunter2");
+  });
+
   it("has no way to use the admin 'log in as user' route", () => {
     const methods = Object.keys(client()).sort();
     expect(methods).toEqual([
@@ -296,6 +313,7 @@ describe("homeserver client", () => {
       "logout",
       "queryKeys",
       "registerUser",
+      "setDisplayName",
       "uiaPasswordStage",
     ]);
   });

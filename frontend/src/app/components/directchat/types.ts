@@ -28,16 +28,11 @@ import type {
     ArtifactEmbedRuntime,
     CreateSafetyBlockRequest,
     CreateSafetyReportRequest,
-    MatrixContactsResolveRequest,
-    MatrixContactsResolveResponse,
+    MatrixContactsSearchRequest,
+    MatrixContactsSearchResponse,
     SafetyBlockEntry,
     SafetyReportResponse,
 } from "@mike/contracts";
-
-export interface ChatOrganization {
-    readonly id: string;
-    readonly name: string;
-}
 
 export interface OwnAgentPrincipal {
     readonly principalId: string;
@@ -108,11 +103,10 @@ export interface ChatRoomActions {
     acceptInvite(roomId: string): Promise<AcceptInviteResult>;
     declineInvite(roomId: string): Promise<RoomActionResult>;
     leaveRoom(roomId: string): Promise<RoomActionResult>;
-    listOrganizations?: () => Promise<readonly ChatOrganization[]>;
-    resolveContacts?: (
-        request: MatrixContactsResolveRequest,
+    searchContacts?: (
+        request: MatrixContactsSearchRequest,
         signal?: AbortSignal,
-    ) => Promise<MatrixContactsResolveResponse>;
+    ) => Promise<MatrixContactsSearchResponse>;
 }
 
 /**

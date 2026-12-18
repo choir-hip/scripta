@@ -23,12 +23,10 @@ import {
     getChatTermsStatus,
     listAgentThreadGrants,
     listMatrixDevices,
-    listOrgs,
     listSafetyBlocks,
     MikeApiError,
     removeAllMatrixDevices,
     removeMatrixDevice,
-    resolveMatrixContacts,
     revokeAgentThreadGrant,
     submitSafetyReport,
     type AgentThreadGrant,
@@ -63,8 +61,6 @@ vi.mock("@/app/lib/mikeApi", async (importOriginal) => {
         listMatrixDevices: vi.fn(),
         removeMatrixDevice: vi.fn(),
         removeAllMatrixDevices: vi.fn(),
-        listOrgs: vi.fn(),
-        resolveMatrixContacts: vi.fn(),
         listAgentThreadGrants: vi.fn(),
         createAgentThreadGrant: vi.fn(),
         revokeAgentThreadGrant: vi.fn(),
@@ -264,11 +260,6 @@ describe("useLiveChatGate", () => {
         ]);
         vi.mocked(removeMatrixDevice).mockResolvedValue(undefined);
         vi.mocked(removeAllMatrixDevices).mockResolvedValue({ removed: 2 });
-        vi.mocked(listOrgs).mockResolvedValue([]);
-        vi.mocked(resolveMatrixContacts).mockResolvedValue({
-            contacts: [],
-            next_cursor: null,
-        });
         vi.mocked(listAgentThreadGrants).mockResolvedValue([]);
         vi.mocked(setMatrixAgentGrant).mockResolvedValue(
             matrixOk({ eventId: "$agent-grant-1" }),

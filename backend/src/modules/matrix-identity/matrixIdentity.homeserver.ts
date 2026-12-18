@@ -99,6 +99,8 @@ export interface HomeserverAdmin {
   listDeviceDetails(userId: string): Promise<HomeserverResult<HomeserverDevice[]>>;
   /** Admin deactivation with erase. Repeating it on a deactivated account succeeds. */
   deactivateUser(userId: string): Promise<HomeserverResult<null>>;
+  /** Update an account's profile display name (the server-local handle) with the admin token. */
+  setDisplayName(userId: string, displayname: string): Promise<HomeserverResult<null>>;
   /** Admin list of joined Matrix user IDs in a room (`/_synapse/admin/v1/rooms/:roomId/members`). */
   listRoomMembers(roomId: string): Promise<HomeserverResult<string[]>>;
   /** The admin service account's own user id. */
@@ -186,7 +188,7 @@ export function createHomeserverAdmin(options: HomeserverAdminOptions): Homeserv
   type Sent = { ok: true; status: number; body: Json | null } | { ok: false; failure: HomeserverFailure };
 
   async function send(
-    method: "GET" | "POST",
+    method: "GET" | "POST" | "PUT",
     path: string,
     { body, bearer }: { body?: Json; bearer?: string } = {},
   ): Promise<Sent> {
@@ -223,7 +225,7 @@ export function createHomeserverAdmin(options: HomeserverAdminOptions): Homeserv
     typeof body?.errcode === "string" && ERRCODE.test(body.errcode) ? body.errcode : null;
 
   async function call(
-    method: "GET" | "POST",
+    method: "GET" | "POST" | "PUT",
     path: string,
     init: { body?: Json; bearer?: string } = {},
   ): Promise<HomeserverResult<Json>> {
@@ -364,6 +366,11 @@ export function createHomeserverAdmin(options: HomeserverAdminOptions): Homeserv
 
     async deactivateUser(userId) {
       const result = await call("POST", `/_synapse/admin/v1/deactivate/${userPath(userId)}`, { ...admin, body: { erase: true } });
+      return result.ok ? { ok: true, data: null } : result;
+    },
+
+    async setDisplayName(userId, displayname) {
+      const result = await call("PUT", `/_synapse/admin/v2/users/${userPath(userId)}`, { ...admin, body: { displayname } });
       return result.ok ? { ok: true, data: null } : result;
     },
 

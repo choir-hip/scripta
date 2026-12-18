@@ -75,9 +75,10 @@ import type {
     CreatedComputerDevice,
     DeliverEmbedResponse,
     MatrixAccountResponse,
+    MatrixChatHandleResponse,
     MatrixContact,
-    MatrixContactsResolveRequest,
-    MatrixContactsResolveResponse,
+    MatrixContactsSearchRequest,
+    MatrixContactsSearchResponse,
     MatrixDevice,
     MatrixDevicesRemovedResponse,
     MatrixDevicesResponse,
@@ -664,9 +665,10 @@ export async function removeAllMatrixDevices(): Promise<MatrixDevicesRemovedResp
 
 export type {
     DeliverEmbedResponse,
+    MatrixChatHandleResponse,
     MatrixContact,
-    MatrixContactsResolveRequest,
-    MatrixContactsResolveResponse,
+    MatrixContactsSearchRequest,
+    MatrixContactsSearchResponse,
     OwnerDeliverEmbedRequest,
 };
 
@@ -690,16 +692,36 @@ export async function deliverToAgentThread(
     );
 }
 
-/**
- * Resolve colleagues in one organisation who have an active chat account
- * (`POST /matrix/contacts/resolve`). Never creates accounts.
- */
-export async function resolveMatrixContacts(
-    request: MatrixContactsResolveRequest,
+/** GET /matrix/handle — the caller's own server-local chat handle, or null. */
+export async function getMatrixChatHandle(
     signal?: AbortSignal,
-): Promise<MatrixContactsResolveResponse> {
-    return apiRequest<MatrixContactsResolveResponse>(
-        "/matrix/contacts/resolve",
+): Promise<MatrixChatHandleResponse> {
+    return apiRequest<MatrixChatHandleResponse>("/matrix/handle", { signal });
+}
+
+/** PUT /matrix/handle — claim or rename the caller's chat handle. */
+export async function setMatrixChatHandle(
+    handle: string,
+    signal?: AbortSignal,
+): Promise<MatrixChatHandleResponse> {
+    return apiRequest<MatrixChatHandleResponse>("/matrix/handle", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ handle }),
+        signal,
+    });
+}
+
+/**
+ * POST /matrix/contacts/search — local directory by handle/display-name
+ * prefix or exact full email address. Never creates accounts.
+ */
+export async function searchMatrixContacts(
+    request: MatrixContactsSearchRequest,
+    signal?: AbortSignal,
+): Promise<MatrixContactsSearchResponse> {
+    return apiRequest<MatrixContactsSearchResponse>(
+        "/matrix/contacts/search",
         {
             method: "POST",
             headers: { "Content-Type": "application/json" },

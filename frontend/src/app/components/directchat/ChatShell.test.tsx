@@ -342,15 +342,11 @@ describe("ChatShell", () => {
                     roomId: "!group:home.example",
                     forgot: false,
                 }),
-            listOrganizations: vi
-                .fn()
-                .mockResolvedValue([{ id: "org-1", name: "Acme Legal" }]),
-            resolveContacts: vi.fn().mockResolvedValue({
+            searchContacts: vi.fn().mockResolvedValue({
                 contacts: [
-                    { display_name: "Bob", user_id: "@pbob:home.example" },
-                    { display_name: "Erin", user_id: "@perin:home.example" },
+                    { handle: "bob", display_name: "Bob", user_id: "@pbob:home.example" },
+                    { handle: "erin", display_name: "Erin", user_id: "@perin:home.example" },
                 ],
-                next_cursor: null,
             }),
         };
 
@@ -391,6 +387,10 @@ describe("ChatShell", () => {
         // Member list "Invite" opens InviteMemberModal and invites Erin
         await user.click(screen.getByRole("button", { name: "Members" }));
         await user.click(screen.getByRole("button", { name: "Invite" }));
+        await user.type(
+            await screen.findByRole("searchbox", { name: "Search people" }),
+            "bob",
+        );
         expect(
             await screen.findByRole("button", { name: /Bob/i }),
         ).toBeDisabled();
@@ -426,6 +426,10 @@ describe("ChatShell", () => {
         // New chat button opens NewChatModal and creates a DM
         await user.click(
             screen.getAllByRole("button", { name: "New chat" })[0]!,
+        );
+        await user.type(
+            await screen.findByRole("searchbox", { name: "Search people" }),
+            "erin",
         );
         await user.click(await screen.findByRole("button", { name: /Erin/i }));
         await user.click(screen.getByRole("button", { name: "Start chat" }));

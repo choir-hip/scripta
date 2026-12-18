@@ -16,14 +16,13 @@ import { userFacingApiError } from "@/app/lib/userFacingError";
 import { cn } from "@/app/lib/utils";
 import { GlassIconButtonUI } from "@/shared/ui/GlassIconButtonUI";
 import type {
-    MatrixContactsResolveRequest,
-    MatrixContactsResolveResponse,
+    MatrixContactsSearchRequest,
+    MatrixContactsSearchResponse,
 } from "@mike/contracts";
 import {
     PeoplePickerSection,
     type SelectedChatPerson,
 } from "./PeoplePickerSection";
-import type { ChatOrganization } from "./types";
 
 type ChatMode = "direct" | "group";
 
@@ -38,11 +37,10 @@ interface NewChatModalProps {
         readonly inviteUserIds: readonly string[];
         readonly name: string | null;
     }) => Promise<CreateRoomResult>;
-    listOrganizations?: () => Promise<readonly ChatOrganization[]>;
-    resolveContacts?: (
-        request: MatrixContactsResolveRequest,
+    searchContacts?: (
+        request: MatrixContactsSearchRequest,
         signal?: AbortSignal,
-    ) => Promise<MatrixContactsResolveResponse>;
+    ) => Promise<MatrixContactsSearchResponse>;
 }
 
 export function NewChatModal(props: NewChatModalProps) {
@@ -58,8 +56,7 @@ function NewChatModalContent({
     lookupProfile,
     createDirectRoom,
     createGroupRoom,
-    listOrganizations,
-    resolveContacts,
+    searchContacts,
 }: NewChatModalProps) {
     const groupNameId = useId();
     const groupNameHelpId = useId();
@@ -298,9 +295,7 @@ function NewChatModalContent({
                     onTogglePerson={handleTogglePerson}
                     onLookupSelect={handleLookupSelect}
                     lookupProfile={lookupProfile}
-                    lookupContextKey={mode}
-                    listOrganizations={listOrganizations}
-                    resolveContacts={resolveContacts}
+                    searchContacts={searchContacts}
                     disabled={submitting}
                 />
 

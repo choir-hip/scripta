@@ -15,7 +15,9 @@ import {
     MikeApiError,
     removeAllMatrixDevices,
     removeMatrixDevice,
-    resolveMatrixContacts,
+    getMatrixChatHandle,
+    setMatrixChatHandle,
+    searchMatrixContacts,
     revokeAgentThreadGrant,
     submitSafetyReport,
     type AgentThreadGrant,
@@ -106,26 +108,35 @@ describe("chat bridge API", () => {
         });
     });
 
-    it("resolves colleagues for one organisation with optional query, cursor, limit, and signal", async () => {
+    it("reads and saves the caller's own chat handle", async () => {
+        fetchMock.mockResolvedValueOnce(json({ handle: null, server_name: "home.example" }));
+        await expect(getMatrixChatHandle()).resolves.toEqual({ handle: null, server_name: "home.example" });
+        expect(calls()[0]).toMatchObject({ method: "GET" });
+        expect(calls()[0].url).toMatch(/\/api\/matrix\/handle$/);
+
+        fetchMock.mockResolvedValueOnce(json({ handle: "yusef", server_name: "home.example" }));
+        await expect(setMatrixChatHandle("yusef")).resolves.toEqual({ handle: "yusef", server_name: "home.example" });
+        expect(calls()[1]).toMatchObject({
+            method: "PUT",
+            body: JSON.stringify({ handle: "yusef" }),
+        });
+        expect(calls()[1].url).toMatch(/\/api\/matrix\/handle$/);
+    });
+
+    it("searches the local chat directory with query, limit, and signal", async () => {
         const response = {
-            contacts: [{ display_name: "Bob", user_id: "@pbob:home.example" }],
-            next_cursor: "user-2",
+            contacts: [{ handle: "bob", display_name: "Bob", user_id: "@pbob:home.example" }],
         };
         fetchMock.mockResolvedValueOnce(json(response));
         const controller = new AbortController();
-        const req = {
-            org_id: "00000000-0000-4000-8000-000000000001",
-            query: "bob",
-            cursor: "user-1",
-            limit: 25,
-        };
-        await expect(resolveMatrixContacts(req, controller.signal)).resolves.toEqual(response);
+        const req = { query: "bob", limit: 20 };
+        await expect(searchMatrixContacts(req, controller.signal)).resolves.toEqual(response);
         expect(calls()[0]).toMatchObject({
             method: "POST",
             body: JSON.stringify(req),
             signal: controller.signal,
         });
-        expect(calls()[0].url).toMatch(/\/api\/matrix\/contacts\/resolve$/);
+        expect(calls()[0].url).toMatch(/\/api\/matrix\/contacts\/search$/);
     });
 
     it("delivers an owner-approved embed with POST /agent-threads/grants/:grantId/deliver", async () => {
