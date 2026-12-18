@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
@@ -1175,5 +1176,63 @@ describe("ChatShell", () => {
         } finally {
             window.history.replaceState(null, "", "/");
         }
+    });
+
+    it("keeps a sidebar New chat request alive across a chat shell remount", async () => {
+        const user = userEvent.setup();
+        const client = new FakeChatWorkspaceClient();
+        const roomActions: ChatRoomActions = {
+            lookupProfile: vi.fn(),
+            createDirectRoom: vi.fn(),
+            createGroupRoom: vi.fn(),
+            inviteMember: vi.fn(),
+            acceptInvite: vi.fn(),
+            declineInvite: vi.fn(),
+            leaveRoom: vi.fn(),
+        };
+        function SidebarNewChat() {
+            const sidebar = useChatSidebarContext();
+            return (
+                <button
+                    type="button"
+                    onClick={() => sidebar?.onNewChat?.()}
+                >
+                    Sidebar New chat
+                </button>
+            );
+        }
+        function Harness() {
+            const [gen, setGen] = useState(0);
+            return (
+                <>
+                    <ChatShell
+                        key={gen}
+                        session={{
+                            status: "ready",
+                            ownUserId: "@alice:home.example",
+                            client,
+                            roomActions,
+                        }}
+                    />
+                    <button type="button" onClick={() => setGen((n) => n + 1)}>
+                        Remount shell
+                    </button>
+                    <SidebarNewChat />
+                </>
+            );
+        }
+
+        render(
+            <ChatSidebarProvider>
+                <Harness />
+            </ChatSidebarProvider>,
+        );
+        expect(screen.queryByRole("dialog")).toBeNull();
+        await user.click(
+            screen.getByRole("button", { name: "Sidebar New chat" }),
+        );
+        expect(screen.getByRole("dialog")).toBeInTheDocument();
+        await user.click(screen.getByRole("button", { name: "Remount shell" }));
+        expect(screen.getByRole("dialog")).toBeInTheDocument();
     });
 });

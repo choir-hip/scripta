@@ -16,7 +16,7 @@ import { GlassIconButtonUI } from "@/shared/ui/GlassIconButtonUI";
 import { PillButtonUI } from "@/shared/ui/PillButtonUI";
 import { AgentGrantsModal } from "./agents/AgentGrantsModal";
 import { BlockedUsersModal } from "./safety/BlockedUsersModal";
-import { useSetChatSidebar } from "@/app/contexts/ChatSidebarContext";
+import { useChatNewChatModal, useSetChatSidebar } from "@/app/contexts/ChatSidebarContext";
 import { ChatRoomPanel } from "./ChatRoomPanel";
 import { InviteCard } from "./InviteCard";
 import { InviteMemberModal } from "./InviteMemberModal";
@@ -121,10 +121,12 @@ export function ChatShell({
     const [hiddenAgentRooms, setHiddenAgentRooms] = useState<
         Record<string, boolean>
     >({});
-    const [newChatOpen, setNewChatOpen] = useState(false);
-    const [newChatInitialUserId, setNewChatInitialUserId] = useState<
-        string | null
-    >(null);
+    const {
+        open: newChatOpen,
+        initialUserId: newChatInitialUserId,
+        openNewChat,
+        closeNewChat,
+    } = useChatNewChatModal();
     const [detailPanelOpen, setDetailPanelOpen] = useState(false);
     const addLinkConsumedRef = useRef(false);
     const [grantsModalOpen, setGrantsModalOpen] = useState(false);
@@ -153,10 +155,9 @@ export function ChatShell({
         if (typeof window === "undefined") return;
         const add = new URLSearchParams(window.location.search).get("add");
         if (add && isUserId(add) && add !== ownUserId) {
-            setNewChatInitialUserId(add);
-            setNewChatOpen(true);
+            openNewChat(add);
         }
-    }, [ownUserId]);
+    }, [ownUserId, openNewChat]);
 
     useEffect(() => {
         setSnapshot(readClientSnapshot(client, selectedRoomId));
@@ -307,8 +308,7 @@ export function ChatShell({
 
     function handleNewChatTrigger() {
         if (roomActions) {
-            setNewChatInitialUserId(null);
-            setNewChatOpen(true);
+            openNewChat(null);
         }
         onNewChat?.();
     }
@@ -633,10 +633,7 @@ export function ChatShell({
                     <NewChatModal
                         open={newChatOpen}
                         ownUserId={ownUserId}
-                        onClose={() => {
-                            setNewChatOpen(false);
-                            setNewChatInitialUserId(null);
-                        }}
+                        onClose={closeNewChat}
                         onCreated={(roomId) => selectRoom(roomId)}
                         lookupProfile={(userId) =>
                             roomActions.lookupProfile(userId)
