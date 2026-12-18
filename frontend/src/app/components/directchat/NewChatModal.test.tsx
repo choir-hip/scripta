@@ -159,4 +159,17 @@ describe("NewChatModal local directory", () => {
         await user.type(search, "b");
         expect(await screen.findByText("No people found")).toBeInTheDocument();
     });
+
+    it("prefills the direct recipient from a QR/add link while still requiring Start chat", async () => {
+        const user = userEvent.setup();
+        const props = makeProps({ initialUserId: "@pfriend123:home.example" });
+        render(<NewChatModal {...props} />);
+        expect(screen.getByText("@pfriend123:home.example")).toBeInTheDocument();
+        await user.click(screen.getByRole("button", { name: "Start chat" }));
+        await waitFor(() =>
+            expect(props.createDirectRoom).toHaveBeenCalledWith(
+                "@pfriend123:home.example",
+            ),
+        );
+    });
 });
