@@ -1,0 +1,56 @@
+{
+  "runTag": "eb018a95",
+  "environment": "staging",
+  "deploySha": "5b7dcd5496cf1045be989872af67bffbdc7984ab",
+  "migration": "20261218_01_matrix_chat_handles.sql",
+  "checks": {
+    "disposableAccountsCreated": true,
+    "aHandleGate": true,
+    "aTermsGate": true,
+    "aHandleSaved": true,
+    "bHandleGate": true,
+    "bTermsGate": true,
+    "bHandleSaved": true,
+    "matrixDisplayNameSynced": true,
+    "unifiedSidebarVisible": true,
+    "threadsHeadingVisible": true,
+    "oldConversationsAsideAbsent": true,
+    "newChatModalOpened": true,
+    "localDirectoryUiVisible": true,
+    "qrShareModal": {
+      "qrDataUrlPng": true,
+      "handleShown": true,
+      "immutableAddressShown": true
+    },
+    "addLinkPrefilledRecipient": true,
+    "addLinkCreatorJoined": true,
+    "inviteRequiresAcceptance": true,
+    "inviteAcceptedIntoRoom": true,
+    "humanThreadInSharedSidebar": true,
+    "rightRoomPanel": {
+      "membersShown": true,
+      "encryptedNoticeShown": true
+    },
+    "rightRoomPanelOpenedAndClosed": true,
+    "handleSearch": {
+      "found": true,
+      "showsHandle": true
+    },
+    "emailSearch": {
+      "found": true
+    },
+    "accountDeletionRequests": {
+      "a": 204,
+      "b": 204
+    },
+    "postCleanup": {
+      "authUsers": 0,
+      "retiredHandles": 2,
+      "deactivatedMatrixAccounts": 2,
+      "activeHandlesLeft": 0
+    }
+  },
+  "notes": [
+    "Staging deploy 5b7dcd5496cf1045be989872af67bffbdc7984ab; migration 20261218_01_matrix_chat_handles.sql applied 2026-12-18T07:13:02Z; disposable test accounts removed through DELETE /api/user/account."
+  ]
+}
