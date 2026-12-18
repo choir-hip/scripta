@@ -21,13 +21,14 @@ function client(handles = memoryHandleStore(), profiles: Array<Record<string, un
 describe("chat handle", () => {
   it("claims a lowercase handle, is idempotent, and returns null before one exists", async () => {
     const { overrides, t } = client();
-    await t.provision(ME);
+    const me = await t.provision(ME);
     expect(await getChatHandle(db, { userId: ME }, overrides)).toEqual({
       ok: true,
       data: { handle: null, server_name: "home-a.test" },
     });
     const saved = await setChatHandle(db, { userId: ME, emailConfirmed: true, handle: "@Yusef" }, overrides);
     expect(saved).toEqual({ ok: true, data: { handle: "yusef", server_name: "home-a.test" } });
+    expect(t.hs.accounts.get(userIdOf(me))?.displayname).toBe("yusef");
     expect(await getChatHandle(db, { userId: ME }, overrides)).toEqual(saved);
     expect(await setChatHandle(db, { userId: ME, emailConfirmed: true, handle: "yusef" }, overrides)).toEqual(saved);
   });
@@ -56,13 +57,14 @@ describe("chat handle", () => {
   it("renames to a new handle but keeps the old handle reserved as a tombstone", async () => {
     const handles = memoryHandleStore();
     const { overrides, t } = client(handles);
-    await t.provision(ME);
+    const me = await t.provision(ME);
     await t.provision(ALICE);
     expect(await setChatHandle(db, { userId: ME, emailConfirmed: true, handle: "first" }, overrides)).toMatchObject({ ok: true });
     expect(await setChatHandle(db, { userId: ME, emailConfirmed: true, handle: "second" }, overrides)).toEqual({
       ok: true,
       data: { handle: "second", server_name: "home-a.test" },
     });
+    expect(t.hs.accounts.get(userIdOf(me))?.displayname).toBe("second");
     expect(handles.rows().map((row) => [row.handle, row.state])).toEqual([
       ["first", "retired"],
       ["second", "active"],

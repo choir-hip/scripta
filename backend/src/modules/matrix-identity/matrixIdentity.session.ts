@@ -13,7 +13,6 @@ import type { HomeserverAdmin } from "./matrixIdentity.homeserver";
 import { ensureAccount, type ProvisionDeps } from "./matrixIdentity.provision";
 import { isPersonLocalpart, matrixUserId } from "./matrixIdentity.shared";
 import { dbAccountStore, type AccountStore } from "./matrixIdentity.store";
-import { dbHandleStore, type HandleStore } from "./matrixIdentity.handleStore";
 import { LOGIN_TOKEN_TTL_SECONDS, mintLoginToken } from "./matrixIdentity.tokens";
 
 export { readyMatrixIdentityConfig };
@@ -22,7 +21,6 @@ export interface SessionOverrides {
   /** Tests substitute the homeserver client; production builds it from the configuration. */
   homeserver?: HomeserverAdmin;
   store?: AccountStore;
-  handles?: HandleStore;
   config?: MatrixIdentityConfig | null;
   provision?: Partial<Omit<ProvisionDeps, "store" | "homeserver">>;
 }
@@ -116,21 +114,6 @@ export async function createMatrixSession(
     !isPersonLocalpart(row.localpart)
   ) {
     return internalFailure(new Error("matrix account row does not belong to the caller"));
-  }
-  // Keep the homeserver profile in step with the chosen server-local handle:
-  // other members' clients show the Matrix displayname, not our alias table.
-  const handleStore =
-    overrides.handles ??
-    (typeof (db as { from?: unknown }).from === "function" ? dbHandleStore(db) : null);
-  if (handleStore) {
-    const handle = await handleStore.findActiveByOwner(args.userId, config.serverName);
-    if (handle.ok && handle.data?.handle) {
-      const hs = overrides.homeserver ?? homeserverFor(config);
-      const updated = await hs.setDisplayName(matrixUserId(row.localpart, row.server_name), handle.data.handle);
-      if (!updated.ok) {
-        // Best effort: the handle and directory still work; the next session retries.
-      }
-    }
   }
   const { token } = mintLoginToken({
     localpart: row.localpart,
