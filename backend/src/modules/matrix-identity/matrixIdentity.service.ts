@@ -9,7 +9,7 @@
 //   matrixIdentity.reset.ts      — authorise an identity reset (completes the homeserver's password stage)
 //   matrixIdentity.notice.ts     — the email notice a reset must send first
 //   matrixIdentity.sink.ts       — the owner-less account that closes reset sessions
-//   matrixIdentity.contacts.ts   — colleagues' chat ids, within one shared organisation
+//   matrixIdentity.handles.ts    — server-local chat handles and directory lookup
 //   matrixIdentity.deactivate.ts — closing a person's chat account and agent principals
 //   matrixIdentity.agents.ts     — agent principal provisioning and login token minting
 //   matrixIdentity.rooms.ts      — admin room membership lookups
@@ -35,7 +35,8 @@ export {
   IDENTITY_RESET_CLOSE_JOB,
   RATE_LIMITED_CODE as IDENTITY_RESET_RATE_LIMITED,
 } from "./matrixIdentity.reset";
-export { resolveColleagues } from "./matrixIdentity.contacts";
+export { getChatHandle, setChatHandle, searchChatContacts } from "./matrixIdentity.handles";
+export type { HandleOverrides } from "./matrixIdentity.handles";
 export {
   chatAccountsAwaitingBridge,
   closeMatrixAccountsForUser,

@@ -15,16 +15,20 @@ import {
   ChevronDown,
   Loader2,
   MessageSquare,
+  Plus,
 } from "lucide-react";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useUserProfile } from "@/app/contexts/UserProfileContext";
 import { useChatHistoryContext } from "@/app/contexts/ChatHistoryContext";
+import { useChatSidebarContext } from "@/app/contexts/ChatSidebarContext";
 import { useSidebar } from "@/app/contexts/SidebarContext";
 import { useChatAvailability } from "@/app/hooks/useChatAvailability";
 import { useRouter, usePathname } from "next/navigation";
 import Link from "next/link";
 import { MikeIcon } from "@/app/components/chat/mike-icon";
 import { SidebarChatItem } from "@/app/components/shared/SidebarChatItem";
+import { SidebarHumanThread } from "@/app/components/shared/SidebarHumanThread";
+import { isInviteBlocked } from "@/app/lib/chat/safetyActions";
 import {
     ChatSkeuoIcon,
     IdeSkeuoIcon,
@@ -90,6 +94,7 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
     const { profile } = useUserProfile();
     const { chats, loadingMoreChats, loadMoreChats, setCurrentChatId } =
         useChatHistoryContext();
+    const chatSidebar = useChatSidebarContext();
     const { enabled: chatEnabled } = useChatAvailability();
     const navItems = useMemo(
         () =>
@@ -119,6 +124,52 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
         statuses: assistantHistoryStatuses,
         clearStatus: clearAssistantHistoryStatus,
     } = useAssistantHistoryStatuses({ activeChatId: routeChatId, chatIds });
+    const humanRooms = useMemo(
+        () => chatSidebar?.rooms ?? [],
+        [chatSidebar?.rooms],
+    );
+    const threadItems = useMemo(() => {
+        type Item =
+            | { kind: "chat"; key: string; ts: number; chat: NonNullable<typeof chats>[number] }
+            | { kind: "human"; key: string; ts: number; room: (typeof humanRooms)[number] };
+        const items: Item[] = [];
+        for (const chat of chats ?? []) {
+            const ts = Date.parse(chat.updated_at || chat.created_at || "") || 0;
+            items.push({ kind: "chat", key: `chat:${chat.id}`, ts, chat });
+        }
+        const blocked = chatSidebar?.blockedEntries ?? [];
+        for (const room of humanRooms) {
+            if (room.membership === "invite" && isInviteBlocked(room, [...blocked])) {
+                continue;
+            }
+            const ts =
+                room.membership === "invite"
+                    ? Number.MAX_SAFE_INTEGER
+                    : (room.lastActivityTs ?? 0);
+            items.push({ kind: "human", key: `room:${room.roomId}`, ts, room });
+        }
+        return items.sort((a, b) => b.ts - a.ts);
+    }, [chats, humanRooms, chatSidebar?.blockedEntries]);
+    const inviteItems = useMemo(
+        () =>
+            threadItems.filter(
+                (item) =>
+                    item.kind === "human" &&
+                    item.room.membership === "invite",
+            ),
+        [threadItems],
+    );
+    const otherThreadItems = useMemo(
+        () =>
+            threadItems.filter(
+                (item) =>
+                    !(
+                        item.kind === "human" &&
+                        item.room.membership === "invite"
+                    ),
+            ),
+        [threadItems],
+    );
     const [shouldAnimate, setShouldAnimate] = useState(false);
     const { setSidebarOpen } = useSidebar();
     // On a phone the open sidebar lies over the page and slides in and out
@@ -308,6 +359,72 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
         return profile.tier || "Free";
     };
 
+    const renderThreadItem = (item: (typeof threadItems)[number]) => {
+        if (item.kind === "human") {
+            const room = item.room;
+            const busy =
+                chatSidebar?.inviteBusy?.[room.roomId] ?? null;
+            const error =
+                chatSidebar?.inviteErrors?.[room.roomId] ?? null;
+            return (
+                <SidebarHumanThread
+                    key={item.key}
+                    room={room}
+                    members={
+                        chatSidebar?.membersByRoom(room.roomId) ?? []
+                    }
+                    isActive={
+                        chatSidebar?.selectedRoomId === room.roomId
+                    }
+                    busyAction={busy}
+                    error={error}
+                    isMuted={chatSidebar?.mutedRoomIds.has(
+                        room.roomId,
+                    )}
+                    onSelect={() => {
+                        chatSidebar?.onSelectRoom?.(room.roomId);
+                        dismissOnPhone();
+                    }}
+                    onAccept={
+                        chatSidebar?.onAcceptInvite
+                            ? () =>
+                                  chatSidebar.onAcceptInvite?.(
+                                      room.roomId,
+                                  )
+                            : undefined
+                    }
+                    onDecline={
+                        chatSidebar?.onDeclineInvite
+                            ? () =>
+                                  chatSidebar.onDeclineInvite?.(
+                                      room.roomId,
+                                  )
+                            : undefined
+                    }
+                />
+            );
+        }
+        const chat = item.chat;
+        return (
+            <SidebarChatItem
+                key={item.key}
+                chat={chat}
+                isActive={routeChatId === chat.id}
+                projectName={chat.project_name ?? undefined}
+                responseStatus={assistantHistoryStatuses[chat.id]}
+                onSelect={() => {
+                    clearAssistantHistoryStatus(chat.id);
+                    setCurrentChatId(chat.id);
+                    go(
+                        chat.project_id
+                            ? `/projects/${chat.project_id}/assistant/chat/${chat.id}`
+                            : `/assistant/chat/${chat.id}`,
+                    );
+                }}
+            />
+        );
+    };
+
     if (!user) return null;
 
     return (
@@ -328,7 +445,8 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                 from the left with the document panel's motion; closed, it is
                 off-screen and `invisible`, so out of the tab order and the
                 accessibility tree once the slide ends. md+ keeps the rail. */}
-            <div
+            <aside
+                aria-label="Sidebar"
                 className={cn(
                     open
                         ? "w-64 h-[calc(100dvh-1rem-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px))] md:h-[calc(100dvh-1.5rem)]"
@@ -545,26 +663,46 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                             )}
                         </div>
 
-                        {/* Assistant History */}
+                        {/* Threads: agent threads and human chat rooms/invites share one list */}
                         <div
                             className={cn(
                                 "flex min-h-0 flex-col",
                                 !historyCollapsed && "flex-1",
                             )}
                         >
-                            <button
-                                onClick={() => setHistoryCollapsed((v) => !v)}
-                                className={`mb-2 flex w-full items-center justify-between px-3.5 text-xs font-semibold text-gray-500 transition-colors hover:text-gray-700 ${
-                                    shouldAnimate ? "sidebar-fade-in" : ""
-                                }`}
-                            >
-                                <span>Assistant History</span>
-                                <ChevronDown
-                                    className={`h-3.5 w-3.5 transition-transform ${
-                                        historyCollapsed ? "-rotate-90" : ""
+                            <div className="mb-2 flex items-center justify-between gap-2 px-3.5">
+                                <button
+                                    onClick={() => setHistoryCollapsed((v) => !v)}
+                                    className={`flex min-w-0 items-center gap-1.5 text-xs font-semibold text-gray-500 transition-colors hover:text-gray-700 ${
+                                        shouldAnimate ? "sidebar-fade-in" : ""
                                     }`}
-                                />
-                            </button>
+                                >
+                                    <span>Threads</span>
+                                    <ChevronDown
+                                        className={`h-3.5 w-3.5 transition-transform ${
+                                            historyCollapsed ? "-rotate-90" : ""
+                                        }`}
+                                    />
+                                </button>
+                                {chatSidebar && (chatSidebar.onNewChat || chatSidebar.onSelectRoom) && (
+                                    <button
+                                        type="button"
+                                        aria-label="New chat"
+                                        title="New chat"
+                                        onClick={() => {
+                                            if (chatSidebar.onNewChat) {
+                                                chatSidebar.onNewChat();
+                                            } else {
+                                                chatSidebar.onSelectRoom?.(null);
+                                            }
+                                            dismissOnPhone();
+                                        }}
+                                        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-gray-500 transition-colors hover:bg-gray-900/5 hover:text-gray-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
+                                    >
+                                        <Plus aria-hidden="true" className="h-3.5 w-3.5" />
+                                    </button>
+                                )}
+                            </div>
                             <div
                                 className={cn(
                                     "min-h-0 flex-1 overflow-y-auto",
@@ -572,7 +710,7 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                                 )}
                                 onScroll={handleChatHistoryScroll}
                             >
-                                {!chats ? (
+                                {!chats && !chatSidebar ? (
                                     <div className="space-y-1.5 px-1.5">
                                         {[40, 60, 50, 70, 45].map((w, i) => (
                                             <div
@@ -587,7 +725,22 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                                             </div>
                                         ))}
                                     </div>
-                                ) : chats.length === 0 ? (
+                                ) : (chatSidebar?.loading && humanRooms.length === 0 && threadItems.length === 0) ? (
+                                    <div className="space-y-1.5 px-1.5">
+                                        {[40, 60, 50].map((w, i) => (
+                                            <div
+                                                key={i}
+                                                className="flex h-8 items-center rounded-md px-2.5"
+                                            >
+                                                <div className="mr-2 h-3.5 w-3.5 shrink-0 rounded bg-gray-200 animate-pulse" />
+                                                <div
+                                                    className="h-3 bg-gray-200 rounded animate-pulse"
+                                                    style={{ width: `${w}%` }}
+                                                />
+                                            </div>
+                                        ))}
+                                    </div>
+                                ) : threadItems.length === 0 ? (
                                     <div
                                         className={`text-xs text-gray-500 py-2 px-3.5 ${
                                             shouldAnimate
@@ -599,45 +752,36 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                                     </div>
                                 ) : (
                                     <>
-                                        <div
-                                            className={`space-y-1.5 px-1.5 ${
-                                                shouldAnimate
-                                                    ? "sidebar-fade-in-2"
-                                                    : ""
-                                            }`}
-                                        >
-                                            {chats.map((chat) => (
-                                                <SidebarChatItem
-                                                    key={chat.id}
-                                                    chat={chat}
-                                                    isActive={
-                                                        routeChatId === chat.id
-                                                    }
-                                                    projectName={
-                                                        chat.project_name ??
-                                                        undefined
-                                                    }
-                                                    responseStatus={
-                                                        assistantHistoryStatuses[
-                                                            chat.id
-                                                        ]
-                                                    }
-                                                    onSelect={() => {
-                                                        clearAssistantHistoryStatus(
-                                                            chat.id,
-                                                        );
-                                                        setCurrentChatId(
-                                                            chat.id,
-                                                        );
-                                                        go(
-                                                            chat.project_id
-                                                                ? `/projects/${chat.project_id}/assistant/chat/${chat.id}`
-                                                                : `/assistant/chat/${chat.id}`,
-                                                        );
-                                                    }}
-                                                />
-                                            ))}
-                                        </div>
+                                        {inviteItems.length > 0 && (
+                                            <section
+                                                aria-label="Invites"
+                                                className={`space-y-1.5 px-1.5 pb-1 ${
+                                                    shouldAnimate
+                                                        ? "sidebar-fade-in-2"
+                                                        : ""
+                                                }`}
+                                            >
+                                                <h3 className="px-2 pt-1 text-[11px] font-semibold text-gray-500">
+                                                    Invites
+                                                </h3>
+                                                {inviteItems.map(
+                                                    renderThreadItem,
+                                                )}
+                                            </section>
+                                        )}
+                                        {otherThreadItems.length > 0 && (
+                                            <div
+                                                className={`space-y-1.5 px-1.5 ${
+                                                    shouldAnimate
+                                                        ? "sidebar-fade-in-2"
+                                                        : ""
+                                                }`}
+                                            >
+                                                {otherThreadItems.map(
+                                                    renderThreadItem,
+                                                )}
+                                            </div>
+                                        )}
                                         {loadingMoreChats && (
                                             <div className="flex h-8 items-center justify-center">
                                                 <Loader2 className="h-3.5 w-3.5 animate-spin text-gray-400" />
@@ -773,7 +917,7 @@ export function AppSidebar({ isOpen, onToggle }: AppSidebarProps) {
                         </div>
                     )}
                 </div>
-            </div>
+            </aside>
             <WarningPopup
                 open={signOutWarningOpen}
                 title="Sign out failed"

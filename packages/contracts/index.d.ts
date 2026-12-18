@@ -1216,32 +1216,39 @@ export interface MatrixIdentityResetFinishResponse {
   status: "closed";
 }
 
-/**
- * POST /matrix/contacts/resolve. Colleagues in one organisation the caller
- * belongs to who have an active chat account on this install. Never creates
- * an account for anyone; people without one are simply absent.
- */
-export interface MatrixContactsResolveRequest {
-  org_id: string;
-  /** One member's account id. */
-  member_user_id?: string;
-  /** A prefix of a member's display name, a word of it, or their email address (case-insensitive). */
-  query?: string;
-  /** `next_cursor` from the previous page. */
-  cursor?: string;
-  /** 1–100, default 50. */
-  limit?: number;
+/** GET /matrix/handle. The caller's own active server-local chat handle, or null before they choose one. */
+export interface MatrixChatHandleResponse {
+  handle: string | null;
+  server_name: string;
 }
 
+/** PUT /matrix/handle. Claim or rename a handle; old handles stay reserved. */
+export interface MatrixChatHandleRequest {
+  handle: string;
+}
+
+/** A person on this install's homeserver with an active chat account. */
 export interface MatrixContact {
+  /** Unique per server, lower-case alias; null only for an active account that has not chosen one yet. */
+  handle: string | null;
   display_name: string | null;
-  /** `@localpart:server_name` */
+  /** Immutable `@localpart:server_name` Matrix id. */
   user_id: string;
 }
 
-export interface MatrixContactsResolveResponse {
+/**
+ * POST /matrix/contacts/search. Local-only directory lookup: handle or
+ * display-name prefix, or an exact full verified email address. Never
+ * searches another home or an organisation roster.
+ */
+export interface MatrixContactsSearchRequest {
+  query: string;
+  /** 1–50, default 20. */
+  limit?: number;
+}
+
+export interface MatrixContactsSearchResponse {
   contacts: MatrixContact[];
-  next_cursor: string | null;
 }
 
 // ── Agent thread embeds (S6, x.artifact.embed) ──

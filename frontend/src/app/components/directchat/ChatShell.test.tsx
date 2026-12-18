@@ -1,12 +1,67 @@
+import { useState } from "react";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { FEDERATION_UNREACHABLE_MESSAGE } from "@/app/lib/chat/roomActions";
+import { isInviteBlocked } from "@/app/lib/chat/safetyActions";
+import { ChatSidebarProvider, useChatSidebarContext } from "@/app/contexts/ChatSidebarContext";
+import { SidebarHumanThread } from "@/app/components/shared/SidebarHumanThread";
 import { deriveRoomAgentState } from "@/app/lib/chat/roomState";
 import type { AgentThreadGrant } from "@/app/lib/mikeApi";
 import { ChatShell } from "./ChatShell";
 import { FakeChatWorkspaceClient, makeRoom } from "./__tests__/fakeChatClient";
 import type { ChatRoomActions } from "./types";
+
+/** Renders the human rooms/invites the shell published to the shared sidebar. */
+function TestChatSidebar() {
+    const sidebar = useChatSidebarContext();
+    if (!sidebar) return null;
+    return (
+        <aside aria-label="Test chat sidebar">
+            {sidebar.rooms.map((room) => {
+                if (
+                    room.membership === "invite" &&
+                    isInviteBlocked(room, [...sidebar.blockedEntries])
+                ) {
+                    return null;
+                }
+                return (
+                    <SidebarHumanThread
+                        key={room.roomId}
+                        room={room}
+                        members={sidebar.membersByRoom(room.roomId)}
+                        isActive={sidebar.selectedRoomId === room.roomId}
+                        busyAction={sidebar.inviteBusy[room.roomId] ?? null}
+                        error={sidebar.inviteErrors[room.roomId] ?? null}
+                        isMuted={sidebar.mutedRoomIds.has(room.roomId)}
+                        onSelect={() => sidebar.onSelectRoom?.(room.roomId)}
+                        onAccept={
+                            sidebar.onAcceptInvite
+                                ? () => sidebar.onAcceptInvite?.(room.roomId)
+                                : undefined
+                        }
+                        onDecline={
+                            sidebar.onDeclineInvite
+                                ? () => sidebar.onDeclineInvite?.(room.roomId)
+                                : undefined
+                        }
+                    />
+                );
+            })}
+        </aside>
+    );
+}
+
+function ChatShellWithTestSidebar(
+    props: React.ComponentProps<typeof ChatShell>,
+) {
+    return (
+        <ChatSidebarProvider>
+            <ChatShell {...props} />
+            <TestChatSidebar />
+        </ChatSidebarProvider>
+    );
+}
 
 describe("ChatShell", () => {
     it("warns beforeunload while unsent draft text or unsentAtRisk exists, and stops once clear", async () => {
@@ -21,7 +76,7 @@ describe("ChatShell", () => {
         client.setTimeline("!dm:home.example", []);
 
         render(
-            <ChatShell
+            <ChatShellWithTestSidebar
                 session={{
                     status: "ready",
                     ownUserId: "@alice:home.example",
@@ -97,7 +152,7 @@ describe("ChatShell", () => {
         const onDismissNewDeviceNotice = vi.fn();
 
         render(
-            <ChatShell
+            <ChatShellWithTestSidebar
                 session={{
                     status: "ready",
                     ownUserId: "@alice:home.example",
@@ -188,7 +243,7 @@ describe("ChatShell", () => {
         client.setTimeline("!r2:home.example", []);
 
         render(
-            <ChatShell
+            <ChatShellWithTestSidebar
                 session={{
                     status: "ready",
                     ownUserId: "@alice:home.example",
@@ -342,20 +397,16 @@ describe("ChatShell", () => {
                     roomId: "!group:home.example",
                     forgot: false,
                 }),
-            listOrganizations: vi
-                .fn()
-                .mockResolvedValue([{ id: "org-1", name: "Acme Legal" }]),
-            resolveContacts: vi.fn().mockResolvedValue({
+            searchContacts: vi.fn().mockResolvedValue({
                 contacts: [
-                    { display_name: "Bob", user_id: "@pbob:home.example" },
-                    { display_name: "Erin", user_id: "@perin:home.example" },
+                    { handle: "bob", display_name: "Bob", user_id: "@pbob:home.example" },
+                    { handle: "erin", display_name: "Erin", user_id: "@perin:home.example" },
                 ],
-                next_cursor: null,
             }),
         };
 
         render(
-            <ChatShell
+            <ChatShellWithTestSidebar
                 session={{
                     status: "ready",
                     ownUserId: "@alice:home.example",
@@ -391,6 +442,10 @@ describe("ChatShell", () => {
         // Member list "Invite" opens InviteMemberModal and invites Erin
         await user.click(screen.getByRole("button", { name: "Members" }));
         await user.click(screen.getByRole("button", { name: "Invite" }));
+        await user.type(
+            await screen.findByRole("searchbox", { name: "Search people" }),
+            "bob",
+        );
         expect(
             await screen.findByRole("button", { name: /Bob/i }),
         ).toBeDisabled();
@@ -426,6 +481,10 @@ describe("ChatShell", () => {
         // New chat button opens NewChatModal and creates a DM
         await user.click(
             screen.getAllByRole("button", { name: "New chat" })[0]!,
+        );
+        await user.type(
+            await screen.findByRole("searchbox", { name: "Search people" }),
+            "erin",
         );
         await user.click(await screen.findByRole("button", { name: /Erin/i }));
         await user.click(screen.getByRole("button", { name: "Start chat" }));
@@ -477,7 +536,7 @@ describe("ChatShell", () => {
         };
 
         const { rerender } = render(
-            <ChatShell
+            <ChatShellWithTestSidebar
                 session={{
                     status: "ready",
                     ownUserId: "@alice:home.example",
@@ -511,7 +570,7 @@ describe("ChatShell", () => {
 
         // Left / non-joined / missing room ID falls back to empty selection state
         rerender(
-            <ChatShell
+            <ChatShellWithTestSidebar
                 session={{
                     status: "ready",
                     ownUserId: "@alice:home.example",
@@ -536,7 +595,7 @@ describe("ChatShell", () => {
             ]);
         });
         rerender(
-            <ChatShell
+            <ChatShellWithTestSidebar
                 session={{
                     status: "ready",
                     ownUserId: "@alice:home.example",
@@ -590,7 +649,7 @@ describe("ChatShell", () => {
         };
 
         render(
-            <ChatShell
+            <ChatShellWithTestSidebar
                 session={{
                     status: "ready",
                     ownUserId: "@alice:home.example",
@@ -663,7 +722,7 @@ describe("ChatShell", () => {
         };
 
         render(
-            <ChatShell
+            <ChatShellWithTestSidebar
                 session={{
                     status: "ready",
                     ownUserId: "@alice:home.example",
@@ -744,7 +803,7 @@ describe("ChatShell", () => {
         const onShowHelp = vi.fn();
 
         render(
-            <ChatShell
+            <ChatShellWithTestSidebar
                 session={{
                     status: "ready",
                     ownUserId: "@alice:home.example",
@@ -833,7 +892,7 @@ describe("ChatShell", () => {
         const listGrants = vi.fn(async () => []);
 
         render(
-            <ChatShell
+            <ChatShellWithTestSidebar
                 session={{
                     status: "ready",
                     ownUserId: "@alice:home.example",
@@ -929,7 +988,7 @@ describe("ChatShell", () => {
         });
 
         render(
-            <ChatShell
+            <ChatShellWithTestSidebar
                 session={{
                     status: "ready",
                     ownUserId: ownUser,
@@ -1023,7 +1082,7 @@ describe("ChatShell", () => {
         });
 
         const { rerender } = render(
-            <ChatShell
+            <ChatShellWithTestSidebar
                 session={{
                     status: "ready",
                     ownUserId: ownUser,
@@ -1055,7 +1114,7 @@ describe("ChatShell", () => {
         await waitFor(() => expect(deleteBlock).toHaveBeenCalledWith("blk-evil"));
 
         rerender(
-            <ChatShell
+            <ChatShellWithTestSidebar
                 session={{
                     status: "ready",
                     ownUserId: ownUser,
@@ -1071,5 +1130,109 @@ describe("ChatShell", () => {
             />,
         );
         expect(screen.getByText("Blocked Inviter")).toBeInTheDocument();
+    });
+
+    it("opens New Chat prefilled from a QR add link", async () => {
+        const user = userEvent.setup();
+        const client = new FakeChatWorkspaceClient();
+        const roomActions: ChatRoomActions = {
+            lookupProfile: vi.fn(),
+            createDirectRoom: vi.fn().mockResolvedValue({
+                ok: true as const,
+                roomId: "!newdm:home.example",
+                directUpdated: true,
+            }),
+            createGroupRoom: vi.fn(),
+            inviteMember: vi.fn(),
+            acceptInvite: vi.fn(),
+            declineInvite: vi.fn(),
+            leaveRoom: vi.fn(),
+        };
+        window.history.replaceState(
+            null,
+            "",
+            "/chat?add=%40pfriend123%3Ahome.example",
+        );
+        try {
+            render(
+                <ChatShellWithTestSidebar
+                    session={{
+                        status: "ready",
+                        ownUserId: "@alice:home.example",
+                        client,
+                        roomActions,
+                    }}
+                />,
+            );
+            expect(
+                await screen.findByText("@pfriend123:home.example"),
+            ).toBeInTheDocument();
+            await user.click(screen.getByRole("button", { name: "Start chat" }));
+            await waitFor(() =>
+                expect(roomActions.createDirectRoom).toHaveBeenCalledWith(
+                    "@pfriend123:home.example",
+                ),
+            );
+        } finally {
+            window.history.replaceState(null, "", "/");
+        }
+    });
+
+    it("keeps a sidebar New chat request alive across a chat shell remount", async () => {
+        const user = userEvent.setup();
+        const client = new FakeChatWorkspaceClient();
+        const roomActions: ChatRoomActions = {
+            lookupProfile: vi.fn(),
+            createDirectRoom: vi.fn(),
+            createGroupRoom: vi.fn(),
+            inviteMember: vi.fn(),
+            acceptInvite: vi.fn(),
+            declineInvite: vi.fn(),
+            leaveRoom: vi.fn(),
+        };
+        function SidebarNewChat() {
+            const sidebar = useChatSidebarContext();
+            return (
+                <button
+                    type="button"
+                    onClick={() => sidebar?.onNewChat?.()}
+                >
+                    Sidebar New chat
+                </button>
+            );
+        }
+        function Harness() {
+            const [gen, setGen] = useState(0);
+            return (
+                <>
+                    <ChatShell
+                        key={gen}
+                        session={{
+                            status: "ready",
+                            ownUserId: "@alice:home.example",
+                            client,
+                            roomActions,
+                        }}
+                    />
+                    <button type="button" onClick={() => setGen((n) => n + 1)}>
+                        Remount shell
+                    </button>
+                    <SidebarNewChat />
+                </>
+            );
+        }
+
+        render(
+            <ChatSidebarProvider>
+                <Harness />
+            </ChatSidebarProvider>,
+        );
+        expect(screen.queryByRole("dialog")).toBeNull();
+        await user.click(
+            screen.getByRole("button", { name: "Sidebar New chat" }),
+        );
+        expect(screen.getByRole("dialog")).toBeInTheDocument();
+        await user.click(screen.getByRole("button", { name: "Remount shell" }));
+        expect(screen.getByRole("dialog")).toBeInTheDocument();
     });
 });

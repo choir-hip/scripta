@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useId, useRef, useState } from "react";
-import { Loader2, MessageSquare, Users, X } from "lucide-react";
+import { Loader2, MessageSquare, QrCode, Users, X } from "lucide-react";
 import { Modal } from "@/app/components/modals/Modal";
 import { ModalSegmentedToggle } from "@/app/components/modals/ModalSegmentedToggle";
 import { FieldLabel, FormTextInput } from "@/app/components/ui/form-field";
@@ -16,14 +16,14 @@ import { userFacingApiError } from "@/app/lib/userFacingError";
 import { cn } from "@/app/lib/utils";
 import { GlassIconButtonUI } from "@/shared/ui/GlassIconButtonUI";
 import type {
-    MatrixContactsResolveRequest,
-    MatrixContactsResolveResponse,
+    MatrixContactsSearchRequest,
+    MatrixContactsSearchResponse,
 } from "@mike/contracts";
 import {
     PeoplePickerSection,
     type SelectedChatPerson,
 } from "./PeoplePickerSection";
-import type { ChatOrganization } from "./types";
+import { ShareChatProfileModal } from "./ShareChatProfileModal";
 
 type ChatMode = "direct" | "group";
 
@@ -38,11 +38,12 @@ interface NewChatModalProps {
         readonly inviteUserIds: readonly string[];
         readonly name: string | null;
     }) => Promise<CreateRoomResult>;
-    listOrganizations?: () => Promise<readonly ChatOrganization[]>;
-    resolveContacts?: (
-        request: MatrixContactsResolveRequest,
+    searchContacts?: (
+        request: MatrixContactsSearchRequest,
         signal?: AbortSignal,
-    ) => Promise<MatrixContactsResolveResponse>;
+    ) => Promise<MatrixContactsSearchResponse>;
+    /** A full MXID from an add link/QR; prefills the selected direct recipient. */
+    initialUserId?: string | null;
 }
 
 export function NewChatModal(props: NewChatModalProps) {
@@ -58,8 +59,8 @@ function NewChatModalContent({
     lookupProfile,
     createDirectRoom,
     createGroupRoom,
-    listOrganizations,
-    resolveContacts,
+    searchContacts,
+    initialUserId = null,
 }: NewChatModalProps) {
     const groupNameId = useId();
     const groupNameHelpId = useId();
@@ -67,8 +68,9 @@ function NewChatModalContent({
     const [mode, setMode] = useState<ChatMode>("direct");
     const [groupName, setGroupName] = useState("");
     const [selectedPeople, setSelectedPeople] = useState<SelectedChatPerson[]>(
-        [],
+        initialUserId ? [{ user_id: initialUserId, display_name: null }] : [],
     );
+    const [shareOpen, setShareOpen] = useState(false);
     const [submitting, setSubmitting] = useState(false);
     const [submitError, setSubmitError] = useState<string | null>(null);
     const openRef = useRef(open);
@@ -176,6 +178,7 @@ function NewChatModalContent({
           : "Create group";
 
     return (
+        <>
         <Modal
             open={open}
             onClose={() => {
@@ -220,6 +223,17 @@ function NewChatModalContent({
                             },
                         ]}
                     />
+                </div>
+
+                <div className="flex items-center justify-end">
+                    <button
+                        type="button"
+                        onClick={() => setShareOpen(true)}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-gray-200 bg-white/60 px-3 py-1 text-xs font-medium text-gray-700 transition-colors hover:bg-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
+                    >
+                        <QrCode aria-hidden="true" className="h-3.5 w-3.5" />
+                        My QR / share address
+                    </button>
                 </div>
 
                 {mode === "group" && (
@@ -298,9 +312,7 @@ function NewChatModalContent({
                     onTogglePerson={handleTogglePerson}
                     onLookupSelect={handleLookupSelect}
                     lookupProfile={lookupProfile}
-                    lookupContextKey={mode}
-                    listOrganizations={listOrganizations}
-                    resolveContacts={resolveContacts}
+                    searchContacts={searchContacts}
                     disabled={submitting}
                 />
 
@@ -314,5 +326,12 @@ function NewChatModalContent({
                 )}
             </div>
         </Modal>
+        {shareOpen && (
+            <ShareChatProfileModal
+                open={shareOpen}
+                onClose={() => setShareOpen(false)}
+            />
+        )}
+        </>
     );
 }

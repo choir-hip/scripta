@@ -43,15 +43,23 @@ export async function ensureConfirmedUser(email: string, password: string): Prom
     return id;
 }
 
-/** Accepts S8b chat terms gate when shown, while leaving already-accepted or secondary-device gates untouched. */
+/** Accepts first-run chat name and S8b chat terms gates when shown, while leaving already-accepted or secondary-device gates untouched. */
 export async function acceptChatTermsIfPrompted(page: Page): Promise<void> {
     const newChatBtn = page
-        .getByRole("complementary", { name: "Conversations" })
+        .getByRole("complementary", { name: "Sidebar" })
         .getByRole("button", { name: "New chat" });
     const approveHeading = page.getByRole("heading", { name: "Approve this browser from another device of yours" });
     const termsHeading = page.getByRole("heading", { name: "Accept chat terms to continue" });
+    const handleHeading = page.getByRole("heading", { name: "Choose your chat name" });
+    const readyGate = newChatBtn.or(approveHeading).or(termsHeading);
 
-    await expect(newChatBtn.or(approveHeading).or(termsHeading)).toBeVisible({ timeout: 45_000 });
+    await expect(handleHeading.or(readyGate)).toBeVisible({ timeout: 45_000 });
+    if (await handleHeading.isVisible()) {
+        const handle = `e2e-${crypto.randomBytes(4).toString("hex")}`;
+        await page.getByLabel("Chat name").fill(handle);
+        await page.getByRole("button", { name: "Continue to chat" }).click();
+        await expect(readyGate).toBeVisible({ timeout: 30_000 });
+    }
     if (await termsHeading.isVisible()) {
         await page.getByRole("checkbox").check();
         await page.getByRole("button", { name: "Accept and continue" }).click();

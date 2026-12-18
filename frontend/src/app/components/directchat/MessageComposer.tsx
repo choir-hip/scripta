@@ -10,8 +10,8 @@ import type { RoomSummary, SyncStatus } from "@/app/lib/chat/model";
 import type { SendRefusal, SendTextOptions } from "@/app/lib/chat/client";
 import { PillButtonUI } from "@/shared/ui/PillButtonUI";
 import { TextButtonUI } from "@/shared/ui/TextButtonUI";
-import { LIQUID_GLASS_TRANSLUCENT_CLASS } from "@/app/components/ui/liquid-surface";
 import { cn } from "@/app/lib/utils";
+import { CHAT_COMPOSER_SURFACE_CLASS } from "@/app/components/assistant/composerSurface";
 import { sendRefusalMessage } from "./messages";
 
 interface MessageComposerProps {
@@ -114,7 +114,7 @@ export function MessageComposer({
     }
 
     return (
-        <div className="shrink-0 px-4 pt-2 pb-4">
+        <div className="mx-auto w-full max-w-4xl shrink-0 px-4 pt-2 pb-4 md:px-6">
             {blockedReason && (
                 <p className="mb-2 text-xs text-gray-600">{blockedReason}</p>
             )}
@@ -141,8 +141,8 @@ export function MessageComposer({
             <form
                 onSubmit={handleSubmit}
                 className={cn(
-                    "flex items-end gap-2 rounded-2xl px-3 py-2",
-                    LIQUID_GLASS_TRANSLUCENT_CLASS,
+                    "flex items-end gap-2 px-4 py-2.5",
+                    CHAT_COMPOSER_SURFACE_CLASS,
                 )}
             >
                 <textarea
@@ -160,7 +160,7 @@ export function MessageComposer({
                         onDraftChange(event.target.value);
                     }}
                     onKeyDown={handleKeyDown}
-                    className="max-h-40 min-h-8 flex-1 resize-none bg-transparent py-1 text-sm text-gray-900 outline-none placeholder:text-gray-400 focus-visible:ring-2 focus-visible:ring-blue-500/40 disabled:cursor-not-allowed disabled:opacity-60"
+                    className="max-h-40 min-h-8 flex-1 resize-none bg-transparent py-1 text-base leading-6 text-gray-900 outline-none placeholder:text-gray-400 focus-visible:ring-2 focus-visible:ring-blue-500/40 disabled:cursor-not-allowed disabled:opacity-60"
                 />
                 <PillButtonUI
                     type="submit"

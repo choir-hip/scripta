@@ -12,7 +12,9 @@ import {
     Lock,
     MessageSquare,
     MoreHorizontal,
+    PanelRight,
     ShieldAlert,
+    SquarePen,
     UserPlus,
     Users,
 } from "lucide-react";
@@ -130,6 +132,12 @@ interface RoomViewProps {
     resolveArtifactEmbed?: ArtifactEmbedResolver;
     embedOriginConfig?: EmbedOriginConfig;
     timelineLoading?: boolean;
+    onNewChat?: () => void;
+    onToggleSidePanel?: () => void;
+    sidePanelOpen?: boolean;
+    onShowDevices?: () => void;
+    onShowAgentGrants?: () => void;
+    onShowHelp?: () => void;
 }
 
 function dayKey(ts: number | null): string | null {
@@ -213,6 +221,12 @@ export function RoomView({
     resolveArtifactEmbed,
     embedOriginConfig,
     timelineLoading = false,
+    onNewChat,
+    onToggleSidePanel,
+    sidePanelOpen = false,
+    onShowDevices,
+    onShowAgentGrants,
+    onShowHelp,
 }: RoomViewProps) {
     const [membersOpen, setMembersOpen] = useState(false);
     const [loadingOlder, setLoadingOlder] = useState(false);
@@ -621,6 +635,63 @@ export function RoomView({
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1.5">
+                    {onNewChat && (
+                        <GlassIconButtonUI
+                            aria-label="New chat"
+                            title="New chat"
+                            onClick={onNewChat}
+                        >
+                            <SquarePen aria-hidden="true" className="h-3.5 w-3.5" />
+                        </GlassIconButtonUI>
+                    )}
+                    {onToggleSidePanel && (
+                        <GlassIconButtonUI
+                            aria-label="Room details"
+                            title="Room details"
+                            aria-pressed={sidePanelOpen}
+                            onClick={onToggleSidePanel}
+                            className={sidePanelOpen ? LIQUID_GLASS_SELECTED_CLASS : undefined}
+                        >
+                            <PanelRight aria-hidden="true" className="h-3.5 w-3.5" />
+                        </GlassIconButtonUI>
+                    )}
+                    {(onShowDevices || onShowAgentGrants || onShowBlockedUsers || onShowHelp) && (
+                        <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                                <GlassIconButtonUI
+                                    aria-label="Chat options"
+                                    title="Chat options"
+                                >
+                                    <MoreHorizontal
+                                        aria-hidden="true"
+                                        className="h-3.5 w-3.5"
+                                    />
+                                </GlassIconButtonUI>
+                            </DropdownMenuTrigger>
+                            <LiquidDropdownContent align="end">
+                                {onShowDevices && (
+                                    <LiquidDropdownItem onSelect={onShowDevices}>
+                                        Devices
+                                    </LiquidDropdownItem>
+                                )}
+                                {onShowAgentGrants && (
+                                    <LiquidDropdownItem onSelect={onShowAgentGrants}>
+                                        Agent grants
+                                    </LiquidDropdownItem>
+                                )}
+                                {onShowBlockedUsers && (
+                                    <LiquidDropdownItem onSelect={onShowBlockedUsers}>
+                                        Blocked users &amp; servers
+                                    </LiquidDropdownItem>
+                                )}
+                                {onShowHelp && (
+                                    <LiquidDropdownItem onSelect={onShowHelp}>
+                                        Browser storage &amp; licences
+                                    </LiquidDropdownItem>
+                                )}
+                            </LiquidDropdownContent>
+                        </DropdownMenu>
+                    )}
                     <GlassIconButtonUI
                         aria-label={effectiveMuted ? "Unmute room" : "Mute room"}
                         aria-pressed={effectiveMuted}
@@ -807,7 +878,7 @@ export function RoomView({
                             )}
                         </div>
                     ) : (
-                        <div className="flex flex-col gap-3">
+                        <div className="mx-auto flex w-full max-w-4xl flex-col gap-3">
                             {timeline?.hasOlder ? (
                                 <div className="flex justify-center pb-2">
                                     <TextButtonUI

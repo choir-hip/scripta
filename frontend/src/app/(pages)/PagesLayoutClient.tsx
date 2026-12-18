@@ -5,6 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { PanelLeft } from "lucide-react";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { ChatHistoryProvider } from "@/app/contexts/ChatHistoryContext";
+import { ChatSidebarProvider } from "@/app/contexts/ChatSidebarContext";
 import { SidebarContext } from "@/app/contexts/SidebarContext";
 import { PageChromeContext } from "@/app/contexts/PageChromeContext";
 import { AppSidebar } from "@/app/components/shared/AppSidebar";
@@ -153,6 +154,7 @@ export default function PagesLayoutClient({
 
     return (
         <ChatHistoryProvider>
+            <ChatSidebarProvider>
             <PageChromeContext.Provider value={pageChromeValue}>
                 <SidebarContext.Provider value={sidebarValue}>
                     <div
@@ -216,6 +218,7 @@ export default function PagesLayoutClient({
                     </div>
                 </SidebarContext.Provider>
             </PageChromeContext.Provider>
+            </ChatSidebarProvider>
         </ChatHistoryProvider>
     );
 }

@@ -45,12 +45,10 @@ import {
     getChatTermsStatus,
     listAgentThreadGrants,
     listMatrixDevices,
-    listOrgs,
     listSafetyBlocks,
     MikeApiError,
     removeAllMatrixDevices,
     removeMatrixDevice,
-    resolveMatrixContacts,
     revokeAgentThreadGrant,
     submitSafetyReport,
 } from "@/app/lib/mikeApi";
@@ -623,8 +621,6 @@ export function useLiveChatGate({
         });
         return {
             ...base,
-            listOrganizations: () => listOrgs(),
-            resolveContacts: (req, signal) => resolveMatrixContacts(req, signal),
         };
     }, [snapshot.state, session]);
 

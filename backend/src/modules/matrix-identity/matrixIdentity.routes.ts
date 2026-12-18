@@ -9,7 +9,9 @@
 //   POST   /matrix/identity-reset      complete the password stage of the caller's own
 //                                      reset challenge { session }                         (recent sign-in)
 //   POST   /matrix/identity-reset/finish  the replacement is done: close that session now { session }
-//   POST   /matrix/contacts/resolve    chat ids of colleagues in one organisation the caller belongs to
+//   GET    /matrix/handle              the caller's own searchable server-local handle
+//   PUT    /matrix/handle              claim/rename that handle ({ handle })
+//   POST   /matrix/contacts/search     local directory: handle/display-name prefix or exact email
 //
 // All are for the signed-in caller only (requireAuth; cookie requests from an
 // untrusted origin are refused there), need MFA when the person has enrolled
@@ -40,7 +42,9 @@ import {
   readyMatrixIdentityConfig,
   removeAllMatrixDevices,
   removeMatrixDevice,
-  resolveColleagues,
+  getChatHandle,
+  setChatHandle,
+  searchChatContacts,
 } from "./matrixIdentity.service";
 
 export const matrixIdentityRouter = Router();
@@ -92,7 +96,8 @@ const devicesWriteLimiter = perAccount("devices-write", HOUR, 20);
 // this one keeps a flood of refused attempts off the homeserver.
 const resetLimiter = perAccount("identity-reset", HOUR, 10);
 const resetFinishLimiter = perAccount("identity-reset-finish", HOUR, 30);
-const contactsLimiter = perAccount("contacts", 60_000, 30);
+const directorySearchLimiter = perAccount("directory-search", 60_000, 30);
+const handleWriteLimiter = perAccount("handle-write", HOUR, 10);
 
 matrixIdentityRouter.get(
   "/account",
@@ -226,15 +231,46 @@ matrixIdentityRouter.post(
   }),
 );
 
-matrixIdentityRouter.post(
-  "/contacts/resolve",
+matrixIdentityRouter.get(
+  "/handle",
   noStore,
   requireAuth,
   requireEnabled,
-  contactsLimiter,
+  requireMfaIfEnrolled,
+  asyncRoute(async (_req, res) => {
+    const result = await getChatHandle(createDb(), { userId: res.locals.userId as string });
+    if (!result.ok) return void sendServiceFailure(res, result);
+    res.json(result.data);
+  }),
+);
+
+matrixIdentityRouter.put(
+  "/handle",
+  noStore,
+  requireAuth,
+  requireEnabled,
+  handleWriteLimiter,
   requireMfaIfEnrolled,
   asyncRoute(async (req, res) => {
-    const result = await resolveColleagues(createDb(), {
+    const result = await setChatHandle(createDb(), {
+      userId: res.locals.userId as string,
+      emailConfirmed: Boolean(res.locals.userEmail),
+      handle: (req.body as { handle?: unknown } | undefined)?.handle,
+    });
+    if (!result.ok) return void sendServiceFailure(res, result);
+    res.json(result.data);
+  }),
+);
+
+matrixIdentityRouter.post(
+  "/contacts/search",
+  noStore,
+  requireAuth,
+  requireEnabled,
+  directorySearchLimiter,
+  requireMfaIfEnrolled,
+  asyncRoute(async (req, res) => {
+    const result = await searchChatContacts(createDb(), {
       userId: res.locals.userId as string,
       emailConfirmed: Boolean(res.locals.userEmail),
       body: req.body,

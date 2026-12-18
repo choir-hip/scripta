@@ -613,6 +613,15 @@ export function fakeHomeserver(serverName: string, clock: () => number = () => D
         })),
       };
     },
+    async setDisplayName(userId, displayname) {
+      calls.push({ op: "setDisplayName", args: { userId, displayname } });
+      const injected = failed("setDisplayName");
+      if (injected) return injected;
+      const account = accounts.get(userId);
+      if (!account) return { ok: false, failure: { kind: "not_found" } };
+      account.displayname = displayname;
+      return { ok: true, data: null };
+    },
     async deactivateUser(userId) {
       calls.push({ op: "deactivateUser", args: { userId } });
       const injected = failed("deactivateUser");

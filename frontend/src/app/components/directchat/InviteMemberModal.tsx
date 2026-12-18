@@ -12,14 +12,13 @@ import { userFacingApiError } from "@/app/lib/userFacingError";
 import { cn } from "@/app/lib/utils";
 import { GlassIconButtonUI } from "@/shared/ui/GlassIconButtonUI";
 import type {
-    MatrixContactsResolveRequest,
-    MatrixContactsResolveResponse,
+    MatrixContactsSearchRequest,
+    MatrixContactsSearchResponse,
 } from "@mike/contracts";
 import {
     PeoplePickerSection,
     type SelectedChatPerson,
 } from "./PeoplePickerSection";
-import type { ChatOrganization } from "./types";
 
 interface InviteMemberModalProps {
     open: boolean;
@@ -34,11 +33,10 @@ interface InviteMemberModalProps {
         roomId: string,
         userId: string,
     ) => Promise<RoomActionResult>;
-    listOrganizations?: () => Promise<readonly ChatOrganization[]>;
-    resolveContacts?: (
-        request: MatrixContactsResolveRequest,
+    searchContacts?: (
+        request: MatrixContactsSearchRequest,
         signal?: AbortSignal,
-    ) => Promise<MatrixContactsResolveResponse>;
+    ) => Promise<MatrixContactsSearchResponse>;
 }
 
 export function InviteMemberModal(props: InviteMemberModalProps) {
@@ -56,8 +54,7 @@ function InviteMemberModalContent({
     onInvited,
     lookupProfile,
     inviteMember,
-    listOrganizations,
-    resolveContacts,
+    searchContacts,
 }: InviteMemberModalProps) {
     const [selected, setSelected] = useState<SelectedChatPerson | null>(null);
     const [submitting, setSubmitting] = useState(false);
@@ -197,8 +194,7 @@ function InviteMemberModalContent({
                     onTogglePerson={handleTogglePerson}
                     onLookupSelect={handleLookupSelect}
                     lookupProfile={lookupProfile}
-                    listOrganizations={listOrganizations}
-                    resolveContacts={resolveContacts}
+                    searchContacts={searchContacts}
                     excludedUserIds={excludedSet}
                     disabled={submitting}
                 />

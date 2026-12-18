@@ -9,6 +9,7 @@ import type { BridgeOverrides } from "../matrixIdentity.context";
 import { ensureAccount } from "../matrixIdentity.provision";
 import { openReauthSecret } from "../matrixIdentity.secrets";
 import { secretBinding, type MatrixAccountRow } from "../matrixIdentity.shared";
+import type { ChatHandleRow, HandleStore } from "../matrixIdentity.handleStore";
 import { fakeHomeserver, memoryAccountStore } from "./fakes";
 
 export const SERVER = "home-a.test";
@@ -113,9 +114,36 @@ export const userIdOf = (row: MatrixAccountRow) => `@${row.localpart}:${row.serv
  */
 export function tablesDb(tables: Record<string, Array<Record<string, unknown>>>) {
   const reads: string[] = [];
+  const likeToRegExp = (pattern: string) => {
+    let out = "^";
+    for (let i = 0; i < pattern.length; i += 1) {
+      const ch = pattern[i]!;
+      if (ch === "\\" && i + 1 < pattern.length) {
+        i += 1;
+        out += pattern[i]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      } else if (ch === "%") out += ".*";
+      else if (ch === "_") out += ".";
+      else out += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+    return new RegExp(out + "$", "i");
+  };
   const from = (table: string) => {
     const filters: Array<(row: Record<string, unknown>) => boolean> = [];
-    const rows = () => (tables[table] ?? []).filter((row) => filters.every((f) => f(row)));
+    let order: { column: string; ascending: boolean } | null = null;
+    let limit: number | null = null;
+    const rows = () => {
+      let out = (tables[table] ?? []).filter((row) => filters.every((f) => f(row)));
+      if (order) {
+        const { column, ascending } = order;
+        out = [...out].sort((a, b) => {
+          const av = String(a[column] ?? "");
+          const bv = String(b[column] ?? "");
+          return ascending ? av.localeCompare(bv) : bv.localeCompare(av);
+        });
+      }
+      if (limit !== null) out = out.slice(0, limit);
+      return out;
+    };
     const builder = {
       select(_columns: string) {
         reads.push(table);
@@ -125,8 +153,25 @@ export function tablesDb(tables: Record<string, Array<Record<string, unknown>>>)
         filters.push((row) => row[column] === value);
         return builder;
       },
+      neq(column: string, value: unknown) {
+        filters.push((row) => row[column] !== value);
+        return builder;
+      },
       in(column: string, values: readonly unknown[]) {
         filters.push((row) => values.includes(row[column]));
+        return builder;
+      },
+      ilike(column: string, pattern: string) {
+        const re = likeToRegExp(pattern);
+        filters.push((row) => typeof row[column] === "string" && re.test(row[column] as string));
+        return builder;
+      },
+      order(column: string, opts: { ascending?: boolean } = {}) {
+        order = { column, ascending: opts.ascending !== false };
+        return builder;
+      },
+      limit(count: number) {
+        limit = count;
         return builder;
       },
       insert(row: Record<string, unknown>) {
@@ -152,4 +197,71 @@ export function tablesDb(tables: Record<string, Array<Record<string, unknown>>>)
     return { data: times.sort().at(-1) ?? null, error: null };
   };
   return { db: { from, rpc } as unknown as import("../../../lib/db").Db, reads };
+}
+
+/** In-memory handle store with the table's unique keys and retirement rules. */
+export function memoryHandleStore(seed: ChatHandleRow[] = []) {
+  const rows = seed.map((row) => ({ ...row }));
+  const copy = (row: ChatHandleRow) => ({ ...row });
+  const store: HandleStore = {
+    async findActiveByOwner(ownerUserId, serverName) {
+      const row = rows.find((r) => r.owner_user_id === ownerUserId && r.server_name === serverName && r.state === "active");
+      return { ok: true, data: row ? copy(row) : null };
+    },
+    async findByServerHandle(serverName, handle) {
+      const row = rows.find((r) => r.server_name === serverName && r.handle === handle);
+      return { ok: true, data: row ? copy(row) : null };
+    },
+    async insertActive(row, now) {
+      if (rows.some((r) => r.server_name === row.serverName && r.handle === row.handle)) return { ok: true, data: "duplicate" };
+      if (rows.some((r) => r.server_name === row.serverName && r.owner_user_id === row.ownerUserId && r.state === "active")) return { ok: true, data: "duplicate" };
+      const created: ChatHandleRow = {
+        id: row.id,
+        owner_user_id: row.ownerUserId,
+        server_name: row.serverName,
+        handle: row.handle,
+        state: "active",
+        created_at: now.toISOString(),
+        updated_at: now.toISOString(),
+        retired_at: null,
+      };
+      rows.push(created);
+      return { ok: true, data: copy(created) };
+    },
+    async retire(id, now) {
+      const row = rows.find((r) => r.id === id && r.state === "active");
+      if (!row) return { ok: true, data: null };
+      row.state = "retired";
+      row.retired_at = now.toISOString();
+      row.updated_at = now.toISOString();
+      return { ok: true, data: copy(row) };
+    },
+    async restoreActive(id, now) {
+      const row = rows.find((r) => r.id === id && r.state === "retired");
+      if (!row) return { ok: true, data: null };
+      if (row.owner_user_id && rows.some((r) => r.id !== id && r.owner_user_id === row.owner_user_id && r.server_name === row.server_name && r.state === "active")) {
+        return { ok: true, data: null };
+      }
+      row.state = "active";
+      row.retired_at = null;
+      row.updated_at = now.toISOString();
+      return { ok: true, data: copy(row) };
+    },
+    async searchActiveByHandlePrefix(serverName, prefix, excludeOwnerId, limit) {
+      const out = rows
+        .filter((r) => r.server_name === serverName && r.state === "active" && r.handle.startsWith(prefix) && r.owner_user_id !== excludeOwnerId)
+        .sort((a, b) => a.handle.localeCompare(b.handle))
+        .slice(0, limit);
+      return { ok: true, data: out.map(copy) };
+    },
+    async findActiveForOwners(ownerUserIds, serverName) {
+      return {
+        ok: true,
+        data: rows
+          .filter((r) => r.server_name === serverName && r.state === "active" && r.owner_user_id && ownerUserIds.includes(r.owner_user_id))
+          .map(copy),
+      };
+    },
+  };
+  return { store, rows: () => rows.map(copy) };
 }

@@ -1,0 +1,24 @@
+{
+  "stages": [
+    {
+      "step": "terms_gate",
+      "at": 2
+    },
+    {
+      "step": "terms_accepted_clicked"
+    },
+    {
+      "step": "chat_shell_ready",
+      "at": 3
+    }
+  ],
+  "chat_shell": {
+    "url": "https://choir-ip.com/chat",
+    "new_chat_visible": true,
+    "text": "Scripta\nAssistant\nIDE\nProjects\nLibrary\nTabular Review\nWorkflows\nChat\nRecent Projects\nNo projects yet\nAssistant History\nNo chats yet\nM\nmission22-chat-b-1797539718-b94519\nFree\nChat\n\nNo conversations yet\n\nEncrypted direct messages and group rooms will appear here.\n\nThis browser can read messages from now on. It cannot show earlier ones.\nDismiss\n\nSelect a conversation\n\nChoose a direct message or group room from the list to read and send encrypted messages.\n\nNew chat"
+  },
+  "new_chat_modal": {
+    "text": "Scripta\nAssistant\nIDE\nProjects\nLibrary\nTabular Review\nWorkflows\nChat\nRecent Projects\nNo projects yet\nAssistant History\nNo chats yet\nM\nmission22-chat-b-1797539718-b94519\nFree\nChat\n\nNo conversations yet\n\nEncrypted direct messages and group rooms will appear here.\n\nThis browser can read messages from now on. It cannot show earlier ones.\nDismiss\n\nSelect a conversation\n\nChoose a direct message or group room from the list to read and send encrypted messages.\n\nNew chat\nNew chat\nDirect message\nGroup room\n\nColleagues in your organisation\n\nNo organisations found for your account. Enter someone's full chat address below to start a conversation.\n\nAdd someone on another server\n\nTheir full chat address, like @name:their-server\n\nLook up\nCancel\nStart chat"
+  },
+  "page_errors": []
+}

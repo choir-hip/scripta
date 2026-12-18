@@ -10,17 +10,17 @@ import type {
 } from "@/app/lib/chat/model";
 import type { AgentThreadGrant } from "@/app/lib/mikeApi";
 import { readMutedRooms, toggleMutedRoom } from "@/app/lib/chat/safetyActions";
+import { isUserId } from "@/app/lib/chat/matrix/validate";
 import { EmptyState } from "@/app/components/ui/empty-state";
-import { LIQUID_GLASS_FLOAT_CLASS } from "@/app/components/ui/liquid-surface";
 import { GlassIconButtonUI } from "@/shared/ui/GlassIconButtonUI";
 import { PillButtonUI } from "@/shared/ui/PillButtonUI";
-import { cn } from "@/app/lib/utils";
 import { AgentGrantsModal } from "./agents/AgentGrantsModal";
 import { BlockedUsersModal } from "./safety/BlockedUsersModal";
+import { useChatNewChatModal, useSetChatSidebar } from "@/app/contexts/ChatSidebarContext";
+import { ChatRoomPanel } from "./ChatRoomPanel";
 import { InviteCard } from "./InviteCard";
 import { InviteMemberModal } from "./InviteMemberModal";
 import { NewChatModal } from "./NewChatModal";
-import { RoomList } from "./RoomList";
 import { RoomView } from "./RoomView";
 import { StatusBanners } from "./StatusBanners";
 import { roomDisplayTitle } from "./messages";
@@ -121,7 +121,14 @@ export function ChatShell({
     const [hiddenAgentRooms, setHiddenAgentRooms] = useState<
         Record<string, boolean>
     >({});
-    const [newChatOpen, setNewChatOpen] = useState(false);
+    const {
+        open: newChatOpen,
+        initialUserId: newChatInitialUserId,
+        openNewChat,
+        closeNewChat,
+    } = useChatNewChatModal();
+    const [detailPanelOpen, setDetailPanelOpen] = useState(false);
+    const addLinkConsumedRef = useRef(false);
     const [grantsModalOpen, setGrantsModalOpen] = useState(false);
     const [blockedUsersModalOpen, setBlockedUsersModalOpen] = useState(false);
     const [mutedRoomIds, setMutedRoomIds] = useState<ReadonlySet<string>>(() =>
@@ -141,6 +148,16 @@ export function ChatShell({
         selectedRoomIdRef.current = initialRoomId;
         setSelectedRoomId(initialRoomId);
     }, [initialRoomId]);
+
+    useEffect(() => {
+        if (addLinkConsumedRef.current) return;
+        addLinkConsumedRef.current = true;
+        if (typeof window === "undefined") return;
+        const add = new URLSearchParams(window.location.search).get("add");
+        if (add && isUserId(add) && add !== ownUserId) {
+            openNewChat(add);
+        }
+    }, [ownUserId, openNewChat]);
 
     useEffect(() => {
         setSnapshot(readClientSnapshot(client, selectedRoomId));
@@ -291,7 +308,7 @@ export function ChatShell({
 
     function handleNewChatTrigger() {
         if (roomActions) {
-            setNewChatOpen(true);
+            openNewChat(null);
         }
         onNewChat?.();
     }
@@ -303,6 +320,73 @@ export function ChatShell({
         onInviteMember?.(roomId);
     }
 
+    const callbacksRef = useRef<{
+        selectRoom: (roomId: string | null) => void;
+        handleNewChatTrigger: () => void;
+        handleInviteAction: (
+            roomId: string,
+            kind: "accept" | "decline",
+        ) => Promise<void>;
+    } | null>(null);
+    callbacksRef.current = {
+        selectRoom,
+        handleNewChatTrigger,
+        handleInviteAction,
+    };
+    const publishSelectRoom = useCallback((roomId: string | null) => {
+        callbacksRef.current?.selectRoom(roomId);
+    }, []);
+    const publishNewChat = useCallback(() => {
+        callbacksRef.current?.handleNewChatTrigger();
+    }, []);
+    const publishInvite = useCallback(
+        (roomId: string, kind: "accept" | "decline") => {
+            void callbacksRef.current?.handleInviteAction(roomId, kind);
+        },
+        [],
+    );
+    const setChatSidebar = useSetChatSidebar();
+    const selectedRouteRoomId =
+        selectedJoinedRoom?.roomId ?? selectedInviteRoom?.roomId ?? null;
+    useEffect(() => {
+        setChatSidebar({
+            rooms,
+            membersByRoom,
+            status,
+            selectedRoomId: selectedRouteRoomId,
+            loading: roomsLoading,
+            inviteBusy,
+            inviteErrors,
+            blockedEntries: safetyActions?.blocks ?? [],
+            mutedRoomIds,
+            onSelectRoom: publishSelectRoom,
+            onNewChat: canNewChat ? publishNewChat : undefined,
+            onAcceptInvite: canAcceptInvite
+                ? (roomId) => publishInvite(roomId, "accept")
+                : undefined,
+            onDeclineInvite: canDeclineInvite
+                ? (roomId) => publishInvite(roomId, "decline")
+                : undefined,
+        });
+    }, [
+        setChatSidebar,
+        rooms,
+        membersByRoom,
+        status,
+        selectedRouteRoomId,
+        roomsLoading,
+        inviteBusy,
+        inviteErrors,
+        safetyActions?.blocks,
+        mutedRoomIds,
+        canNewChat,
+        canAcceptInvite,
+        canDeclineInvite,
+        publishSelectRoom,
+        publishNewChat,
+        publishInvite,
+    ]);
+
     const inviteModalRoom =
         inviteModalRoomId !== null
             ? rooms.find((r) => r.roomId === inviteModalRoomId) ?? null
@@ -310,68 +394,9 @@ export function ChatShell({
     const inviteModalMembers =
         inviteModalRoom !== null ? membersByRoom(inviteModalRoom.roomId) : [];
 
-    const showRoomPaneOnMobile =
-        selectedJoinedRoom !== null || selectedInviteRoom !== null;
-
     return (
-        <div className="flex h-full min-h-0 w-full flex-1 p-2 md:p-3">
-            <div
-                className={cn(
-                    "flex h-full min-h-0 w-full overflow-hidden rounded-2xl",
-                    LIQUID_GLASS_FLOAT_CLASS,
-                )}
-            >
-                <div
-                    className={cn(
-                        "h-full min-h-0 w-full shrink-0 md:w-72 lg:w-80",
-                        showRoomPaneOnMobile ? "hidden md:block" : "block",
-                    )}
-                >
-                    <RoomList
-                        rooms={rooms}
-                        membersByRoom={membersByRoom}
-                        selectedRoomId={selectedJoinedRoom?.roomId ?? null}
-                        status={status}
-                        loading={roomsLoading}
-                        onSelectRoom={(id) => selectRoom(id)}
-                        onNewChat={
-                            canNewChat ? handleNewChatTrigger : undefined
-                        }
-                        onAcceptInvite={
-                            canAcceptInvite
-                                ? (id) => void handleInviteAction(id, "accept")
-                                : undefined
-                        }
-                        onDeclineInvite={
-                            canDeclineInvite
-                                ? (id) => void handleInviteAction(id, "decline")
-                                : undefined
-                        }
-                        inviteBusy={inviteBusy}
-                        inviteErrors={inviteErrors}
-                        onShowDevices={onShowDevices}
-                        onShowAgentGrants={
-                            agentActions
-                                ? () => setGrantsModalOpen(true)
-                                : undefined
-                        }
-                        onShowBlockedUsers={
-                            safetyActions
-                                ? () => setBlockedUsersModalOpen(true)
-                                : undefined
-                        }
-                        onShowHelp={onShowHelp}
-                        blockedEntries={safetyActions?.blocks}
-                        mutedRoomIds={mutedRoomIds}
-                    />
-                </div>
-
-                <div
-                    className={cn(
-                        "flex h-full min-h-0 min-w-0 flex-1 flex-col",
-                        showRoomPaneOnMobile ? "flex" : "hidden md:flex",
-                    )}
-                >
+        <div className="relative flex h-full min-h-0 w-full flex-1 overflow-hidden">
+            <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
                     {selectedJoinedRoom ? (
                         <RoomView
                             room={selectedJoinedRoom}
@@ -405,7 +430,6 @@ export function ChatShell({
                             onAcknowledgeContentLoss={() =>
                                 client.acknowledgeContentLoss()
                             }
-                            onBack={() => selectRoom(null)}
                             newDeviceNotice={newDeviceNotice}
                             onDismissNewDeviceNotice={onDismissNewDeviceNotice}
                             identityChangedUsers={
@@ -484,6 +508,16 @@ export function ChatShell({
                             resolveArtifactEmbed={resolveArtifactEmbed}
                             embedOriginConfig={embedOriginConfig}
                             timelineLoading={timelineLoading}
+                            onNewChat={canNewChat ? handleNewChatTrigger : undefined}
+                            onToggleSidePanel={() => setDetailPanelOpen((open) => !open)}
+                            sidePanelOpen={detailPanelOpen}
+                            onShowDevices={onShowDevices}
+                            onShowAgentGrants={
+                                agentActions
+                                    ? () => setGrantsModalOpen(true)
+                                    : undefined
+                            }
+                            onShowHelp={onShowHelp}
                         />
                     ) : selectedInviteRoom ? (
                         <div className="flex h-full min-h-0 flex-1 flex-col">
@@ -578,15 +612,28 @@ export function ChatShell({
                             </div>
                         </div>
                     )}
-                </div>
             </div>
+            {detailPanelOpen && selectedJoinedRoom && (
+                <ChatRoomPanel
+                    room={selectedJoinedRoom}
+                    members={selectedMembers}
+                    ownUserId={ownUserId}
+                    memberIdentity={memberIdentity}
+                    onClose={() => setDetailPanelOpen(false)}
+                    onInviteMember={
+                        canInviteMember
+                            ? () => handleInviteMemberTrigger(selectedJoinedRoom.roomId)
+                            : undefined
+                    }
+                />
+            )}
 
             {roomActions && (
                 <>
                     <NewChatModal
                         open={newChatOpen}
                         ownUserId={ownUserId}
-                        onClose={() => setNewChatOpen(false)}
+                        onClose={closeNewChat}
                         onCreated={(roomId) => selectRoom(roomId)}
                         lookupProfile={(userId) =>
                             roomActions.lookupProfile(userId)
@@ -594,11 +641,11 @@ export function ChatShell({
                         createDirectRoom={(userId) =>
                             roomActions.createDirectRoom(userId)
                         }
+                        searchContacts={roomActions.searchContacts}
+                        initialUserId={newChatInitialUserId}
                         createGroupRoom={(args) =>
                             roomActions.createGroupRoom(args)
                         }
-                        listOrganizations={roomActions.listOrganizations}
-                        resolveContacts={roomActions.resolveContacts}
                     />
                     <InviteMemberModal
                         open={inviteModalRoom !== null}
@@ -623,8 +670,7 @@ export function ChatShell({
                         inviteMember={(rId, uId) =>
                             roomActions.inviteMember(rId, uId)
                         }
-                        listOrganizations={roomActions.listOrganizations}
-                        resolveContacts={roomActions.resolveContacts}
+                        searchContacts={roomActions.searchContacts}
                     />
                 </>
             )}

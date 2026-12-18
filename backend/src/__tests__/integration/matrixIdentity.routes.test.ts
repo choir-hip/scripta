@@ -8,11 +8,16 @@ import type { AddressInfo } from "node:net";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import request from "supertest";
 import type { AccountStore } from "../../modules/matrix-identity/matrixIdentity.store";
+import type { HandleStore } from "../../modules/matrix-identity/matrixIdentity.handleStore";
 
-const state = vi.hoisted(() => ({ store: undefined as AccountStore | undefined }));
+const state = vi.hoisted(() => ({
+  store: undefined as AccountStore | undefined,
+  handles: undefined as HandleStore | undefined,
+}));
 
 vi.mock("../../lib/db", () => ({ createDb: () => ({}) }));
 vi.mock("../../modules/matrix-identity/matrixIdentity.store", () => ({ dbAccountStore: () => state.store }));
+vi.mock("../../modules/matrix-identity/matrixIdentity.handleStore", () => ({ dbHandleStore: () => state.handles }));
 vi.mock("../../middleware/auth", () => ({
   requireAuth: (
     req: { get(name: string): string | undefined },
@@ -39,6 +44,7 @@ vi.mock("../../middleware/auth", () => ({
 
 import { app } from "../../app";
 import { memoryAccountStore } from "../../modules/matrix-identity/__tests__/fakes";
+import { memoryHandleStore } from "../../modules/matrix-identity/__tests__/bridge";
 
 const SHARED_SECRET = "registration-shared-secret-0123456789abcdef";
 const ADMIN_TOKEN = "syt_admin_service_account_token";
@@ -138,6 +144,7 @@ function enable() {
 beforeEach(() => {
   memory = memoryAccountStore();
   state.store = memory.store;
+  state.handles = memoryHandleStore().store;
   accounts.clear();
   registeredPasswords.length = 0;
   requests = [];
@@ -157,6 +164,8 @@ afterEach(() => {
 
 let userSeq = 0;
 const newUser = () => `user-${(userSeq += 1)}-${crypto.randomUUID()}`;
+const chat = (user: string) => request(app).get("/matrix/handle").set("x-test-user", user);
+const saveHandle = (user: string, handle: unknown) => request(app).put("/matrix/handle").set("x-test-user", user).send({ handle });
 const session = (user: string) => request(app).post("/matrix/session").set("x-test-user", user);
 
 function claimsOf(token: string) {
@@ -383,5 +392,42 @@ describe("GET /matrix/account", () => {
 
   it("needs a signed-in caller", async () => {
     expect((await request(app).get("/matrix/account")).status).toBe(401);
+  });
+});
+
+
+describe("GET and PUT /matrix/handle", () => {
+  it("requires a signed-in caller and is inert while the bridge is off", async () => {
+    expect((await request(app).get("/matrix/handle")).status).toBe(401);
+    const user = newUser();
+    const res = await chat(user);
+    expect(res.status).toBe(404);
+    expect(res.body.code).toBe("chat_identity_unavailable");
+    expect((await saveHandle(user, "alice")).status).toBe(404);
+  });
+
+  it("reads null, claims a normalized unique handle, and reports conflicts/validation", async () => {
+    enable();
+    const alice = newUser();
+    const bob = newUser();
+    const empty = await chat(alice);
+    expect(empty.status).toBe(200);
+    expect(empty.headers["cache-control"]).toBe("no-store");
+    expect(empty.body).toEqual({ handle: null, server_name: "home-a.test" });
+
+    const saved = await saveHandle(alice, "@Alice");
+    expect(saved.status).toBe(200);
+    expect(saved.body).toEqual({ handle: "alice", server_name: "home-a.test" });
+    expect((await chat(alice)).body).toEqual({ handle: "alice", server_name: "home-a.test" });
+
+    const taken = await saveHandle(bob, "alice");
+    expect(taken.status).toBe(409);
+    expect(taken.body.code).toBe("chat_handle_taken");
+    const invalid = await saveHandle(bob, "ab");
+    expect(invalid.status).toBe(400);
+    expect(invalid.body.code).toBe("invalid_chat_handle");
+    const unconfirmed = await request(app).put("/matrix/handle").set("x-test-user", bob).set("x-test-unconfirmed", "1").send({ handle: "bob" });
+    expect(unconfirmed.status).toBe(403);
+    expect(unconfirmed.body.code).toBe("email_unconfirmed");
   });
 });
