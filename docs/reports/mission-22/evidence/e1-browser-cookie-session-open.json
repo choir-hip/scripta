@@ -1,0 +1,42 @@
+{
+  "recorded_at": "2026-12-17T10:15:00Z",
+  "environment": "deployed Choir staging https://choir.news commit 976fb46a6d9d269dbbcaca5cd4a583eb0d9a1a03, real Playwright Chromium browser on local Mac",
+  "evidence_class": "deployed browser probe",
+  "account": {
+    "kind": "existing disposable Choir test account (not owner/paper/delegate)",
+    "choir_user_id": "5885aafc-eb85-4255-9818-d521020bdce2",
+    "computer_id": "computer-6c50d6e566143ae32cdb660faa60e24d"
+  },
+  "session": {
+    "kind": "short-lived browser cookie session for the test account: choir_access HttpOnly access JWT plus choir_refresh HttpOnly refresh token scoped to /auth",
+    "verification": "GET /auth/session on node-b returned authenticated=true after the session row and signed access token were created; cookies were added to a fresh Playwright browser context for https://choir.news",
+    "cleanup": "temporary refresh_sessions row deleted after the browser probe (delete changes=1, remaining rows=0); cookies and temp browser artifacts removed"
+  },
+  "file": {
+    "workspace_path": "Workspace/out/mission22-agent-1797486904885-u8mswt9r.txt",
+    "created_by_prior_scripta_probe": "docs/reports/mission-22/evidence/e1-staging-agent-turn-link.json (Scripta code-mode agent turn through the Choir files gateway on the staging test computer)",
+    "inline_url": "https://choir.news/api/files/Workspace/out/mission22-agent-1797486904885-u8mswt9r.txt?disposition=inline",
+    "inline_http_status": 200,
+    "inline_bytes": 64,
+    "inline_sha256": "8d5c4bb15d342b3d7b7753f46017d6a4765e30efec11682174a53cd22be4f30f",
+    "inline_text_prefix": "Scripta agent-turn marker mission22-agent-1797486904885-u8mswt9r"
+  },
+  "browser_observations": {
+    "files_desktop_icon_visible": true,
+    "files_app_visible": true,
+    "workspace_row_visible": true,
+    "out_row_visible": true,
+    "target_file_visible": true,
+    "files_api_status": 200,
+    "files_api_contains_target": true,
+    "click_target_opened_content_visible": true,
+    "click_target_marker_found": true,
+    "page_errors": [],
+    "screenshot": "docs/reports/mission-22/evidence/e1-browser-file-open.png"
+  },
+  "not_proved": [
+    "The real WebAuthn passkey sign-in ceremony and the Scripta logged-out conversion browser flow were not exercised; the test-account session was minted operator-side to prove the cookie-session Files app path.",
+    "No owner/paper account or real user data was used; staging only.",
+    "E2 real GitHub PR/Mac-iPhone flow, E3 live capsule/Jev/driver swap, E4 browser consent-card click/chat-model metrics, and E6 local Mac realization remain unproved."
+  ]
+}

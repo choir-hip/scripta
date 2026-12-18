@@ -1,0 +1,59 @@
+{
+  "recorded_at": "2026-12-17T10:05:00Z",
+  "environment": "deployed staging: Scripta https://choir-ip.com and Choir https://choir.news",
+  "evidence_class": "deployed probe",
+  "deployments": {
+    "scripta_commit": "8e578682585514cc3b8c665a83d9b0e4b034347e",
+    "scripta_deploy": "mike-staging deploy-sha on node-a; migrations 20261217_01_choir_client_links.sql and 20261217_02_choir_corpus_publications.sql applied",
+    "choir_commit": "976fb46a6d9d269dbbcaca5cd4a583eb0d9a1a03",
+    "choir_health_build_commit": "976fb46a6d9d269dbbcaca5cd4a583eb0d9a1a03",
+    "choir_deploy": "CI main push workflow Deploy to Staging (Node B); receipt target_commit 976fb46a6..."
+  },
+  "objects": {
+    "scripta_test_user_id": "eb4bd06b-05d7-4c74-9186-ad007551bfc1",
+    "choir_linked_user_id": "5885aafc-eb85-4255-9818-d521020bdce2",
+    "choir_computer_id": "computer-6c50d6e566143ae32cdb660faa60e24d",
+    "temporary_choir_key_id": "ak_7fc20628-c095-40fb-957b-c2ce488b5af9",
+    "document_id": "71d69b76-adfc-41d2-99a6-17f2b194feba",
+    "version_id": "f5996388-a593-46ea-942f-6facfb17d637",
+    "content_sha256": "d23f836d4db7fc3772a80c6e7cd0413035bd847ac5ffa71daf35905a1e8a4ef7",
+    "publication_id": "pub-9dd4133d7987d822ef63fe364594d49a",
+    "publication_version_id": "pub-9dd4133d7987d822ef63fe364594d49a-v1",
+    "route_path": "/pub/texture/mission22-live-retention-note-pub9dd4133d7",
+    "retrieval_source_id": "source-bf6bec57-ae05-4ace-9a66-bd5f5307051e",
+    "retrieval_span_id": "obj:choir.retrieval_span:NTg4NWFhZmMtZWI4NS00MjU1LTk4MTgtZDUyMTAyMGJkY2Uy:key-0c26b63487be00c4763b9a167cf2531985c164960be37add16b69bd2eae3fb3a",
+    "citation_id": "cite-a400b772-fd6e-4707-a427-e2605dfd2499"
+  },
+  "live_readings": {
+    "initial_choir_query_before_publish": "GET /api/platform/retrieval/search?q=mission22-live-e4-20261217T0815Z returned results: []",
+    "live_scripta_consent_refusals": {
+      "missing_consent": "403 corpus_consent_required",
+      "wrong_content_hash": "409 corpus_content_changed"
+    },
+    "live_first_publish": {
+      "http_status": 201,
+      "result": "publication created with publication_id pub-9dd4133d7987d822ef63fe364594d49a, version -v1, route, retrieval source/span and citation ids; state published"
+    },
+    "live_receipt_row": "public.choir_corpus_publications row persisted with Scripta document/version/content hash, Choir publication/route/source/span/citation ids, consent audience public and scope document",
+    "live_replay": "same document/version/consent returned 201 with replayed:true and identical publication/version/source/span; no duplicate publication row",
+    "live_next_query_choir": "GET /api/platform/retrieval/search?q=mission22-live-e4-20261217T0815Z returned 1 result with score 1, matching publication/version/route/content_hash, source_id and canonical span_id, plus full snippet",
+    "live_next_query_scripta_adapter": "Scripta searchWithCorpusFallback against deployed https://choir.news returned provider=choir, corpus={checked:true,hit:true}, citation with matching publication/version/source_id/span_id/content_hash, and stored snapshot containing the quoted sentence; no web provider fallback ran",
+    "privacy_checks": "Choir search returned 0 results for private-unpublished-marker and the E1 computer-file marker mission22-agent-1797486904885-u8mswt9r; private computer files remain outside the corpus",
+    "cost_metrics": "live E4 loop used no paid model/web-search provider call; Choir answered from the corpus; search provider-call-avoidance=1 fallback avoided (single query), publish=0 model cost"
+  },
+  "fixes_required_by_live_probe": [
+    "Scripta must send the linked Choir account id as consent.granted_by while keeping the Scripta document owner id in metadata.provenance.user_id",
+    "Choir receiver must accept distinct Scripta provenance user id and linked Choir owner instead of requiring equality"
+  ],
+  "not_proved": [
+    "No real browser UI click through the deployed consent card; consent was exercised through the deployed authenticated POST /choir/corpus/publications route that the card calls",
+    "No deployed chat LLM turn; the next-query Scripta adapter call ran local Scripta search engine code against the deployed Choir endpoint",
+    "E1 converted-account browser cookie-session file-open proof on choir.news still needs a passkey/converted browser account",
+    "E2 real GitHub PR/Mac-iPhone flow, E3 live claude-mode capsule/Jev round and driver swap, and E6 local Mac realization remain unproved"
+  ],
+  "cleanup": {
+    "scripta_test_user": "eb4bd06b-05d7-4c74-9186-ad007551bfc1 deleted via GoTrue admin -> 200; remaining link/document/corpus/auth rows = 0",
+    "leftover": "test publication pub-9dd4133d7987d822ef63fe364594d49a remains in staging Choir corpus",
+    "temporary_choir_credential": "temporary computer-bound credential revoked and confirmed unusable (DELETE /auth/api-keys -> 204; revoked whoami -> 401); secret files removed"
+  }
+}
