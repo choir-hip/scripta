@@ -16,6 +16,14 @@ Owner direction:
 - **Correction, 2026-12-18:** keep organizations for now. They remain useful
   for project/workflow access; do not retire or migrate organizations. Only
   decouple organizations from chat.
+- **Clarification (voice correction), 2026-12-18:** user chat threads, just
+  like agent threads, belong in the unified thread list in the left sidebar
+  (not a separate in-page room-list column).
+- Accepted defaults: handles/directory ship on existing Scripta/GoTrue
+  accounts first (Choir login conversion separate); alias layer for all
+  accounts in v1 (native handle MXIDs deferred to Choir migration); first-run
+  choose-handle gate; QR display/copy add-link first, camera scanning where
+  supported/mobile integration later.
 
 ## 1. Shared Assistant/chat UI
 
@@ -33,7 +41,7 @@ uses the standard page shell (`PagesLayoutClient.tsx` + `AppSidebar`) with
 | Surface | Assistant chat | Human encrypted chat |
 | --- | --- | --- |
 | Outer shell | `PagesLayoutClient` + `AppSidebar` | same |
-| Left navigation/sidebar | App nav + assistant history | App nav + chat room list/invites in the same sidebar pattern |
+| Left navigation/sidebar | App nav + assistant thread history | same unified thread list: agent threads and human chat rooms/invites appear together in the left sidebar; no separate in-page room-list column |
 | Main thread | `ChatView`/`ChatThread`/message list | same layout components with Matrix timeline adapter |
 | Message renderer | `AssistantMessage`/`UserMessage`, document/media/embed cards | same base message row, attachment, audio/video/image, and `ArtifactEmbedCard`; no branch/model/regenerate/tool controls |
 | Composer | `ChatInput` + `AskInputPopup` styling, uploads, dictation, voice | shared composer primitives: text/send/stop, upload/paste/drop, progress/chips, dictation/voice; no model selector, slash commands, or assistant ask-input controls |
@@ -43,6 +51,10 @@ uses the standard page shell (`PagesLayoutClient.tsx` + `AppSidebar`) with
 
 ### Required extraction, not a CSS copy
 
+- The left sidebar's thread list is shared: assistant threads and human chat
+  threads/invites are one list (same selection/title/loading patterns, route
+  to `/assistant/chat/:id` or `/chat/:roomId`). Human rooms are not a second
+  sidebar column.
 - Extract reusable composer shell and hooks (dictation, upload queue/progress,
   attachment chips, keyboard/safe-area behavior) from `ChatInput.tsx`
   (~2,050 lines, currently coupled to assistant model/tools/voice/documents).
@@ -101,6 +113,10 @@ home-local). Therefore:
   server-local alias (`handle@server` → immutable MXID) in the Choir directory.
   Our clients/search/QR links resolve the alias; stock Matrix clients need the
   full MXID, shown in details/share.
+- **First delivery accepted:** implement the unique server-local handle alias
+  for all accounts now (including new ones); defer native `@handle:server`
+  localparts to the later Choir-backed account cutover so this slice does not
+  rewrite Matrix identity/rooms/keys.
 - Display name can remain an optional non-unique label; handle is the unique
   searchable name.
 
