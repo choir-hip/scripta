@@ -87,6 +87,33 @@ handle as the visible name.
   distinct handles or choose one during migration. Rename holds old handles
   for a cooldown to reduce impersonation.
 
+### Addresses and Matrix aliases
+
+Matrix's native global user address is `@localpart:server_name`; the server
+part is the homeserver's DNS name (with optional port), not a URL
+(`matrix-a.choir-ip.com`, not `https://matrix-a.choir-ip.com`). A unique
+localpart per home therefore gives a globally unique address, and stock
+Matrix clients/federation resolve it with no extra directory. Matrix has no
+native user-alias/rename mechanism (room aliases are separate; 3PID email
+mappings are home-local and not globally discoverable).
+
+Recommended shape:
+
+- **New accounts:** let the chosen server-unique handle be the immutable Matrix
+  localpart (`@yusef:matrix-a.choir-ip.com`). That is the true global address
+  for other Matrix homes and any client. Handles cannot be renamed without a
+  new MXID, so make rename rules explicit.
+- **Existing accounts with random MXIDs:** never rewrite the Matrix ID (rooms,
+  devices, and keys depend on it). Keep an app-level per-server handle alias
+  in the Choir directory mapping to the immutable `@p…:server` MXID. Our web
+  and mobile clients, search, and QR/add links resolve the alias; standard
+  Matrix clients cannot see the alias, so details also show/share the full
+  MXID. A renameable alias layer applies here without breaking federation.
+- **QR/add links:** encode the canonical immutable MXID (or an HTTPS add link
+  that resolves it), not just a mutable alias, so shared codes keep working.
+- **Search:** server-local because there is no standard Matrix user directory;
+  federated people outside the server are added by full MXID or QR link.
+
 ## 3. Choir account migration
 
 Reuse Mission 22's additive link contract (`choir_identity_links`,
@@ -150,9 +177,10 @@ concepts (66 backend, 40 frontend), 79 test files, four backend org modules
 
 ### Open owner decisions
 
+0. Accepted direction (2026-12-17): unique per-server handle, with the address
+   shape above (handle-as-localpart for new accounts and an alias layer for
+   existing random MXIDs).
 1. Sharing after orgs: personal-only, or direct account grants?
-2. Unique searchable name: one unique server-local handle with optional display
-   name (recommended), or make display name itself unique per server?
-3. Encryption of attachment thumbnails/voice recordings: v1 uploads as
+2. Encryption of attachment thumbnails/voice recordings: v1 uploads as
    encrypted file/audio events with generated previews locally; no server-side
    thumbnails if that would leak plaintext.
