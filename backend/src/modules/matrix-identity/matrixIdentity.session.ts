@@ -13,6 +13,7 @@ import type { HomeserverAdmin } from "./matrixIdentity.homeserver";
 import { ensureAccount, type ProvisionDeps } from "./matrixIdentity.provision";
 import { isPersonLocalpart, matrixUserId } from "./matrixIdentity.shared";
 import { dbAccountStore, type AccountStore } from "./matrixIdentity.store";
+import { dbHandleStore, type HandleStore } from "./matrixIdentity.handleStore";
 import { LOGIN_TOKEN_TTL_SECONDS, mintLoginToken } from "./matrixIdentity.tokens";
 
 export { readyMatrixIdentityConfig };
@@ -21,6 +22,7 @@ export interface SessionOverrides {
   /** Tests substitute the homeserver client; production builds it from the configuration. */
   homeserver?: HomeserverAdmin;
   store?: AccountStore;
+  handles?: HandleStore;
   config?: MatrixIdentityConfig | null;
   provision?: Partial<Omit<ProvisionDeps, "store" | "homeserver">>;
 }
@@ -67,9 +69,13 @@ export async function createMatrixSession(
     return failure("forbidden", "Confirm your email address before using chat.", "email_unconfirmed");
   }
 
+  const store = overrides.store ?? dbAccountStore(db);
+  const existing = await store.findPerson(args.userId, config.serverName);
+  if (!existing.ok) return internalFailure(existing.error);
+  const wasActive = existing.data?.state === "active";
   const provisioned = await ensureAccount(
     {
-      store: overrides.store ?? dbAccountStore(db),
+      store,
       homeserver: overrides.homeserver ?? homeserverFor(config),
       serverName: config.serverName,
       identityReset: config.identityReset,
@@ -114,6 +120,21 @@ export async function createMatrixSession(
     !isPersonLocalpart(row.localpart)
   ) {
     return internalFailure(new Error("matrix account row does not belong to the caller"));
+  }
+  // A first-run handle is chosen before the Matrix account exists, so sync it
+  // as the display name when provisioning first makes the account active. A
+  // later session must not overwrite a display name the person set afterwards.
+  if (!wasActive) {
+    const handleStore =
+      overrides.handles ??
+      (typeof (db as { from?: unknown }).from === "function" ? dbHandleStore(db) : null);
+    if (handleStore) {
+      const handle = await handleStore.findActiveByOwner(args.userId, config.serverName);
+      if (handle.ok && handle.data?.handle) {
+        const hs = overrides.homeserver ?? homeserverFor(config);
+        await hs.setDisplayName(matrixUserId(row.localpart, row.server_name), handle.data.handle);
+      }
+    }
   }
   const { token } = mintLoginToken({
     localpart: row.localpart,
