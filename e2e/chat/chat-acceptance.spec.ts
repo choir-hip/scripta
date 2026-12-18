@@ -50,7 +50,7 @@ async function readVerificationEmojis(page: Page): Promise<string[]> {
 }
 
 function conversationsAside(page: Page): Locator {
-    return page.getByRole("complementary", { name: "Conversations" });
+    return page.getByRole("complementary", { name: "Sidebar" });
 }
 
 test.describe("Mission 21 S5 C7b two-home real-crypto acceptance", () => {

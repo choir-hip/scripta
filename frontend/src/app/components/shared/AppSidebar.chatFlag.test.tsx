@@ -167,7 +167,16 @@ describe("AppSidebar chat feature flag", () => {
             </ChatFlagProvider>,
         );
         await user.click(screen.getByRole("button", { name: "seed sidebar" }));
+        expect(
+            screen.getByRole("complementary", { name: "Sidebar" }),
+        ).toBeInTheDocument();
+        expect(
+            screen.getByRole("button", { name: "New chat" }),
+        ).toBeInTheDocument();
         expect(screen.getByText("Threads")).toBeInTheDocument();
+        expect(
+            screen.getByRole("region", { name: "Invites" }),
+        ).toBeInTheDocument();
         const roomButton = await screen.findByRole("button", {
             name: /@bob:home\.example/,
         });

@@ -255,6 +255,7 @@ const newUser = () => crypto.randomUUID();
 const as = (user: string) => ({
   get: (path: string) => request(app).get(path).set("x-test-user", user),
   post: (path: string, body?: unknown) => request(app).post(path).set("x-test-user", user).send(body as object),
+  put: (path: string) => request(app).put(path).set("x-test-user", user),
   del: (path: string) => request(app).delete(path).set("x-test-user", user),
 });
 
@@ -280,7 +281,9 @@ describe("while the bridge is off", () => {
       await as(user).del("/matrix/devices/ABC"),
       await as(user).post("/matrix/devices/remove-all"),
       await as(user).post("/matrix/identity-reset", { session: "S" }),
-      await as(user).post("/matrix/contacts/resolve", { org_id: crypto.randomUUID() }),
+      await as(user).get("/matrix/handle"),
+      await as(user).put("/matrix/handle").send({ handle: "alice" }),
+      await as(user).post("/matrix/contacts/search", { query: "al" }),
     ];
     for (const res of responses) {
       expect(res.status).toBe(404);
@@ -533,40 +536,60 @@ describe("identity reset", () => {
 });
 
 describe("contacts", () => {
-  const ORG = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-
-  it("returns chat ids of the caller's colleagues only, and 404 for an organisation the caller is not in", async () => {
+  it("searches active local chat accounts by handle, display name or exact email, without creating an account", async () => {
     enable();
     const me = newUser();
     const ann = newUser();
+    const bob = newUser();
     const stranger = newUser();
     const annChat = await onChat(ann);
-    await onChat(stranger);
-    const OTHER = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const bobChat = await onChat(bob);
+    // Stranger has a profile and a handle but no active chat account, so is never listed.
     state.db = tablesDb({
-      org_members: [
-        { org_id: ORG, user_id: me, role: "member" },
-        { org_id: ORG, user_id: ann, role: "member" },
-        { org_id: OTHER, user_id: stranger, role: "admin" },
+      user_profiles: [
+        { user_id: me, email: "me@firm.test", display_name: "Ann Me" },
+        { user_id: ann, email: "ann@firm.test", display_name: "Ann" },
+        { user_id: bob, email: "bob@firm.test", display_name: "Bob" },
+        { user_id: stranger, email: "stranger@firm.test", display_name: "Bob Stranger" },
       ],
-      user_profiles: [{ user_id: ann, email: "ann@firm.test", display_name: "Ann" }],
+      matrix_chat_handles: [
+        { id: "h-me", owner_user_id: me, server_name: "home-a.test", handle: "anna", state: "active" },
+        { id: "h-ann", owner_user_id: ann, server_name: "home-a.test", handle: "ann", state: "active" },
+        { id: "h-bob", owner_user_id: bob, server_name: "home-a.test", handle: "robert", state: "active" },
+        { id: "h-stranger", owner_user_id: stranger, server_name: "home-a.test", handle: "bobby", state: "active" },
+      ],
     }).db;
-    const res = await as(me).post("/matrix/contacts/resolve", { org_id: ORG });
+    const res = await as(me).post("/matrix/contacts/search", { query: "ANN" });
     expect(res.status).toBe(200);
     expect(res.headers["cache-control"]).toBe("no-store");
-    expect(res.body).toEqual({ contacts: [{ display_name: "Ann", user_id: annChat.userId }], next_cursor: null });
-    const foreign = await as(me).post("/matrix/contacts/resolve", { org_id: OTHER });
-    expect(foreign.status).toBe(404);
-    // Looking colleagues up created no account for the caller.
+    expect(res.body).toEqual({
+      contacts: [{ display_name: "Ann", handle: "ann", user_id: annChat.userId }],
+    });
+
+    const byDisplay = await as(me).post("/matrix/contacts/search", { query: "bo" });
+    expect(byDisplay.status).toBe(200);
+    expect(byDisplay.body).toEqual({
+      contacts: [{ display_name: "Bob", handle: "robert", user_id: bobChat.userId }],
+    });
+
+    const byEmail = await as(me).post("/matrix/contacts/search", { query: "BOB@firm.test" });
+    expect(byEmail.status).toBe(200);
+    expect(byEmail.body).toEqual({
+      contacts: [{ display_name: "Bob", handle: "robert", user_id: bobChat.userId }],
+    });
+
+    const inactive = await as(me).post("/matrix/contacts/search", { query: "stranger@firm.test" });
+    expect(inactive.status).toBe(200);
+    expect(inactive.body).toEqual({ contacts: [] });
+    // Looking people up created no account for the caller.
     expect(memory.rows().filter((r) => r.owner_user_id === me)).toEqual([]);
   });
 
   it("is rate limited per account", async () => {
     enable();
     const me = newUser();
-    state.db = tablesDb({ org_members: [{ org_id: ORG, user_id: me, role: "member" }] }).db;
     const statuses: number[] = [];
-    for (let i = 0; i < 31; i += 1) statuses.push((await as(me).post("/matrix/contacts/resolve", { org_id: ORG })).status);
+    for (let i = 0; i < 31; i += 1) statuses.push((await as(me).post("/matrix/contacts/search", { query: "al" })).status);
     expect(statuses.slice(0, 30).every((s) => s === 200)).toBe(true);
     expect(statuses[30]).toBe(429);
   });

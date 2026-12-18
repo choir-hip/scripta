@@ -21,7 +21,7 @@ import {
 } from "./helpers";
 
 function conversationsAside(page: Page): Locator {
-    return page.getByRole("complementary", { name: "Conversations" });
+    return page.getByRole("complementary", { name: "Sidebar" });
 }
 
 async function waitForChatReady(page: Page): Promise<void> {
