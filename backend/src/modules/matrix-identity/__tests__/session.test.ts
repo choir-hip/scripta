@@ -5,6 +5,7 @@ import type { MatrixIdentityConfig } from "../../../lib/matrixIdentityConfig";
 import { createMatrixSession, getMatrixAccount } from "../matrixIdentity.session";
 import type { MatrixAccountRow } from "../matrixIdentity.shared";
 import { fakeHomeserver, memoryAccountStore } from "./fakes";
+import { memoryHandleStore, userIdOf } from "./bridge";
 
 const db = {} as Db;
 const OWNER = "11111111-1111-4111-8111-111111111111";
@@ -51,11 +52,17 @@ function row(patch: Partial<MatrixAccountRow>): MatrixAccountRow {
   };
 }
 
-const run = (store: ReturnType<typeof memoryAccountStore>, hs = fakeHomeserver("home-a.test"), emailConfirmed = true) =>
+const run = (
+  store: ReturnType<typeof memoryAccountStore>,
+  hs = fakeHomeserver("home-a.test"),
+  emailConfirmed = true,
+  handles?: ReturnType<typeof memoryHandleStore>["store"],
+) =>
   createMatrixSession(db, { userId: OWNER, emailConfirmed }, {
     config,
     store: store.store,
     homeserver: hs.homeserver,
+    ...(handles ? { handles } : {}),
     provision: { waitMs: 0, log: () => undefined },
   });
 
@@ -68,6 +75,39 @@ describe("createMatrixSession", () => {
   it("returns the session for the caller's own row", async () => {
     const result = await run(memoryAccountStore([row({})]));
     expect(result.ok && result.data).toMatchObject({ user_id: "@pabcdefghijklmnopqrst:home-a.test", expires_in: 60 });
+  });
+
+  it("syncs a pre-chosen handle as the display name only while first activating an account", async () => {
+    const handles = memoryHandleStore([
+      {
+        id: "44444444-4444-4444-8444-444444444444",
+        owner_user_id: OWNER,
+        server_name: "home-a.test",
+        handle: "alice",
+        state: "active",
+        created_at: "2026-12-11T10:00:00.000Z",
+        updated_at: "2026-12-11T10:00:00.000Z",
+        retired_at: null,
+      },
+    ]);
+    const freshStore = memoryAccountStore();
+    const freshHs = fakeHomeserver("home-a.test");
+    const fresh = await run(freshStore, freshHs, true, handles.store);
+    expect(fresh.ok).toBe(true);
+    expect(freshHs.accounts.get(userIdOf(freshStore.rows()[0]!))?.displayname).toBe("alice");
+
+    const activeHs = fakeHomeserver("home-a.test");
+    activeHs.accounts.set("@pabcdefghijklmnopqrst:home-a.test", {
+      password: "x",
+      admin: false,
+      displayname: "Alice Custom",
+      creationTimeMs: 0,
+      devices: ["DEV1"],
+    });
+    const existing = await run(memoryAccountStore([row({})]), activeHs, true, handles.store);
+    expect(existing.ok).toBe(true);
+    expect(activeHs.accounts.get("@pabcdefghijklmnopqrst:home-a.test")?.displayname).toBe("Alice Custom");
+    expect(activeHs.count("setDisplayName")).toBe(0);
   });
 
   it("answers busy as a 409 the client can retry", async () => {
@@ -100,6 +140,7 @@ describe("createMatrixSession", () => {
     const result = await run(store);
     expect(result).toMatchObject({ ok: false, kind: "error" });
   });
+
 
   it("refuses to mint for a row that is not the caller's", async () => {
     const store = memoryAccountStore([row({})]);
